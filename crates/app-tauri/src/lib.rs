@@ -23,6 +23,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::app::get_pet_cursor_position,
         commands::app::start_pet_drag,
         commands::app::resize_pet_window,
+        commands::app::move_pet_with_cursor,
+        commands::app::zoom_pet_window,
+        commands::app::show_pet_context_menu,
         commands::audio::list_tts_speakers,
         commands::audio::preload_tts,
         commands::audio::synthesize_tts,
@@ -72,8 +75,8 @@ pub fn run() {
         .setup(move |app| {
             app.manage(AppState::new(app)?);
             builder.mount_events(app);
-            tray::setup_tray(app)?;
             window::init_windows(app)?;
+            tray::setup_tray(app)?;
             Ok(())
         })
         .run(tauri::generate_context!())

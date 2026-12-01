@@ -1,3 +1,5 @@
+const LEAD_IN_SECONDS = 0.08;
+
 interface Playback {
   wavBase64: string;
   resolve: () => void;
@@ -15,6 +17,25 @@ export class AvatarAudioPlayer {
 
   onMouth(callback: (rms: number) => void): void {
     this.mouthCallback = callback;
+  }
+
+  get unlocked(): boolean {
+    return this.context?.state === "running";
+  }
+
+  async tryStartupUnlock(): Promise<boolean> {
+    let timeout = 0;
+    try {
+      return await Promise.race([
+        this.unlock().then(() => this.unlocked),
+        new Promise<false>((resolve) => { timeout = window.setTimeout(() => resolve(false), 250); }),
+      ]);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotAllowedError") return false;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   // Call from a user gesture so WebView2 permits playback after asynchronous IPC.
@@ -53,8 +74,13 @@ export class AvatarAudioPlayer {
       const buffer = await context.decodeAudioData(bytes.buffer);
       if (this.current !== next) return;
 
+      const leadIn = Math.round(LEAD_IN_SECONDS * buffer.sampleRate);
+      const padded = context.createBuffer(buffer.numberOfChannels, leadIn + buffer.length, buffer.sampleRate);
+      for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+        padded.copyToChannel(buffer.getChannelData(channel), channel, leadIn);
+      }
       const source = context.createBufferSource();
-      source.buffer = buffer;
+      source.buffer = padded;
       source.connect(analyser);
       this.source = source;
       source.onended = () => {

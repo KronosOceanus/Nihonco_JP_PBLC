@@ -3,13 +3,15 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::time::Duration;
 
 use tauri::{
     App, AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
+
+use crate::AppState;
 
 const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
@@ -24,7 +26,7 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     if let Some(geometry) = Geometry::load(&path)? {
         geometry.restore(&pet)?;
     }
-    remember_geometry(&pet, path)?;
+    app.manage(remember_geometry(&pet, path)?);
     let settings_for_close = settings.clone();
     settings.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -35,6 +37,12 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
         }
     });
 
+    let config = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?;
+    pet.set_always_on_top(config.window.always_on_top)?;
     pet.set_ignore_cursor_events(true)?;
     pet.show()?;
     Ok(())
@@ -76,6 +84,49 @@ pub fn hide_settings(app: &AppHandle) -> tauri::Result<()> {
     get_window(app, "settings")?.hide()
 }
 
+pub fn show_pet(app: &AppHandle) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    pet.unminimize()?;
+    pet.show()?;
+    pet.set_focus()
+}
+
+pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    if pet.is_visible()? && !pet.is_minimized()? {
+        pet.hide()
+    } else {
+        show_pet(app)
+    }
+}
+
+pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    pet.set_always_on_top(!pet.is_always_on_top()?)
+}
+
+pub fn quit(app: &AppHandle) {
+    if let Err(err) = (|| -> tauri::Result<()> {
+        let pet = get_window(app, "pet")?;
+        app.state::<GeometryWriter>().flush(&pet)?;
+        Ok(())
+    })() {
+        eprintln!("Could not save pet geometry before exit: {err}");
+    }
+    // Close the WebViews while the event loop can still process window destruction.
+    let windows = app.webview_windows();
+    let mut needs_exit = windows.is_empty();
+    for window in windows.into_values() {
+        if let Err(err) = window.destroy() {
+            eprintln!("Could not close window {}: {err}", window.label());
+            needs_exit = true;
+        }
+    }
+    if needs_exit {
+        app.exit(0);
+    }
+}
+
 pub fn set_pet_ignore_cursor(app: &AppHandle, ignore: bool) -> tauri::Result<()> {
     get_window(app, "pet")?.set_ignore_cursor_events(ignore)
 }
@@ -100,6 +151,83 @@ pub fn resize_pet(app: &AppHandle, width: u32, height: u32) -> tauri::Result<()>
         width.max(MIN_WIDTH),
         height.max(MIN_HEIGHT),
     ))
+}
+
+pub fn move_pet_with_cursor(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    let cursor = pet.cursor_position()?;
+    let outer = pet.outer_position()?;
+    let inner = pet.inner_position()?;
+    let position = PhysicalPosition::new(
+        (cursor.x - grab_x + f64::from(outer.x - inner.x)).round() as i32,
+        (cursor.y - grab_y + f64::from(outer.y - inner.y)).round() as i32,
+    );
+    if position != outer {
+        pet.set_position(position)?;
+    }
+    Ok(())
+}
+
+pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<()> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid zoom factor").into());
+    }
+
+    let pet = get_window(app, "pet")?;
+    let Some(geometry) = Geometry::capture(&pet)? else {
+        return Ok(());
+    };
+    let cursor = pet.cursor_position()?;
+    let monitor = pet
+        .monitor_from_point(cursor.x, cursor.y)?
+        .or(pet.current_monitor()?);
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let area = monitor.work_area();
+    let dpi = pet.scale_factor()?;
+    let width = f64::from(geometry.size.width);
+    let height = f64::from(geometry.size.height);
+    let max_factor = (f64::from(area.size.width) / width).min(f64::from(area.size.height) / height);
+    let min_factor = (f64::from(MIN_WIDTH) * dpi / width)
+        .max(f64::from(MIN_HEIGHT) * dpi / height)
+        .min(max_factor);
+    let factor = factor.clamp(min_factor, max_factor);
+    let size = PhysicalSize::new(
+        (width * factor).round() as u32,
+        (height * factor).round() as u32,
+    );
+    if size == geometry.size {
+        return Ok(());
+    }
+
+    // Keep the pointer over the same relative spot while zooming successive wheel ticks.
+    let position = PhysicalPosition::new(
+        zoom_origin(
+            cursor.x,
+            geometry.position.x,
+            width,
+            size.width,
+            area.position.x,
+            area.size.width,
+        ),
+        zoom_origin(
+            cursor.y,
+            geometry.position.y,
+            height,
+            size.height,
+            area.position.y,
+            area.size.height,
+        ),
+    );
+    pet.set_size(size)?;
+    pet.set_position(position)
+}
+
+fn zoom_origin(cursor: f64, origin: i32, old_size: f64, size: u32, edge: i32, extent: u32) -> i32 {
+    let anchor = ((cursor - f64::from(origin)) / old_size).clamp(0.0, 1.0);
+    let position = (cursor - anchor * f64::from(size)).round() as i32;
+    position.clamp(edge, edge + extent.saturating_sub(size) as i32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,7 +323,23 @@ impl Geometry {
     }
 }
 
-fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<()> {
+#[derive(Clone)]
+struct GeometryWriter(Sender<(Geometry, Option<SyncSender<()>>)>);
+
+impl GeometryWriter {
+    fn flush(&self, pet: &WebviewWindow) -> tauri::Result<()> {
+        if let Some(geometry) = Geometry::capture(pet)? {
+            let (ack, receive) = mpsc::sync_channel(0);
+            self.0
+                .send((geometry, Some(ack)))
+                .map_err(io::Error::other)?;
+            receive.recv().map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<GeometryWriter> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -229,29 +373,36 @@ fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<()> {
             }
         })?;
 
+    let writer = GeometryWriter(send);
+    let event_writer = writer.clone();
     let window = pet.clone();
-    pet.on_window_event(move |event| {
-        let closing = matches!(event, WindowEvent::CloseRequested { .. });
-        if !closing && !matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-            return;
-        }
-        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            if let Some(geometry) = Geometry::capture(&window)? {
-                if closing {
-                    let (ack, receive) = mpsc::sync_channel(0);
-                    send.send((geometry, Some(ack)))?;
-                    receive.recv()?;
-                } else {
-                    send.send((geometry, None))?;
-                }
+    pet.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Err(err) = event_writer.flush(&window) {
+                eprintln!("Could not record pet geometry: {err}");
             }
-            Ok(())
-        })();
-        if let Err(err) = result {
-            eprintln!("Could not record pet geometry: {err}");
+            if let Err(err) = window.hide() {
+                eprintln!("Could not hide the pet window: {err}");
+            }
         }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            let result = (|| -> tauri::Result<()> {
+                if let Some(geometry) = Geometry::capture(&window)? {
+                    event_writer
+                        .0
+                        .send((geometry, None))
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                eprintln!("Could not record pet geometry: {err}");
+            }
+        }
+        _ => {}
     });
-    Ok(())
+    Ok(writer)
 }
 
 #[cfg(test)]

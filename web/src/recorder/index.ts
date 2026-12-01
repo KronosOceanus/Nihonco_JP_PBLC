@@ -1,5 +1,14 @@
+import type { MicConfig, MicKeepAliveMode } from "../bindings";
+
 const WAV_SAMPLE_RATE = 16_000;
 export const MIN_RECORDING_MS = 300;
+export const MIC_STATUS_CHANNEL = "nihonco-mic-status";
+
+export interface MicStatus {
+  label: string | null;
+  bluetooth: boolean;
+  mode: MicKeepAliveMode;
+}
 
 export interface RecordedAudio {
   wavBase64: string;
@@ -7,87 +16,231 @@ export interface RecordedAudio {
 }
 
 interface Capture {
+  id: number;
+  chunks: Float32Array[];
+  ready: boolean;
+  flush?: { resolve: () => void; reject: (error: Error) => void };
+}
+
+interface CaptureGraph {
   stream?: MediaStream;
   context?: AudioContext;
   source?: MediaStreamAudioSourceNode;
   node?: AudioWorkletNode;
-  chunks: Float32Array[];
-  ready: boolean;
-  flush?: { resolve: () => void; reject: (error: Error) => void };
+  opening?: Promise<void>;
   failure?: Error;
-  closing?: Promise<void>;
+  stale?: boolean;
 }
+
+const BLUETOOTH_MIC = /hands[\s_-]*free|bluetooth|bth[\s_-]*hf|\bag[\s_-]*audio\b|airpods|免提|ハンズフリー|ブルートゥース|蓝牙|藍牙/i;
 
 export class MicRecorder {
   private capture: Capture | null = null;
+  private graph: CaptureGraph | null = null;
+  private config: MicConfig | null = null;
+  private label: string | null = null;
+  private deviceId = "";
+  private deviceRevision = 0;
+  private nextCaptureId = 0;
+  private idleTimer = 0;
+  private idleSince = performance.now();
+  private disposed = false;
 
-  async start(): Promise<void> {
-    if (this.capture) throw new Error("录音已启动");
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前环境无法访问麦克风");
+  constructor(
+    private readonly onStatus: (status: MicStatus) => void,
+    private readonly onError: (error: unknown) => void,
+  ) {
+    navigator.mediaDevices?.addEventListener("devicechange", this.onDeviceChange);
+  }
 
-    const capture: Capture = { chunks: [], ready: false };
-    this.capture = capture;
+  get status(): MicStatus {
+    const bluetooth = BLUETOOTH_MIC.test(this.label ?? "");
+    const mode = bluetooth && this.config?.autoDowngradeBluetooth
+      ? "onDemand"
+      : this.config?.mode ?? "onDemand";
+    return { label: this.label, bluetooth, mode };
+  }
+
+  configure(config: MicConfig): void {
+    const previous = this.config;
+    this.config = config;
+    this.onStatus(this.status);
+    if (previous?.mode === config.mode && previous.releaseAfterSecs === config.releaseAfterSecs &&
+        previous.autoDowngradeBluetooth === config.autoDowngradeBluetooth) return;
+    if (previous?.mode !== config.mode) this.idleSince = performance.now();
+    void this.refreshDevice().finally(() => this.reconcileIdle()).catch(this.onError);
+  }
+
+  private onDeviceChange = () => {
+    void this.refreshDevice(true).finally(() => this.reconcileIdle()).catch(this.onError);
+  };
+
+  private async refreshDevice(deviceChanged = false): Promise<void> {
+    const revision = ++this.deviceRevision;
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    if (this.disposed || revision !== this.deviceRevision) return;
+
+    const inputs = devices.filter((device) => device.kind === "audioinput");
+    const input = inputs.find((device) => device.deviceId === "default") ?? inputs[0];
+    const id = input?.deviceId ?? "";
+    const label = input?.label ||
+      (!deviceChanged ? this.graph?.stream?.getAudioTracks()[0]?.label || this.label : null);
+    const name = label?.replace(/^(?:default|默认值?|預設值?|デフォルト)\s*[-–—:]\s*/i, "") ?? null;
+    const changed = deviceChanged && (
+      (!!this.deviceId && !!id && this.deviceId !== id) ||
+      (!!this.label && this.label !== name)
+    );
+    this.deviceId = id;
+    this.label = name;
+    if (changed && this.graph) this.graph.stale = true;
+    this.onStatus(this.status);
+  }
+
+  private reconcileIdle(): void {
+    if (this.disposed || !this.config || this.capture) return;
+    clearTimeout(this.idleTimer);
+    if (this.graph?.stale) void this.closeGraph().catch(this.onError);
+    const { mode } = this.status;
+    if (mode === "alwaysOn") {
+      if (!this.graph) void this.ensureGraph().opening?.catch(this.onError);
+    } else if (this.graph && mode === "timed") {
+      const remaining = this.config.releaseAfterSecs * 1000 - (performance.now() - this.idleSince);
+      this.idleTimer = window.setTimeout(() => {
+        if (!this.capture) void this.closeGraph().catch(this.onError);
+      }, Math.max(0, remaining));
+    } else {
+      void this.closeGraph().catch(this.onError);
+    }
+  }
+
+  private ensureGraph(): CaptureGraph {
+    if (this.graph) return this.graph;
+    const graph: CaptureGraph = {};
+    this.graph = graph;
+    graph.opening = this.openGraph(graph);
+    return graph;
+  }
+
+  private async openGraph(graph: CaptureGraph): Promise<void> {
     try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前环境无法访问麦克风");
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true },
+        audio: { deviceId: "default", channelCount: 1, echoCancellation: false },
       });
-      if (this.capture !== capture) {
+      if (this.graph !== graph) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
-      capture.stream = stream;
+      graph.stream = stream;
+      for (const track of stream.getAudioTracks()) {
+        track.onended = () => this.failGraph(graph, new Error("麦克风已断开"));
+      }
+      // Capture permission exposes device labels that were previously redacted.
+      void this.refreshDevice().then(() => {
+        if (this.graph === graph) this.reconcileIdle();
+      }).catch(this.onError);
 
       const context = new AudioContext();
-      capture.context = context;
+      graph.context = context;
       await context.audioWorklet.addModule(new URL("./capture.worklet.js", import.meta.url));
-      if (this.capture !== capture) return;
+      if (this.graph !== graph) return;
 
       const source = context.createMediaStreamSource(stream);
-      capture.source = source;
+      graph.source = source;
       const node = new AudioWorkletNode(context, "nihonco-mic-capture", {
         channelCount: 1,
         channelCountMode: "explicit",
         channelInterpretation: "speakers",
       });
-      capture.node = node;
-      node.port.onmessage = ({ data }) => {
-        if (data === "flushed") capture.flush?.resolve();
-        if (data instanceof Float32Array) capture.chunks.push(data);
+      graph.node = node;
+      node.port.onmessage = ({ data }: MessageEvent<{ id: number; samples?: Float32Array }>) => {
+        const capture = this.capture;
+        if (this.graph !== graph || !capture || data.id !== capture.id) return;
+        if (data.samples) capture.chunks.push(data.samples);
+        else capture.flush?.resolve();
       };
-      node.onprocessorerror = () => {
-        capture.failure = new Error("麦克风音频处理失败");
-        capture.flush?.reject(capture.failure);
-      };
+      node.onprocessorerror = () => this.failGraph(graph, new Error("麦克风音频处理失败"));
       source.connect(node);
-      // The worklet outputs silence while keeping the input graph running.
+      // The worklet outputs silence and only forwards samples while its gate is open.
       node.connect(context.destination);
-      await context.resume();
+      if (context.state === "suspended") {
+        void context.resume().catch((error) => {
+          if (this.graph === graph) this.onError(error);
+        });
+      }
+    } catch (error) {
+      if (this.graph !== graph) return;
+      await this.closeGraph();
+      throw error;
+    }
+  }
+
+  private failGraph(graph: CaptureGraph, error: Error): void {
+    if (this.graph !== graph) return;
+    graph.failure = error;
+    if (this.capture) {
+      this.capture.flush?.reject(error);
+    } else {
+      this.onError(error);
+      void this.closeGraph().catch(this.onError);
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.capture) throw new Error("录音已启动");
+    if (this.disposed) throw new Error("录音器已关闭");
+    clearTimeout(this.idleTimer);
+    const capture: Capture = { id: ++this.nextCaptureId, chunks: [], ready: false };
+    this.capture = capture;
+    try {
+      const graph = this.ensureGraph();
+      // Resume from the input gesture when the graph was prepared before autoplay was allowed.
+      const resume = graph.context?.state === "suspended" ? graph.context.resume() : undefined;
+      await Promise.all([graph.opening, resume]);
+      if (this.capture !== capture) return;
+      if (graph.failure) throw graph.failure;
+      if (!graph.node || !graph.context) throw new Error("麦克风尚未就绪");
+      if (graph.context.state === "suspended") await graph.context.resume();
+      if (this.capture !== capture) return;
+      graph.node.port.postMessage({ action: "start", id: capture.id });
       capture.ready = true;
     } catch (error) {
-      await this.release(capture);
+      if (this.capture === capture) {
+        this.capture = null;
+        await this.closeGraph();
+      }
       throw error;
     }
   }
 
   async stop(): Promise<RecordedAudio> {
     const capture = this.capture;
-    if (!capture?.ready || !capture.node || !capture.context || capture.flush) {
+    const graph = this.graph;
+    if (!capture?.ready || !graph?.node || !graph.context || capture.flush) {
       throw new Error("麦克风尚未就绪");
     }
 
-    const { node, context, chunks } = capture;
+    const { node, context } = graph;
+    const { chunks } = capture;
     try {
-      if (capture.failure) throw capture.failure;
+      if (graph.failure) throw graph.failure;
       await new Promise<void>((resolve, reject) => {
         const timeout = window.setTimeout(() => reject(new Error("读取录音超时")), 1500);
         capture.flush = {
           resolve: () => { clearTimeout(timeout); resolve(); },
           reject: (error) => { clearTimeout(timeout); reject(error); },
         };
-        node.port.postMessage("flush");
+        node.port.postMessage({ action: "stop", id: capture.id });
       });
+    } catch (error) {
+      graph.stale = true;
+      throw error;
     } finally {
-      await this.release(capture);
+      if (this.capture === capture) {
+        this.capture = null;
+        await this.finishCapture();
+      }
     }
 
     const frames = chunks.reduce((count, chunk) => count + chunk.length, 0);
@@ -109,20 +262,41 @@ export class MicRecorder {
   }
 
   async cancel(): Promise<void> {
-    if (!this.capture) return;
-    this.capture.flush?.reject(new Error("录音已取消"));
-    await this.release(this.capture);
+    const capture = this.capture;
+    if (!capture) return;
+    this.capture = null;
+    capture.flush?.reject(new Error("录音已取消"));
+    this.graph?.node?.port.postMessage({ action: "discard", id: capture.id });
+    await this.finishCapture();
   }
 
-  private release(capture: Capture): Promise<void> {
-    if (capture.closing) return capture.closing;
-    if (this.capture === capture) this.capture = null;
-    capture.stream?.getTracks().forEach((track) => track.stop());
-    capture.source?.disconnect();
-    capture.node?.port.close();
-    capture.node?.disconnect();
-    capture.closing = capture.context?.close() ?? Promise.resolve();
-    return capture.closing;
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    clearTimeout(this.idleTimer);
+    navigator.mediaDevices?.removeEventListener("devicechange", this.onDeviceChange);
+    this.capture?.flush?.reject(new Error("录音已取消"));
+    this.capture = null;
+    await this.closeGraph();
+  }
+
+  private async finishCapture(): Promise<void> {
+    this.idleSince = performance.now();
+    if (this.status.mode === "onDemand" || this.graph?.stale) await this.closeGraph();
+    this.reconcileIdle();
+  }
+
+  private async closeGraph(): Promise<void> {
+    const graph = this.graph;
+    if (!graph) return;
+    this.graph = null;
+    graph.stream?.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
+    graph.source?.disconnect();
+    graph.node?.port.close();
+    graph.node?.disconnect();
+    if (graph.context && graph.context.state !== "closed") await graph.context.close();
   }
 }
 
