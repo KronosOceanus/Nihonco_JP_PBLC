@@ -1,0 +1,931 @@
+//! `SqliteStudyStore`: the SQLite + WAL implementation of [`crate::traits::StudyStore`].
+//!
+//! A single [`rusqlite::Connection`] guarded by a [`std::sync::Mutex`] provides the simplest
+//! correct concurrency model: WAL lets other threads/processes read while this store writes, and
+//! a busy timeout absorbs short write-lock contention. Multi-connection tests cover the
+//! cross-connection visibility guarantees.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::types::Type;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::dto::{LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, WordProgress, WordStage};
+use crate::error::{CoreError, CoreResult};
+use crate::traits::StudyStore;
+
+use super::schema::{latest_schema_version, migrate};
+
+const BUSY_TIMEOUT_MS: i64 = 5_000;
+
+/// Which daily batch a row belongs to (`daily_batches.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchKind {
+    Vocab,
+    Pattern,
+}
+
+impl BatchKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vocab => "vocab",
+            Self::Pattern => "pattern",
+        }
+    }
+
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        match raw {
+            "vocab" => Ok(Self::Vocab),
+            "pattern" => Ok(Self::Pattern),
+            other => Err(CoreError::InvalidInput(format!(
+                "unknown daily batch kind {other:?} (expected \"vocab\" or \"pattern\")"
+            ))),
+        }
+    }
+}
+
+/// One row of `daily_batches`.
+///
+/// `items_json` stays a raw JSON array because vocab batches hold [`WordProgress`] items while
+/// pattern batches hold [`PatternEntry`] items; typed decoders land with the M3 study modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyBatchRecord {
+    pub date_key: String,
+    pub kind: BatchKind,
+    pub total_target: u32,
+    pub completed_count: u32,
+    pub items_json: String,
+}
+
+/// One row of `asr_logs`, optionally linked to a `conv_logs` row (FK, `ON DELETE CASCADE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrLogEntry {
+    pub id: String,
+    pub conv_log_id: Option<String>,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+    pub duration_ms: Option<u32>,
+    pub backend: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// SQLite-backed persistence for study progress, memory, caches, and logs.
+///
+/// Construct with [`SqliteStudyStore::open`] (file, WAL enabled) or
+/// [`SqliteStudyStore::open_in_memory`] (tests / ephemeral sessions).
+pub struct SqliteStudyStore {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+}
+
+impl SqliteStudyStore {
+    /// Opens (or creates) `nihonco.db` at `path`, enables WAL/FK pragmas, and migrates the schema.
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path).map_err(storage_err)?;
+        Self::initialize(conn, Some(path.to_path_buf()))
+    }
+
+    /// Creates an ephemeral in-memory database (WAL is unavailable for `:memory:`).
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory().map_err(storage_err)?;
+        Self::initialize(conn, None)
+    }
+
+    fn initialize(conn: Connection, path: Option<PathBuf>) -> CoreResult<Self> {
+        configure(&conn)?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path,
+        })
+    }
+
+    /// Database file path, or `None` for an in-memory database.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Current `PRAGMA user_version` (the applied schema version).
+    pub fn schema_version(&self) -> CoreResult<u32> {
+        self.with_conn(|conn| {
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(storage_err)?;
+            u32::try_from(version).map_err(|_| {
+                CoreError::Storage(format!("invalid negative schema version {version}"))
+            })
+        })
+    }
+
+    /// Highest schema version this build knows about.
+    pub fn supported_schema_version(&self) -> u32 {
+        latest_schema_version()
+    }
+
+    /// Applied migration versions, ascending.
+    pub fn applied_migration_versions(&self) -> CoreResult<Vec<u32>> {
+        self.with_conn(|conn| {
+            let mut statement = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .map_err(storage_err)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(storage_err)?;
+            let mut versions = Vec::new();
+            for row in rows {
+                let version = row.map_err(storage_err)?;
+                versions.push(u32::try_from(version).map_err(|_| {
+                    CoreError::Storage(format!("invalid negative schema version {version}"))
+                })?);
+            }
+            Ok(versions)
+        })
+    }
+
+    /// SQLite journal mode (`wal` for file databases once WAL is active).
+    pub fn journal_mode(&self) -> CoreResult<String> {
+        self.with_conn(|conn| {
+            conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .map_err(storage_err)
+        })
+    }
+
+    /// Whether `PRAGMA foreign_keys` is enabled on the store connection.
+    pub fn foreign_keys_enabled(&self) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let enabled: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .map_err(storage_err)?;
+            Ok(enabled != 0)
+        })
+    }
+
+    /// User table names, ascending (excludes internal `sqlite_*` tables).
+    pub fn table_names(&self) -> CoreResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master \
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+                )
+                .map_err(storage_err)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    /// Runs `PRAGMA quick_check`; errors if SQLite reports any corruption.
+    pub fn integrity_check(&self) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            let result: String = conn
+                .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                .map_err(storage_err)?;
+            if result == "ok" {
+                Ok(())
+            } else {
+                Err(CoreError::Storage(format!(
+                    "sqlite integrity check failed: {result}"
+                )))
+            }
+        })
+    }
+
+    /// Truncates the WAL file (used before backups / app shutdown).
+    pub fn checkpoint(&self) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(storage_err)
+        })
+    }
+
+    // ---- Word extras ----
+
+    pub fn get_word(&self, word: &str) -> CoreResult<Option<WordProgress>> {
+        self.with_conn(|conn| {
+            conn.query_row(GET_WORD_SQL, params![word], row_to_word)
+                .optional()
+                .map_err(storage_err)
+        })
+    }
+
+    pub fn delete_word(&self, word: &str) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let affected = conn
+                .execute("DELETE FROM word_progress WHERE word = ?1", params![word])
+                .map_err(storage_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    pub fn count_words(&self) -> CoreResult<u64> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM word_progress", [], |row| row.get(0))
+                .map_err(storage_err)?;
+            Ok(count.max(0) as u64)
+        })
+    }
+
+    /// Words whose `due_at_ms` is at or before `now_ms`, oldest first.
+    pub fn due_words(&self, now_ms: i64, limit: u32) -> CoreResult<Vec<WordProgress>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(DUE_WORDS_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![now_ms, i64::from(limit)], row_to_word)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    // ---- Pattern extras ----
+
+    pub fn get_pattern(&self, id: &str) -> CoreResult<Option<PatternEntry>> {
+        self.with_conn(|conn| {
+            conn.query_row(GET_PATTERN_SQL, params![id], row_to_pattern)
+                .optional()
+                .map_err(storage_err)
+        })
+    }
+
+    /// Patterns whose `due_at_ms` is at or before `now_ms`, oldest first.
+    pub fn due_patterns(&self, now_ms: i64, limit: u32) -> CoreResult<Vec<PatternEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(DUE_PATTERNS_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![now_ms, i64::from(limit)], row_to_pattern)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    // ---- Daily batches ----
+
+    /// Inserts or updates the `(date_key, kind)` batch row.
+    pub fn upsert_daily_batch(&self, batch: &DailyBatchRecord) -> CoreResult<()> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                UPSERT_DAILY_BATCH_SQL,
+                params![
+                    batch.date_key.as_str(),
+                    batch.kind.as_str(),
+                    i64::from(batch.total_target),
+                    i64::from(batch.completed_count),
+                    batch.items_json.as_str(),
+                    now,
+                    now
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn get_daily_batch(
+        &self,
+        date_key: &str,
+        kind: BatchKind,
+    ) -> CoreResult<Option<DailyBatchRecord>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                GET_DAILY_BATCH_SQL,
+                params![date_key, kind.as_str()],
+                row_to_daily_batch,
+            )
+            .optional()
+            .map_err(storage_err)
+        })
+    }
+
+    // ---- Enrich cache ----
+
+    /// Returns a non-expired cached payload for `cache_key`.
+    pub fn get_enrich_cache(&self, cache_key: &str, now_ms: i64) -> CoreResult<Option<String>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT payload_json FROM enrich_cache \
+                 WHERE cache_key = ?1 AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+                params![cache_key, now_ms],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_err)
+        })
+    }
+
+    /// Inserts or replaces a cached payload; `expires_at_ms = None` means "never expires".
+    pub fn put_enrich_cache(
+        &self,
+        cache_key: &str,
+        payload_json: &str,
+        expires_at_ms: Option<i64>,
+    ) -> CoreResult<()> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                UPSERT_ENRICH_CACHE_SQL,
+                params![cache_key, payload_json, now, now, expires_at_ms],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    // ---- ASR logs & maintenance ----
+
+    /// Appends an ASR log row; `conv_log_id` must reference an existing `conv_logs` row.
+    pub fn append_asr_log(&self, entry: &AsrLogEntry) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                INSERT_ASR_LOG_SQL,
+                params![
+                    entry.id.as_str(),
+                    entry.conv_log_id.as_deref(),
+                    entry.level.as_str(),
+                    entry.category.as_str(),
+                    entry.message.as_str(),
+                    entry.duration_ms.map(i64::from),
+                    entry.backend.as_deref(),
+                    entry.created_at_ms
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a log row from `conv_logs` or `asr_logs` (cascades linked ASR rows).
+    pub fn delete_log(&self, id: &str) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let conv = conn
+                .execute("DELETE FROM conv_logs WHERE id = ?1", params![id])
+                .map_err(storage_err)?;
+            let asr = conn
+                .execute("DELETE FROM asr_logs WHERE id = ?1", params![id])
+                .map_err(storage_err)?;
+            Ok(conv + asr > 0)
+        })
+    }
+
+    fn with_conn<T>(&self, operation: impl FnOnce(&Connection) -> CoreResult<T>) -> CoreResult<T> {
+        let guard = self.lock();
+        operation(&guard)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl StudyStore for SqliteStudyStore {
+    fn list_words(&self, limit: u32, offset: u32) -> CoreResult<Vec<WordProgress>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(LIST_WORDS_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![i64::from(limit), i64::from(offset)], row_to_word)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    fn upsert_word(&self, entry: &WordProgress) -> CoreResult<()> {
+        let alts_json = encode_json(&entry.alts)?;
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                UPSERT_WORD_SQL,
+                params![
+                    entry.word.as_str(),
+                    entry.reading.as_str(),
+                    entry.gloss_zh.as_str(),
+                    entry.jlpt_level.as_deref(),
+                    stage_to_str(entry.stage),
+                    i64::from(entry.streak),
+                    f64::from(entry.interval_days),
+                    entry.due_at_ms,
+                    alts_json.as_str(),
+                    now,
+                    now
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    fn list_patterns(&self, limit: u32, offset: u32) -> CoreResult<Vec<PatternEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(LIST_PATTERNS_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![i64::from(limit), i64::from(offset)], row_to_pattern)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    fn upsert_pattern(&self, entry: &PatternEntry) -> CoreResult<()> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            conn.execute(
+                UPSERT_PATTERN_SQL,
+                params![
+                    entry.id.as_str(),
+                    entry.pattern.as_str(),
+                    entry.jlpt_level.as_str(),
+                    entry.gloss_zh.as_str(),
+                    entry.example_jp.as_str(),
+                    entry.example_zh.as_str(),
+                    entry.due_at_ms,
+                    i64::from(entry.streak),
+                    now,
+                    now
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    fn get_memory_profile(&self) -> CoreResult<MemoryProfile> {
+        self.with_conn(|conn| {
+            let profile = conn
+                .query_row(GET_MEMORY_PROFILE_SQL, [], row_to_memory_profile)
+                .optional()
+                .map_err(storage_err)?;
+            Ok(profile.unwrap_or_else(empty_memory_profile))
+        })
+    }
+
+    fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()> {
+        let interests_json = encode_json(&profile.interests)?;
+        let notes_json = encode_json(&profile.notes)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                UPSERT_MEMORY_PROFILE_SQL,
+                params![
+                    profile.user_name.as_deref(),
+                    profile.jlpt_target.as_deref(),
+                    interests_json.as_str(),
+                    notes_json.as_str(),
+                    profile.updated_at_ms
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(LIST_EPISODES_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![i64::from(limit)], row_to_memory_episode)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()> {
+        let tags_json = encode_json(&episode.tags)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                INSERT_EPISODE_SQL,
+                params![
+                    episode.id.as_str(),
+                    episode.summary.as_str(),
+                    tags_json.as_str(),
+                    episode.created_at_ms
+                ],
+            )
+            .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
+    fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(LIST_RECENT_LOGS_SQL).map_err(storage_err)?;
+            let rows = statement
+                .query_map(params![i64::from(limit)], row_to_log)
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    fn append_log(&self, entry: &LogEntry) -> CoreResult<()> {
+        let is_asr = entry.category.to_ascii_lowercase().contains("asr");
+        self.with_conn(|conn| {
+            if is_asr {
+                conn.execute(
+                    INSERT_CONV_ASR_LOG_SQL,
+                    params![
+                        entry.id.as_str(),
+                        entry.level.as_str(),
+                        entry.category.as_str(),
+                        entry.message.as_str(),
+                        entry.created_at_ms
+                    ],
+                )
+                .map_err(storage_err)?;
+            } else {
+                conn.execute(
+                    INSERT_CONV_LOG_SQL,
+                    params![
+                        entry.id.as_str(),
+                        entry.level.as_str(),
+                        entry.category.as_str(),
+                        entry.message.as_str(),
+                        entry.created_at_ms
+                    ],
+                )
+                .map_err(storage_err)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// ============================================================================
+// Connection setup
+// ============================================================================
+
+fn configure(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
+         PRAGMA temp_store = MEMORY;"
+    ))
+    .map_err(storage_err)
+}
+
+// ============================================================================
+// SQL
+// ============================================================================
+
+const UPSERT_WORD_SQL: &str = r#"
+INSERT INTO word_progress
+    (word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms,
+     alts_json, created_at_ms, updated_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+ON CONFLICT(word) DO UPDATE SET
+    reading       = excluded.reading,
+    gloss_zh      = excluded.gloss_zh,
+    jlpt_level    = excluded.jlpt_level,
+    stage         = excluded.stage,
+    streak        = excluded.streak,
+    interval_days = excluded.interval_days,
+    due_at_ms     = excluded.due_at_ms,
+    alts_json     = excluded.alts_json,
+    updated_at_ms = excluded.updated_at_ms
+"#;
+
+const LIST_WORDS_SQL: &str = r#"
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+FROM word_progress
+ORDER BY due_at_ms ASC, word ASC
+LIMIT ?1 OFFSET ?2
+"#;
+
+const GET_WORD_SQL: &str = r#"
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+FROM word_progress
+WHERE word = ?1
+"#;
+
+const DUE_WORDS_SQL: &str = r#"
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+FROM word_progress
+WHERE due_at_ms <= ?1
+ORDER BY due_at_ms ASC, word ASC
+LIMIT ?2
+"#;
+
+const UPSERT_PATTERN_SQL: &str = r#"
+INSERT INTO pattern_progress
+    (id, pattern, jlpt_level, gloss_zh, example_jp, example_zh, due_at_ms, streak,
+     created_at_ms, updated_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+ON CONFLICT(id) DO UPDATE SET
+    pattern       = excluded.pattern,
+    jlpt_level    = excluded.jlpt_level,
+    gloss_zh      = excluded.gloss_zh,
+    example_jp    = excluded.example_jp,
+    example_zh    = excluded.example_zh,
+    due_at_ms     = excluded.due_at_ms,
+    streak        = excluded.streak,
+    updated_at_ms = excluded.updated_at_ms
+"#;
+
+const LIST_PATTERNS_SQL: &str = r#"
+SELECT id, pattern, jlpt_level, gloss_zh, example_jp, example_zh, due_at_ms, streak
+FROM pattern_progress
+ORDER BY due_at_ms ASC, id ASC
+LIMIT ?1 OFFSET ?2
+"#;
+
+const GET_PATTERN_SQL: &str = r#"
+SELECT id, pattern, jlpt_level, gloss_zh, example_jp, example_zh, due_at_ms, streak
+FROM pattern_progress
+WHERE id = ?1
+"#;
+
+const DUE_PATTERNS_SQL: &str = r#"
+SELECT id, pattern, jlpt_level, gloss_zh, example_jp, example_zh, due_at_ms, streak
+FROM pattern_progress
+WHERE due_at_ms <= ?1
+ORDER BY due_at_ms ASC, id ASC
+LIMIT ?2
+"#;
+
+const GET_MEMORY_PROFILE_SQL: &str = r#"
+SELECT user_name, jlpt_target, interests_json, notes_json, updated_at_ms
+FROM memory_profile
+WHERE id = 1
+"#;
+
+const UPSERT_MEMORY_PROFILE_SQL: &str = r#"
+INSERT INTO memory_profile (id, user_name, jlpt_target, interests_json, notes_json, updated_at_ms)
+VALUES (1, ?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(id) DO UPDATE SET
+    user_name      = excluded.user_name,
+    jlpt_target    = excluded.jlpt_target,
+    interests_json = excluded.interests_json,
+    notes_json     = excluded.notes_json,
+    updated_at_ms  = excluded.updated_at_ms
+"#;
+
+const LIST_EPISODES_SQL: &str = r#"
+SELECT id, summary, tags_json, created_at_ms
+FROM memory_episodes
+ORDER BY created_at_ms DESC, id DESC
+LIMIT ?1
+"#;
+
+const INSERT_EPISODE_SQL: &str = r#"
+INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
+VALUES (?1, ?2, ?3, ?4)
+"#;
+
+const LIST_RECENT_LOGS_SQL: &str = r#"
+SELECT id, level, category, message, created_at_ms FROM (
+    SELECT id, level, category, message, created_at_ms FROM conv_logs
+    UNION ALL
+    SELECT id, level, category, message, created_at_ms FROM asr_logs
+)
+ORDER BY created_at_ms DESC, id DESC
+LIMIT ?1
+"#;
+
+const INSERT_CONV_LOG_SQL: &str = r#"
+INSERT INTO conv_logs (id, level, category, message, created_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5)
+"#;
+
+const INSERT_CONV_ASR_LOG_SQL: &str = r#"
+INSERT INTO asr_logs (id, level, category, message, created_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5)
+"#;
+
+const INSERT_ASR_LOG_SQL: &str = r#"
+INSERT INTO asr_logs
+    (id, conv_log_id, level, category, message, duration_ms, backend, created_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+"#;
+
+const UPSERT_DAILY_BATCH_SQL: &str = r#"
+INSERT INTO daily_batches
+    (date_key, kind, total_target, completed_count, items_json, created_at_ms, updated_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+ON CONFLICT(date_key, kind) DO UPDATE SET
+    total_target    = excluded.total_target,
+    completed_count = excluded.completed_count,
+    items_json      = excluded.items_json,
+    updated_at_ms   = excluded.updated_at_ms
+"#;
+
+const GET_DAILY_BATCH_SQL: &str = r#"
+SELECT date_key, kind, total_target, completed_count, items_json
+FROM daily_batches
+WHERE date_key = ?1 AND kind = ?2
+"#;
+
+const UPSERT_ENRICH_CACHE_SQL: &str = r#"
+INSERT INTO enrich_cache
+    (cache_key, payload_json, created_at_ms, updated_at_ms, expires_at_ms)
+VALUES (?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(cache_key) DO UPDATE SET
+    payload_json  = excluded.payload_json,
+    updated_at_ms = excluded.updated_at_ms,
+    expires_at_ms = excluded.expires_at_ms
+"#;
+
+// ============================================================================
+// Row mapping & small helpers
+// ============================================================================
+
+fn row_to_word(row: &Row<'_>) -> rusqlite::Result<WordProgress> {
+    let stage_raw: String = row.get(4)?;
+    let stage = stage_from_str(&stage_raw)
+        .map_err(|err| conversion_failure(4, "word_progress.stage", err.to_string()))?;
+    let streak_raw: i64 = row.get(5)?;
+    let streak = u32::try_from(streak_raw).map_err(|_| {
+        conversion_failure(
+            5,
+            "word_progress.streak",
+            format!("negative streak {streak_raw}"),
+        )
+    })?;
+    Ok(WordProgress {
+        word: row.get(0)?,
+        reading: row.get(1)?,
+        gloss_zh: row.get(2)?,
+        jlpt_level: row.get(3)?,
+        stage,
+        streak,
+        interval_days: row.get::<_, f64>(6)? as f32,
+        due_at_ms: row.get(7)?,
+        alts: json_column(row, 8)?,
+    })
+}
+
+fn row_to_pattern(row: &Row<'_>) -> rusqlite::Result<PatternEntry> {
+    let streak_raw: i64 = row.get(7)?;
+    let streak = u32::try_from(streak_raw).map_err(|_| {
+        conversion_failure(
+            7,
+            "pattern_progress.streak",
+            format!("negative streak {streak_raw}"),
+        )
+    })?;
+    Ok(PatternEntry {
+        id: row.get(0)?,
+        pattern: row.get(1)?,
+        jlpt_level: row.get(2)?,
+        gloss_zh: row.get(3)?,
+        example_jp: row.get(4)?,
+        example_zh: row.get(5)?,
+        due_at_ms: row.get(6)?,
+        streak,
+    })
+}
+
+fn row_to_memory_profile(row: &Row<'_>) -> rusqlite::Result<MemoryProfile> {
+    Ok(MemoryProfile {
+        user_name: row.get(0)?,
+        jlpt_target: row.get(1)?,
+        interests: json_column(row, 2)?,
+        notes: json_column(row, 3)?,
+        updated_at_ms: row.get(4)?,
+    })
+}
+
+fn row_to_memory_episode(row: &Row<'_>) -> rusqlite::Result<MemoryEpisode> {
+    Ok(MemoryEpisode {
+        id: row.get(0)?,
+        summary: row.get(1)?,
+        tags: json_column(row, 2)?,
+        created_at_ms: row.get(3)?,
+    })
+}
+
+fn row_to_log(row: &Row<'_>) -> rusqlite::Result<LogEntry> {
+    Ok(LogEntry {
+        id: row.get(0)?,
+        level: row.get(1)?,
+        category: row.get(2)?,
+        message: row.get(3)?,
+        created_at_ms: row.get(4)?,
+    })
+}
+
+fn row_to_daily_batch(row: &Row<'_>) -> rusqlite::Result<DailyBatchRecord> {
+    let kind_raw: String = row.get(1)?;
+    let kind = BatchKind::parse(&kind_raw)
+        .map_err(|err| conversion_failure(1, "daily_batches.kind", err.to_string()))?;
+    let total_target_raw: i64 = row.get(2)?;
+    let completed_raw: i64 = row.get(3)?;
+    let total_target = u32::try_from(total_target_raw).map_err(|_| {
+        conversion_failure(
+            2,
+            "daily_batches.total_target",
+            total_target_raw.to_string(),
+        )
+    })?;
+    let completed_count = u32::try_from(completed_raw).map_err(|_| {
+        conversion_failure(
+            3,
+            "daily_batches.completed_count",
+            completed_raw.to_string(),
+        )
+    })?;
+    Ok(DailyBatchRecord {
+        date_key: row.get(0)?,
+        kind,
+        total_target,
+        completed_count,
+        items_json: row.get(4)?,
+    })
+}
+
+fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    let raw: String = row.get(index)?;
+    serde_json::from_str(&raw)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(err)))
+}
+
+fn conversion_failure(index: usize, column: &str, detail: String) -> rusqlite::Error {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("invalid {column}: {detail}"),
+    );
+    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+}
+
+fn stage_to_str(stage: WordStage) -> &'static str {
+    match stage {
+        WordStage::New => "new",
+        WordStage::Learning => "learning",
+        WordStage::Review => "review",
+        WordStage::Mastered => "mastered",
+    }
+}
+
+fn stage_from_str(raw: &str) -> CoreResult<WordStage> {
+    match raw {
+        "new" => Ok(WordStage::New),
+        "learning" => Ok(WordStage::Learning),
+        "review" => Ok(WordStage::Review),
+        "mastered" => Ok(WordStage::Mastered),
+        other => Err(CoreError::Storage(format!(
+            "unknown word stage {other:?} (expected new/learning/review/mastered)"
+        ))),
+    }
+}
+
+fn empty_memory_profile() -> MemoryProfile {
+    MemoryProfile {
+        user_name: None,
+        jlpt_target: None,
+        interests: Vec::new(),
+        notes: Vec::new(),
+        updated_at_ms: 0,
+    }
+}
+
+fn encode_json<T: Serialize>(value: &T) -> CoreResult<String> {
+    serde_json::to_string(value).map_err(CoreError::from)
+}
+
+fn storage_err(err: rusqlite::Error) -> CoreError {
+    CoreError::Storage(err.to_string())
+}
+
+fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
