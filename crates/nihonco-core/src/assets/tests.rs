@@ -1,0 +1,494 @@
+use super::{
+    download_asset, import_local_asset, scan_definitions, AssetDefinition, DownloadOptions,
+};
+use crate::dto::{AssetKind, AssetManifestItem, AssetStatus};
+use crate::test_support::TempDir;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const DATA: &[u8] = b"hello world";
+const PREFIX: &[u8] = b"hello ";
+const TAMPERED: &[u8] = b"Hello world";
+const LOCAL_NAME: &str = "local-model";
+const PART_NAME: &str = "local-model.part";
+const MOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Reply {
+    status: &'static str,
+    body: &'static [u8],
+    content_length: usize,
+    content_range: Option<&'static str>,
+    keep_open: bool,
+}
+
+impl Reply {
+    fn new(status: &'static str, body: &'static [u8]) -> Self {
+        Self {
+            status,
+            body,
+            content_length: body.len(),
+            content_range: None,
+            keep_open: false,
+        }
+    }
+
+    fn partial_body(keep_open: bool) -> Self {
+        Self {
+            content_length: DATA.len(),
+            keep_open,
+            ..Self::new("200 OK", PREFIX)
+        }
+    }
+
+    fn send(self, mut stream: TcpStream) {
+        let mut response = format!(
+            "HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.status, self.content_length,
+        )
+        .into_bytes();
+        if let Some(range) = self.content_range {
+            write!(response, "Content-Range: {range}\r\n").unwrap();
+        }
+        response.extend_from_slice(b"\r\n");
+        response.extend_from_slice(self.body);
+        stream.write_all(&response).unwrap();
+        if self.keep_open {
+            // Do not end the response mid-body: allow the cancellation callback to
+            // run while the server is still connected. The read timeout bounds this
+            // wait even if cancellation is broken and both ends expect more data.
+            let _ = stream.read(&mut [0]);
+        }
+    }
+}
+
+struct Exchange {
+    path: &'static str,
+    range: Option<String>,
+    reply: Reply,
+}
+
+impl Exchange {
+    fn new(path: &'static str, range: Option<usize>, reply: Reply) -> Self {
+        Self {
+            path,
+            range: range.map(|offset| format!("bytes={offset}-")),
+            reply,
+        }
+    }
+
+    fn handle(self, mut stream: TcpStream) {
+        stream.set_read_timeout(Some(MOCK_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(MOCK_TIMEOUT)).unwrap();
+        let mut request = BufReader::new((&mut stream).take(8192));
+        let mut request_line = String::new();
+        request.read_line(&mut request_line).unwrap();
+        let mut words = request_line.split_whitespace();
+        assert_eq!(words.next(), Some("GET"), "request: {request_line:?}");
+        assert_eq!(words.next(), Some(self.path), "request: {request_line:?}");
+
+        let mut range = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                request.read_line(&mut line).unwrap(),
+                0,
+                "missing header end"
+            );
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("range") {
+                    assert!(range.replace(value.trim().to_owned()).is_none());
+                }
+            }
+        }
+        assert_eq!(range, self.range, "Range for {}", self.path);
+        self.reply.send(stream);
+    }
+}
+
+struct MockHttp {
+    addr: SocketAddr,
+    worker: JoinHandle<()>,
+}
+
+impl MockHttp {
+    fn start(script: Vec<Exchange>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            for exchange in script {
+                let deadline = Instant::now() + MOCK_TIMEOUT;
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "no request for {}",
+                                exchange.path
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("mock HTTP accept failed: {error}"),
+                    }
+                };
+                // The accepted socket can inherit nonblocking mode on some systems.
+                stream.set_nonblocking(false).unwrap();
+                exchange.handle(stream);
+            }
+        });
+        Self { addr, worker }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn finish(self) {
+        if let Err(panic) = self.worker.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+fn definition(sources: Vec<String>) -> AssetDefinition {
+    AssetDefinition {
+        manifest: AssetManifestItem {
+            id: "test-model".into(),
+            kind: AssetKind::WhisperModel,
+            name: "Display name".into(),
+            version: "1".into(),
+            size_bytes: DATA.len() as u64,
+            sha256: hex::encode(Sha256::digest(DATA)),
+            terms_url: None,
+            requires_terms_accept: false,
+            status: AssetStatus::NotInstalled,
+            local_path: Some(LOCAL_NAME.into()),
+        },
+        sources,
+    }
+}
+
+fn assert_installed(dir: &TempDir, path: std::path::PathBuf) {
+    assert_eq!(path, dir.join(LOCAL_NAME));
+    assert_eq!(fs::read(path).unwrap(), DATA);
+    assert!(!dir.join(PART_NAME).exists());
+    assert!(!dir.join("Display name").exists());
+}
+
+#[test]
+fn primary_500_falls_back_to_mirror() {
+    let dir = TempDir::new("download-mirror");
+    let server = MockHttp::start(vec![
+        Exchange::new(
+            "/primary",
+            None,
+            Reply::new("500 Internal Server Error", b""),
+        ),
+        Exchange::new("/mirror", None, Reply::new("200 OK", DATA)),
+    ]);
+    let def = definition(vec![server.url("/primary"), server.url("/mirror")]);
+    fs::write(dir.join(LOCAL_NAME), b"old installed model").unwrap();
+    let options = DownloadOptions::new(dir.path());
+    let mut events = Vec::new();
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |event| {
+        events.push(event.clone());
+    });
+    server.finish();
+
+    assert_installed(&dir, outcome.unwrap());
+    let last = events.last().expect("missing download progress");
+    assert_eq!(last.asset_id, def.manifest.id);
+    assert_eq!(last.stage, "complete");
+    assert_eq!(last.downloaded_bytes, DATA.len() as u64);
+    assert_eq!(last.total_bytes, Some(DATA.len() as u64));
+}
+
+#[test]
+fn interrupted_download_resumes_with_range_206() {
+    let dir = TempDir::new("download-resume");
+    let server = MockHttp::start(vec![
+        Exchange::new("/model", None, Reply::partial_body(false)),
+        Exchange::new(
+            "/model",
+            Some(PREFIX.len()),
+            Reply {
+                content_range: Some("bytes 6-10/11"),
+                ..Reply::new("206 Partial Content", &DATA[PREFIX.len()..])
+            },
+        ),
+    ]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let cancelled = AtomicBool::new(false);
+    assert!(download_asset(&def, &options, &cancelled, |_| {}).is_err());
+    assert!(!dir.join(LOCAL_NAME).exists());
+    assert_eq!(fs::read(dir.join(PART_NAME)).unwrap(), PREFIX);
+
+    let outcome = download_asset(&def, &options, &cancelled, |_| {});
+    server.finish();
+    assert_installed(&dir, outcome.unwrap());
+}
+
+#[test]
+fn range_ignored_with_200_replaces_stale_partial() {
+    let dir = TempDir::new("download-range-ignored");
+    let stale = b"XXXXXX";
+    fs::write(dir.join(PART_NAME), stale).unwrap();
+    let server = MockHttp::start(vec![Exchange::new(
+        "/model",
+        Some(stale.len()),
+        Reply::new("200 OK", DATA),
+    )]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |_| {});
+    server.finish();
+    assert_installed(&dir, outcome.unwrap());
+}
+
+#[test]
+fn same_size_tampered_download_fails_hash_verification() {
+    let dir = TempDir::new("download-hash");
+    assert_eq!(TAMPERED.len(), DATA.len());
+    // Do not replace an existing file with a response that fails verification.
+    fs::write(dir.join(LOCAL_NAME), DATA).unwrap();
+    let server = MockHttp::start(vec![Exchange::new(
+        "/model",
+        None,
+        Reply::new("200 OK", TAMPERED),
+    )]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |_| {});
+    server.finish();
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("SHA-256 mismatch"), "{error}");
+    assert_installed(&dir, dir.join(LOCAL_NAME));
+}
+
+#[test]
+fn cancellation_after_progress_preserves_partial() {
+    let dir = TempDir::new("download-cancel");
+    let server = MockHttp::start(vec![Exchange::new(
+        "/model",
+        None,
+        Reply::partial_body(true),
+    )]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let cancelled = AtomicBool::new(false);
+    let mut written = 0;
+    let outcome = download_asset(&def, &options, &cancelled, |event| {
+        if event.stage == "downloading" && event.downloaded_bytes > 0 {
+            written = event.downloaded_bytes as usize;
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    });
+    server.finish();
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("cancelled"), "{error}");
+    assert!((1..=PREFIX.len()).contains(&written));
+    assert!(!dir.join(LOCAL_NAME).exists());
+    assert_eq!(fs::read(dir.join(PART_NAME)).unwrap(), &DATA[..written]);
+}
+
+#[test]
+fn out_of_range_416_retries_same_source_without_range() {
+    let dir = TempDir::new("download-416");
+    let oversized = b"partial longer than the model";
+    fs::write(dir.join(PART_NAME), oversized).unwrap();
+    let server = MockHttp::start(vec![
+        Exchange::new(
+            "/model",
+            Some(oversized.len()),
+            Reply {
+                content_range: Some("bytes */11"),
+                ..Reply::new("416 Range Not Satisfiable", b"")
+            },
+        ),
+        Exchange::new("/model", None, Reply::new("200 OK", DATA)),
+    ]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |_| {});
+    server.finish();
+    assert_installed(&dir, outcome.unwrap());
+}
+
+#[test]
+fn local_import_validates_and_copies_to_manifest_filename() {
+    let source_dir = TempDir::new("import-source");
+    let destination = TempDir::new("import-destination");
+    let source = source_dir.join("source.bin");
+    fs::write(&source, DATA).unwrap();
+
+    let mut def = definition(vec![]);
+    let target = import_local_asset(&source, &def, destination.path()).unwrap();
+    assert_installed(&destination, target);
+    assert_eq!(fs::read(&source).unwrap(), DATA);
+
+    def.manifest.local_path = None;
+    def.manifest.name = "fallback.bin".into();
+    def.manifest.sha256.clear();
+    let target = import_local_asset(&source, &def, destination.path()).unwrap();
+    assert_eq!(target, destination.join("fallback.bin"));
+    assert_eq!(fs::read(target).unwrap(), DATA);
+}
+
+#[test]
+fn local_import_rejects_incorrect_size_and_hash() {
+    let dir = TempDir::new("import-invalid");
+    let source = dir.join("source.bin");
+    let destination = dir.join("out");
+    let def = definition(vec![]);
+    for (data, expected) in [
+        (b"too small".as_slice(), "size mismatch"),
+        (TAMPERED, "SHA-256 mismatch"),
+    ] {
+        fs::write(&source, data).unwrap();
+        let error = import_local_asset(&source, &def, &destination)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!destination.join(LOCAL_NAME).exists());
+        assert_eq!(fs::read(&source).unwrap(), data);
+    }
+}
+
+#[test]
+fn local_import_does_not_remove_an_existing_staging_path_used_as_source() {
+    let dir = TempDir::new("import-staging-conflict");
+    let source = dir.join("local-model.import.part");
+    fs::write(&source, DATA).unwrap();
+    let def = definition(vec![]);
+
+    assert!(import_local_asset(&source, &def, dir.path()).is_err());
+    assert_eq!(fs::read(source).unwrap(), DATA);
+    assert!(!dir.join(LOCAL_NAME).exists());
+}
+
+#[test]
+fn rejects_misaligned_content_range_without_modifying_partial() {
+    let dir = TempDir::new("download-bad-content-range");
+    fs::write(dir.join(PART_NAME), PREFIX).unwrap();
+    let server = MockHttp::start(vec![Exchange::new(
+        "/model",
+        Some(PREFIX.len()),
+        Reply {
+            // Starts one byte before the requested offset, but is otherwise valid.
+            content_range: Some("bytes 5-10/11"),
+            ..Reply::new("206 Partial Content", &DATA[5..])
+        },
+    )]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |_| {});
+    server.finish();
+
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("Content-Range"), "{error}");
+    assert_eq!(fs::read(dir.join(PART_NAME)).unwrap(), PREFIX);
+    assert!(!dir.join(LOCAL_NAME).exists());
+}
+
+#[test]
+fn complete_partial_is_verified_and_committed_after_416() {
+    let dir = TempDir::new("download-416-complete");
+    fs::write(dir.join(PART_NAME), DATA).unwrap();
+    let server = MockHttp::start(vec![Exchange::new(
+        "/model",
+        Some(DATA.len()),
+        Reply {
+            content_range: Some("bytes */11"),
+            ..Reply::new("416 Range Not Satisfiable", b"")
+        },
+    )]);
+    let def = definition(vec![server.url("/model")]);
+    let options = DownloadOptions::new(dir.path());
+    let outcome = download_asset(&def, &options, &AtomicBool::new(false), |_| {});
+    server.finish();
+    assert_installed(&dir, outcome.unwrap());
+}
+
+#[test]
+fn download_checks_cancellation_terms_and_hash_before_requesting() {
+    let dir = TempDir::new("download-preflight");
+    let server = MockHttp::start(vec![Exchange::new(
+        "/accepted",
+        None,
+        Reply::new("200 OK", DATA),
+    )]);
+    let mut def = definition(vec![server.url("/must-not-request")]);
+    let mut options = DownloadOptions::new(dir.path());
+    let cancelled = AtomicBool::new(true);
+    let outcome = download_asset(&def, &options, &cancelled, |_| {});
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("cancelled"), "{error}");
+
+    cancelled.store(false, Ordering::Relaxed);
+    def.manifest.requires_terms_accept = true;
+    let outcome = download_asset(&def, &options, &cancelled, |_| {});
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("terms"), "{error}");
+
+    options.terms_accepted = true;
+    let hash = std::mem::take(&mut def.manifest.sha256);
+    let outcome = download_asset(&def, &options, &cancelled, |_| {});
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert!(!dir.join(LOCAL_NAME).exists());
+    assert!(!dir.join(PART_NAME).exists());
+
+    def.manifest.sha256 = hash;
+    def.sources[0] = server.url("/accepted");
+    let outcome = download_asset(&def, &options, &cancelled, |_| {});
+    server.finish();
+    assert_installed(&dir, outcome.unwrap());
+}
+
+#[test]
+fn scan_reports_installed_error_and_missing() {
+    let dir = TempDir::new("scan-assets");
+    let installed = definition(vec![]);
+    let mut wrong_size = definition(vec![]);
+    wrong_size.manifest.id = "wrong-size".into();
+    wrong_size.manifest.local_path = Some("wrong-size.bin".into());
+    let mut wrong_hash = definition(vec![]);
+    wrong_hash.manifest.id = "wrong-hash".into();
+    wrong_hash.manifest.local_path = Some("wrong-hash.bin".into());
+    let mut directory = definition(vec![]);
+    directory.manifest.id = "directory".into();
+    directory.manifest.local_path = Some("directory.bin".into());
+    let mut missing = definition(vec![]);
+    missing.manifest.id = "missing".into();
+    missing.manifest.name = "missing.bin".into();
+    missing.manifest.local_path = None;
+
+    fs::write(dir.join(LOCAL_NAME), DATA).unwrap();
+    fs::write(dir.join("wrong-size.bin"), b"short").unwrap();
+    fs::write(dir.join("wrong-hash.bin"), TAMPERED).unwrap();
+    fs::create_dir(dir.join("directory.bin")).unwrap();
+    let definitions = [installed, wrong_size, wrong_hash, directory, missing];
+    let scanned = scan_definitions(dir.path(), &definitions).unwrap();
+    assert_eq!(scanned.len(), definitions.len());
+    for (item, (def, (filename, status))) in scanned.iter().zip(definitions.iter().zip([
+        (LOCAL_NAME, AssetStatus::Installed),
+        ("wrong-size.bin", AssetStatus::Error),
+        ("wrong-hash.bin", AssetStatus::Error),
+        ("directory.bin", AssetStatus::Error),
+        ("missing.bin", AssetStatus::NotInstalled),
+    ])) {
+        assert_eq!(item.id, def.manifest.id);
+        assert_eq!(item.status, status, "{}", item.id);
+        assert_eq!(item.local_path.as_deref(), dir.join(filename).to_str());
+    }
+}
