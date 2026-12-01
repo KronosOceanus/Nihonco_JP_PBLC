@@ -528,7 +528,11 @@ impl StudyStore for SqliteStudyStore {
         let tags_json = encode_json(&episode.tags)?;
         self.with_conn(|conn| {
             conn.execute(
-                INSERT_EPISODE_SQL,
+                if episode.id.starts_with(super::v1_import::EPISODE_ID_PREFIX) {
+                    UPSERT_IMPORTED_EPISODE_SQL
+                } else {
+                    INSERT_EPISODE_SQL
+                },
                 params![
                     episode.id.as_str(),
                     episode.summary.as_str(),
@@ -738,6 +742,16 @@ LIMIT ?1
 const INSERT_EPISODE_SQL: &str = r#"
 INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
 VALUES (?1, ?2, ?3, ?4)
+"#;
+
+// Imported episodes are snapshots; normal episode appends still reject duplicate IDs.
+const UPSERT_IMPORTED_EPISODE_SQL: &str = r#"
+INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
+VALUES (?1, ?2, ?3, ?4)
+ON CONFLICT(id) DO UPDATE SET
+    summary = excluded.summary,
+    tags_json = excluded.tags_json,
+    created_at_ms = excluded.created_at_ms
 "#;
 
 const LIST_RECENT_LOGS_SQL: &str = r#"

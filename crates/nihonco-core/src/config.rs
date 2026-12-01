@@ -36,6 +36,8 @@ pub const TTS_INTONATION_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 pub const TTS_VOLUME_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 /// Avatar render scale range.
 pub const AVATAR_SCALE_RANGE: (f32, f32) = (0.25, 4.0);
+/// Avatar vertical offset range, as a fraction of the viewport height.
+pub const AVATAR_OFFSET_Y_RANGE: (f32, f32) = (-0.5, 0.9);
 /// Allowed timed microphone keep-alive release delay in seconds.
 pub const MIC_RELEASE_AFTER_SECS_RANGE: (u32, u32) = (5, 3600);
 
@@ -250,6 +252,7 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     )?;
 
     validate_range_f32("avatar.scale", cfg.avatar.scale, AVATAR_SCALE_RANGE)?;
+    validate_range_f32("avatar.offsetY", cfg.avatar.offset_y, AVATAR_OFFSET_Y_RANGE)?;
     if cfg.avatar.mode == AvatarMode::Live2d {
         validate_non_empty(
             "avatar.live2dModelPath",
@@ -664,6 +667,23 @@ mod tests {
                 "expected error for {field}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn avatar_offset_y_requires_a_finite_value_in_range() {
+        let mut cfg = default_config();
+        for value in [-0.5, 0.0, 0.9] {
+            cfg.avatar.offset_y = value;
+            validate(&cfg).unwrap();
+        }
+        for value in [-0.51, 0.91, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cfg.avatar.offset_y = value;
+            assert!(validate(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("avatar.offsetY"));
+        }
+        assert!(from_json_str(r#"{"avatar":{"offsetY":9000}}"#).is_err());
     }
 
     #[test]

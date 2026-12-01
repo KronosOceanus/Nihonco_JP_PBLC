@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use serde::de::DeserializeOwned;
 
@@ -56,6 +57,28 @@ impl StaticData {
         };
         data.index();
         Ok(data)
+    }
+
+    /// Vocabulary-only fallback for hosts that have not injected a data directory.
+    /// Share the parsed catalog between service instances and load it only for study.
+    pub(crate) fn bundled_vocab() -> CoreResult<Arc<Self>> {
+        static CATALOG: OnceLock<Result<Arc<StaticData>, String>> = OnceLock::new();
+        CATALOG
+            .get_or_init(|| {
+                let mut data = Self {
+                    words: serde_json::from_str(include_str!("../../../../data/jlpt.json"))
+                        .map_err(|err| format!("invalid bundled jlpt.json: {err}"))?,
+                    word_levels: serde_json::from_str(include_str!(
+                        "../../../../data/word-levels.json"
+                    ))
+                    .map_err(|err| format!("invalid bundled word-levels.json: {err}"))?,
+                    ..Self::default()
+                };
+                data.index();
+                Ok(Arc::new(data))
+            })
+            .clone()
+            .map_err(CoreError::Asset)
     }
 
     fn index(&mut self) {
