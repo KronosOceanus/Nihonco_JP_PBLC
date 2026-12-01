@@ -1,26 +1,46 @@
 //! Local dictionary lookup. Morphology, static assets, and the optional SQLite cache are injected.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::data::{StaticData, WordEntry};
 use crate::dto::{LookupExample, LookupResult, RubySpan, Token};
 use crate::error::{CoreError, CoreResult};
+use crate::jp::example_check::example_matches;
 use crate::storage::SqliteStudyStore;
 use crate::traits::{StudyStore, Tokenizer};
 
 const WORDBOOK_PAGE_SIZE: u32 = 128;
 const V1_TEXT_LIMIT: usize = 2_000;
 
-/// Optional read-only access to unexpired enrichment JSON (`word:{base_form}`).
+/// Optional access to unexpired enrichment JSON (`word:{base_form}`).
 ///
 /// This is separate from `StudyStore` so consumers can use any study store without a cache.
 pub trait LookupCache: Send + Sync {
     fn get_enrich_cache(&self, cache_key: &str, now_ms: i64) -> CoreResult<Option<String>>;
+
+    /// Explicitly opt in to writes; existing read-only cache implementations remain valid.
+    fn put_enrich_cache(
+        &self,
+        _cache_key: &str,
+        _payload_json: &str,
+        _expires_at_ms: Option<i64>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 }
 
 impl LookupCache for SqliteStudyStore {
     fn get_enrich_cache(&self, cache_key: &str, now_ms: i64) -> CoreResult<Option<String>> {
         SqliteStudyStore::get_enrich_cache(self, cache_key, now_ms)
+    }
+
+    fn put_enrich_cache(
+        &self,
+        cache_key: &str,
+        payload_json: &str,
+        expires_at_ms: Option<i64>,
+    ) -> CoreResult<()> {
+        SqliteStudyStore::put_enrich_cache(self, cache_key, payload_json, expires_at_ms)
     }
 }
 
@@ -131,7 +151,15 @@ pub fn lookup_word(
         .collect();
     let examples = hit
         .and_then(|word| {
-            lookup_example(tokenizer, data, cache, now_ms, word, jlpt_level.as_deref())
+            lookup_example(
+                tokenizer,
+                data,
+                cache,
+                now_ms,
+                word,
+                reading_kana,
+                jlpt_level.as_deref(),
+            )
         })
         .into_iter()
         .collect();
@@ -189,14 +217,18 @@ fn is_in_wordbook(store: &dyn StudyStore, base_form: &str) -> CoreResult<bool> {
     }
 }
 
-#[derive(Deserialize)]
-struct CachedExample {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CachedExample {
     #[serde(alias = "jp", alias = "exampleJp", alias = "example_jp")]
-    example: String,
+    pub(crate) example: String,
     #[serde(default, alias = "zh", alias = "exampleZh")]
-    example_zh: String,
-    #[serde(default)]
-    level: Option<String>,
+    pub(crate) example_zh: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) level: Option<String>,
+}
+
+pub(crate) fn enrich_cache_key(base_form: &str) -> String {
+    format!("word:{base_form}")
 }
 
 fn lookup_example(
@@ -205,24 +237,25 @@ fn lookup_example(
     cache: Option<&dyn LookupCache>,
     now_ms: i64,
     word: &WordEntry,
+    reading: &str,
     level: Option<&str>,
 ) -> Option<LookupExample> {
     // Cache is optional: malformed payloads, expired rows and read errors leave the seed usable.
     let local = cache
         .and_then(|cache| {
             cache
-                .get_enrich_cache(&format!("word:{}", word.ja), now_ms)
+                .get_enrich_cache(&enrich_cache_key(&word.ja), now_ms)
                 .ok()
                 .flatten()
         })
         .and_then(|json| serde_json::from_str::<CachedExample>(&json).ok())
         .filter(|value| {
-            !value.example.trim().is_empty()
-                && value
-                    .level
-                    .as_deref()
-                    .and_then(present)
-                    .is_none_or(|cached| Some(cached) == level || cached == word.level)
+            value
+                .level
+                .as_deref()
+                .and_then(present)
+                .is_none_or(|cached| Some(cached) == level)
+                && example_matches(&word.ja, reading, &value.example, tokenizer)
         });
     let (jp, zh) = match local {
         Some(local) => (local.example, local.example_zh),
@@ -234,6 +267,14 @@ fn lookup_example(
             (seed.example.clone(), seed.example_zh.clone())
         }
     };
+    Some(example_with_ruby(jp, zh, tokenizer))
+}
+
+pub(crate) fn example_with_ruby(
+    jp: String,
+    zh: String,
+    tokenizer: &dyn Tokenizer,
+) -> LookupExample {
     // Enrichment is useful even when the tokenizer cannot produce ruby.
     let ruby = tokenizer.furigana(&jp).unwrap_or_else(|_| {
         vec![RubySpan {
@@ -241,7 +282,7 @@ fn lookup_example(
             reading: None,
         }]
     });
-    Some(LookupExample { jp, zh, ruby })
+    LookupExample { jp, zh, ruby }
 }
 
 #[cfg(test)]
@@ -423,6 +464,7 @@ mod tests {
         for bad in [
             "not json",
             r#"{"example":" "}"#,
+            r#"{"example":"犬が好きです。"}"#,
             r#"{"example":"朝ご飯です。","level":"N1"}"#,
         ] {
             store.put_enrich_cache(key, bad, None).unwrap();

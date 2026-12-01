@@ -3,7 +3,10 @@
 //! Track A (M2/M3) owns the implementation here.
 
 pub mod client;
+pub(crate) mod enrich;
+pub(crate) mod memory_extract;
 pub mod prompt;
+pub mod scenes;
 pub mod turn;
 
 #[cfg(test)]

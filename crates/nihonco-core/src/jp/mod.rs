@@ -2,6 +2,7 @@
 //!
 //! Track A (M2) migrates V1 rules here (refer to `git show v1-baseline:agent/speech-text.js` etc.).
 
+pub mod example_check;
 pub mod lang_guard;
 pub mod lookup;
 pub mod speech_text;

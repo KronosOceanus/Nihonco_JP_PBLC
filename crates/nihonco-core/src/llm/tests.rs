@@ -1,3 +1,6 @@
+#[path = "memory_extract_tests.rs"]
+mod memory_extract_tests;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -224,6 +227,9 @@ fn invalid_endpoint_is_a_diagnostic_not_a_request() {
     }
 }
 
+#[path = "enrich_tests.rs"]
+mod enrich_tests;
+
 struct MarkingTokenizer;
 
 impl Tokenizer for MarkingTokenizer {
@@ -323,6 +329,65 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
         .unwrap()
         .iter()
         .any(|message| message["content"].as_str().unwrap().contains("是中文原文")));
+}
+
+#[test]
+fn service_injects_switches_and_clears_scenes_without_losing_history() {
+    let (base, server) = mock_http(
+        (0..4)
+            .map(|_| Reply::completion("そうなんだね。"))
+            .collect(),
+    );
+    let service = CoreService::with_mocks();
+    let mut cfg = service.get_config().unwrap();
+    cfg.llm = config(base);
+    service.update_config(cfg).unwrap();
+    let turn = |mode, text: &str| {
+        service
+            .run_chat_turn(&ChatTurnRequest {
+                mode,
+                user_text: text.into(),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+    };
+    assert_eq!(service.active_scene(), None);
+    assert!(service.list_scenes().iter().any(|s| s.id == "cafe"));
+    turn(AppMode::Chat, "きょうはいい天気だね。");
+
+    service.set_active_scene(Some("cafe".into())).unwrap();
+    assert!(matches!(
+        service.set_active_scene(Some("invalid".into())),
+        Err(crate::CoreError::InvalidInput(_))
+    ));
+    assert_eq!(service.active_scene().map(|s| s.id), Some("cafe"));
+    turn(AppMode::Chat, "コーヒーをください。");
+
+    service.set_active_scene(Some("travel".into())).unwrap();
+    turn(AppMode::Explain, "次はどこへ行こうか？");
+    service.set_active_scene(None).unwrap();
+    assert_eq!(service.active_scene(), None);
+    turn(AppMode::Chat, "また話そうね。");
+
+    let requests = server.join().unwrap();
+    let messages = |i: usize| requests[i].1["messages"].as_array().unwrap();
+    let system = |i: usize| {
+        assert_eq!(messages(i)[0]["role"], "system");
+        messages(i)[0]["content"].as_str().unwrap()
+    };
+    assert!(!system(0).contains("会話の場面"));
+    assert!(system(1).contains("会話の場面：カフェ"));
+    assert!(system(1).contains("会話のスタンス"));
+    assert_eq!(messages(0)[1..7], messages(1)[1..7]); // V1 chat examples are unchanged.
+    assert!(system(2).contains("会話の場面：旅行"));
+    assert!(system(2).contains("解説モード"));
+    assert!(!system(2).contains("会話の場面：カフェ"));
+    assert_eq!(system(3), system(0));
+    for i in 1..4 {
+        assert!(messages(i).iter().any(|message| {
+            message == &json!({"role": "user", "content": "きょうはいい天気だね。"})
+        }));
+    }
 }
 
 #[test]
