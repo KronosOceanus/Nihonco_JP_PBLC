@@ -16,7 +16,7 @@ const DEFAULT_LEVEL: &str = "N4";
 
 /// V1 uses the device's local calendar day, not the UTC day. Bundled SQLite
 /// exposes local-time conversion without a separate platform or timezone dependency.
-fn date_key(now_ms: i64) -> CoreResult<String> {
+pub(super) fn date_key(now_ms: i64) -> CoreResult<String> {
     let local_date = || {
         let conn = rusqlite::Connection::open_in_memory()?;
         conn.query_row(

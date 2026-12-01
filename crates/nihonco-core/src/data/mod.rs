@@ -81,6 +81,34 @@ impl StaticData {
             .map_err(CoreError::Asset)
     }
 
+    /// Grammar fallback for hosts that have not injected a catalog directory.
+    pub(crate) fn bundled_patterns() -> CoreResult<Arc<Self>> {
+        static CATALOG: OnceLock<Result<Arc<StaticData>, String>> = OnceLock::new();
+        CATALOG
+            .get_or_init(|| {
+                let sources = [
+                    include_str!("../../../../data/patterns-n5.json"),
+                    include_str!("../../../../data/patterns-n4.json"),
+                    include_str!("../../../../data/patterns-n3.json"),
+                    include_str!("../../../../data/patterns-n2.json"),
+                    include_str!("../../../../data/patterns-n1.json"),
+                ];
+                let pattern_sets = sources
+                    .into_iter()
+                    .map(serde_json::from_str)
+                    .collect::<Result<Vec<PatternSet>, _>>()
+                    .map_err(|err| format!("invalid bundled patterns: {err}"))?;
+                let mut data = Self {
+                    pattern_sets,
+                    ..Self::default()
+                };
+                data.index();
+                Ok(Arc::new(data))
+            })
+            .clone()
+            .map_err(CoreError::Asset)
+    }
+
     fn index(&mut self) {
         for (i, word) in self.words.iter().enumerate() {
             let entries = self.words_by_ja.entry(word.ja.clone()).or_default();

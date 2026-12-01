@@ -5,6 +5,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::dto::AppMode;
 use crate::error::{CoreError, CoreResult};
 
+use super::scenes::ScenePreset;
+
 const IDENTITY: &str = r#"あなたは「Nihonco」。日本語ネイティブの、気さくな会話パートナー。
 
 【あなたについて】
@@ -110,8 +112,18 @@ fn slang_block(user_text: &str) -> String {
     }
 }
 
-/// Build the conversation system prompt. Unrecognized levels use N4.
+/// Build the conversation system prompt without an active scene. Unrecognized levels use N4.
 pub fn system_prompt(mode: AppMode, level: Option<&str>, user_text: &str) -> CoreResult<String> {
+    system_prompt_with_scene(mode, level, user_text, None)
+}
+
+/// Add optional built-in scene guidance without changing persona or mode rules.
+pub fn system_prompt_with_scene(
+    mode: AppMode,
+    level: Option<&str>,
+    user_text: &str,
+    scene: Option<&ScenePreset>,
+) -> CoreResult<String> {
     let (level, guidance) = match level.map(str::trim) {
         Some("N5") => ("N5", "超基础：です・ます体，1000 词以内，句子 8 词以内"),
         Some("N3") => ("N3", "中级：接续、条件形、常用惯用句，句子 18 词以内"),
@@ -128,10 +140,18 @@ pub fn system_prompt(mode: AppMode, level: Option<&str>, user_text: &str) -> Cor
             )));
         }
     };
+    let scene_block = scene.map_or_else(String::new, |scene| {
+        format!(
+            "\n\n【会話の場面：{}】\n- {}\n\
+             - この場面は会話の背景だけ。Nihonco の名前・人格・境界は変えず、モードのルールと出力形式を守る。\n\
+             - 相手の発言にまず応じ、話題が変わったら場面に無理に戻さない。",
+            scene.title_ja, scene.guidance,
+        )
+    });
     Ok(format!(
         "{IDENTITY}\n\n学習者は中国語話者で、JLPT {level}（{guidance}）。\n\
          語彙・文法はこのレベルに合わせ、難しい語は簡単な言葉に言い換える。\n\n\
-         {PERSONA_RULES}\n\n{QUOTE_RULES}\n\n{mode_rules}\n\n{JSON_CONTRACT}"
+         {PERSONA_RULES}\n\n{QUOTE_RULES}{scene_block}\n\n{mode_rules}\n\n{JSON_CONTRACT}"
     ))
 }
 
@@ -237,6 +257,23 @@ mod tests {
                 system_prompt(mode, None, ""),
                 Err(CoreError::InvalidInput(_))
             ));
+        }
+    }
+
+    #[test]
+    fn scene_guidance_leaves_the_rest_of_the_system_prompt_intact() {
+        for mode in [AppMode::Chat, AppMode::Explain] {
+            let user_text = "友だちが来るよ。";
+            let baseline = system_prompt(mode, Some("N3"), user_text).unwrap();
+            for scene in super::super::scenes::list() {
+                let selected =
+                    system_prompt_with_scene(mode, Some("N3"), user_text, Some(scene)).unwrap();
+                let marker = format!("\n\n【会話の場面：{}】", scene.title_ja);
+                let (before, block_and_suffix) = selected.split_once(&marker).unwrap();
+                let (scene_block, suffix) = block_and_suffix.split_once("\n\n").unwrap();
+                assert!(scene_block.contains(scene.guidance));
+                assert_eq!(format!("{before}\n\n{suffix}"), baseline);
+            }
         }
     }
 

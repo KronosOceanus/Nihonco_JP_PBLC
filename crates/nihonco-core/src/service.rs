@@ -24,8 +24,12 @@ use crate::jp::{
 };
 use crate::llm::{
     client::{self, LlmClient, Message},
-    prompt, turn,
+    memory_extract::{self, RecentUsers},
+    prompt,
+    scenes::{self, ScenePreset},
+    turn,
 };
+use crate::study::pattern_daily::PatternDaily;
 use crate::study::vocab_daily::VocabDaily;
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 
@@ -330,8 +334,11 @@ pub struct CoreService {
     store: Arc<dyn StudyStore>,
     data: RwLock<Option<Arc<StaticData>>>,
     vocab_daily: Mutex<VocabDaily>,
+    pattern_daily: Mutex<PatternDaily>,
     lookup_cache: RwLock<Option<Arc<dyn LookupCache>>>,
     history: RwLock<ChatHistory>,
+    memory_extraction: Mutex<()>,
+    memory_write: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -342,8 +349,10 @@ struct HistoryTurn {
 
 #[derive(Default)]
 struct ChatHistory {
+    scene: Option<&'static ScenePreset>,
     generation: u64,
     turns: VecDeque<HistoryTurn>,
+    recent_memory_users: RecentUsers,
 }
 
 impl ChatHistory {
@@ -352,6 +361,7 @@ impl ChatHistory {
         if self.generation != generation {
             return;
         }
+        self.recent_memory_users.push(&response.turn_id, user);
         if self.turns.len() == CHAT_HISTORY_LIMIT {
             self.turns.pop_front();
         }
@@ -381,8 +391,11 @@ impl CoreService {
             store,
             data: RwLock::new(None),
             vocab_daily: Mutex::new(VocabDaily::default()),
+            pattern_daily: Mutex::new(PatternDaily::default()),
             lookup_cache: RwLock::new(None),
             history: RwLock::new(ChatHistory::default()),
+            memory_extraction: Mutex::new(()),
+            memory_write: Mutex::new(()),
         }
     }
 
@@ -547,11 +560,41 @@ impl CoreService {
 
     // ---- Conversation & Lookup ----
 
+    /// List the built-in practice scenes in display order.
+    pub fn list_scenes(&self) -> &'static [ScenePreset] {
+        scenes::list()
+    }
+
+    /// Return the current scene, if any. The selection is not persisted.
+    pub fn active_scene(&self) -> Option<&'static ScenePreset> {
+        self.history
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .scene
+    }
+
+    /// Select a known scene for subsequent turns, or pass `None` to restore free conversation.
+    /// This does not change short-term history or durable memory.
+    pub fn set_active_scene(&self, scene_id: Option<String>) -> CoreResult<()> {
+        let scene = scene_id
+            .as_deref()
+            .map(|id| {
+                scenes::find(id).ok_or_else(|| CoreError::InvalidInput("未知的对话场景".into()))
+            })
+            .transpose()?;
+        self.history
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .scene = scene;
+        Ok(())
+    }
+
     /// Forget short-term turns without altering durable memory or diagnostic logs.
     pub fn clear_chat_history(&self) {
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
         history.generation = history.generation.wrapping_add(1);
         history.turns.clear();
+        history.recent_memory_users.clear();
     }
 
     /// Load an injected catalog. An unsuccessful reload leaves the previous data intact.
@@ -561,11 +604,16 @@ impl CoreService {
             .vocab_daily
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut patterns = self
+            .pattern_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
         *self
             .data
             .write()
             .map_err(|err| CoreError::Config(err.to_string()))? = Some(data);
         daily.catalog_changed();
+        patterns.catalog_changed();
         Ok(())
     }
 
@@ -605,15 +653,16 @@ impl CoreService {
             ));
         }
         let is_japanese_input = !suspect_chinese && !chinese_audio;
-        let (generation, history) = {
+        let (generation, history, scene) = {
             let history = self.history.read().unwrap_or_else(|err| err.into_inner());
-            (history.generation, history.turns.clone())
+            (history.generation, history.turns.clone(), history.scene)
         };
         let profile = self.store.get_memory_profile().ok();
-        let mut system = prompt::system_prompt(
+        let mut system = prompt::system_prompt_with_scene(
             req.mode,
             profile.as_ref().and_then(|p| p.jlpt_target.as_deref()),
             user_text,
+            scene,
         )?;
         let episodes = self
             .store
@@ -718,7 +767,19 @@ impl CoreService {
         Ok(response)
     }
 
+    /// Look up a word and any valid cached or seeded example without accessing the network.
     pub fn lookup_word(&self, query: &str) -> CoreResult<LookupResult> {
+        self.lookup_word_impl(query, false)
+    }
+
+    /// Generate or refresh a dictionary word's example via the configured LLM.
+    /// Call this from a blocking worker. A successful refresh replaces the SQLite cache entry
+    /// when a writable lookup cache is installed; failed generations leave it untouched.
+    pub fn enrich_word(&self, query: &str) -> CoreResult<LookupResult> {
+        self.lookup_word_impl(query, true)
+    }
+
+    fn lookup_word_impl(&self, query: &str, refresh: bool) -> CoreResult<LookupResult> {
         let tokenizer = self
             .tokenizer
             .read()
@@ -729,19 +790,45 @@ impl CoreService {
             .read()
             .map_err(|err| CoreError::Config(err.to_string()))?
             .clone();
+        if refresh && data.is_none() {
+            return Err(CoreError::Config("请先加载词表数据，再补充例句".into()));
+        }
         let cache = self
             .lookup_cache
             .read()
             .map_err(|err| CoreError::Storage(err.to_string()))?
             .clone();
-        lookup::lookup_word(
+        let mut word = lookup::lookup_word(
             query,
             tokenizer.as_ref(),
             data.as_deref().unwrap_or(&StaticData::default()),
             self.store.as_ref(),
-            cache.as_deref(),
+            if refresh { None } else { cache.as_deref() },
             now_ms(),
-        )
+        )?;
+        if !refresh {
+            return Ok(word);
+        }
+        if word.gloss_zh.is_empty() {
+            return Err(CoreError::NotFound("词表中没有该词的中文释义".into()));
+        }
+
+        let cfg = self.get_config()?;
+        let client = LlmClient::new(&cfg.llm)?;
+        let generated = crate::llm::enrich::generate(&client, &word, tokenizer.as_ref())?;
+        if let Some(cache) = cache {
+            cache.put_enrich_cache(
+                &lookup::enrich_cache_key(&word.base_form),
+                &serde_json::to_string(&generated)?,
+                Some(now_ms().saturating_add(crate::llm::enrich::CACHE_TTL_MS)),
+            )?;
+        }
+        word.examples = vec![lookup::example_with_ruby(
+            generated.example,
+            generated.example_zh,
+            tokenizer.as_ref(),
+        )];
+        Ok(word)
     }
 
     // ---- Study: Vocab & Pattern ----
@@ -773,35 +860,87 @@ impl CoreService {
         daily.submit(self.store.as_ref(), data.as_ref(), req, now_ms())
     }
 
+    fn pattern_data(&self) -> CoreResult<Arc<StaticData>> {
+        self.data
+            .read()
+            .map_err(|err| CoreError::Config(err.to_string()))?
+            .clone()
+            .map_or_else(StaticData::bundled_patterns, Ok)
+    }
+
     pub fn get_pattern_daily_batch(&self) -> CoreResult<PatternDailyBatch> {
-        let items = self.store.list_patterns(5, 0)?;
-        Ok(PatternDailyBatch {
-            date_key: "1970-01-01".to_string(),
-            total_target: 5,
-            completed_count: 0,
-            items,
-        })
+        let mut daily = self
+            .pattern_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.pattern_data()?;
+        daily.get(self.store.as_ref(), data.as_ref(), now_ms())
     }
 
     pub fn submit_pattern_answer(
         &self,
         req: &PatternAnswerRequest,
     ) -> CoreResult<PatternAnswerResult> {
-        Ok(PatternAnswerResult {
-            pattern_id: req.pattern_id.clone(),
-            passed: !req.user_sentence_jp.trim().is_empty(),
-            corrected_jp: None,
-            feedback_zh: "（M0 Mock 句型判分）".to_string(),
-        })
+        let mut daily = self
+            .pattern_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.pattern_data()?;
+        let tokenizer = self
+            .tokenizer
+            .read()
+            .map_err(|err| CoreError::Tokenizer(err.to_string()))?
+            .clone();
+        daily.submit(
+            self.store.as_ref(),
+            data.as_ref(),
+            tokenizer.as_ref(),
+            &self.get_config()?.llm,
+            req,
+            now_ms(),
+        )
     }
 
     // ---- Memory & Logs ----
+
+    /// Extract from at most six unprocessed conversation user turns. Hosts may invoke this
+    /// blocking operation explicitly or on their own schedule; it never runs on the chat path.
+    pub fn extract_memory_from_recent(&self) -> CoreResult<()> {
+        let _extraction = self
+            .memory_extraction
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let (generation, snapshot) = {
+            let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+            (history.generation, history.recent_memory_users.clone())
+        };
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        let patches = snapshot.extract(self.get_config()?.llm)?;
+        let _write = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
+        // Clearing during the request invalidates the result. Hold the lock only across
+        // local persistence so clear cannot race the check; never hold it across HTTP.
+        if history.generation == generation {
+            memory_extract::apply(self.store.as_ref(), patches, now_ms())?;
+            history.recent_memory_users.consume(&snapshot);
+        }
+        Ok(())
+    }
 
     pub fn get_memory_profile(&self) -> CoreResult<MemoryProfile> {
         self.store.get_memory_profile()
     }
 
     pub fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()> {
+        let _write = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
         self.store.save_memory_profile(profile)
     }
 
@@ -959,7 +1098,9 @@ mod tests {
             .write()
             .unwrap()
             .record(generation, "古い会話", &response);
-        assert!(svc.history.read().unwrap().turns.is_empty());
+        let history = svc.history.read().unwrap();
+        assert!(history.turns.is_empty());
+        assert!(history.recent_memory_users.is_empty());
     }
 
     #[test]
