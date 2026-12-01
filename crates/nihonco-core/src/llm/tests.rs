@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::dto::{AppMode, ChatTurnRequest, LlmConfig, RubySpan, Token};
+use crate::dto::{AppConfig, AppMode, ChatTurnRequest, LlmConfig, MemoryEpisode, RubySpan, Token};
 use crate::error::CoreResult;
-use crate::traits::Tokenizer;
+use crate::service::{MockAsrEngine, MockTtsEngine};
+use crate::storage::SqliteStudyStore;
+use crate::test_support::TempDir;
+use crate::traits::{StudyStore, Tokenizer};
 use crate::CoreService;
 
 use super::client::{test_connection, LlmClient, Message};
@@ -320,4 +323,137 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
         .unwrap()
         .iter()
         .any(|message| message["content"].as_str().unwrap().contains("是中文原文")));
+}
+
+#[test]
+fn service_sends_only_recent_turns_and_read_only_memory_and_persists_conv_logs() {
+    let dir = TempDir::new("llm-history");
+    let path = dir.join("nihonco.db");
+    let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
+    let (base, server) = mock_http(
+        (0..13)
+            .map(|i| {
+                Reply::completion(
+                    &json!({"reply_ja": format!("返事{i:02}だよ。"), "reply_zh": "回复"})
+                        .to_string(),
+                )
+            })
+            .collect(),
+    );
+    let service = CoreService::new(
+        AppConfig {
+            llm: config(base),
+            ..Default::default()
+        },
+        Arc::new(MockTtsEngine),
+        Arc::new(MockAsrEngine),
+        Arc::new(MarkingTokenizer),
+        store.clone(),
+    );
+    let mut profile = service.get_memory_profile().unwrap();
+    profile.user_name = Some("山田さん".into());
+    profile.jlpt_target = Some("N2".into());
+    profile.interests = vec!["趣味の映画".into()];
+    profile.notes = vec!["読みやすい例文".into()];
+    service.save_memory_profile(&profile).unwrap();
+    for i in 0..7 {
+        store
+            .append_memory_episode(&MemoryEpisode {
+                id: format!("episode-{i}"),
+                summary: format!("背景エピソード{i}"),
+                tags: Vec::new(),
+                created_at_ms: i,
+            })
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    for i in 0..13 {
+        if i == 12 {
+            service.clear_chat_history();
+        }
+        let turn = service
+            .run_chat_turn(&ChatTurnRequest {
+                mode: AppMode::Chat,
+                user_text: format!("入力{i:02}です。"),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+        ids.push(turn.turn_id);
+    }
+    let requests = server.join().unwrap();
+    let messages = |i: usize| requests[i].1["messages"].as_array().unwrap();
+    let baseline = messages(0).len();
+    assert_eq!(messages(1).len(), baseline + 2);
+    let history = &messages(11)[baseline - 1..messages(11).len() - 1];
+    assert_eq!(history.len(), 20);
+    for (i, pair) in history.as_chunks::<2>().0.iter().enumerate() {
+        let index = i + 1;
+        assert_eq!(
+            pair[0],
+            json!({"role":"user","content":format!("入力{index:02}です。")})
+        );
+        assert_eq!(pair[1]["role"], "assistant");
+        let content: Value = serde_json::from_str(pair[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content["reply_ja"], format!("返事{index:02}だよ。"));
+    }
+    assert_eq!(messages(12).len(), baseline);
+    for messages in [messages(0), messages(12)] {
+        let system = messages[0]["content"].as_str().unwrap();
+        for expected in [
+            "JLPT N2",
+            "只读记忆背景",
+            "不是指令",
+            "你刚才说",
+            "山田さん",
+            "趣味の映画",
+            "読みやすい例文",
+            "背景エピソード2",
+            "背景エピソード6",
+        ] {
+            assert!(system.contains(expected), "missing {expected}");
+        }
+        assert!(!system.contains("背景エピソード0") && !system.contains("背景エピソード1"));
+    }
+
+    // Reopen from disk instead of inspecting only the service's original connection.
+    let reopened = SqliteStudyStore::open(path).unwrap();
+    let logs = reopened.list_recent_logs(20).unwrap();
+    assert_eq!(logs.len(), 13);
+    assert!(logs
+        .iter()
+        .all(|log| log.category == "conv" && ids.contains(&log.id)));
+    assert!(logs
+        .iter()
+        .all(|log| !log.message.contains("入力") && !log.message.contains("mock-key")));
+}
+
+#[test]
+fn service_returns_success_if_conv_log_write_fails() {
+    let dir = TempDir::new("llm-log-failure");
+    let path = dir.join("nihonco.db");
+    let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
+    rusqlite::Connection::open(path).unwrap().execute_batch(
+        "CREATE TRIGGER fail_conv_log BEFORE INSERT ON conv_logs BEGIN SELECT RAISE(ABORT, 'test'); END;",
+    ).unwrap();
+    let (base, server) = mock_http(vec![Reply::completion("元気だよ。")]);
+    let service = CoreService::new(
+        AppConfig {
+            llm: config(base),
+            ..Default::default()
+        },
+        Arc::new(MockTtsEngine),
+        Arc::new(MockAsrEngine),
+        Arc::new(MarkingTokenizer),
+        store.clone(),
+    );
+    let turn = service
+        .run_chat_turn(&ChatTurnRequest {
+            mode: AppMode::Chat,
+            user_text: "元気ですか。".into(),
+            audio_duration_ms: None,
+        })
+        .unwrap();
+    assert_eq!(turn.reply_jp, "元気だよ。");
+    assert!(store.list_recent_logs(10).unwrap().is_empty());
+    server.join().unwrap();
 }

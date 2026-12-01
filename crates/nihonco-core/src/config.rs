@@ -667,6 +667,22 @@ mod tests {
     }
 
     #[test]
+    fn mic_release_after_secs_accepts_only_inclusive_range() {
+        for secs in [4, 5, 3600, 3601] {
+            let raw = format!(r#"{{"mic":{{"mode":"timed","releaseAfterSecs":{secs}}}}}"#);
+            let result = from_json_str(&raw);
+            if (5..=3600).contains(&secs) {
+                assert_eq!(result.unwrap().mic.release_after_secs, secs);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mic.releaseAfterSecs"));
+            }
+        }
+    }
+
+    #[test]
     fn accepts_valid_url_forms() {
         for url in [
             "https://api.openai.com/v1",
