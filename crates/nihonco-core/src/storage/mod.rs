@@ -12,6 +12,7 @@
 
 mod schema;
 mod store;
+pub mod v1_import;
 
 pub use schema::latest_schema_version;
 pub use store::{AsrLogEntry, BatchKind, DailyBatchRecord, SqliteStudyStore};

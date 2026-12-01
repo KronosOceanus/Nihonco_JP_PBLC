@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -14,7 +14,7 @@ use crate::dto::{
     LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
     PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, SpeakerInfo, SpeakerStyle,
     Token, TtsRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest,
-    VocabAnswerResult, VocabDailyBatch, WordProgress, WordStage,
+    VocabAnswerResult, VocabDailyBatch, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -26,6 +26,7 @@ use crate::llm::{
     client::{self, LlmClient, Message},
     prompt, turn,
 };
+use crate::study::vocab_daily::VocabDaily;
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 
 static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -187,7 +188,7 @@ impl Default for InMemoryStudyStore {
             patterns: RwLock::new(Vec::new()),
             profile: RwLock::new(MemoryProfile {
                 user_name: None,
-                jlpt_target: Some("N3".to_string()),
+                jlpt_target: None,
                 interests: Vec::new(),
                 notes: Vec::new(),
                 updated_at_ms: now_ms(),
@@ -281,6 +282,15 @@ impl StudyStore for InMemoryStudyStore {
             .episodes
             .write()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if episode
+            .id
+            .starts_with(crate::storage::v1_import::EPISODE_ID_PREFIX)
+        {
+            if let Some(existing) = guard.iter_mut().find(|existing| existing.id == episode.id) {
+                *existing = episode.clone();
+                return Ok(());
+            }
+        }
         guard.push(episode.clone());
         Ok(())
     }
@@ -318,7 +328,8 @@ pub struct CoreService {
     asr: RwLock<Arc<dyn AsrEngine>>,
     tokenizer: RwLock<Arc<dyn Tokenizer>>,
     store: Arc<dyn StudyStore>,
-    data: RwLock<Arc<StaticData>>,
+    data: RwLock<Option<Arc<StaticData>>>,
+    vocab_daily: Mutex<VocabDaily>,
     lookup_cache: RwLock<Option<Arc<dyn LookupCache>>>,
     history: RwLock<ChatHistory>,
 }
@@ -368,7 +379,8 @@ impl CoreService {
             asr: RwLock::new(asr),
             tokenizer: RwLock::new(tokenizer),
             store,
-            data: RwLock::new(Arc::new(StaticData::default())),
+            data: RwLock::new(None),
+            vocab_daily: Mutex::new(VocabDaily::default()),
             lookup_cache: RwLock::new(None),
             history: RwLock::new(ChatHistory::default()),
         }
@@ -545,10 +557,15 @@ impl CoreService {
     /// Load an injected catalog. An unsuccessful reload leaves the previous data intact.
     pub fn set_data_dir(&self, dir: PathBuf) -> CoreResult<()> {
         let data = Arc::new(StaticData::load(&dir)?);
+        let mut daily = self
+            .vocab_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
         *self
             .data
             .write()
-            .map_err(|err| CoreError::Config(err.to_string()))? = data;
+            .map_err(|err| CoreError::Config(err.to_string()))? = Some(data);
+        daily.catalog_changed();
         Ok(())
     }
 
@@ -720,53 +737,40 @@ impl CoreService {
         lookup::lookup_word(
             query,
             tokenizer.as_ref(),
-            data.as_ref(),
+            data.as_deref().unwrap_or(&StaticData::default()),
             self.store.as_ref(),
             cache.as_deref(),
             now_ms(),
         )
     }
 
-    // ---- Study: Vocab & Pattern (M0 stubs; Track A implements in M3) ----
+    // ---- Study: Vocab & Pattern ----
+
+    fn vocab_data(&self) -> CoreResult<Arc<StaticData>> {
+        let injected = self
+            .data
+            .read()
+            .map_err(|err| CoreError::Config(err.to_string()))?
+            .clone();
+        injected.map_or_else(StaticData::bundled_vocab, Ok)
+    }
 
     pub fn get_vocab_daily_batch(&self) -> CoreResult<VocabDailyBatch> {
-        let items = self.store.list_words(20, 0)?;
-        Ok(VocabDailyBatch {
-            date_key: "1970-01-01".to_string(),
-            total_target: 20,
-            completed_count: 0,
-            items,
-        })
+        let mut daily = self
+            .vocab_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.vocab_data()?;
+        daily.get(self.store.as_ref(), data.as_ref(), now_ms())
     }
 
     pub fn submit_vocab_answer(&self, req: &VocabAnswerRequest) -> CoreResult<VocabAnswerResult> {
-        let correct = req.force_accept || !req.user_answer.trim().is_empty();
-        let updated = WordProgress {
-            word: req.word.clone(),
-            reading: req.word.clone(),
-            gloss_zh: String::new(),
-            jlpt_level: None,
-            stage: if correct {
-                WordStage::Learning
-            } else {
-                WordStage::New
-            },
-            streak: u32::from(correct),
-            interval_days: if correct { 1.0 } else { 0.0 },
-            due_at_ms: now_ms(),
-            alts: Vec::new(),
-        };
-        self.store.upsert_word(&updated)?;
-        Ok(VocabAnswerResult {
-            word: req.word.clone(),
-            correct,
-            feedback_zh: if correct {
-                "回答正确（M0 Mock）".to_string()
-            } else {
-                "请再试一次（M0 Mock）".to_string()
-            },
-            updated,
-        })
+        let mut daily = self
+            .vocab_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.vocab_data()?;
+        daily.submit(self.store.as_ref(), data.as_ref(), req, now_ms())
     }
 
     pub fn get_pattern_daily_batch(&self) -> CoreResult<PatternDailyBatch> {
@@ -828,15 +832,14 @@ impl CoreService {
     }
 
     pub fn import_v1_data(&self, req: &V1ImportRequest) -> CoreResult<V1ImportSummary> {
-        Ok(V1ImportSummary {
-            words_imported: 0,
-            patterns_imported: 0,
-            memory_items_imported: 0,
-            warnings: vec![format!(
-                "M0 stub: V1 import from '{}' (dry_run={}) pending Track A implementation",
-                req.v1_data_dir, req.dry_run
-            )],
-        })
+        if req.dry_run {
+            return crate::storage::v1_import::import_v1_data(self.store.as_ref(), req);
+        }
+        let _study = self
+            .vocab_daily
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        crate::storage::v1_import::import_v1_data(self.store.as_ref(), req)
     }
 }
 
@@ -1023,6 +1026,71 @@ mod tests {
         assert!(scanned[1..]
             .iter()
             .all(|a| a.status == AssetStatus::NotInstalled));
+    }
+
+    #[test]
+    fn service_grades_and_tracks_distinct_vocab_answers() {
+        let store = Arc::new(SqliteStudyStore::open_in_memory().unwrap());
+        let svc = CoreService::new(
+            AppConfig::default(),
+            Arc::new(MockTtsEngine),
+            Arc::new(MockAsrEngine),
+            Arc::new(MockTokenizer),
+            store.clone(),
+        );
+        let batch = svc.get_vocab_daily_batch().unwrap();
+        assert_eq!(batch.items.len(), 20);
+        assert_eq!(batch.total_target, 20);
+        assert_eq!(batch.completed_count, 0);
+        assert_eq!(batch.date_key.len(), 10);
+        let word = batch.items[0].word.clone();
+        let mut req = VocabAnswerRequest {
+            word: word.clone(),
+            user_answer: " Ｎｅｗ　ＡＮＳＷＥＲ！ ".into(),
+            force_accept: false,
+        };
+        let result = svc.submit_vocab_answer(&req).unwrap();
+        assert!(!result.correct);
+        assert_eq!(result.updated.streak, 0);
+        assert_eq!(svc.get_vocab_daily_batch().unwrap().completed_count, 1);
+        req.force_accept = true;
+        assert!(svc.submit_vocab_answer(&req).unwrap().correct);
+        req.force_accept = false;
+        req.user_answer = "newanswer".into();
+        assert!(svc.submit_vocab_answer(&req).unwrap().correct);
+        let next = svc.get_vocab_daily_batch().unwrap();
+        assert_eq!(next.date_key, batch.date_key);
+        assert_eq!(next.items[0].word, word);
+        assert_eq!(next.completed_count, 1);
+        let saved = store.get_word(&word).unwrap().unwrap();
+        assert_eq!(saved.alts, ["newanswer"]);
+        assert_eq!(saved.streak, 2);
+        assert_eq!(saved.reading, batch.items[0].reading);
+        req.word = "not a vocabulary entry".into();
+        assert!(svc.submit_vocab_answer(&req).is_err());
+        assert!(store.get_word(&req.word).unwrap().is_none());
+    }
+
+    #[test]
+    fn service_import_reads_old_files_and_honors_dry_run() {
+        let svc = CoreService::with_mocks();
+        let dir = TempDir::new("service-v1-import");
+        std::fs::write(
+            dir.join("wordbook.json"),
+            r#"{"words":{"橋":{"ja":"橋","kana":"はし","zh":"桥","level":"N4"}}}"#,
+        )
+        .unwrap();
+        let mut req = V1ImportRequest {
+            v1_data_dir: dir.path().to_str().unwrap().into(),
+            dry_run: true,
+        };
+        assert_eq!(svc.import_v1_data(&req).unwrap().words_imported, 1);
+        assert!(svc.store.list_words(1, 0).unwrap().is_empty());
+        req.dry_run = false;
+        assert_eq!(svc.import_v1_data(&req).unwrap().words_imported, 1);
+        let imported = svc.store.list_words(10, 0).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].reading, "はし");
     }
 
     #[test]
