@@ -24,6 +24,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::app::start_pet_drag,
         commands::app::resize_pet_window,
         commands::audio::list_tts_speakers,
+        commands::audio::preload_tts,
         commands::audio::synthesize_tts,
         commands::audio::unload_idle_tts,
         commands::audio::transcribe_asr,

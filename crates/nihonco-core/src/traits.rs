@@ -11,6 +11,11 @@ use crate::error::CoreResult;
 pub trait TtsEngine: Send + Sync {
     fn engine_id(&self) -> &str;
     fn list_speakers(&self) -> CoreResult<Vec<SpeakerInfo>>;
+    /// Optionally preload the underlying voice model (e.g. `.vvm`) for `speaker_id`
+    /// without synthesizing audio, so the first utterance has low latency.
+    fn preload(&self, _speaker_id: u32) -> CoreResult<()> {
+        Ok(())
+    }
     /// Synthesize speech and return a valid PCM16 WAV byte stream.
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>>;
     /// Unload idle voice models (e.g. `.vvm` files) to reclaim RAM.

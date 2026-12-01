@@ -275,6 +275,13 @@ impl TtsEngine for IdleVoicevox {
         self.engine.list_speakers()
     }
 
+    fn preload(&self, speaker_id: u32) -> CoreResult<()> {
+        let mut last_use = self.lock_activity()?;
+        self.engine.preload(speaker_id)?;
+        *last_use = Some(Instant::now());
+        Ok(())
+    }
+
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>> {
         let mut last_use = self.lock_activity()?;
         let result = self.engine.synthesize(req);

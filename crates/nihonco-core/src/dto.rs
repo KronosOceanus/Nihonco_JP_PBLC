@@ -40,6 +40,8 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub tts: TtsConfig,
     pub asr: AsrConfig,
+    #[serde(default)]
+    pub mic: MicConfig,
     pub avatar: AvatarConfig,
     pub window: WindowConfig,
     pub shortcuts: ShortcutConfig,
@@ -54,6 +56,7 @@ impl Default for AppConfig {
             llm: LlmConfig::default(),
             tts: TtsConfig::default(),
             asr: AsrConfig::default(),
+            mic: MicConfig::default(),
             avatar: AvatarConfig::default(),
             window: WindowConfig::default(),
             shortcuts: ShortcutConfig::default(),
@@ -94,6 +97,10 @@ pub enum TtsProviderMode {
     ExternalHttp,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +113,10 @@ pub struct TtsConfig {
     pub intonation_scale: f32,
     pub volume_scale: f32,
     pub idle_unload_secs: u32,
+    #[serde(default = "default_true")]
+    pub preload_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub startup_greeting: bool,
     pub external_url: Option<String>,
 }
 
@@ -121,6 +132,8 @@ impl Default for TtsConfig {
             intonation_scale: 1.0,
             volume_scale: 1.0,
             idle_unload_secs: 300,
+            preload_on_startup: true,
+            startup_greeting: true,
             external_url: None,
         }
     }
@@ -154,6 +167,39 @@ impl Default for AsrConfig {
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
             hotwords: Vec::new(),
+        }
+    }
+}
+
+/// Microphone capture keep-alive strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum MicKeepAliveMode {
+    /// Keep the mic stream warm while the app is open (<10ms capture start; desktop default for non-Bluetooth mics).
+    #[default]
+    AlwaysOn,
+    /// Keep the mic warm after speaking and release it after `release_after_secs` of idle time (timer resets on every recording).
+    Timed,
+    /// Open the mic only when recording starts and release it immediately on stop.
+    OnDemand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MicConfig {
+    pub mode: MicKeepAliveMode,
+    pub release_after_secs: u32,
+    pub auto_downgrade_bluetooth: bool,
+}
+
+impl Default for MicConfig {
+    fn default() -> Self {
+        Self {
+            mode: MicKeepAliveMode::AlwaysOn,
+            release_after_secs: 60,
+            auto_downgrade_bluetooth: true,
         }
     }
 }

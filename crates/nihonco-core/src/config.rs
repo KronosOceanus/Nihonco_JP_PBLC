@@ -36,6 +36,8 @@ pub const TTS_INTONATION_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 pub const TTS_VOLUME_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 /// Avatar render scale range.
 pub const AVATAR_SCALE_RANGE: (f32, f32) = (0.25, 4.0);
+/// Allowed timed microphone keep-alive release delay in seconds.
+pub const MIC_RELEASE_AFTER_SECS_RANGE: (u32, u32) = (5, 3600);
 
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
 const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
@@ -240,6 +242,12 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
             )));
         }
     }
+
+    validate_range_u32(
+        "mic.releaseAfterSecs",
+        cfg.mic.release_after_secs,
+        MIC_RELEASE_AFTER_SECS_RANGE,
+    )?;
 
     validate_range_f32("avatar.scale", cfg.avatar.scale, AVATAR_SCALE_RANGE)?;
     if cfg.avatar.mode == AvatarMode::Live2d {

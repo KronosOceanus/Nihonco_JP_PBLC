@@ -18,6 +18,7 @@ export const commands = {
 	startPetDrag: (options?: InvokeOptions) => __TAURI_INVOKE<null>("start_pet_drag", undefined, options),
 	resizePetWindow: (width: number, height: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("resize_pet_window", { width, height }, options),
 	listTtsSpeakers: (options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", undefined, options),
+	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
 	unloadIdleTts: (options?: InvokeOptions) => __TAURI_INVOKE<null>("unload_idle_tts", undefined, options),
 	transcribeAsr: (req: AsrTranscribeRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AsrResult_Serialize>("transcribe_asr", { req }, options),
@@ -53,6 +54,7 @@ export type AppConfig_Deserialize = {
 	llm: LlmConfig,
 	tts: TtsConfig_Deserialize,
 	asr: AsrConfig,
+	mic?: MicConfig,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
 	shortcuts: ShortcutConfig,
@@ -65,6 +67,7 @@ export type AppConfig_Serialize = {
 	llm: LlmConfig,
 	tts: TtsConfig_Serialize,
 	asr: AsrConfig,
+	mic: MicConfig,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
 	shortcuts: ShortcutConfig,
@@ -370,6 +373,21 @@ export type MemoryProfile_Serialize = {
 	updatedAtMs: number | null,
 };
 
+export type MicConfig = {
+	mode: MicKeepAliveMode,
+	releaseAfterSecs: number,
+	autoDowngradeBluetooth: boolean,
+};
+
+/**  Microphone capture keep-alive strategy. */
+export type MicKeepAliveMode = 
+/**  Keep the mic stream warm while the app is open (<10ms capture start; desktop default for non-Bluetooth mics). */
+"alwaysOn" | 
+/**  Keep the mic warm after speaking and release it after `release_after_secs` of idle time (timer resets on every recording). */
+"timed" | 
+/**  Open the mic only when recording starts and release it immediately on stop. */
+"onDemand";
+
 export type NetworkConfig = NetworkConfig_Serialize | NetworkConfig_Deserialize;
 
 export type NetworkConfig_Deserialize = {
@@ -470,6 +488,8 @@ export type TtsConfig_Deserialize = {
 	intonationScale: number | null,
 	volumeScale: number | null,
 	idleUnloadSecs: number,
+	preloadOnStartup?: boolean,
+	startupGreeting?: boolean,
 	externalUrl?: string | null,
 };
 
@@ -482,6 +502,8 @@ export type TtsConfig_Serialize = {
 	intonationScale: number | null,
 	volumeScale: number | null,
 	idleUnloadSecs: number,
+	preloadOnStartup: boolean,
+	startupGreeting: boolean,
 	externalUrl: string | null,
 };
 

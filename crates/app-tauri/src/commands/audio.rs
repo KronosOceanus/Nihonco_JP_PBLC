@@ -16,6 +16,13 @@ pub async fn list_tts_speakers(state: State<'_, AppState>) -> Result<Vec<Speaker
 
 #[tauri::command]
 #[specta::specta]
+pub async fn preload_tts(state: State<'_, AppState>, speaker_id: u32) -> Result<(), ApiError> {
+    let core = state.core.clone();
+    audio_worker(move || core.preload_tts(speaker_id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn synthesize_tts(
     state: State<'_, AppState>,
     req: TtsRequest,

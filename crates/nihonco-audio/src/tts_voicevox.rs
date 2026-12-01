@@ -356,6 +356,32 @@ impl VoicevoxCoreEngine {
         guard.style_to_catalog_idx = style_to_catalog_idx;
         Ok(count)
     }
+    fn ensure_model_loaded(&self, guard: &mut SynthState, speaker_id: u32) -> CoreResult<()> {
+        let &catalog_idx = guard.style_to_catalog_idx.get(&speaker_id).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "speaker/style id {speaker_id} not found in any installed .vvm model"
+            ))
+        })?;
+
+        let vvm_path = guard.catalog[catalog_idx].path.clone();
+        let model_id = guard.catalog[catalog_idx].model_id;
+
+        let already_loaded = unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) };
+        if !already_loaded {
+            let vvm_c = path_to_cstring(&vvm_path)?;
+            let mut model_ptr: *mut c_void = std::ptr::null_mut();
+            let open_rc = unsafe { (self.syms.model_open)(vvm_c.as_ptr(), &mut model_ptr) };
+            self.syms.check(open_rc, "voice_model_file_open")?;
+
+            let load_rc = unsafe { (self.syms.load_model)(guard.synth, model_ptr) };
+            unsafe {
+                (self.syms.model_delete)(model_ptr);
+            }
+            self.syms.check(load_rc, "synthesizer_load_voice_model")?;
+            guard.loaded_model_ids.insert(model_id);
+        }
+        Ok(())
+    }
 }
 
 impl TtsEngine for VoicevoxCoreEngine {
@@ -375,6 +401,14 @@ impl TtsEngine for VoicevoxCoreEngine {
         Ok(speakers)
     }
 
+    fn preload(&self, speaker_id: u32) -> CoreResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
+        self.ensure_model_loaded(&mut guard, speaker_id)
+    }
+
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>> {
         let text = req.text.trim();
         if text.is_empty() {
@@ -386,31 +420,8 @@ impl TtsEngine for VoicevoxCoreEngine {
             .lock()
             .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
 
-        let &catalog_idx = guard.style_to_catalog_idx.get(&req.speaker_id).ok_or_else(|| {
-            CoreError::NotFound(format!(
-                "speaker/style id {} not found in any installed .vvm model",
-                req.speaker_id
-            ))
-        })?;
-
-        let vvm_path = guard.catalog[catalog_idx].path.clone();
-        let model_id = guard.catalog[catalog_idx].model_id;
-
         // Ensure target `.vvm` is loaded on demand.
-        let already_loaded = unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) };
-        if !already_loaded {
-            let vvm_c = path_to_cstring(&vvm_path)?;
-            let mut model_ptr: *mut c_void = std::ptr::null_mut();
-            let open_rc = unsafe { (self.syms.model_open)(vvm_c.as_ptr(), &mut model_ptr) };
-            self.syms.check(open_rc, "voice_model_file_open")?;
-
-            let load_rc = unsafe { (self.syms.load_model)(guard.synth, model_ptr) };
-            unsafe {
-                (self.syms.model_delete)(model_ptr);
-            }
-            self.syms.check(load_rc, "synthesizer_load_voice_model")?;
-            guard.loaded_model_ids.insert(model_id);
-        }
+        self.ensure_model_loaded(&mut guard, req.speaker_id)?;
 
         // 1. Create AudioQuery JSON.
         let text_c = CString::new(text)
@@ -654,6 +665,17 @@ mod tests {
         );
         assert_eq!(engine.loaded_model_count(), 0);
         assert!(!engine.is_speaker_model_loaded(46));
+
+        // Silent preload loads 15.vvm without synthesizing audio, and is idempotent.
+        engine.preload(46).expect("preload should load 15.vvm");
+        assert_eq!(engine.loaded_model_count(), 1);
+        assert!(engine.is_speaker_model_loaded(46));
+        engine.preload(46).expect("repeat preload should be idempotent");
+        assert_eq!(engine.loaded_model_count(), 1);
+
+        // Unload before testing cold synthesis path too.
+        engine.unload_idle().expect("unload after preload");
+        assert_eq!(engine.loaded_model_count(), 0);
 
         // 1st synthesis (cold load 15.vvm + infer)
         let req = TtsRequest {

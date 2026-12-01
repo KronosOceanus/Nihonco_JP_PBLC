@@ -406,6 +406,15 @@ impl CoreService {
         tts.list_speakers()
     }
 
+    pub fn preload_tts(&self, speaker_id: u32) -> CoreResult<()> {
+        let tts = self
+            .tts
+            .read()
+            .map_err(|e| CoreError::Tts(e.to_string()))?
+            .clone();
+        tts.preload(speaker_id)
+    }
+
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
         let started = Instant::now();
         let tts = self

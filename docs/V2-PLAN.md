@@ -217,20 +217,26 @@ pub trait Tokenizer: Send + Sync {
 ## 7. 分阶段实施里程碑（Vertical Slice）
 
 ### M0：脚手架与契约锁定（预计 0.5 天，单人一次性跑通防半路交接）
-- [ ] 在 `C:\nihonco` 安装本机缺失工具链（Rust `rustup` + MSVC C++ Build Tools；动态库模式无需安装 Vulkan SDK），确认 Node 与 WebView2 就绪。
-- [ ] 从 `452f88d`（`origin/main`）切出 `v2` 分支并打 `v1-baseline` 标签，建立干净的 Workspace 结构与 `.gitignore`（排除 `.dev-runtime/`），保留 `data/` 与 `assets/`。
-- [ ] 一次性锁定 `traits.rs` + `dto.rs` + `CoreService` 门面桩与 Mock 实现，跑通极简 `app-tauri` + `web` 初始化与首次 `web/src/bindings.ts` 导出，确保 `cargo check` 与 `npm run typecheck` 双绿，打 `v2-m0-locked` 标签后切出三条并行分支。
+- [x] 在 `C:\nihonco` 安装本机缺失工具链（Rust `rustup` + MSVC C++ Build Tools；动态库模式无需安装 Vulkan SDK），确认 Node 与 WebView2 就绪。
+- [x] 从 `452f88d`（`origin/main`）切出 `v2` 分支并打 `v1-baseline` 标签，建立干净的 Workspace 结构与 `.gitignore`（排除 `.dev-runtime/`），保留 `data/` 与 `assets/`。
+- [x] 一次性锁定 `traits.rs` + `dto.rs` + `CoreService` 门面桩与 Mock 实现，跑通极简 `app-tauri` + `web` 初始化与首次 `web/src/bindings.ts` 导出，确保 `cargo check` 与 `npm run typecheck` 双绿，打 `v2-m0-locked` 标签后切出三条并行分支。
 
 ### M1：高风险核心 PoC 联调（三轨并行 → Track C 真机接线 → 人类验收）
-- [ ] **Track B**：交付可独立验证的 ASR/TTS/分词真实引擎与 `scripts/fetch-runtime.ps1`：`voicevox_core` 0.16 加载 `15.vvm` 合成小夜 WAV；`whisper.cpp` 动态后端在本机跑通并输出 **Vulkan vs CUDA 实测毫秒对比报告**；`lindera` 外置词典跑通振假名与原型还原，合并入 `v2`。
-- [ ] **Track C（前半段 Mock → 后半段真机接线）**：先跑通 Tauri v2 Windows 透明无边框桌宠窗 + **像素级鼠标穿透手感验证** + 默认立绘 & Live2D（加载现有 Hiyori）口型驱动 + 录音 Mock 链路；待 Track B 合入 `v2` 后，在 `crates/app-tauri/` 中替换 Mock、接通真实的“录音 → 识别 → 合成 → 播放”端到端链路，再交付人类真机验收。
-- [ ] **Track A**：`config.json` + SQLite 建表与迁移框架 + 资源下载器（镜像优先 + 断点续传 + SHA-256）跑通单测。
+- [x] **Track B**：交付可独立验证的 ASR/TTS/分词真实引擎与 `scripts/fetch-runtime.ps1`：`voicevox_core` 0.16 加载 `15.vvm` 合成小夜 WAV（空闲卸载回收 311 MiB）；`whisper.cpp` 动态后端在本机 RTX 4060 实测 **Vulkan 99–111 ms vs CUDA 116–119 ms vs CPU ~5000 ms**；`lindera` 外置词典（mmap 仅 +1.6 MiB）跑通振假名与原型还原；提前完成外部 VOICEVOX/AivisSpeech HTTP 客户端与静音防幻听。
+- [x] **Track C（前半段 Mock → 后半段真机接线）**：跑通 Tauri v2 透明无边框双窗 + 像素级鼠标穿透 + 默认立绘 & Live2D（Hiyori）口型 + 真实 ASR/TTS/SQLite/Config 接线与 `spawn_blocking`。
+- [x] **Track A**：`config.json` + SQLite WAL 建表迁移框架 + 断点续传 SHA-256 资源下载器全部跑通单测（53 项全绿）。
 - **M1 验收红线**：点击透明桌宠可录音 → 本机 GPU <0.8s 出日语字 → `voicevox_core` <0.8s 读出小夜声音 → 角色嘴巴同步张合；空闲/运行内存与安装包体积初步达标。
 
+### M1.5：桌宠原生质感与语音体验精修（人类 M1 试玩反馈闭环）
+- [x] **底层契约与预加载接口（主干锁定）**：`TtsConfig` 新增 `preload_on_startup` / `startup_greeting`；`AppConfig` 新增 `MicConfig`（`mode: alwaysOn | timed | onDemand`、`release_after_secs`、`auto_downgrade_bluetooth`）；`TtsEngine` 新增 `preload(speaker_id)` 并由 `VoicevoxCoreEngine` 实现静默预加载，导出新 `web/src/bindings.ts`。
+- [ ] **原生桌宠质感（Track C）**：Live2D 全局鼠标视线跟随（`ParamAngleX/Y` + `ParamEyeBallX/Y` + `ParamBodyAngleX`）；区分点击与拖拽（点击触发 `TapBody` 互动动作，拖拽锁死穿透流畅移窗）；鼠标滚轮等比例缩放（取代右下角网页风拖柄）；禁用 WebView2 默认右键菜单改为原生桌面右键菜单（设置 / 置顶 / 退出）+ 提前补齐 `tray.rs` 系统托盘图标与退出入口。
+- [ ] **启动预热与开场问候（Track C）**：桌宠弹出后后台异步调用 `preload_tts` 静默预加载默认 `.vvm`（不阻塞启动、闲置仍自动卸载）；可选「启动开场白」按时段说一句短日语顺带热身 ONNX 图。
+- [ ] **麦克风三档保活与防吃字（Track C）**：关闭 `echoCancellation` 根治 Windows 通信闪避“声音渐大/丢开头” + 播报前置 80ms 防吃字；落地 `MicConfig` 三档模式（常开麦 / 延时 N 秒自动释放且每次录音重置倒计时 / 仅录音时开麦）+ 蓝牙通话麦（HFP）自动识别降级保护 + 设置页清晰标注各档利弊。
+
 ### M2：语音对话闭环与资源中心
-- [ ] **Track A**：LLM 客户端、会話/解説 Prompt、回合解析去重、朗读规范化、中日语误识别守卫、点词查询逻辑（对齐 V1 对应单测）。
-- [ ] **Track B**：集成外部 VOICEVOX/AivisSpeech 兼容 HTTP 回退；完善 WAV 归一化/淡入淡出与热词 prompt 透传。
-- [ ] **Track C**：完整桌宠对话 UI（气泡、黄卡纠错、中译日回显、点词查词弹窗）+ 独立设置窗（首次引导、一键下载 Whisper 模型与 `.vvm` 声线、LLM 测试连通、Live2D 导入）。
+- [ ] **Track A**：LLM 客户端、会話/解説 Prompt、回合解析去重、朗读规范化、中日语误识别守卫、点词查询逻辑（对齐 V1 对应单测），并收紧 `storage/store.rs` 的 ASR 日志精确前缀分流。
+- [ ] **Track B**：M2 音频核心（外部 HTTP TTS、WAV 归一化/淡入淡出、热词 prompt 透传、静音防幻听、静默预加载）已提前交付；配合 M2 审查与流式分句播报协作。
+- [ ] **Track C**：完整桌宠对话 UI（气泡、黄卡纠错、中译日回显、点词查词弹窗、长句按标点分句流式播报队列）+ 独立设置窗（首次引导、一键下载 Whisper 模型与 `.vvm` 声线、LLM 测试连通、Live2D 导入）。
 
 ### M3：学习系统迁入、V1 迁移与发布打包
 - [ ] **Track A**：完整迁入 単語（每日 20 词 + SRS + 三池状态机 + 也算对）与 例文（每日 5 句型 + 规则/LLM 判分）+ 长期记忆提取 + V1 JSON 导入器，迁齐全部 `nihonco-core` 核心业务语义测试并 100% 跑绿。
