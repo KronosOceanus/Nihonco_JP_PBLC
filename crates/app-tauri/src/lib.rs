@@ -16,6 +16,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         commands::app::get_app_health,
         commands::app::get_config,
+        commands::app::get_avatar_frame_rates,
+        commands::app::save_avatar_frame_rates,
         commands::app::update_config,
         commands::app::open_settings_window,
         commands::app::set_pet_click_through,
@@ -41,6 +43,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::chat::run_chat_turn,
         commands::chat::lookup_word,
         commands::chat::test_llm_connection,
+        commands::chat::clear_chat_history,
         commands::study::get_vocab_daily_batch,
         commands::study::submit_vocab_answer,
         commands::study::get_pattern_daily_batch,

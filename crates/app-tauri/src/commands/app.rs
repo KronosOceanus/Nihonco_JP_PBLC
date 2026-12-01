@@ -18,6 +18,31 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
 
 #[tauri::command]
 #[specta::specta]
+pub fn get_avatar_frame_rates(state: State<'_, AppState>) -> Result<[u32; 2], ApiError> {
+    state.avatar_frame_rates().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn save_avatar_frame_rates(
+    app: AppHandle,
+    active: u32,
+    idle: u32,
+) -> Result<[u32; 2], ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let rates = app
+            .state::<AppState>()
+            .save_avatar_frame_rates(active, idle)?;
+        app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        Ok(rates)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("frame rate worker failed: {error}")))?
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn update_config(
     app: AppHandle,
     config: AppConfig,

@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
-import { AvatarAudioPlayer } from "../../avatar/audio_player";
-import type { AvatarController } from "../../avatar/controller";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent } from "react";
+import { AvatarAudioPlayer, splitSpeech } from "../../avatar/audio_player";
+import type { AvatarController, AvatarFrameRates } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
@@ -9,17 +9,34 @@ import {
   type AppConfig_Serialize,
   type AsrBackendInfo_Serialize,
   type AsrBackendKind,
+  type ChatTurnResponse_Serialize,
+  type LookupResult_Serialize,
   type MicStatusDto,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { positionPetDialog } from "./dialogLayout";
+import { positionPetDialog, positionPetLookup } from "./dialogLayout";
+import { JapaneseText } from "./JapaneseText";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
+type ChatMode = "chat" | "explain";
 
 interface Turn {
   stage: Exclude<Stage, "idle">;
+  mode: ChatMode;
   requestedEnd: "submit" | "cancel" | null;
-  micStart: Promise<MicStatusDto>;
+  micStart?: Promise<MicStatusDto>;
+}
+
+interface AvatarHit {
+  avatar: AvatarController;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  ratio: number;
+  offsetY: number;
+  at: number;
+  hit: boolean;
 }
 
 interface Session {
@@ -29,6 +46,9 @@ interface Session {
   config: AppConfig_Serialize | null;
   offsetY: number;
   offsetSaving: boolean;
+  lastActivity: number;
+  avatarHit?: AvatarHit;
+  clearing: boolean;
   turn: Turn | null;
   greetingWav?: string;
 }
@@ -52,6 +72,8 @@ interface AvatarGesture {
 
 const HOLD_MS = 240;
 const DRAG_DISTANCE = 4;
+const HIT_INTERVAL_MS = 40;
+const IDLE_AFTER_MS = 1500;
 const greetings = [
   ["おはようございます！", "おはよう！ 今日もよろしくね。"],
   ["こんにちは〜", "こんにちは！ 今日もよろしくね。"],
@@ -83,8 +105,29 @@ function ttsRequest(config: AppConfig_Serialize["tts"], text: string) {
   return { text, speakerId, speedScale, pitchScale, intonationScale, volumeScale };
 }
 
+function hitAvatar(runtime: Session, viewport: HTMLElement, x: number, y: number, immediate = false) {
+  const previous = runtime.avatarHit;
+  const width = viewport.clientWidth;
+  const height = viewport.clientHeight;
+  const ratio = window.devicePixelRatio;
+  const at = performance.now();
+  if (previous?.avatar === runtime.avatar && previous.width === width &&
+      previous.height === height && previous.ratio === ratio && previous.offsetY === runtime.offsetY) {
+    if (Math.hypot(x - previous.x, y - previous.y) < 1) return previous.hit;
+    if (!immediate && at - previous.at < HIT_INTERVAL_MS) return previous.hit;
+  }
+  const hit = runtime.avatar.hitTest(x, y);
+  runtime.avatarHit = { avatar: runtime.avatar, x, y, width, height, ratio, offsetY: runtime.offsetY, at, hit };
+  return hit;
+}
+
+function wakeAvatar(runtime: Session) {
+  runtime.lastActivity = performance.now();
+  runtime.avatar.setActive?.(true);
+}
+
 function playGreetingIfReady(runtime: Session) {
-  if (!runtime.alive || runtime.turn || !runtime.greetingWav ||
+  if (!runtime.alive || runtime.turn || runtime.clearing || !runtime.greetingWav ||
       !runtime.config?.tts.startupGreeting || !runtime.player.unlocked) return Promise.resolve();
   const wav = runtime.greetingWav;
   runtime.greetingWav = undefined;
@@ -94,18 +137,26 @@ function playGreetingIfReady(runtime: Session) {
 export function PetPage() {
   const host = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
+  const lookupPanel = useRef<HTMLElement>(null);
   const dialogFrame = useRef(0);
   const session = useRef<Session | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
   const avatarGesture = useRef<AvatarGesture | null>(null);
   const nativeDrag = useRef(false);
   const menuOpen = useRef(false);
+  const lookupRevision = useRef(0);
+  const modeSelected = useRef(false);
   const [ready, setReady] = useState(false);
   const [stage, setStage] = useState<Stage>("idle");
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
-  const [reply, setReply] = useState("");
+  const [mode, setMode] = useState<ChatMode>("chat");
+  const [input, setInput] = useState("");
+  const [furigana, setFurigana] = useState(true);
+  const [clearing, setClearing] = useState(false);
+  const [reply, setReply] = useState<{ mode: ChatMode; response: ChatTurnResponse_Serialize }>();
+  const [lookup, setLookup] = useState<{ query: string; result?: LookupResult_Serialize; error?: string }>();
   const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
   const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
   const [healthError, setHealthError] = useState("");
@@ -120,6 +171,7 @@ export function PetPage() {
       const bounds = viewport.getBoundingClientRect();
       const head = session.current?.avatar.getHeadBounds() ?? bounds;
       positionPetDialog(panel, bounds, head);
+      if (lookupPanel.current) positionPetLookup(lookupPanel.current, bounds, panel.getBoundingClientRect());
     });
   }, []);
 
@@ -129,7 +181,7 @@ export function PetPage() {
     scheduleDialog();
   }, [scheduleDialog]);
 
-  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, scheduleDialog]);
+  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, scheduleDialog]);
 
   useEffect(() => {
     const container = host.current!;
@@ -145,13 +197,19 @@ export function PetPage() {
       config: null,
       offsetY: 0,
       offsetSaving: false,
+      lastActivity: performance.now(),
+      clearing: false,
       turn: null,
     };
     session.current = runtime;
     void fallback.mount(container).then(scheduleDialog).catch(report);
     const dialogObserver = new ResizeObserver(scheduleDialog);
     dialogObserver.observe(container);
+    dialogObserver.observe(dialog.current!);
     runtime.player.onMouth((rms) => runtime.avatar.setMouth(rms));
+    runtime.player.onPlaying((playing) => {
+      if (playing) runtime.avatar.setActive?.(true);
+    });
     void commands.getAppHealth().then((health) => {
       if (!runtime.alive) return;
       setAsrStatus((previous) => previous ?? { backend: health.asr });
@@ -167,6 +225,8 @@ export function PetPage() {
     let avatarReady = Promise.resolve();
     let startupStarted = false;
     let candidate: Live2dAvatar | undefined;
+
+    let frameRates: AvatarFrameRates = [60, 30];
 
     const loadAvatar = async (config: AppConfig_Serialize["avatar"], revision: number) => {
       candidate?.dispose();
@@ -188,6 +248,7 @@ export function PetPage() {
           corePath: cubismCorePath,
           modelPath: live2dModelPath,
           scale: scale ?? undefined,
+          frameRates,
           onError: (failure) => {
             if (runtime.alive) setAvatarError(errorMessage(failure));
           },
@@ -203,6 +264,8 @@ export function PetPage() {
         avatar.setOffsetY(runtime.offsetY);
         fallback.dispose();
         runtime.avatar = avatar;
+        avatar.setActive(runtime.player.playing || nativeDrag.current || !!avatarGesture.current ||
+          performance.now() - runtime.lastActivity < IDLE_AFTER_MS);
         candidate = undefined;
         scheduleDialog();
       } catch (failure) {
@@ -231,8 +294,9 @@ export function PetPage() {
       if (!runtime.turn && await runtime.player.tryStartupUnlock()) await playGreetingIfReady(runtime);
     };
 
-    const unlockGreeting = (event: Event) => {
+    const onInteraction = (event: Event) => {
       if (!event.isTrusted) return;
+      wakeAvatar(runtime);
       if (!runtime.config?.tts.startupGreeting || runtime.player.unlocked) {
         void playGreetingIfReady(runtime).catch(report);
         return;
@@ -245,9 +309,13 @@ export function PetPage() {
     const loadConfig = async () => {
       const revision = ++configRevision;
       try {
-        const config = await commands.getConfig();
+        const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
         runtime.config = config;
+        frameRates = rates;
+        runtime.avatar.setFrameRates?.(rates);
+        candidate?.setFrameRates(rates);
+        if (!modeSelected.current) setMode(config.mode === "explain" ? "explain" : "chat");
         if (avatarGesture.current?.button !== 2 && !runtime.offsetSaving) {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);
         }
@@ -278,16 +346,17 @@ export function PetPage() {
       report(failure);
       if (runtime.alive) void loadConfig();
     });
-    window.addEventListener("pointerdown", unlockGreeting, true);
-    window.addEventListener("keydown", unlockGreeting, true);
+    window.addEventListener("pointerdown", onInteraction, true);
+    window.addEventListener("keydown", onInteraction, true);
 
     let zoomPending = 0;
     let zoomSending = false;
     const onWheel = async (event: WheelEvent) => {
       if (avatarGesture.current || nativeDrag.current || menuOpen.current || !event.deltaY ||
           (event.target as Element).closest("[data-pet-control]") ||
-          !runtime.avatar.hitTest(event.clientX, event.clientY)) return;
+          !hitAvatar(runtime, container, event.clientX, event.clientY)) return;
       event.preventDefault();
+      wakeAvatar(runtime);
       const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 0.03 :
         event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 0.12 : 0.00085;
       zoomPending -= Math.max(-0.25, Math.min(0.25, event.deltaY * unit));
@@ -309,6 +378,7 @@ export function PetPage() {
 
     let timer = 0;
     let ignoring: boolean | undefined;
+    let cursor: { x: number; y: number } | undefined;
     const pickCursorTarget = async () => {
       try {
         if (nativeDrag.current) {
@@ -319,16 +389,23 @@ export function PetPage() {
           const ratio = window.devicePixelRatio;
           const x = (physicalX ?? -ratio) / ratio;
           const y = (physicalY ?? -ratio) / ratio;
+          if (!cursor || Math.hypot(x - cursor.x, y - cursor.y) >= 1) {
+            cursor = { x, y };
+            wakeAvatar(runtime);
+          }
           runtime.avatar.setLookTarget(x, y);
           const locked = !!avatarGesture.current || !!recordGesture.current || menuOpen.current;
           const interactive = locked || !!document.elementFromPoint(x, y)?.closest("[data-pet-control]") ||
-            runtime.avatar.hitTest(x, y);
+            hitAvatar(runtime, container, x, y);
           const ignore = (runtime.config?.window.clickThrough ?? true) && !interactive;
           if (!nativeDrag.current && ignore !== ignoring) {
             await commands.setPetClickThrough(ignore);
             ignoring = ignore;
           }
         }
+        runtime.avatar.setActive?.(runtime.player.playing || nativeDrag.current ||
+          !!avatarGesture.current || !!recordGesture.current || menuOpen.current ||
+          performance.now() - runtime.lastActivity < IDLE_AFTER_MS);
         if (runtime.alive) timer = window.setTimeout(pickCursorTarget, 16);
       } catch (failure) {
         if (!runtime.alive) return;
@@ -349,13 +426,13 @@ export function PetPage() {
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
       stopConfigListener?.();
-      window.removeEventListener("pointerdown", unlockGreeting, true);
-      window.removeEventListener("keydown", unlockGreeting, true);
+      window.removeEventListener("pointerdown", onInteraction, true);
+      window.removeEventListener("keydown", onInteraction, true);
       container.parentElement?.removeEventListener("wheel", onWheel);
       candidate?.dispose();
       runtime.avatar.dispose();
       const turn = runtime.turn;
-      if (turn?.stage === "starting" || turn?.stage === "recording") {
+      if (turn?.micStart && (turn.stage === "starting" || turn.stage === "recording")) {
         void turn.micStart.then(() => commands.cancelMicRecording()).catch(report);
       }
       void runtime.player.dispose().catch(report);
@@ -371,33 +448,62 @@ export function PetPage() {
     return runtime.alive && runtime.turn === turn;
   }
 
-  async function startRecording(): Promise<void> {
-    const runtime = session.current;
-    if (!runtime?.config || (runtime.turn && runtime.turn.stage !== "playing")) return;
-    const unlock = runtime.player.unlock();
-    const turn: Turn = { stage: "starting", requestedEnd: null, micStart: commands.startMicRecording() };
+  function closeLookup() {
+    lookupRevision.current++;
+    setLookup(undefined);
+  }
+
+  async function lookupWord(query: string) {
+    const revision = ++lookupRevision.current;
+    setLookup({ query });
+    try {
+      const result = await commands.lookupWord(query);
+      if (lookupRevision.current === revision) setLookup({ query, result });
+    } catch (failure) {
+      if (lookupRevision.current === revision) setLookup({ query, error: errorMessage(failure) });
+    }
+  }
+
+  function beginTurn(runtime: Session, turn: Turn, text = "") {
     runtime.turn = turn;
     runtime.player.stop();
-    runtime.avatar.setExpression("listening");
+    wakeAvatar(runtime);
     setError("");
-    setTranscript("");
-    setReply("");
-    setStage("starting");
+    setTranscript(text);
+    setReply(undefined);
+    closeLookup();
+    setStage(turn.stage);
+  }
+
+  function endTurn(runtime: Session) {
+    runtime.turn = null;
+    setStage("idle");
+    void playGreetingIfReady(runtime).catch((failure) => {
+      if (runtime.alive && !runtime.turn) setError(errorMessage(failure));
+    });
+  }
+
+  async function startRecording(): Promise<void> {
+    const runtime = session.current;
+    if (!runtime?.config || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    const unlock = runtime.player.unlock();
+    const micStart = commands.startMicRecording();
+    const turn: Turn = { stage: "starting", mode, requestedEnd: null, micStart };
+    beginTurn(runtime, turn);
+    runtime.avatar.setExpression("listening");
     try {
-      await Promise.all([unlock, turn.micStart]);
+      await Promise.all([unlock, micStart]);
       if (!isCurrent(runtime, turn)) return;
       setTurnStage(turn, "recording");
       if (turn.requestedEnd) void finishRecording(turn.requestedEnd);
     } catch (failure) {
-      await turn.micStart.then(() => {
+      await micStart.then(() => {
         if (isCurrent(runtime, turn)) return commands.cancelMicRecording();
       }, () => undefined).catch(console.error);
       if (!isCurrent(runtime, turn)) return;
       setError(errorMessage(failure));
       runtime.avatar.setExpression("neutral");
-      runtime.turn = null;
-      setStage("idle");
-      void playGreetingIfReady(runtime).catch((error) => setError(errorMessage(error)));
+      endTurn(runtime);
     }
   }
 
@@ -412,7 +518,7 @@ export function PetPage() {
     }
     if (turn.stage !== "recording") return;
     setTurnStage(turn, "processing");
-    try {
+    await completeTurn(runtime, turn, async () => {
       if (action === "cancel") {
         await commands.cancelMicRecording();
         if (isCurrent(runtime, turn)) runtime.avatar.setExpression("neutral");
@@ -427,33 +533,82 @@ export function PetPage() {
       setAsrStatus({ backend: asr.backend, elapsedMs: asr.elapsedMs });
       if (!asr.text.trim()) throw new Error("没有识别到内容，请再试一次");
       setTranscript(asr.text);
+      await respond(runtime, turn, asr.text, recording.durationMs);
+    });
+  }
 
-      const response = await commands.runChatTurn({
-        mode: config.mode,
-        userText: asr.text,
-        audioDurationMs: recording.durationMs,
-      });
-      if (!isCurrent(runtime, turn)) return;
-      setReply(response.replyJp || response.replyZh);
-      runtime.avatar.setExpression(response.expression ?? "neutral");
-      runtime.avatar.playMotion("greet");
-      if (!response.speechText.trim()) return;
+  async function submitText(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const runtime = session.current;
+    const text = input.trim();
+    if (!text || !runtime?.config || runtime.clearing ||
+        (runtime.turn && runtime.turn.stage !== "playing")) return;
+    const unlock = runtime.player.unlock();
+    const turn: Turn = { stage: "processing", mode, requestedEnd: null };
+    beginTurn(runtime, turn, text);
+    runtime.avatar.setExpression("neutral");
+    setInput("");
+    await completeTurn(runtime, turn, async () => {
+      await unlock;
+      if (isCurrent(runtime, turn)) await respond(runtime, turn, text);
+    });
+  }
 
-      const speech = await commands.synthesizeTts(ttsRequest(config.tts, response.speechText));
-      if (!isCurrent(runtime, turn)) return;
-      setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
-      setTurnStage(turn, "playing");
-      await runtime.player.playWavBase64(speech.wavBase64);
+  async function respond(runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) {
+    const response = await commands.runChatTurn({ mode: turn.mode, userText, audioDurationMs });
+    if (!isCurrent(runtime, turn)) return;
+    setReply({ mode: turn.mode, response });
+    wakeAvatar(runtime);
+    runtime.avatar.setExpression(response.expression ?? "neutral");
+    runtime.avatar.playMotion("greet");
+    const sentences = splitSpeech(response.speechText);
+    const tts = runtime.config?.tts;
+    if (!tts || !sentences.length) return;
+
+    setTurnStage(turn, "playing");
+    await runtime.player.playSequence(sentences, async (sentence, index) => {
+      const speech = await commands.synthesizeTts(ttsRequest(tts, sentence));
+      if (index === 0 && isCurrent(runtime, turn)) {
+        setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
+      }
+      return speech.wavBase64;
+    });
+  }
+
+  async function completeTurn(runtime: Session, turn: Turn, work: () => Promise<void>) {
+    try {
+      await work();
     } catch (failure) {
       if (!isCurrent(runtime, turn)) return;
       setError(errorMessage(failure));
       runtime.avatar.setExpression("neutral");
     } finally {
-      if (isCurrent(runtime, turn)) {
-        runtime.turn = null;
-        setStage("idle");
-        void playGreetingIfReady(runtime).catch((error) => setError(errorMessage(error)));
+      if (isCurrent(runtime, turn)) endTurn(runtime);
+    }
+  }
+
+  async function clearHistory() {
+    const runtime = session.current;
+    if (!runtime || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    runtime.clearing = true;
+    runtime.turn = null;
+    runtime.player.stop();
+    runtime.avatar.setExpression("neutral");
+    setStage("idle");
+    setClearing(true);
+    setError("");
+    try {
+      await commands.clearChatHistory();
+      if (runtime.alive) {
+        setTranscript("");
+        setReply(undefined);
+        closeLookup();
       }
+    } catch (failure) {
+      if (runtime.alive) setError(errorMessage(failure));
+    } finally {
+      runtime.clearing = false;
+      if (runtime.alive) setClearing(false);
     }
   }
 
@@ -483,7 +638,8 @@ export function PetPage() {
     if (!runtime || (event.button !== 0 && event.button !== 2) || avatarGesture.current ||
         nativeDrag.current || menuOpen.current || (event.button === 2 && runtime.offsetSaving) ||
         element.closest("[data-pet-control]")) return;
-    if (runtime.avatar.hitTest(event.clientX, event.clientY)) {
+    if (host.current && hitAvatar(runtime, host.current, event.clientX, event.clientY, true)) {
+      wakeAvatar(runtime);
       event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
       avatarGesture.current = {
@@ -575,6 +731,10 @@ export function PetPage() {
     }
   }
 
+  const response = reply?.response;
+  const correction = reply?.mode === "explain" ? response?.correction : undefined;
+  const canStartTurn = ready && !clearing && (stage === "idle" || stage === "playing");
+
   return (
     <main
       className="pet"
@@ -584,14 +744,67 @@ export function PetPage() {
       onPointerCancel={onAvatarEnd}
       onLostPointerCapture={onAvatarEnd}
       onContextMenu={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        if (lookup) closeLookup();
+        else if (stage === "starting" || stage === "recording") void finishRecording("cancel");
+      }}
     >
       <div className="pet-portrait">
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
-        <div ref={dialog} className="pet-dialog" role="status" data-pet-control>
-          {(error || avatarError) && <p className="pet-error">{error || avatarError}</p>}
-          {transcript && <p className="pet-transcript" lang="ja">{transcript}</p>}
-          {reply && <p className="pet-reply" lang="ja">{reply}</p>}
+        <div ref={dialog} className="pet-dialog" data-pet-control>
+          {(error || avatarError) && <p className="pet-error" role="alert">{error || avatarError}</p>}
+          {transcript && <p className="pet-transcript">{transcript}</p>}
+          {response?.echoJp && (
+            <div className="pet-echo">
+              <p className="pet-card-label">更自然的日语说法</p>
+              <p lang="ja">{response.echoJp}</p>
+            </div>
+          )}
+          {response && (
+            <div className="pet-reply" aria-live="polite">
+              <p><JapaneseText text={response.replyJp} ruby={response.ruby} showFurigana={furigana} onLookup={lookupWord} /></p>
+              {response.replyZh && <p className="pet-translation">{response.replyZh}</p>}
+            </div>
+          )}
+          {correction && (
+            <div className="pet-correction">
+              <p className="pet-card-label">纠错</p>
+              <p lang="ja" className="pet-original">{correction.original}</p>
+              <p>
+                <span aria-hidden="true">→ </span>
+                <JapaneseText text={correction.corrected} ruby={correction.ruby} showFurigana={furigana} onLookup={lookupWord} />
+              </p>
+              <p className="pet-translation">{correction.explanationZh}</p>
+            </div>
+          )}
         </div>
+        {lookup && (
+          <aside ref={lookupPanel} className="pet-lookup" aria-label="查词结果" data-pet-control>
+            <div className="pet-lookup-heading">
+              <strong lang="ja">{lookup.result?.baseForm ?? lookup.query}</strong>
+              <button type="button" onClick={closeLookup} aria-label="关闭查词">×</button>
+            </div>
+            <div aria-live="polite">
+              {lookup.result ? (
+                <>
+                  <p className="pet-lookup-meta">
+                    <span lang="ja">{lookup.result.readingKana}</span>
+                    {lookup.result.jlptLevel && <span>{lookup.result.jlptLevel}</span>}
+                    <span>{lookup.result.inWordbook ? "已在词本" : "未收录"}</span>
+                  </p>
+                  <p>{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
+                  {lookup.result.examples.map((example, index) => (
+                    <div className="pet-example" key={index}>
+                      <p><JapaneseText text={example.jp} ruby={example.ruby} showFurigana={furigana} /></p>
+                      <p className="pet-translation">{example.zh}</p>
+                    </div>
+                  ))}
+                </>
+              ) : <p>{lookup.error ?? "查词中…"}</p>}
+            </div>
+          </aside>
+        )}
       </div>
       <div className="pet-engine-status" aria-label="语音引擎状态">
         {asrStatus && (
@@ -608,13 +821,33 @@ export function PetPage() {
         )}
         {healthError && <p role="status">{healthError}</p>}
       </div>
-      <div className="pet-toolbar">
+      <div className="pet-chat-options" data-pet-control>
+        <div className="pet-chat-modes" role="group" aria-label="对话模式">
+          {(["chat", "explain"] as const).map((option) => (
+            <button key={option} type="button" aria-pressed={mode === option} onClick={() => {
+              modeSelected.current = true;
+              setMode(option);
+            }}>
+              {option === "chat" ? "会話" : "解説"}
+            </button>
+          ))}
+        </div>
+        <label className="pet-furigana">
+          <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
+        </label>
+        <button type="button" disabled={!canStartTurn} onClick={() => void clearHistory()}>清空上下文</button>
+      </div>
+      <div className="pet-toolbar" data-pet-control>
+        <form className="pet-chat-input" onSubmit={(event) => void submitText(event)}>
+          <input aria-label="对话输入" placeholder="日语或中文" value={input} onChange={(event) => setInput(event.target.value)} />
+          <button type="submit" disabled={!canStartTurn || !input.trim()}>发送</button>
+        </form>
         <button
           type="button"
           className="pet-record"
           data-pet-control
           data-recording={stage === "starting" || stage === "recording"}
-          disabled={!ready || stage === "processing"}
+          disabled={!ready || clearing || stage === "processing"}
           aria-label={stageLabels[stage]}
           title="点击开始或结束录音，按住录音时松开即可提交"
           onPointerDown={onRecordDown}

@@ -1,22 +1,60 @@
-const LEAD_IN_SECONDS = 0.08;
-
 interface Playback {
-  wavBase64: string;
-  resolve: () => void;
-  reject: (error: unknown) => void;
+  sources: Set<AudioBufferSourceNode>;
+  nextStart: number;
+  stopped: Promise<void>;
+  cancel: () => void;
+}
+
+export function splitSpeech(text: string): string[] {
+  const sentences = text.match(/[^。！？!?]*[。！？!?]+[」』）】”’]*|[^。！？!?]+/gu) ?? [];
+  const chunks: string[] = [];
+  let pending = "";
+  for (const sentence of sentences) {
+    pending += sentence;
+    if ((pending.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 3) continue;
+    chunks.push(pending.trim());
+    pending = "";
+  }
+  if (pending.trim()) {
+    if (chunks.length) chunks[chunks.length - 1] += pending.trimEnd();
+    else if (/[\p{L}\p{N}]/u.test(pending)) chunks.push(pending.trim());
+  }
+  return chunks;
+}
+
+function startOffset(buffer: AudioBuffer): number {
+  // Trim quiet VOICEVOX padding at the start of a turn, keeping 10 ms before speech.
+  let silentFrames = Math.min(buffer.length, Math.floor(buffer.sampleRate * 0.1));
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const samples = buffer.getChannelData(channel);
+    for (let index = 0; index < silentFrames; index++) {
+      if (Math.abs(samples[index]) > 0.001) {
+        silentFrames = index;
+        break;
+      }
+    }
+  }
+  return Math.max(0, silentFrames / buffer.sampleRate - 0.01);
 }
 
 export class AvatarAudioPlayer {
   private context: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
-  private source: AudioBufferSourceNode | null = null;
-  private queue: Playback[] = [];
-  private current: Playback | null = null;
+  private playback: Playback | null = null;
   private mouthCallback: ((rms: number) => void) | null = null;
+  private playingCallback: ((playing: boolean) => void) | null = null;
   private frame = 0;
 
   onMouth(callback: (rms: number) => void): void {
     this.mouthCallback = callback;
+  }
+
+  onPlaying(callback: (playing: boolean) => void): void {
+    this.playingCallback = callback;
+  }
+
+  get playing(): boolean {
+    return !!this.playback?.sources.size;
   }
 
   get unlocked(): boolean {
@@ -54,49 +92,68 @@ export class AvatarAudioPlayer {
   }
 
   playWavBase64(wavBase64: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.queue.push({ wavBase64, resolve, reject });
-      void this.playNext();
-    });
+    return this.playSequence([wavBase64], async (wav) => wav);
   }
 
-  private async playNext(): Promise<void> {
-    if (this.current) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.current = next;
+  async playSequence(
+    sentences: readonly string[],
+    synthesize: (sentence: string, index: number) => Promise<string>,
+  ): Promise<void> {
+    if (!sentences.length) return;
+    this.stop();
+    let cancel!: () => void;
+    const stopped = new Promise<void>((resolve) => { cancel = resolve; });
+    const playback: Playback = { stopped, cancel, nextStart: 0, sources: new Set() };
+    this.playback = playback;
     try {
-      await this.unlock();
-      if (this.current !== next) return;
+      await Promise.race([this.schedule(playback, sentences, synthesize), stopped]);
+    } finally {
+      if (this.playback === playback) this.stop();
+    }
+  }
+
+  private async schedule(
+    playback: Playback,
+    sentences: readonly string[],
+    synthesize: (sentence: string, index: number) => Promise<string>,
+  ): Promise<void> {
+    await this.unlock();
+    const finished: Promise<void>[] = [];
+    for (const [index, sentence] of sentences.entries()) {
+      // Keep two clips ahead of the current clip without filling the native worker queue.
+      if (finished.length === 3) await Promise.race([finished.shift()!, playback.stopped]);
+      if (this.playback !== playback) return;
+      const wav = await synthesize(sentence, index);
+      if (this.playback !== playback) return;
       const context = this.context!;
       const analyser = this.analyser!;
-      const bytes = Uint8Array.from(atob(next.wavBase64), (character) => character.charCodeAt(0));
+      const bytes = Uint8Array.from(atob(wav), (character) => character.charCodeAt(0));
       const buffer = await context.decodeAudioData(bytes.buffer);
-      if (this.current !== next) return;
+      if (this.playback !== playback) return;
 
-      const leadIn = Math.round(LEAD_IN_SECONDS * buffer.sampleRate);
-      const padded = context.createBuffer(buffer.numberOfChannels, leadIn + buffer.length, buffer.sampleRate);
-      for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
-        padded.copyToChannel(buffer.getChannelData(channel), channel, leadIn);
-      }
       const source = context.createBufferSource();
-      source.buffer = padded;
+      source.buffer = buffer;
       source.connect(analyser);
-      this.source = source;
-      source.onended = () => {
-        if (this.current !== next) return;
-        this.resetPlayback();
-        next.resolve();
-        void this.playNext();
-      };
-      source.start();
-      this.measureMouth(analyser);
-    } catch (error) {
-      if (this.current !== next) return;
-      this.resetPlayback();
-      next.reject(error);
-      void this.playNext();
+      const start = Math.max(playback.nextStart, context.currentTime);
+      const offset = index === 0 ? startOffset(buffer) : 0;
+      source.start(start, offset);
+      playback.nextStart = start + buffer.duration - offset;
+      const wasPlaying = this.playing;
+      playback.sources.add(source);
+      finished.push(new Promise<void>((resolve) => {
+        source.onended = () => {
+          source.disconnect();
+          playback.sources.delete(source);
+          if (this.playback === playback && !this.playing) this.resetMouth();
+          resolve();
+        };
+      }));
+      if (!wasPlaying) {
+        this.playingCallback?.(true);
+        this.measureMouth(analyser);
+      }
     }
+    await Promise.race([Promise.all(finished), playback.stopped]);
   }
 
   private measureMouth(analyser: AnalyserNode): void {
@@ -114,23 +171,25 @@ export class AvatarAudioPlayer {
     this.frame = requestAnimationFrame(tick);
   }
 
-  private resetPlayback(): void {
-    if (this.source) {
-      this.source.onended = null;
-      this.source.disconnect();
-    }
-    this.source = null;
-    this.current = null;
+  private resetMouth(): void {
     cancelAnimationFrame(this.frame);
+    this.frame = 0;
     this.mouthCallback?.(0);
+    this.playingCallback?.(false);
   }
 
   stop(): void {
-    this.source?.stop();
-    this.current?.resolve();
-    for (const queued of this.queue) queued.resolve();
-    this.queue = [];
-    this.resetPlayback();
+    const playback = this.playback;
+    if (!playback) return;
+    this.playback = null;
+    playback.cancel();
+    for (const source of playback.sources) {
+      source.onended = null;
+      source.stop();
+      source.disconnect();
+    }
+    playback.sources.clear();
+    if (this.frame) this.resetMouth();
   }
 
   async dispose(): Promise<void> {
@@ -140,6 +199,7 @@ export class AvatarAudioPlayer {
     this.analyser = null;
     this.context = null;
     this.mouthCallback = null;
+    this.playingCallback = null;
     if (context) await context.close();
   }
 }
