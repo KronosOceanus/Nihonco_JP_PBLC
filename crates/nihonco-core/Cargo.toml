@@ -1,0 +1,18 @@
+[package]
+name = "nihonco-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% pure Rust, platform-agnostic domain core for Nihonco V2"
+
+[features]
+default = []
+# Optional specta Type derivation for desktop IPC export; zero Tauri/Windows deps.
+specta = ["dep:specta"]
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+specta = { workspace = true, optional = true }
+thiserror.workspace = true

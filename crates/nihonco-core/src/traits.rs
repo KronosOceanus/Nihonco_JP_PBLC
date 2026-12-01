@@ -1,0 +1,54 @@
+use crate::dto::{
+    AsrBackendInfo, AsrOptions, AsrResult, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry,
+    RubySpan, SpeakerInfo, Token, TtsRequest, WordProgress,
+};
+use crate::error::CoreResult;
+
+/// Text-to-Speech engine contract.
+///
+/// Implemented by Track B (`voicevox_core` 0.16 built-in engine & optional external HTTP engine)
+/// and by `MockTtsEngine` in `nihonco-core` for unit tests and M0/M1 front-end development.
+pub trait TtsEngine: Send + Sync {
+    fn engine_id(&self) -> &str;
+    fn list_speakers(&self) -> CoreResult<Vec<SpeakerInfo>>;
+    /// Synthesize speech and return a valid PCM16 WAV byte stream.
+    fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>>;
+    /// Unload idle voice models (e.g. `.vvm` files) to reclaim RAM.
+    fn unload_idle(&self) -> CoreResult<()>;
+}
+
+/// Automatic Speech Recognition engine contract.
+///
+/// Implemented by Track B (`whisper.cpp` dynamic backend FFI: Vulkan / CUDA / CPU)
+/// and by `MockAsrEngine` in `nihonco-core`.
+pub trait AsrEngine: Send + Sync {
+    /// Reports the exact active backend & physical device name (never silently fall back to CPU).
+    fn active_backend(&self) -> AsrBackendInfo;
+    /// Transcribe 16kHz mono float32 PCM samples in `[-1.0, 1.0]`.
+    fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult>;
+}
+
+/// Japanese morphological tokenizer & furigana aligner contract.
+///
+/// Implemented by Track B (`lindera` with external IPADIC dictionary)
+/// and by `MockTokenizer` in `nihonco-core`.
+pub trait Tokenizer: Send + Sync {
+    fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>>;
+    fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>>;
+}
+
+/// Persistence contract backed by SQLite (`nihonco.db`) in Track A.
+///
+/// Pure trait so business logic tests can run against in-memory SQLite or mocks.
+pub trait StudyStore: Send + Sync {
+    fn list_words(&self, limit: u32, offset: u32) -> CoreResult<Vec<WordProgress>>;
+    fn upsert_word(&self, entry: &WordProgress) -> CoreResult<()>;
+    fn list_patterns(&self, limit: u32, offset: u32) -> CoreResult<Vec<PatternEntry>>;
+    fn upsert_pattern(&self, entry: &PatternEntry) -> CoreResult<()>;
+    fn get_memory_profile(&self) -> CoreResult<MemoryProfile>;
+    fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()>;
+    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>>;
+    fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()>;
+    fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>>;
+    fn append_log(&self, entry: &LogEntry) -> CoreResult<()>;
+}

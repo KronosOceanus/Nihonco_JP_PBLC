@@ -1,0 +1,21 @@
+[package]
+name = "app-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nihonco V2 Tauri v2 desktop shell and typed IPC command bridge"
+
+[lib]
+name = "app_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+nihonco-audio = { path = "../nihonco-audio" }
+nihonco-core = { path = "../nihonco-core", features = ["specta"] }
+specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
+specta-typescript.workspace = true
+tauri.workspace = true
+tauri-specta.workspace = true

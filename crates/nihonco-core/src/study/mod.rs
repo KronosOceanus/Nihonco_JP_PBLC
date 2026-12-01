@@ -1,0 +1,3 @@
+//! Study engine: wordbook, vocab daily (20/day), pattern daily (5/day), SRS, and drill state machines.
+//!
+//! Track A (M3) migrates V1 business rules here (refer to `git show v1-baseline:agent/wordbook.js` etc.).

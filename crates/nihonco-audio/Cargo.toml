@@ -1,0 +1,9 @@
+[package]
+name = "nihonco-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local native AI audio & NLP engines (voicevox_core, whisper.cpp dynamic FFI, lindera external dict)"
+
+[dependencies]
+nihonco-core = { path = "../nihonco-core" }
