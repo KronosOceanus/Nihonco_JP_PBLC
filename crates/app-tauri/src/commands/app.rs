@@ -58,6 +58,24 @@ pub fn resize_pet_window(app: AppHandle, width: u32, height: u32) -> Result<(), 
     window::resize_pet(&app, width, height).map_err(window_error)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn move_pet_with_cursor(app: AppHandle, grab_x: f64, grab_y: f64) -> Result<(), ApiError> {
+    window::move_pet_with_cursor(&app, grab_x, grab_y).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn zoom_pet_window(app: AppHandle, factor: f64) -> Result<(), ApiError> {
+    window::zoom_pet(&app, factor).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn show_pet_context_menu(app: AppHandle) -> Result<(), ApiError> {
+    crate::tray::show_pet_context_menu(&app).map_err(window_error)
+}
+
 fn window_error(error: tauri::Error) -> ApiError {
     ApiError {
         code: "WINDOW_ERROR".to_string(),

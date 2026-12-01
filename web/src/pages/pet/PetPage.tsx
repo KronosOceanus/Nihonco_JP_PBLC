@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import type { AvatarController } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
@@ -10,7 +10,7 @@ import {
   type AsrBackendKind,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { MicRecorder } from "../../recorder";
+import { MIC_STATUS_CHANNEL, MicRecorder } from "../../recorder";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
 
@@ -26,6 +26,7 @@ interface Session {
   recorder: MicRecorder;
   config: AppConfig_Serialize | null;
   turn: Turn | null;
+  greetingWav?: string;
 }
 
 interface RecordGesture {
@@ -34,18 +35,22 @@ interface RecordGesture {
   startedTurn: boolean;
 }
 
-interface ResizeGesture {
+interface AvatarGesture {
   pointerId: number;
   x: number;
   y: number;
-  width: number;
-  height: number;
-  sending: boolean;
-  pending?: [number, number];
+  ratio: number;
+  dragging: boolean;
 }
 
 const HOLD_MS = 240;
+const DRAG_DISTANCE = 4;
 const CONFIG_CHANNEL = "nihonco-config";
+const greetings = [
+  ["おはようございます！", "おはよう！ 今日もよろしくね。"],
+  ["こんにちは〜", "こんにちは！ 今日もよろしくね。"],
+  ["こんばんは！今日もお疲れさま〜", "こんばんは〜。お疲れさまです！"],
+] as const;
 const backendLabels: Record<AsrBackendKind, string> = {
   vulkan: "Vulkan",
   cuda: "CUDA",
@@ -60,11 +65,32 @@ const stageLabels: Record<Stage, string> = {
   playing: "打断并录音",
 };
 
+function greetingText(): string {
+  const hour = new Date().getHours();
+  const options = hour >= 5 && hour < 11 ? greetings[0] :
+    hour >= 11 && hour < 18 ? greetings[1] : greetings[2];
+  return options[Math.floor(Math.random() * options.length)];
+}
+
+function ttsRequest(config: AppConfig_Serialize["tts"], text: string) {
+  const { speakerId, speedScale, pitchScale, intonationScale, volumeScale } = config;
+  return { text, speakerId, speedScale, pitchScale, intonationScale, volumeScale };
+}
+
+function playGreetingIfReady(runtime: Session) {
+  if (!runtime.alive || runtime.turn || !runtime.greetingWav ||
+      !runtime.config?.tts.startupGreeting || !runtime.player.unlocked) return Promise.resolve();
+  const wav = runtime.greetingWav;
+  runtime.greetingWav = undefined;
+  return runtime.player.playWavBase64(wav);
+}
+
 export function PetPage() {
   const host = useRef<HTMLDivElement>(null);
   const session = useRef<Session | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
-  const resizeGesture = useRef<ResizeGesture | null>(null);
+  const avatarGesture = useRef<AvatarGesture | null>(null);
+  const menuOpen = useRef(false);
   const [ready, setReady] = useState(false);
   const [stage, setStage] = useState<Stage>("idle");
   const [error, setError] = useState("");
@@ -78,18 +104,22 @@ export function PetPage() {
   useEffect(() => {
     const container = host.current!;
     const fallback = new FallbackSpriteAvatar();
+    const micChannel = new BroadcastChannel(MIC_STATUS_CHANNEL);
+    const report = (failure: unknown) => {
+      if (runtime.alive) setError(errorMessage(failure));
+      else console.error(failure);
+    };
     const runtime: Session = {
       alive: true,
       avatar: fallback,
       player: new AvatarAudioPlayer(),
-      recorder: new MicRecorder(),
+      recorder: new MicRecorder((status) => micChannel.postMessage(status), report),
       config: null,
       turn: null,
     };
     session.current = runtime;
-    const report = (failure: unknown) => {
-      if (runtime.alive) setError(errorMessage(failure));
-      else console.error(failure);
+    micChannel.onmessage = ({ data }) => {
+      if (data === "request" && runtime.config) micChannel.postMessage(runtime.recorder.status);
     };
     void fallback.mount(container).catch(report);
     runtime.player.onMouth((rms) => runtime.avatar.setMouth(rms));
@@ -98,31 +128,29 @@ export function PetPage() {
       setAsrStatus((previous) => previous ?? { backend: health.asr });
       setTtsStatus((previous) => previous ?? { engineId: health.ttsEngineId });
     }).catch((failure) => {
-      if (runtime.alive) setHealthError(errorMessage(failure));
+      if (runtime.alive) setHealthError(`读取语音引擎状态失败：${errorMessage(failure)}`);
     });
 
     const channel = new BroadcastChannel(CONFIG_CHANNEL);
     let configRevision = 0;
+    let avatarRevision = 0;
+    let avatarKey = "";
+    let avatarReady = Promise.resolve();
+    let startupStarted = false;
     let candidate: Live2dAvatar | undefined;
 
-    const loadConfig = async () => {
-      const revision = ++configRevision;
+    const loadAvatar = async (config: AppConfig_Serialize["avatar"], revision: number) => {
       candidate?.dispose();
       candidate = undefined;
+      setAvatarError("");
       try {
-        const config = await commands.getConfig();
-        if (!runtime.alive || revision !== configRevision) return;
-        runtime.config = config;
-        setReady(true);
-        setAvatarError("");
-
-        const { mode, cubismCorePath, live2dModelPath, scale } = config.avatar;
+        const { mode, cubismCorePath, live2dModelPath, scale } = config;
         if (runtime.avatar !== fallback) {
           runtime.avatar.dispose();
           runtime.avatar = fallback;
           await fallback.mount(container);
         }
-        if (!runtime.alive || revision !== configRevision || mode !== "live2d") return;
+        if (!runtime.alive || revision !== avatarRevision || mode !== "live2d") return;
         if (!cubismCorePath || !live2dModelPath) throw new Error("请在设置里填写 Live2D 本地文件路径");
 
         const avatar = new Live2dAvatar({
@@ -135,7 +163,7 @@ export function PetPage() {
         });
         candidate = avatar;
         await avatar.mount(container);
-        if (!runtime.alive || revision !== configRevision) {
+        if (!runtime.alive || revision !== avatarRevision) {
           avatar.dispose();
           return;
         }
@@ -144,37 +172,126 @@ export function PetPage() {
         runtime.avatar = avatar;
         candidate = undefined;
       } catch (failure) {
-        if (runtime.alive && revision === configRevision) {
+        if (runtime.alive && revision === avatarRevision) {
+          candidate?.dispose();
+          candidate = undefined;
           setAvatarError(errorMessage(failure));
         }
       }
     };
+
+    const prepareStartupVoice = async (tts: AppConfig_Serialize["tts"]) => {
+      if (tts.preloadOnStartup) {
+        try {
+          await commands.preloadTts(tts.speakerId);
+        } catch (failure) {
+          if (runtime.alive) setHealthError(`预加载语音模型失败：${errorMessage(failure)}`);
+          else console.error(failure);
+        }
+      }
+      if (!runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
+      const speech = await commands.synthesizeTts(ttsRequest(tts, greetingText()));
+      await avatarReady;
+      if (!runtime.alive || !runtime.config?.tts.startupGreeting) return;
+      runtime.greetingWav = speech.wavBase64;
+      if (!runtime.turn && await runtime.player.tryStartupUnlock()) await playGreetingIfReady(runtime);
+    };
+
+    const unlockGreeting = (event: Event) => {
+      if (!event.isTrusted) return;
+      if (!runtime.config?.tts.startupGreeting || runtime.player.unlocked) {
+        void playGreetingIfReady(runtime).catch(report);
+        return;
+      }
+      void runtime.player.tryStartupUnlock().then((unlocked) => {
+        if (unlocked) return playGreetingIfReady(runtime);
+      }).catch(report);
+    };
+
+    const loadConfig = async () => {
+      const revision = ++configRevision;
+      try {
+        const config = await commands.getConfig();
+        if (!runtime.alive || revision !== configRevision) return;
+        runtime.config = config;
+        runtime.recorder.configure(config.mic);
+        if (!config.tts.startupGreeting) runtime.greetingWav = undefined;
+        const nextAvatar = JSON.stringify(config.avatar);
+        if (nextAvatar !== avatarKey) {
+          avatarKey = nextAvatar;
+          avatarReady = loadAvatar(config.avatar, ++avatarRevision);
+        }
+        setReady(true);
+        if (!startupStarted) {
+          startupStarted = true;
+          void prepareStartupVoice(config.tts).catch(report);
+        }
+      } catch (failure) {
+        report(failure);
+      }
+    };
     channel.onmessage = () => void loadConfig();
     void loadConfig();
+    window.addEventListener("pointerdown", unlockGreeting, true);
+    window.addEventListener("keydown", unlockGreeting, true);
+
+    let zoomPending = 0;
+    let zoomSending = false;
+    const onWheel = async (event: WheelEvent) => {
+      if (avatarGesture.current || menuOpen.current || !event.deltaY ||
+          (event.target as Element).closest("[data-pet-control]") ||
+          !runtime.avatar.hitTest(event.clientX, event.clientY)) return;
+      event.preventDefault();
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 0.03 :
+        event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 0.12 : 0.00085;
+      zoomPending -= Math.max(-0.25, Math.min(0.25, event.deltaY * unit));
+      if (zoomSending) return;
+      zoomSending = true;
+      try {
+        while (runtime.alive && zoomPending) {
+          const amount = Math.max(-1, Math.min(1, zoomPending));
+          zoomPending = 0;
+          await commands.zoomPetWindow(Math.exp(amount));
+        }
+      } catch (failure) {
+        report(failure);
+      } finally {
+        zoomSending = false;
+      }
+    };
+    container.parentElement!.addEventListener("wheel", onWheel, { passive: false });
 
     let timer = 0;
     let ignoring: boolean | undefined;
     const pickCursorTarget = async () => {
       try {
-        const [physicalX, physicalY] = await commands.getPetCursorPosition();
-        if (!runtime.alive) return;
-        const ratio = window.devicePixelRatio;
-        const x = physicalX === null ? -1 : physicalX / ratio;
-        const y = physicalY === null ? -1 : physicalY / ratio;
-        const element = document.elementFromPoint(x, y);
-        const interactive = !!element?.closest("[data-pet-control]") ||
-          runtime.avatar.hitTest(x, y) || !!recordGesture.current || !!resizeGesture.current;
-        const ignore = (runtime.config?.window.clickThrough ?? true) && !interactive;
-        if (ignore !== ignoring) {
-          await commands.setPetClickThrough(ignore);
-          ignoring = ignore;
+        const gesture = avatarGesture.current;
+        if (gesture?.dragging) {
+          await commands.movePetWithCursor(gesture.x * gesture.ratio, gesture.y * gesture.ratio);
+        } else {
+          const [physicalX, physicalY] = await commands.getPetCursorPosition();
+          if (!runtime.alive) return;
+          const ratio = window.devicePixelRatio;
+          const x = (physicalX ?? -ratio) / ratio;
+          const y = (physicalY ?? -ratio) / ratio;
+          runtime.avatar.setLookTarget(x, y);
+          const locked = !!avatarGesture.current || !!recordGesture.current || menuOpen.current;
+          const interactive = locked || !!document.elementFromPoint(x, y)?.closest("[data-pet-control]") ||
+            runtime.avatar.hitTest(x, y);
+          const ignore = (runtime.config?.window.clickThrough ?? true) && !interactive;
+          if (ignore !== ignoring) {
+            await commands.setPetClickThrough(ignore);
+            ignoring = ignore;
+          }
         }
-        if (runtime.alive) timer = window.setTimeout(pickCursorTarget, 20);
+        if (runtime.alive) timer = window.setTimeout(pickCursorTarget, 16);
       } catch (failure) {
         if (!runtime.alive) return;
         report(failure);
         // Restore access to controls if polling fails.
         await commands.setPetClickThrough(false).catch(report);
+        ignoring = false;
+        if (runtime.alive) timer = window.setTimeout(pickCursorTarget, 100);
       }
     };
     timer = window.setTimeout(pickCursorTarget, 20);
@@ -184,9 +301,13 @@ export function PetPage() {
       session.current = null;
       clearTimeout(timer);
       channel.close();
+      micChannel.close();
+      window.removeEventListener("pointerdown", unlockGreeting, true);
+      window.removeEventListener("keydown", unlockGreeting, true);
+      container.parentElement?.removeEventListener("wheel", onWheel);
       candidate?.dispose();
       runtime.avatar.dispose();
-      void runtime.recorder.cancel().catch(report);
+      void runtime.recorder.dispose().catch(report);
       void runtime.player.dispose().catch(report);
     };
   }, []);
@@ -227,6 +348,7 @@ export function PetPage() {
       runtime.avatar.setExpression("neutral");
       runtime.turn = null;
       setStage("idle");
+      void playGreetingIfReady(runtime).catch((error) => setError(errorMessage(error)));
     }
   }
 
@@ -264,14 +386,7 @@ export function PetPage() {
       runtime.avatar.playMotion("greet");
       if (!response.speechText.trim()) return;
 
-      const speech = await commands.synthesizeTts({
-        text: response.speechText,
-        speakerId: config.tts.speakerId,
-        speedScale: config.tts.speedScale,
-        pitchScale: config.tts.pitchScale,
-        intonationScale: config.tts.intonationScale,
-        volumeScale: config.tts.volumeScale,
-      });
+      const speech = await commands.synthesizeTts(ttsRequest(config.tts, response.speechText));
       if (!isCurrent(runtime, turn)) return;
       setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
       setTurnStage(turn, "playing");
@@ -284,6 +399,7 @@ export function PetPage() {
       if (isCurrent(runtime, turn)) {
         runtime.turn = null;
         setStage("idle");
+        void playGreetingIfReady(runtime).catch((error) => setError(errorMessage(error)));
       }
     }
   }
@@ -308,60 +424,71 @@ export function PetPage() {
 
   function onAvatarDown(event: PointerEvent<HTMLElement>) {
     const element = event.target as Element;
-    if (event.button !== 0 || element.closest("[data-pet-control]")) return;
+    if (event.button !== 0 || avatarGesture.current || element.closest("[data-pet-control]")) return;
     if (session.current?.avatar.hitTest(event.clientX, event.clientY)) {
-      void commands.startPetDrag().catch((failure) => setError(errorMessage(failure)));
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      avatarGesture.current = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        ratio: window.devicePixelRatio,
+        dragging: false,
+      };
     }
   }
 
-  function onResizeDown(event: PointerEvent<HTMLButtonElement>) {
-    if (event.button !== 0 || resizeGesture.current) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    resizeGesture.current = {
-      pointerId: event.pointerId,
-      x: event.screenX,
-      y: event.screenY,
-      width: window.innerWidth,
-      height: window.innerHeight,
-      sending: false,
-    };
+  function onAvatarMove(event: PointerEvent<HTMLElement>) {
+    const gesture = avatarGesture.current;
+    if (gesture?.pointerId === event.pointerId && !gesture.dragging) {
+      gesture.dragging = Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) >= DRAG_DISTANCE;
+    }
   }
 
-  async function onResizeMove(event: PointerEvent<HTMLButtonElement>) {
-    const gesture = resizeGesture.current;
+  function onAvatarEnd(event: PointerEvent<HTMLElement>) {
+    const gesture = avatarGesture.current;
     if (gesture?.pointerId !== event.pointerId) return;
-    gesture.pending = [
-      Math.max(1, Math.round(gesture.width + event.screenX - gesture.x)),
-      Math.max(1, Math.round(gesture.height + event.screenY - gesture.y)),
-    ];
-    if (gesture.sending) return;
-    gesture.sending = true;
+    if (event.type === "pointerup") onAvatarMove(event);
+    avatarGesture.current = null;
+    if (event.type !== "pointerup") return;
+    if (gesture.dragging) {
+      void commands.movePetWithCursor(gesture.x * gesture.ratio, gesture.y * gesture.ratio)
+        .catch((failure) => setError(errorMessage(failure)));
+    } else {
+      session.current?.avatar.tap();
+    }
+  }
+
+  async function onAvatarMenu(event: MouseEvent<HTMLElement>) {
+    event.preventDefault();
+    if (menuOpen.current || avatarGesture.current || (event.target as Element).closest("[data-pet-control]") ||
+        !session.current?.avatar.hitTest(event.clientX, event.clientY)) return;
+    menuOpen.current = true;
     try {
-      while (gesture.pending) {
-        const [width, height] = gesture.pending;
-        gesture.pending = undefined;
-        await commands.resizePetWindow(width, height);
-      }
+      await commands.showPetContextMenu();
     } catch (failure) {
-      resizeGesture.current = null;
       setError(errorMessage(failure));
     } finally {
-      gesture.sending = false;
+      menuOpen.current = false;
     }
-  }
-
-  function onResizeEnd(event: PointerEvent<HTMLButtonElement>) {
-    if (resizeGesture.current?.pointerId === event.pointerId) resizeGesture.current = null;
   }
 
   return (
-    <main className="pet" onPointerDown={onAvatarDown}>
+    <main
+      className="pet"
+      onPointerDown={onAvatarDown}
+      onPointerMove={onAvatarMove}
+      onPointerUp={onAvatarEnd}
+      onPointerCancel={onAvatarEnd}
+      onLostPointerCapture={onAvatarEnd}
+      onContextMenu={(event) => void onAvatarMenu(event)}
+    >
       <div className="pet-dialog" role="status">
         {(error || avatarError) && <p className="pet-error" data-pet-control>{error || avatarError}</p>}
         {transcript && <p className="pet-transcript" lang="ja" data-pet-control>{transcript}</p>}
         {reply && <p className="pet-reply" lang="ja" data-pet-control>{reply}</p>}
       </div>
-      <div ref={host} className="pet-avatar" aria-label="桌宠立绘，拖动可移动窗口" />
+      <div ref={host} className="pet-avatar" aria-label="桌宠立绘，可点击互动、拖动和滚轮缩放" />
       <div className="pet-engine-status" aria-label="语音引擎状态">
         {asrStatus && (
           <p title={asrStatus.backend.fallbackReason ?? undefined}>
@@ -375,7 +502,7 @@ export function PetPage() {
             {ttsStatus.elapsedMs !== undefined && ` · ${ttsStatus.elapsedMs} ms`}
           </p>
         )}
-        {healthError && <p role="status">读取语音引擎状态失败：{healthError}</p>}
+        {healthError && <p role="status">{healthError}</p>}
       </div>
       <div className="pet-toolbar">
         <button
@@ -406,21 +533,6 @@ export function PetPage() {
           设置
         </button>
       </div>
-      <button
-        type="button"
-        className="pet-resize"
-        data-pet-control
-        aria-label="拖动调整桌宠窗口大小"
-        title="拖动调整窗口大小"
-        tabIndex={-1}
-        onPointerDown={onResizeDown}
-        onPointerMove={onResizeMove}
-        onPointerUp={onResizeEnd}
-        onPointerCancel={onResizeEnd}
-        onLostPointerCapture={onResizeEnd}
-      >
-        ↘
-      </button>
     </main>
   );
 }

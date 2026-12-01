@@ -55,6 +55,7 @@ export class Live2dAvatar implements AvatarController {
   private generation = 0;
   private mouth = 0;
   private pixel = new Uint8Array(4);
+  private lookTarget = { x: 0, y: 0 };
 
   constructor(private readonly options: Live2dOptions) {}
 
@@ -95,6 +96,20 @@ export class Live2dAvatar implements AvatarController {
       const renderer = app.renderer;
       this.renderer = renderer;
 
+      let gazeX = 0;
+      let gazeY = 0;
+      // Cubism restores saved motion parameters each frame. Apply gaze during its focus pass.
+      internal.updateFocus = () => {
+        const blend = 1 - Math.exp(-app.ticker.deltaMS / 130);
+        gazeX += (this.lookTarget.x - gazeX) * blend;
+        gazeY += (this.lookTarget.y - gazeY) * blend;
+        const core = internal.coreModel;
+        core.addParameterValueById("ParamAngleX", gazeX * 30);
+        core.addParameterValueById("ParamAngleY", gazeY * 30);
+        core.addParameterValueById("ParamEyeBallX", gazeX);
+        core.addParameterValueById("ParamEyeBallY", gazeY);
+        core.addParameterValueById("ParamBodyAngleX", gazeX * 10);
+      };
       internal.on("beforeModelUpdate", () => {
         internal.coreModel.setParameterValueById("ParamMouthOpenY", this.mouth);
       });
@@ -125,6 +140,19 @@ export class Live2dAvatar implements AvatarController {
 
   setMouth(rms: number): void {
     this.mouth = Math.max(0, Math.min(1, rms * 6));
+  }
+
+  setLookTarget(clientX: number, clientY: number): void {
+    const rect = this.renderer?.view.getBoundingClientRect();
+    if (!rect?.width || !rect.height) return;
+    const x = (clientX - rect.left - rect.width / 2) / (rect.width * 0.75);
+    const y = (rect.top + rect.height * 0.32 - clientY) / (rect.height * 0.75);
+    const extent = Math.max(1, Math.hypot(x, y));
+    this.lookTarget = { x: x / extent, y: y / extent };
+  }
+
+  tap(): void {
+    this.playMotion("TapBody");
   }
 
   setExpression(name: string): void {

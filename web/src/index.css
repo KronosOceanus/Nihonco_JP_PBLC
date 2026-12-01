@@ -8,6 +8,11 @@ body,
   margin: 0;
   padding: 0;
   background: transparent;
+  user-select: none;
+}
+
+input, textarea, [contenteditable="true"] {
+  user-select: text;
 }
 
 .pet {
@@ -21,7 +26,6 @@ body,
   overflow: hidden;
   color: #35263a;
   font-family: system-ui, sans-serif;
-  user-select: none;
 }
 
 .pet-avatar {
@@ -29,6 +33,7 @@ body,
   width: 100%;
   min-height: 0;
   cursor: grab;
+  touch-action: none;
 }
 
 .pet-avatar:active {
@@ -129,15 +134,4 @@ body,
 .pet button.pet-record[data-recording="true"] {
   border-color: #6b2e47;
   background: #8a3e57;
-}
-
-.pet button.pet-resize {
-  position: absolute;
-  right: 7px;
-  bottom: 7px;
-  width: 25px;
-  height: 25px;
-  padding: 0;
-  line-height: 1;
-  cursor: nwse-resize;
 }

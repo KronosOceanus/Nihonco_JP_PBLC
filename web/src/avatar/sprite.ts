@@ -42,6 +42,9 @@ const artwork = `
 
 export class FallbackSpriteAvatar implements AvatarController {
   private svg: SVGSVGElement | null = null;
+  private expression = "neutral";
+  private tapTimer = 0;
+  private sway: Animation | undefined;
 
   async mount(container: HTMLElement): Promise<void> {
     this.dispose();
@@ -65,7 +68,23 @@ export class FallbackSpriteAvatar implements AvatarController {
   }
 
   setExpression(name: string): void {
-    const expression = name === "happy" || name === "listening" ? name : "neutral";
+    clearTimeout(this.tapTimer);
+    this.expression = name === "happy" || name === "listening" ? name : "neutral";
+    this.showEyes(this.expression);
+  }
+
+  setLookTarget(): void {
+    // The built-in art has fixed eye positions.
+  }
+
+  tap(): void {
+    clearTimeout(this.tapTimer);
+    this.showEyes("happy");
+    this.playMotion("greet");
+    this.tapTimer = window.setTimeout(() => this.showEyes(this.expression), 550);
+  }
+
+  private showEyes(expression: string): void {
     this.svg?.querySelectorAll("[data-eyes]").forEach((eyes) => {
       eyes.setAttribute("visibility", eyes.getAttribute("data-eyes") === expression ? "visible" : "hidden");
     });
@@ -73,7 +92,8 @@ export class FallbackSpriteAvatar implements AvatarController {
 
   playMotion(group: string): void {
     if (group === "greet" && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.svg?.firstElementChild?.animate(
+      this.sway?.cancel();
+      this.sway = this.svg?.firstElementChild?.animate(
         [{ transform: "rotate(0deg)" }, { transform: "rotate(-3deg)" }, { transform: "rotate(0deg)" }],
         { duration: 320 },
       );
@@ -86,6 +106,8 @@ export class FallbackSpriteAvatar implements AvatarController {
   }
 
   dispose(): void {
+    clearTimeout(this.tapTimer);
+    this.sway?.cancel();
     this.svg?.remove();
     this.svg = null;
   }

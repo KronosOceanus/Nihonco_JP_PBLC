@@ -1,6 +1,25 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { commands, type AppConfig_Serialize, type AssetManifestItem } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AssetManifestItem, type MicKeepAliveMode } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { MIC_STATUS_CHANNEL, type MicStatus } from "../../recorder";
+
+const micModes = {
+  alwaysOn: {
+    name: "常开麦",
+    benefit: "设备常驻，点录音即可快速采样。",
+    drawback: "系统会持续显示麦克风占用，部分耳机可能切入通话音质。",
+  },
+  timed: {
+    name: "录音后延时释放",
+    benefit: "连续对话时可以快速起录，闲置后自动释放设备。",
+    drawback: "首次起录需要打开设备，倒计时内仍占用麦克风。",
+  },
+  onDemand: {
+    name: "仅录音时开麦",
+    benefit: "录音结束立即释放设备，蓝牙耳机可以恢复媒体音质。",
+    drawback: "每次起录都要等待设备打开，蓝牙麦克风可能需要更久。",
+  },
+} satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
 export function SettingsPage() {
   const [config, setConfig] = useState<AppConfig_Serialize | null>(null);
@@ -11,6 +30,13 @@ export function SettingsPage() {
   const [status, setStatus] = useState("");
   const [assetError, setAssetError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState("");
+  const [micStatus, setMicStatus] = useState<MicStatus>();
+  const [micMode, setMicMode] = useState<MicKeepAliveMode>("alwaysOn");
+  const [releaseSeconds, setReleaseSeconds] = useState("");
+  const [autoDowngrade, setAutoDowngrade] = useState(true);
+  const [preloadOnStartup, setPreloadOnStartup] = useState(false);
+  const [startupGreeting, setStartupGreeting] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -20,6 +46,11 @@ export function SettingsPage() {
       setMode(result.avatar.mode);
       setCorePath(result.avatar.cubismCorePath ?? "");
       setModelPath(result.avatar.live2dModelPath ?? "");
+      setMicMode(result.mic.mode);
+      setReleaseSeconds(String(result.mic.releaseAfterSecs));
+      setAutoDowngrade(result.mic.autoDowngradeBluetooth);
+      setPreloadOnStartup(result.tts.preloadOnStartup);
+      setStartupGreeting(result.tts.startupGreeting);
     }).catch((failure) => {
       if (active) setStatus(errorMessage(failure));
     });
@@ -29,8 +60,32 @@ export function SettingsPage() {
     }).catch((failure) => {
       if (active) setAssetError(errorMessage(failure));
     });
-    return () => { active = false; };
+    const channel = new BroadcastChannel(MIC_STATUS_CHANNEL);
+    channel.onmessage = ({ data }: MessageEvent<MicStatus | "request">) => {
+      if (data !== "request") setMicStatus(data);
+    };
+    channel.postMessage("request");
+    return () => {
+      active = false;
+      channel.close();
+    };
   }, []);
+
+  async function saveConfig(next: AppConfig_Serialize, report: (status: string) => void) {
+    setSaving(true);
+    report("");
+    try {
+      setConfig(await commands.updateConfig(next));
+      const channel = new BroadcastChannel("nihonco-config");
+      channel.postMessage("updated");
+      channel.close();
+      report("已保存并应用");
+    } catch (failure) {
+      report(errorMessage(failure));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function saveAvatar(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -45,32 +100,34 @@ export function SettingsPage() {
         return;
       }
     }
-    setSaving(true);
-    setStatus("");
-    try {
-      const updated = await commands.updateConfig({
-        ...config,
-        avatar: {
-          ...config.avatar,
-          mode,
-          cubismCorePath: core || null,
-          live2dModelPath: model || null,
-        },
-      });
-      setConfig(updated);
-      const channel = new BroadcastChannel("nihonco-config");
-      channel.postMessage("updated");
-      channel.close();
-      setStatus("已保存并应用");
-    } catch (failure) {
-      setStatus(errorMessage(failure));
-    } finally {
-      setSaving(false);
+    await saveConfig({
+      ...config,
+      avatar: {
+        ...config.avatar,
+        mode,
+        cubismCorePath: core || null,
+        live2dModelPath: model || null,
+      },
+    }, setStatus);
+  }
+
+  async function saveVoice(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!config || saving) return;
+    const seconds = micMode === "timed" ? Number(releaseSeconds) : config.mic.releaseAfterSecs;
+    if (!Number.isInteger(seconds) || seconds < 5 || seconds > 3600) {
+      setVoiceStatus("请输入 5–3600 之间的整数秒数");
+      return;
     }
+    await saveConfig({
+      ...config,
+      tts: { ...config.tts, preloadOnStartup, startupGreeting },
+      mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
+    }, setVoiceStatus);
   }
 
   return (
-    <main className="w-full h-full bg-[#f7f5f1] text-slate-900 p-6 overflow-auto select-text">
+    <main className="w-full h-full bg-[#f7f5f1] text-slate-900 p-6 overflow-auto">
       <header className="mb-6 flex items-center justify-between gap-4">
         <h1 className="text-xl font-bold">Nihonco 设置</h1>
         <button
@@ -130,6 +187,79 @@ export function SettingsPage() {
             应用形象
           </button>
           <p role="status" className="text-sm text-slate-700">{status}</p>
+        </form>
+      </section>
+
+      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+        <h2 className="font-semibold mb-3">语音设置</h2>
+        <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
+          <fieldset className="space-y-2" disabled={!config || saving}>
+            <legend className="font-medium mb-1">启动语音</legend>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={preloadOnStartup} onChange={(event) => setPreloadOnStartup(event.target.checked)} />
+              启动时预加载语音模型
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={startupGreeting} onChange={(event) => setStartupGreeting(event.target.checked)} />
+              启动时播放开场问候
+            </label>
+          </fieldset>
+          <fieldset className="space-y-2" disabled={!config || saving}>
+            <legend className="font-medium mb-1">麦克风保活</legend>
+            {(Object.keys(micModes) as MicKeepAliveMode[]).map((key) => {
+              const mode = micModes[key];
+              return (
+                <label key={key} className="flex items-start gap-2 rounded border border-slate-200 p-2">
+                  <input
+                    className="mt-1"
+                    name="mic-mode"
+                    type="radio"
+                    checked={micMode === key}
+                    onChange={() => setMicMode(key)}
+                  />
+                  <span className="grid gap-1">
+                    <span className="font-medium">{mode.name}</span>
+                    <span>利 · {mode.benefit}</span>
+                    <span>弊 · {mode.drawback}</span>
+                  </span>
+                </label>
+              );
+            })}
+            {micMode === "timed" && (
+              <label className="flex items-center gap-2">
+                释放延迟（5–3600 秒）
+                <input
+                  className="w-24 rounded border border-slate-300 px-2 py-1"
+                  type="number"
+                  min={5}
+                  max={3600}
+                  required
+                  value={releaseSeconds}
+                  onChange={(event) => setReleaseSeconds(event.target.value)}
+                />
+              </label>
+            )}
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={autoDowngrade} onChange={(event) => setAutoDowngrade(event.target.checked)} />
+              检测到蓝牙耳机时自动回退为仅录音时开麦
+            </label>
+          </fieldset>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded bg-slate-50 p-2" aria-live="polite">
+            <dt>默认麦克风</dt>
+            <dd>{micStatus?.label ?? "等待系统提供设备名称"}</dd>
+            <dt>蓝牙通话麦</dt>
+            <dd>{micStatus?.label ? (micStatus.bluetooth ? "是" : "否") : "待检测"}</dd>
+            <dt>实际生效模式</dt>
+            <dd>{micStatus ? micModes[micStatus.mode].name : "读取中…"}</dd>
+          </dl>
+          <button
+            type="submit"
+            className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer"
+            disabled={!config || saving}
+          >
+            应用语音设置
+          </button>
+          <p role="status" className="text-slate-700">{voiceStatus}</p>
         </form>
       </section>
 

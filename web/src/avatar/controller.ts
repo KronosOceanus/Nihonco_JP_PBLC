@@ -5,6 +5,8 @@
 export interface AvatarController {
   mount(container: HTMLElement): Promise<void>;
   setMouth(rms: number): void;
+  setLookTarget(clientX: number, clientY: number): void;
+  tap(): void;
   setExpression(name: string): void;
   playMotion(group: string, index?: number): void;
   hitTest(clientX: number, clientY: number): boolean;
