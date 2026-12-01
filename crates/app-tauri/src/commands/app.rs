@@ -7,7 +7,7 @@ use crate::{window, AppState};
 #[tauri::command]
 #[specta::specta]
 pub fn get_app_health(state: State<'_, AppState>) -> Result<AppHealth, ApiError> {
-    state.core.health().map_err(ApiError::from)
+    state.health().map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -19,7 +19,7 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
 #[tauri::command]
 #[specta::specta]
 pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, ApiError> {
-    state.core.update_config(config).map_err(ApiError::from)
+    state.update_config(config).map_err(ApiError::from)
 }
 
 #[tauri::command]

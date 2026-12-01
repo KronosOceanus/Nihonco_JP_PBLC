@@ -73,6 +73,25 @@ body,
   gap: 8px;
 }
 
+.pet-engine-status {
+  max-width: 100%;
+  margin-bottom: 6px;
+  text-align: center;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.pet-engine-status p {
+  width: fit-content;
+  max-width: 100%;
+  margin: 2px auto;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: #fff9ef;
+  overflow-wrap: anywhere;
+}
+
 .pet button {
   padding: 6px 14px;
   border: 1px solid #8e6a72;

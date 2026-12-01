@@ -61,7 +61,7 @@ export function SettingsPage() {
       const channel = new BroadcastChannel("nihonco-config");
       channel.postMessage("updated");
       channel.close();
-      setStatus("已应用到当前会话");
+      setStatus("已保存并应用");
     } catch (failure) {
       setStatus(errorMessage(failure));
     } finally {

@@ -3,7 +3,12 @@ import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import type { AvatarController } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
-import { commands, type AppConfig_Serialize } from "../../bindings";
+import {
+  commands,
+  type AppConfig_Serialize,
+  type AsrBackendInfo_Serialize,
+  type AsrBackendKind,
+} from "../../bindings";
 import { errorMessage } from "../../errors";
 import { MicRecorder } from "../../recorder";
 
@@ -41,6 +46,12 @@ interface ResizeGesture {
 
 const HOLD_MS = 240;
 const CONFIG_CHANNEL = "nihonco-config";
+const backendLabels: Record<AsrBackendKind, string> = {
+  vulkan: "Vulkan",
+  cuda: "CUDA",
+  cpu: "CPU",
+  mock: "Mock",
+};
 const stageLabels: Record<Stage, string> = {
   idle: "录音",
   starting: "连接麦克风…",
@@ -60,6 +71,9 @@ export function PetPage() {
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
   const [reply, setReply] = useState("");
+  const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
+  const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
+  const [healthError, setHealthError] = useState("");
 
   useEffect(() => {
     const container = host.current!;
@@ -79,6 +93,13 @@ export function PetPage() {
     };
     void fallback.mount(container).catch(report);
     runtime.player.onMouth((rms) => runtime.avatar.setMouth(rms));
+    void commands.getAppHealth().then((health) => {
+      if (!runtime.alive) return;
+      setAsrStatus((previous) => previous ?? { backend: health.asr });
+      setTtsStatus((previous) => previous ?? { engineId: health.ttsEngineId });
+    }).catch((failure) => {
+      if (runtime.alive) setHealthError(errorMessage(failure));
+    });
 
     const channel = new BroadcastChannel(CONFIG_CHANNEL);
     let configRevision = 0;
@@ -228,6 +249,7 @@ export function PetPage() {
         options: { language: config.asr.language, translate: false },
       });
       if (!isCurrent(runtime, turn)) return;
+      setAsrStatus({ backend: asr.backend, elapsedMs: asr.elapsedMs });
       if (!asr.text.trim()) throw new Error("没有识别到内容，请再试一次");
       setTranscript(asr.text);
 
@@ -251,6 +273,7 @@ export function PetPage() {
         volumeScale: config.tts.volumeScale,
       });
       if (!isCurrent(runtime, turn)) return;
+      setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
       setTurnStage(turn, "playing");
       await runtime.player.playWavBase64(speech.wavBase64);
     } catch (failure) {
@@ -339,6 +362,21 @@ export function PetPage() {
         {reply && <p className="pet-reply" lang="ja" data-pet-control>{reply}</p>}
       </div>
       <div ref={host} className="pet-avatar" aria-label="桌宠立绘，拖动可移动窗口" />
+      <div className="pet-engine-status" aria-label="语音引擎状态">
+        {asrStatus && (
+          <p title={asrStatus.backend.fallbackReason ?? undefined}>
+            ASR · {backendLabels[asrStatus.backend.kind]} / {asrStatus.backend.deviceName}
+            {asrStatus.elapsedMs !== undefined && ` · ${asrStatus.elapsedMs} ms`}
+          </p>
+        )}
+        {ttsStatus && (
+          <p>
+            TTS · {ttsStatus.engineId}
+            {ttsStatus.elapsedMs !== undefined && ` · ${ttsStatus.elapsedMs} ms`}
+          </p>
+        )}
+        {healthError && <p role="status">读取语音引擎状态失败：{healthError}</p>}
+      </div>
       <div className="pet-toolbar">
         <button
           type="button"

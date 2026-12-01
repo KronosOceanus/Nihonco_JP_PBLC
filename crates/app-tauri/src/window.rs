@@ -98,6 +98,19 @@ impl Geometry {
     }
 
     fn load(path: &Path) -> io::Result<Option<Self>> {
+        match Self::load_saved(path) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                eprintln!(
+                    "Warning: could not load pet geometry from {}: {error}; using default geometry",
+                    path.display()
+                );
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn load_saved(path: &Path) -> io::Result<Option<Self>> {
         let data = match fs::read_to_string(path) {
             Ok(data) => data,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -218,4 +231,24 @@ fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_geometry_uses_window_defaults() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("nihonco-geometry-{}.state", std::process::id()));
+        let result = (|| -> io::Result<()> {
+            for corrupt in [b"10 20 0 540".as_slice(), b"\xff".as_slice()] {
+                fs::write(&path, corrupt)?;
+                assert!(Geometry::load(&path)?.is_none());
+            }
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(path);
+        result.and(cleanup)
+    }
 }

@@ -1,27 +1,16 @@
 //! `app-tauri` (Track C): Tauri v2 desktop shell, dual-window manager, tray, and thin IPC commands.
 
 pub mod commands;
+mod runtime;
 pub mod tray;
 pub mod window;
 
 use std::path::PathBuf;
 
-use nihonco_audio as _;
-use nihonco_core::CoreService;
+pub use runtime::AppState;
 use specta_typescript::Typescript;
+use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
-
-pub struct AppState {
-    pub core: CoreService,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            core: CoreService::with_mocks(),
-        }
-    }
-}
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -78,9 +67,9 @@ pub fn run() {
     }
 
     tauri::Builder::default()
-        .manage(AppState::default())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            app.manage(AppState::new(app)?);
             builder.mount_events(app);
             tray::setup_tray(app)?;
             window::init_windows(app)?;
