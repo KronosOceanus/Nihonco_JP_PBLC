@@ -3,7 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 
 use nihonco_core::assets::DownloadOptions;
-use nihonco_core::dto::AsrBackendKind;
+use nihonco_core::dto::{AsrBackendKind, WordProgress, WordStage};
 
 use super::*;
 
@@ -30,15 +30,18 @@ impl Drop for TestDir {
 
 fn app_state(dir: &Path) -> AppState {
     let cfg = AppConfig::default();
+    let store = Arc::new(SqliteStudyStore::open(dir.join("nihonco.db")).unwrap());
     AppState {
         core: Arc::new(CoreService::new(
             cfg.clone(),
             Arc::new(MockTtsEngine),
             Arc::new(MockAsrEngine),
             Arc::new(MockTokenizer),
-            Arc::new(SqliteStudyStore::open_in_memory().unwrap()),
+            store.clone(),
         )),
+        store,
         mic: Arc::new(NativeMicRecorder::new(cfg.mic)),
+        database_writes: RwLock::new(()),
         config_path: dir.join("config.json"),
         config_write: Mutex::new(()),
         runtime_root: dir.join("runtime"),
@@ -49,6 +52,146 @@ fn app_state(dir: &Path) -> AppState {
         tts_idle_secs: Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs)),
         tokenizer_ready: false,
     }
+}
+
+fn word(name: &str) -> WordProgress {
+    WordProgress {
+        word: name.into(),
+        reading: "かな".into(),
+        gloss_zh: "释义".into(),
+        jlpt_level: Some("N5".into()),
+        stage: WordStage::Learning,
+        streak: 1,
+        interval_days: 1.0,
+        due_at_ms: 0,
+        alts: vec!["别名".into()],
+    }
+}
+
+#[test]
+fn wordbook_pages_and_deletes_persisted_entries() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    state.store.upsert_word(&word("猫")).unwrap();
+    state.store.upsert_word(&word("犬")).unwrap();
+    let first = state.wordbook_page(1, 0).unwrap();
+    let second = state.wordbook_page(1, 1).unwrap();
+    assert_eq!(first.total, 2.0);
+    assert_eq!(first.items.len(), 1);
+    assert_ne!(first.items[0].word, second.items[0].word);
+    assert_eq!(first.items[0].alts, ["别名"]);
+    let deleted = &first.items[0].word;
+    assert!(state.store.delete_word(deleted).unwrap());
+    assert!(!state.store.delete_word(deleted).unwrap());
+    let page = state.wordbook_page(10, 0).unwrap();
+    assert_eq!(page.total, 1.0);
+    assert_eq!(page.items[0].word, second.items[0].word);
+}
+
+#[test]
+fn scene_selection_round_trips_and_rejects_unknown_ids() {
+    use crate::commands::chat::select_scene;
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    assert!(state.core.active_scene().is_none());
+    assert_eq!(state.core.list_scenes().len(), 4);
+    assert_eq!(
+        select_scene(&state.core, Some("cafe".into()))
+            .unwrap()
+            .as_deref(),
+        Some("cafe")
+    );
+    assert!(select_scene(&state.core, Some("unknown".into())).is_err());
+    assert_eq!(state.core.active_scene().unwrap().id, "cafe");
+    assert!(select_scene(&state.core, None).unwrap().is_none());
+}
+
+#[test]
+fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let models = state.asset_destination(AssetKind::WhisperModel);
+    let archives = state.asset_destination(AssetKind::LinderaDict);
+    fs::create_dir_all(&models).unwrap();
+    fs::create_dir_all(&archives).unwrap();
+    let active_download = models.join(format!("{WHISPER_MODEL}.part"));
+    let active_import = archives.join("lindera-ipadic.tar.gz.import.part");
+    let finished = models.join(WHISPER_MODEL);
+    let stale = archives.join("stale.part");
+    for path in [&active_download, &active_import, &finished, &stale] {
+        fs::write(path, b"asset").unwrap();
+    }
+    state.store.put_enrich_cache("猫", "{}", None).unwrap();
+    let download = state
+        .begin_download("whisper-ggml-small-q5_1".into())
+        .unwrap();
+    let import = state.begin_asset_import("lindera-ipadic".into()).unwrap();
+    assert!(!state.cancel_download("lindera-ipadic").unwrap());
+
+    let summary = state.clear_app_cache().unwrap();
+    assert_eq!(
+        (
+            summary.enrichEntries,
+            summary.partialFiles,
+            summary.freedBytes
+        ),
+        (1.0, 1.0, 5.0)
+    );
+    assert!(state.store.get_enrich_cache("猫", 0).unwrap().is_none());
+    assert!(!stale.exists());
+    assert!(active_download.is_file() && active_import.is_file() && finished.is_file());
+    drop((download, import));
+    let summary = state.clear_app_cache().unwrap();
+    assert_eq!(
+        (
+            summary.enrichEntries,
+            summary.partialFiles,
+            summary.freedBytes
+        ),
+        (0.0, 2.0, 10.0)
+    );
+    assert!(!active_download.exists() && !active_import.exists() && finished.is_file());
+}
+
+#[test]
+fn backup_checkpoints_and_copies_config_and_study_progress() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut cfg = AppConfig::default();
+    cfg.llm.api_key = "local-test-key".into();
+    config::save(&state.config_path, &cfg).unwrap();
+    state.store.upsert_word(&word("猫")).unwrap();
+
+    let dest = dir.0.join("backups");
+    let path = state.export_data_backup(&dest).unwrap();
+    assert_eq!(path.parent(), Some(dest.as_path()));
+    assert!(path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("nihonco-backup-"));
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
+    assert_eq!(
+        config::load(&path.join("config.json")).unwrap().llm.api_key,
+        "local-test-key"
+    );
+    let copy = SqliteStudyStore::open(path.join("nihonco.db")).unwrap();
+    copy.integrity_check().unwrap();
+    assert_eq!(copy.get_word("猫").unwrap().unwrap().alts, ["别名"]);
+    assert_ne!(path, state.export_data_backup(&dest).unwrap());
+
+    fs::remove_file(&state.config_path).unwrap();
+    let defaults = state.export_data_backup(&dest).unwrap();
+    assert!(config::load(&defaults.join("config.json"))
+        .unwrap()
+        .llm
+        .api_key
+        .is_empty());
+
+    fs::create_dir(&state.config_path).unwrap();
+    assert!(state.export_data_backup(&dest).is_err());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
 }
 
 fn local_http() -> (TcpListener, String) {
