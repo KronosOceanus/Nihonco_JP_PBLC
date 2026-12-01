@@ -3,7 +3,15 @@ name = "nihonco-audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local native AI audio & NLP engines (voicevox_core, whisper.cpp dynamic FFI, lindera external dict)"
+description = "Local native AI audio & NLP engines (voicevox_core 0.16, whisper.cpp dynamic FFI, lindera external dict)"
 
 [dependencies]
+libloading = "0.9"
+# RED LINE: NEVER enable `embed-ipadic` or any `embed-*` feature!
+# External IPADIC dictionary is loaded via mmap at runtime.
+lindera = { version = "7.2", default-features = false, features = ["mmap"] }
 nihonco-core = { path = "../nihonco-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
