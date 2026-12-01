@@ -228,15 +228,15 @@ pub trait Tokenizer: Send + Sync {
 - **M1 验收红线**：点击透明桌宠可录音 → 本机 GPU <0.8s 出日语字 → `voicevox_core` <0.8s 读出小夜声音 → 角色嘴巴同步张合；空闲/运行内存与安装包体积初步达标。
 
 ### M1.5：桌宠原生质感与语音体验精修（人类 M1 试玩反馈闭环）
-- [x] **底层契约与预加载接口（主干锁定）**：`TtsConfig` 新增 `preload_on_startup` / `startup_greeting`；`AppConfig` 新增 `MicConfig`（`mode: alwaysOn | timed | onDemand`、`release_after_secs`、`auto_downgrade_bluetooth`）；`TtsEngine` 新增 `preload(speaker_id)` 并由 `VoicevoxCoreEngine` 实现静默预加载，导出新 `web/src/bindings.ts`。
-- [ ] **原生桌宠质感（Track C）**：Live2D 全局鼠标视线跟随（`ParamAngleX/Y` + `ParamEyeBallX/Y` + `ParamBodyAngleX`）；区分点击与拖拽（点击触发 `TapBody` 互动动作，拖拽锁死穿透流畅移窗）；鼠标滚轮等比例缩放（取代右下角网页风拖柄）；禁用 WebView2 默认右键菜单改为原生桌面右键菜单（设置 / 置顶 / 退出）+ 提前补齐 `tray.rs` 系统托盘图标与退出入口。
-- [ ] **启动预热与开场问候（Track C）**：桌宠弹出后后台异步调用 `preload_tts` 静默预加载默认 `.vvm`（不阻塞启动、闲置仍自动卸载）；可选「启动开场白」按时段说一句短日语顺带热身 ONNX 图。
-- [ ] **麦克风三档保活与防吃字（Track C）**：关闭 `echoCancellation` 根治 Windows 通信闪避“声音渐大/丢开头” + 播报前置 80ms 防吃字；落地 `MicConfig` 三档模式（常开麦 / 延时 N 秒自动释放且每次录音重置倒计时 / 仅录音时开麦）+ 蓝牙通话麦（HFP）自动识别降级保护 + 设置页清晰标注各档利弊。
+- [x] **底层契约与预加载接口（主干锁定）**：`TtsConfig` 新增 `preload_on_startup` / `startup_greeting`；`AppConfig` 新增 `MicConfig`（`mode: alwaysOn | timed | onDemand`、`release_after_secs`、`auto_downgrade_bluetooth`）；`AvatarConfig` 新增 `offset_y`；`TtsEngine` 新增 `preload(speaker_id)` 并由 `VoicevoxCoreEngine` 实现静默预加载，导出新 `web/src/bindings.ts`。
+- [x] **原生桌宠质感（Track C）**：Live2D 全局鼠标视线跟随（`ParamAngleX/Y` + `ParamEyeBallX/Y` + `ParamBodyAngleX`）；区分左键点击（`TapBody`）与 Rust 原生丝滑拖拽；右键轻点原生菜单（设置 / 置顶 / 重置立绘位置 / 退出）与右键上下拖动自由构图半身；滚轮锚点等比缩放；气泡跟随 Hiyori 头部锚定；`tray.rs` 系统托盘图标与干净退出。
+- [x] **启动预热与开场问候（Track C）**：桌宠弹出后后台异步调用 `preload_tts` 静默预加载默认 `.vvm`（不阻塞启动、闲置仍自动卸载）；可选「启动开场白」按时段说一句短日语顺带热身 ONNX 图，播报前置 80ms 静音防吃开头。
+- [x] **原生 WASAPI 麦克风三档保活（Track B + Track C）**：彻底替换 WebView2 `getUserMedia`（根治 Windows 通信 80% 降音与 Realtek/Intel 智音通话音质降级），改由 `nihonco-audio::mic::NativeMicRecorder` 走原生 WASAPI `eConsole` 通道，落地常开麦 / 延时 N 秒释放（每次录音重置）/ 仅录音开麦 + 蓝牙 HFP 自动降级与热插拔检测 + 设置页利弊说明与实时设备状态。
 
 ### M2：语音对话闭环与资源中心
-- [ ] **Track A**：LLM 客户端、会話/解説 Prompt、回合解析去重、朗读规范化、中日语误识别守卫、点词查询逻辑（对齐 V1 对应单测），并收紧 `storage/store.rs` 的 ASR 日志精确前缀分流。
-- [ ] **Track B**：M2 音频核心（外部 HTTP TTS、WAV 归一化/淡入淡出、热词 prompt 透传、静音防幻听、静默预加载）已提前交付；配合 M2 审查与流式分句播报协作。
-- [ ] **Track C**：完整桌宠对话 UI（气泡、黄卡纠错、中译日回显、点词查词弹窗、长句按标点分句流式播报队列）+ 独立设置窗（首次引导、一键下载 Whisper 模型与 `.vvm` 声线、LLM 测试连通、Live2D 导入）。
+- [x] **Track A**：LLM 客户端、会話/解説 Prompt、回合解析去重、朗读规范化、中日语误识别守卫、10 份静态词库/句型索引、点词查询引擎、短时 10 轮历史与记忆注入、`conv` 脱敏日志与精确 ASR 日志前缀分流、内置资源清单接线（113 项单测全绿）。
+- [x] **Track B**：M2 音频核心（外部 HTTP TTS、WAV 归一化/淡入淡出、热词 prompt 透传、静音防幻听、静默预加载、原生 WASAPI 麦克风）已提前交付（12 项单测全绿）。
+- [ ] **Track C**：Live2D GPU 降耗（光标未动跳过 `gl.readPixels` + 60/30 FPS 智能限帧）+ 完整桌宠对话 UI（气泡、黄卡纠错、中译日回显、振假名、点词查词弹窗、长句按标点分句流式播报队列）+ 独立设置窗（首次引导、一键下载 Whisper 模型与 `.vvm` 声线、LLM 配置与连通测试、外部 HTTP TTS 切换、Live2D 导入）。
 
 ### M3：学习系统迁入、V1 迁移与发布打包
 - [ ] **Track A**：完整迁入 単語（每日 20 词 + SRS + 三池状态机 + 也算对）与 例文（每日 5 句型 + 规则/LLM 判分）+ 长期记忆提取 + V1 JSON 导入器 + **点词在线 LLM 补例句（写入 SQLite `enrich_cache`）** + **场景人设预设（`persona-scenes`）**，迁齐全部 `nihonco-core` 核心业务语义测试并 100% 跑绿。
