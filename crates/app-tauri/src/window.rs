@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use tauri::{
     App, AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
-    WindowEvent,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
 
 pub fn init_windows(app: &App) -> tauri::Result<()> {
-    let pet = get_window(app.handle(), "pet")?;
-    let settings = get_window(app.handle(), "settings")?;
+    // Build WebView windows only after `app.manage(AppState)` has run so embedded frontend
+    // scripts can never race IPC commands (`get_config`, `get_app_health`) during startup.
+    let pet = ensure_window(app, "pet")?;
+    let settings = ensure_window(app, "settings")?;
     let path = app.path().app_config_dir()?.join("pet-window.state");
 
     if let Some(geometry) = Geometry::load(&path)? {
@@ -36,6 +38,25 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     pet.set_ignore_cursor_events(true)?;
     pet.show()?;
     Ok(())
+}
+
+fn ensure_window(app: &App, label: &str) -> tauri::Result<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(label) {
+        return Ok(existing);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == label)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Window config {label} not found"),
+            )
+        })?;
+    WebviewWindowBuilder::from_config(app.handle(), config)?.build()
 }
 
 fn get_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {

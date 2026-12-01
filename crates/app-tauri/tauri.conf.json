@@ -14,6 +14,7 @@
     "windows": [
       {
         "label": "pet",
+        "create": false,
         "title": "Nihonco",
         "url": "index.html#/pet",
         "width": 420,
@@ -29,6 +30,7 @@
       },
       {
         "label": "settings",
+        "create": false,
         "title": "Nihonco Settings",
         "url": "index.html#/settings",
         "width": 960,
