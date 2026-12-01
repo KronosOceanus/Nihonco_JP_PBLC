@@ -204,6 +204,28 @@ impl Default for MicConfig {
     }
 }
 
+/// Live status of the native OS microphone capture engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MicStatusDto {
+    pub device_name: Option<String>,
+    pub is_bluetooth: bool,
+    pub effective_mode: MicKeepAliveMode,
+    pub stream_open: bool,
+    pub recording: bool,
+}
+
+/// Result of stopping native OS microphone capture and running ASR in-process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MicTranscribeResult {
+    pub asr: AsrResult,
+    pub duration_ms: u32,
+    pub mic_status: MicStatusDto,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +243,10 @@ pub struct AvatarConfig {
     pub live2d_model_path: Option<String>,
     pub cubism_core_path: Option<String>,
     pub scale: f32,
+    /// Vertical offset inside the pet viewport as a fraction of viewport height
+    /// (0.0 = default bottom-aligned full body; positive shifts the avatar downward to frame upper body).
+    #[serde(default)]
+    pub offset_y: f32,
 }
 
 impl Default for AvatarConfig {
@@ -230,6 +256,7 @@ impl Default for AvatarConfig {
             live2d_model_path: None,
             cubism_core_path: None,
             scale: 1.0,
+            offset_y: 0.0,
         }
     }
 }

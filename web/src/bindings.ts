@@ -225,6 +225,11 @@ export type AvatarConfig_Deserialize = {
 	live2dModelPath?: string | null,
 	cubismCorePath?: string | null,
 	scale: number | null,
+	/**
+	 *  Vertical offset inside the pet viewport as a fraction of viewport height
+	 *  (0.0 = default bottom-aligned full body; positive shifts the avatar downward to frame upper body).
+	 */
+	offsetY?: number | null,
 };
 
 export type AvatarConfig_Serialize = {
@@ -232,6 +237,11 @@ export type AvatarConfig_Serialize = {
 	live2dModelPath: string | null,
 	cubismCorePath: string | null,
 	scale: number | null,
+	/**
+	 *  Vertical offset inside the pet viewport as a fraction of viewport height
+	 *  (0.0 = default bottom-aligned full body; positive shifts the avatar downward to frame upper body).
+	 */
+	offsetY: number | null,
 };
 
 export type AvatarMode = "sprite" | "live2d";
