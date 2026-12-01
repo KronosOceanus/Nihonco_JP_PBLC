@@ -28,10 +28,17 @@ input, textarea, [contenteditable="true"] {
   font-family: system-ui, sans-serif;
 }
 
-.pet-avatar {
+.pet-portrait {
+  position: relative;
   flex: 1 1 0;
   width: 100%;
   min-height: 0;
+}
+
+.pet-avatar {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
   cursor: grab;
   touch-action: none;
 }
@@ -41,9 +48,14 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-dialog {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
   display: grid;
-  width: 100%;
-  max-width: 390px;
+  width: max-content;
+  max-width: 100%;
+  overflow: auto;
   gap: 6px;
   text-align: center;
   font-size: 0.875rem;

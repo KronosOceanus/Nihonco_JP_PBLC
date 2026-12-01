@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
+use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_audio::tokenizer::LinderaTokenizer;
 use nihonco_audio::tts_voicevox::{VoicevoxConfig, VoicevoxCoreEngine};
 use nihonco_core::config;
@@ -21,6 +22,7 @@ const WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
 
 pub struct AppState {
     pub core: Arc<CoreService>,
+    pub mic: Arc<NativeMicRecorder>,
     config_path: PathBuf,
     config_write: Mutex<()>,
     tts_idle_secs: Arc<AtomicU32>,
@@ -67,6 +69,7 @@ impl AppState {
             };
 
         Ok(Self {
+            mic: Arc::new(NativeMicRecorder::new(cfg.mic.clone())),
             core: Arc::new(CoreService::new(cfg, tts, asr, tokenizer, Arc::new(store))),
             config_path,
             config_write: Mutex::new(()),
@@ -81,14 +84,61 @@ impl AppState {
         Ok(health)
     }
 
-    pub fn update_config(&self, mut next: AppConfig) -> CoreResult<AppConfig> {
+    pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
+        self.write_config(|current| match scope {
+            None => {
+                *current = next;
+                Ok(())
+            }
+            Some("avatar") => {
+                let offset_y = current.avatar.offset_y;
+                current.avatar = next.avatar;
+                current.avatar.offset_y = offset_y;
+                Ok(())
+            }
+            Some("avatarOffset") => {
+                current.avatar.offset_y = next.avatar.offset_y;
+                Ok(())
+            }
+            Some("voice") => {
+                current.tts.preload_on_startup = next.tts.preload_on_startup;
+                current.tts.startup_greeting = next.tts.startup_greeting;
+                current.mic = next.mic;
+                Ok(())
+            }
+            Some(scope) => Err(CoreError::InvalidInput(format!(
+                "unknown config scope: {scope}"
+            ))),
+        })
+    }
+
+    pub fn reset_avatar_offset(&self) -> CoreResult<AppConfig> {
+        self.write_config(|config| {
+            config.avatar.offset_y = 0.0;
+            Ok(())
+        })
+    }
+
+    fn write_config(
+        &self,
+        edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
+    ) -> CoreResult<AppConfig> {
         // Keep concurrent IPC updates ordered across disk and the live config.
         let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut next = self.core.get_config()?;
+        edit(&mut next)?;
+        if !next.avatar.offset_y.is_finite() {
+            return Err(CoreError::InvalidInput(
+                "invalid avatar vertical offset".into(),
+            ));
+        }
+        next.avatar.offset_y = next.avatar.offset_y.clamp(-0.30, 0.72);
         config::normalize(&mut next);
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
         self.tts_idle_secs
             .store(config.tts.idle_unload_secs, Ordering::Relaxed);
+        self.mic.configure(config.mic.clone())?;
         Ok(config)
     }
 }

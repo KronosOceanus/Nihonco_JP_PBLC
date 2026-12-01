@@ -1,6 +1,6 @@
 use nihonco_core::dto::{AppConfig, AppHealth};
-use nihonco_core::ApiError;
-use tauri::{AppHandle, State};
+use nihonco_core::{ApiError, CoreError};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{window, AppState};
 
@@ -18,8 +18,21 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
 
 #[tauri::command]
 #[specta::specta]
-pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, ApiError> {
-    state.update_config(config).map_err(ApiError::from)
+pub async fn update_config(
+    app: AppHandle,
+    config: AppConfig,
+    scope: Option<String>,
+) -> Result<AppConfig, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = app
+            .state::<AppState>()
+            .update_config(config, scope.as_deref())?;
+        app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        Ok(config)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("config worker failed: {error}")))?
 }
 
 #[tauri::command]
@@ -50,6 +63,15 @@ pub fn get_pet_cursor_position(app: AppHandle) -> Result<[f64; 2], ApiError> {
 #[specta::specta]
 pub fn start_pet_drag(app: AppHandle) -> Result<(), ApiError> {
     window::start_pet_drag(&app).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn begin_pet_drag(app: AppHandle, grab_x: f64, grab_y: f64) -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(move || window::begin_pet_drag(&app, grab_x, grab_y))
+        .await
+        .map_err(|error| window_error(std::io::Error::other(error).into()))?
+        .map_err(window_error)
 }
 
 #[tauri::command]

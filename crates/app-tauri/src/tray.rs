@@ -4,13 +4,14 @@ use std::io;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Manager};
+use tauri::{App, AppHandle, Emitter, Manager};
 
-use crate::window;
+use crate::{window, AppState};
 
 const TOGGLE_PET: &str = "toggle-pet";
 const OPEN_SETTINGS: &str = "open-settings";
 const ALWAYS_ON_TOP: &str = "always-on-top";
+const RESET_AVATAR_OFFSET: &str = "reset-avatar-offset";
 const QUIT: &str = "quit";
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
@@ -29,6 +30,21 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             TOGGLE_PET => window::toggle_pet(app),
             OPEN_SETTINGS => window::show_settings(app),
             ALWAYS_ON_TOP => window::toggle_pet_on_top(app),
+            RESET_AVATAR_OFFSET => {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let result = app
+                        .state::<AppState>()
+                        .reset_avatar_offset()
+                        .map_err(io::Error::other)
+                        .map_err(tauri::Error::from)
+                        .and_then(|_| app.emit_to("pet", window::PET_CONFIG_UPDATED, ()));
+                    if let Err(error) = result {
+                        eprintln!("Could not reset the pet avatar position: {error}");
+                    }
+                });
+                return;
+            }
             QUIT => {
                 window::quit(app);
                 return;
@@ -75,8 +91,9 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
         pet.is_always_on_top()?,
         None::<&str>,
     )?;
+    let reset = MenuItem::with_id(app, RESET_AVATAR_OFFSET, "重置立绘位置", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&settings, &on_top, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&settings, &on_top, &reset, &separator, &quit])?;
     pet.popup_menu(&menu)
 }

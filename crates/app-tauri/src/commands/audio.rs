@@ -1,5 +1,8 @@
+use nihonco_audio::mic::{NativeMicStatus, ASR_SAMPLE_RATE};
+use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
-    AsrResult, AsrTranscribeRequest, RubySpan, SpeakerInfo, Token, TtsRequest, TtsSynthesisResponse,
+    AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
+    SpeakerInfo, Token, TtsRequest, TtsSynthesisResponse,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
@@ -48,6 +51,85 @@ pub async fn transcribe_asr(
     audio_worker(move || core.transcribe_asr(&req)).await
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn get_mic_status(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+    let mic = state.mic.clone();
+    audio_worker(move || mic.status().map(mic_status_dto)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+    let mic = state.mic.clone();
+    audio_worker(move || mic.start_recording().map(mic_status_dto)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_mic_and_transcribe(
+    state: State<'_, AppState>,
+    options: AsrOptions,
+) -> Result<MicTranscribeResult, ApiError> {
+    let mic = state.mic.clone();
+    let core = state.core.clone();
+    audio_worker(move || {
+        let (captured, status) = mic.stop_recording()?;
+        let wav = encode_wav_pcm16(&captured.pcm_16k, ASR_SAMPLE_RATE);
+        let asr = core.transcribe_asr(&AsrTranscribeRequest {
+            wav_base64: encode_base64(&wav),
+            options,
+        })?;
+        Ok(MicTranscribeResult {
+            asr,
+            duration_ms: captured.duration_ms,
+            mic_status: mic_status_dto(status),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+    let mic = state.mic.clone();
+    audio_worker(move || mic.cancel_recording().map(mic_status_dto)).await
+}
+
+fn mic_status_dto(status: NativeMicStatus) -> MicStatusDto {
+    MicStatusDto {
+        device_name: status.device_name,
+        is_bluetooth: status.is_bluetooth,
+        effective_mode: status.effective_mode,
+        stream_open: status.stream_open,
+        recording: status.recording,
+    }
+}
+
+// The existing core request takes standard padded Base64. Keep the WAV in-process.
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        encoded.push(ALPHABET[(first >> 2) as usize] as char);
+        encoded.push(ALPHABET[((first & 3) << 4 | second >> 4) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            ALPHABET[((second & 15) << 2 | third >> 6) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            ALPHABET[(third & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
 async fn audio_worker<T: Send + 'static>(
     work: impl FnOnce() -> CoreResult<T> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -67,4 +149,17 @@ pub fn tokenize_jp(state: State<'_, AppState>, text: String) -> Result<Vec<Token
 #[specta::specta]
 pub fn furigana_jp(state: State<'_, AppState>, text: String) -> Result<Vec<RubySpan>, ApiError> {
     state.core.furigana(&text).map_err(ApiError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_base64;
+
+    #[test]
+    fn wav_request_uses_standard_base64_padding() {
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(&[0xfb, 0xff, 0xff]), "+///");
+    }
 }
