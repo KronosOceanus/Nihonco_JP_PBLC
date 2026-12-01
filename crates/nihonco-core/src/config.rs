@@ -1,26 +1,843 @@
-//! Plain-text `config.json` loading, validation, and atomic persistence.
+//! Plain-text `config.json` loading, default completion, validation, and atomic persistence.
 //!
-//! Track A (M1) owns the full implementation here.
+//! Design notes:
+//! - The on-disk format is human-readable, pretty-printed JSON so users can inspect and
+//!   hand-edit it when troubleshooting.
+//! - Missing keys are completed from [`AppConfig::default`] instead of failing, which keeps
+//!   older/partial config files loadable after new fields are introduced.
+//! - Writes are atomic: a sibling temporary file is fully written + fsynced, then renamed over
+//!   the destination, so a crash can never leave a truncated `config.json` behind.
 
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::dto::AppConfig;
-use crate::error::CoreResult;
+use serde_json::Value;
 
+use crate::dto::{AppConfig, AvatarMode, TtsProviderMode};
+use crate::error::{CoreError, CoreResult};
+
+/// File name used inside the app data directory.
+pub const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Current `config.json` schema version understood by this build.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Allowed LLM sampling temperature range (OpenAI-compatible endpoints).
+pub const LLM_TEMPERATURE_RANGE: (f32, f32) = (0.0, 2.0);
+/// Allowed TTS speaking-speed multiplier range.
+pub const TTS_SPEED_SCALE_RANGE: (f32, f32) = (0.5, 2.0);
+/// VOICEVOX `pitch_scale` range.
+pub const TTS_PITCH_SCALE_RANGE: (f32, f32) = (-0.15, 0.15);
+/// VOICEVOX `intonation_scale` range.
+pub const TTS_INTONATION_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+/// VOICEVOX `volume_scale` range.
+pub const TTS_VOLUME_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
+/// Avatar render scale range.
+pub const AVATAR_SCALE_RANGE: (f32, f32) = (0.25, 4.0);
+
+const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
+const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
+const WINDOW_SIZE_RANGE: (u32, u32) = (160, 8192);
+const MAX_HOTWORDS: usize = 128;
+const MAX_HOTWORD_CHARS: usize = 64;
+const MAX_SHORTCUT_PARTS: usize = 5;
+const MAX_SHORTCUT_PART_CHARS: usize = 32;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves the canonical `config.json` path inside an app data directory.
+pub fn config_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(CONFIG_FILE_NAME)
+}
+
+/// Returns a fresh default configuration (no I/O).
+pub fn default_config() -> AppConfig {
+    AppConfig::default()
+}
+
+/// Loads `config.json`, completing missing keys and enforcing validation.
+///
+/// Returns `CoreError::Config` for malformed JSON or invalid values so callers can surface a
+/// precise message; use [`load_or_default`] when a missing file should silently yield defaults.
+pub fn load(path: &Path) -> CoreResult<AppConfig> {
+    let raw = fs::read_to_string(path)?;
+    from_json_str(&raw)
+}
+
+/// Loads `config.json`, falling back to defaults only when the file does not exist.
 pub fn load_or_default(path: &Path) -> CoreResult<AppConfig> {
-    if !path.exists() {
-        return Ok(AppConfig::default());
+    match load(path) {
+        Ok(cfg) => Ok(cfg),
+        Err(CoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_config())
+        }
+        Err(err) => Err(err),
     }
-    let raw = std::fs::read_to_string(path)?;
-    let cfg = serde_json::from_str(&raw)?;
+}
+
+/// Loads `config.json`, quarantining an unreadable/invalid file and returning defaults.
+///
+/// The broken file is renamed to `config.json.invalid-<unix_ms>` so user data is preserved for
+/// post-mortem inspection. I/O failures (permissions, locked file) are still propagated.
+pub fn load_or_recover(path: &Path) -> CoreResult<AppConfig> {
+    match load(path) {
+        Ok(cfg) => Ok(cfg),
+        Err(CoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_config())
+        }
+        Err(CoreError::Config(_)) => {
+            quarantine(path)?;
+            Ok(default_config())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Normalizes and validates `cfg`, then atomically persists it as pretty JSON.
+///
+/// On validation failure the existing file is left untouched.
+pub fn save(path: &Path, cfg: &AppConfig) -> CoreResult<()> {
+    let mut normalized = cfg.clone();
+    normalize(&mut normalized);
+    validate(&normalized)?;
+
+    let mut json = serde_json::to_string_pretty(&normalized)?;
+    json.push('\n');
+    atomic_write(path, json.as_bytes())
+}
+
+/// Parses a JSON document into a complete, normalized and validated [`AppConfig`].
+pub fn from_json_str(raw: &str) -> CoreResult<AppConfig> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|err| CoreError::Config(format!("failed to parse config JSON: {err}")))?;
+    from_json_value(value)
+}
+
+/// Parses an already-decoded JSON value into a complete, normalized and validated [`AppConfig`].
+pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
+    if !value.is_object() {
+        return Err(CoreError::Config(
+            "config root must be a JSON object".to_string(),
+        ));
+    }
+    let mut completed = value;
+    let defaults = serde_json::to_value(AppConfig::default())?;
+    fill_missing(&mut completed, &defaults);
+
+    let mut cfg: AppConfig = serde_json::from_value(completed)
+        .map_err(|err| CoreError::Config(format!("invalid config values: {err}")))?;
+    normalize(&mut cfg);
+    validate(&cfg)?;
     Ok(cfg)
 }
 
-pub fn save(path: &Path, cfg: &AppConfig) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Trims strings, upgrades the schema version, and de-duplicates list-ish fields.
+///
+/// This is intentionally forgiving (whitespace/dedup), while range violations stay fatal in
+/// [`validate`] so users get an actionable error instead of silent clamping.
+pub fn normalize(cfg: &mut AppConfig) {
+    if cfg.schema_version < CONFIG_SCHEMA_VERSION {
+        cfg.schema_version = CONFIG_SCHEMA_VERSION;
     }
-    let json = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(path, json)?;
+
+    trim_in_place(&mut cfg.llm.base_url);
+    trim_in_place(&mut cfg.llm.api_key);
+    trim_in_place(&mut cfg.llm.model);
+
+    trim_in_place(&mut cfg.tts.vvm_file);
+    normalize_optional_string(&mut cfg.tts.external_url);
+
+    trim_in_place(&mut cfg.asr.model_id);
+    trim_in_place(&mut cfg.asr.language);
+    cfg.asr.language = cfg.asr.language.to_ascii_lowercase();
+    cfg.asr.hotwords = normalize_list(cfg.asr.hotwords.iter().map(String::as_str));
+
+    normalize_optional_string(&mut cfg.avatar.live2d_model_path);
+    normalize_optional_string(&mut cfg.avatar.cubism_core_path);
+
+    trim_in_place(&mut cfg.shortcuts.push_to_talk);
+    trim_in_place(&mut cfg.shortcuts.toggle_pet);
+    trim_in_place(&mut cfg.shortcuts.open_settings);
+
+    normalize_optional_string(&mut cfg.network.github_proxy_prefix);
+    normalize_optional_string(&mut cfg.network.http_proxy);
+}
+
+/// Full semantic validation of a configuration value.
+pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
+    if cfg.schema_version == 0 {
+        return Err(CoreError::Config("schemaVersion must be >= 1".to_string()));
+    }
+    if cfg.schema_version > CONFIG_SCHEMA_VERSION {
+        return Err(CoreError::Config(format!(
+            "schemaVersion {} is newer than the supported version {CONFIG_SCHEMA_VERSION}",
+            cfg.schema_version
+        )));
+    }
+
+    validate_http_url("llm.baseUrl", &cfg.llm.base_url)?;
+    validate_non_empty("llm.model", &cfg.llm.model)?;
+    validate_range_f32(
+        "llm.temperature",
+        cfg.llm.temperature,
+        LLM_TEMPERATURE_RANGE,
+    )?;
+    validate_range_u32(
+        "llm.timeoutSecs",
+        cfg.llm.timeout_secs,
+        LLM_TIMEOUT_SECS_RANGE,
+    )?;
+
+    validate_range_f32("tts.speedScale", cfg.tts.speed_scale, TTS_SPEED_SCALE_RANGE)?;
+    validate_range_f32("tts.pitchScale", cfg.tts.pitch_scale, TTS_PITCH_SCALE_RANGE)?;
+    validate_range_f32(
+        "tts.intonationScale",
+        cfg.tts.intonation_scale,
+        TTS_INTONATION_SCALE_RANGE,
+    )?;
+    validate_range_f32(
+        "tts.volumeScale",
+        cfg.tts.volume_scale,
+        TTS_VOLUME_SCALE_RANGE,
+    )?;
+    if cfg.tts.idle_unload_secs > TTS_IDLE_UNLOAD_SECS_MAX {
+        return Err(CoreError::Config(format!(
+            "tts.idleUnloadSecs must be <= {TTS_IDLE_UNLOAD_SECS_MAX}, got {}",
+            cfg.tts.idle_unload_secs
+        )));
+    }
+    if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+        validate_non_empty("tts.vvmFile", &cfg.tts.vvm_file)?;
+    }
+    if let Some(url) = cfg.tts.external_url.as_deref() {
+        validate_http_url("tts.externalUrl", url)?;
+    }
+    if cfg.tts.mode == TtsProviderMode::ExternalHttp && cfg.tts.external_url.is_none() {
+        return Err(CoreError::Config(
+            "tts.externalUrl is required when tts.mode is externalHttp".to_string(),
+        ));
+    }
+
+    validate_non_empty("asr.modelId", &cfg.asr.model_id)?;
+    validate_non_empty("asr.language", &cfg.asr.language)?;
+    if cfg.asr.language.chars().count() > 16 {
+        return Err(CoreError::Config(
+            "asr.language must be at most 16 characters".to_string(),
+        ));
+    }
+    if cfg.asr.hotwords.len() > MAX_HOTWORDS {
+        return Err(CoreError::Config(format!(
+            "asr.hotwords must contain at most {MAX_HOTWORDS} entries"
+        )));
+    }
+    for hotword in &cfg.asr.hotwords {
+        validate_non_empty("asr.hotwords[]", hotword)?;
+        if hotword.chars().count() > MAX_HOTWORD_CHARS {
+            return Err(CoreError::Config(format!(
+                "asr.hotwords entries must be at most {MAX_HOTWORD_CHARS} characters, got {hotword:?}"
+            )));
+        }
+    }
+
+    validate_range_f32("avatar.scale", cfg.avatar.scale, AVATAR_SCALE_RANGE)?;
+    if cfg.avatar.mode == AvatarMode::Live2d {
+        validate_non_empty(
+            "avatar.live2dModelPath",
+            cfg.avatar.live2d_model_path.as_deref().unwrap_or_default(),
+        )?;
+        validate_non_empty(
+            "avatar.cubismCorePath",
+            cfg.avatar.cubism_core_path.as_deref().unwrap_or_default(),
+        )?;
+    }
+
+    validate_range_u32("window.petWidth", cfg.window.pet_width, WINDOW_SIZE_RANGE)?;
+    validate_range_u32("window.petHeight", cfg.window.pet_height, WINDOW_SIZE_RANGE)?;
+
+    validate_shortcut("shortcuts.pushToTalk", &cfg.shortcuts.push_to_talk)?;
+    validate_shortcut("shortcuts.togglePet", &cfg.shortcuts.toggle_pet)?;
+    validate_shortcut("shortcuts.openSettings", &cfg.shortcuts.open_settings)?;
+
+    if let Some(prefix) = cfg.network.github_proxy_prefix.as_deref() {
+        validate_http_url("network.githubProxyPrefix", prefix)?;
+    }
+    if let Some(proxy) = cfg.network.http_proxy.as_deref() {
+        validate_http_url("network.httpProxy", proxy)?;
+    }
+
     Ok(())
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+/// Recursively copies values from `source` into `target`, filling only absent/null slots.
+fn fill_missing(target: &mut Value, source: &Value) {
+    let (Value::Object(target_map), Value::Object(source_map)) = (target, source) else {
+        return;
+    };
+    for (key, source_value) in source_map {
+        match target_map.get_mut(key) {
+            None => {
+                target_map.insert(key.clone(), source_value.clone());
+            }
+            Some(target_value) => {
+                if target_value.is_null() && !source_value.is_null() {
+                    *target_value = source_value.clone();
+                } else {
+                    fill_missing(target_value, source_value);
+                }
+            }
+        }
+    }
+}
+
+fn trim_in_place(value: &mut String) {
+    if value.trim().len() != value.len() {
+        *value = value.trim().to_string();
+    }
+}
+
+fn normalize_optional_string(value: &mut Option<String>) {
+    if let Some(inner) = value {
+        trim_in_place(inner);
+        if inner.is_empty() {
+            *value = None;
+        }
+    }
+}
+
+fn normalize_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || out.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn validate_non_empty(field: &str, value: &str) -> CoreResult<()> {
+    if value.trim().is_empty() {
+        return Err(CoreError::Config(format!("{field} must not be empty")));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(CoreError::Config(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_range_f32(field: &str, value: f32, (min, max): (f32, f32)) -> CoreResult<()> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(CoreError::Config(format!(
+            "{field} must be a finite number within {min}..={max}, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_range_u32(field: &str, value: u32, (min, max): (u32, u32)) -> CoreResult<()> {
+    if !(min..=max).contains(&value) {
+        return Err(CoreError::Config(format!(
+            "{field} must be within {min}..={max}, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an absolute HTTP(S) URL without accepting parser repairs of the authority.
+fn validate_http_url(field: &str, raw: &str) -> CoreResult<()> {
+    let value = raw.trim();
+    let invalid = || CoreError::Config(format!("{field} must be a valid absolute http(s) URL"));
+    let (scheme, rest) = value.split_once("://").ok_or_else(invalid)?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid());
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if host_port.is_empty() || host_port.ends_with(':') {
+        return Err(invalid());
+    }
+
+    // Use the same host/IPv6/port parsing rules as HTTP clients. Do not include raw URLs
+    // in validation errors: proxy URLs may contain credentials.
+    let parsed = url::Url::parse(value).map_err(|_| invalid())?;
+    if !parsed.has_host() || parsed.port() == Some(0) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Validates a shortcut string such as `Alt+Shift+P`; empty means "disabled".
+fn validate_shortcut(field: &str, raw: &str) -> CoreResult<()> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = value.split('+').map(str::trim).collect();
+    if parts.len() > MAX_SHORTCUT_PARTS {
+        return Err(CoreError::Config(format!(
+            "{field} must contain at most {MAX_SHORTCUT_PARTS} '+'-separated parts, got {value:?}"
+        )));
+    }
+    for part in parts {
+        if part.is_empty() {
+            return Err(CoreError::Config(format!(
+                "{field} contains an empty key segment in {value:?}"
+            )));
+        }
+        if part.chars().count() > MAX_SHORTCUT_PART_CHARS {
+            return Err(CoreError::Config(format!(
+                "{field} key segment {part:?} is longer than {MAX_SHORTCUT_PART_CHARS} characters"
+            )));
+        }
+        if part.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(CoreError::Config(format!(
+                "{field} key segment {part:?} must not contain whitespace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Builds a unique sibling temp path so concurrent writers never collide.
+fn temp_path_for(target: &Path) -> PathBuf {
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()))
+}
+
+/// Writes `bytes` to `path` via temp-file + rename with fsync.
+fn atomic_write(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    fs::create_dir_all(&parent)?;
+
+    let mut temp_path = None;
+    for _ in 0..16 {
+        let candidate = temp_path_for(path);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_result = file
+                    .write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(err) = write_result {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(CoreError::Io(err));
+                }
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+    }
+
+    let temp_path = temp_path.ok_or_else(|| {
+        CoreError::Config("could not allocate a temporary config file".to_string())
+    })?;
+
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(err));
+    }
+    sync_parent(&parent)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent(dir: &Path) -> CoreResult<()> {
+    let handle = fs::File::open(dir)?;
+    handle.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_dir: &Path) -> CoreResult<()> {
+    // Windows cannot fsync a directory handle through std; the rename itself is atomic.
+    Ok(())
+}
+
+fn quarantine(path: &Path) -> CoreResult<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let backup = path.with_file_name(format!("{file_name}.invalid-{}", now_ms()));
+    fs::rename(path, &backup)?;
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    fn sample_config() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.llm.api_key = "sk-test".to_string();
+        cfg.llm.model = "gpt-4o".to_string();
+        cfg.tts.speed_scale = 1.25;
+        cfg.asr.hotwords = vec!["灏忓".to_string(), "銇伝銈撱仈".to_string()];
+        cfg.window.pet_width = 500;
+        cfg
+    }
+
+    fn assert_config_eq(actual: &AppConfig, expected: &AppConfig) {
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = default_config();
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+        validate(&cfg).expect("default config must validate");
+    }
+
+    #[test]
+    fn missing_fields_are_completed_from_defaults() {
+        let cfg = from_json_str(r#"{"llm":{"apiKey":"sk-abc"}}"#).unwrap();
+        let defaults = AppConfig::default();
+        assert_eq!(cfg.schema_version, defaults.schema_version);
+        assert_eq!(cfg.llm.api_key, "sk-abc");
+        assert_eq!(cfg.llm.base_url, defaults.llm.base_url);
+        assert_eq!(cfg.tts.speed_scale, defaults.tts.speed_scale);
+        assert_eq!(cfg.window.pet_width, defaults.window.pet_width);
+        assert_eq!(
+            cfg.network.prefer_hf_mirror,
+            defaults.network.prefer_hf_mirror
+        );
+    }
+
+    #[test]
+    fn null_placeholder_is_filled_with_default() {
+        let cfg = from_json_str(r#"{"llm":{"apiKey":null,"temperature":null}}"#).unwrap();
+        assert_eq!(cfg.llm.api_key, "");
+        assert_eq!(cfg.llm.temperature, AppConfig::default().llm.temperature);
+    }
+
+    #[test]
+    fn nested_partial_objects_keep_defaults() {
+        let cfg = from_json_str(r#"{"tts":{"speedScale":1.5}}"#).unwrap();
+        let defaults = AppConfig::default();
+        assert_eq!(cfg.tts.speed_scale, 1.5);
+        assert_eq!(cfg.tts.speaker_id, defaults.tts.speaker_id);
+        assert_eq!(cfg.tts.mode, defaults.tts.mode);
+    }
+
+    #[test]
+    fn normalize_trims_and_dedupes() {
+        let raw = r#"{
+            "llm": {"apiKey": "  sk-trim  ", "model": "  gpt-4o-mini  "},
+            "asr": {"hotwords": [" 灏忓 ", "灏忓", "", "銇伝銈撱仈"]},
+            "asrExtraIgnored": true,
+            "shortcuts": {"pushToTalk": "  Alt+Space  "},
+            "network": {"githubProxyPrefix": "  ", "httpProxy": null}
+        }"#;
+        let cfg = from_json_str(raw).unwrap();
+        assert_eq!(cfg.llm.api_key, "sk-trim");
+        assert_eq!(cfg.llm.model, "gpt-4o-mini");
+        assert_eq!(cfg.asr.hotwords, vec!["灏忓", "銇伝銈撱仈"]);
+        assert_eq!(cfg.shortcuts.push_to_talk, "Alt+Space");
+        assert_eq!(cfg.network.github_proxy_prefix, None);
+        assert_eq!(cfg.network.http_proxy, None);
+    }
+
+    #[test]
+    fn schema_version_zero_is_upgraded_but_newer_is_rejected() {
+        let cfg = from_json_str(r#"{"schemaVersion":0}"#).unwrap();
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+
+        let err = from_json_str(r#"{"schemaVersion":99}"#).unwrap_err();
+        assert!(err.to_string().contains("newer than"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        let cases: &[(&str, &str)] = &[
+            (r#"{"llm":{"temperature":-0.1}}"#, "llm.temperature"),
+            (r#"{"llm":{"temperature":3.0}}"#, "llm.temperature"),
+            (r#"{"llm":{"timeoutSecs":0}}"#, "llm.timeoutSecs"),
+            (r#"{"llm":{"timeoutSecs":601}}"#, "llm.timeoutSecs"),
+            (r#"{"llm":{"model":"   "}}"#, "llm.model"),
+            (r#"{"llm":{"baseUrl":"ftp://example.com"}}"#, "llm.baseUrl"),
+            (r#"{"llm":{"baseUrl":"not-a-url"}}"#, "llm.baseUrl"),
+            (
+                r#"{"llm":{"baseUrl":"http://example.com:99999"}}"#,
+                "llm.baseUrl",
+            ),
+            (
+                r#"{"llm":{"baseUrl":"http://example.com:0"}}"#,
+                "llm.baseUrl",
+            ),
+            (r#"{"llm":{"baseUrl":"http://"}}"#, "llm.baseUrl"),
+            (
+                r#"{"llm":{"baseUrl":"http://exa mple.com"}}"#,
+                "llm.baseUrl",
+            ),
+            (r#"{"llm":{"baseUrl":"http://[::1"}}"#, "llm.baseUrl"),
+            (r#"{"tts":{"speedScale":0.1}}"#, "tts.speedScale"),
+            (r#"{"tts":{"speedScale":2.5}}"#, "tts.speedScale"),
+            (r#"{"tts":{"pitchScale":0.5}}"#, "tts.pitchScale"),
+            (r#"{"tts":{"intonationScale":-0.1}}"#, "tts.intonationScale"),
+            (r#"{"tts":{"volumeScale":3.0}}"#, "tts.volumeScale"),
+            (r#"{"tts":{"idleUnloadSecs":86401}}"#, "tts.idleUnloadSecs"),
+            (r#"{"tts":{"vvmFile":"  "}}"#, "tts.vvmFile"),
+            (r#"{"tts":{"mode":"externalHttp"}}"#, "tts.externalUrl"),
+            (
+                r#"{"tts":{"mode":"externalHttp","externalUrl":"nope"}}"#,
+                "tts.externalUrl",
+            ),
+            (r#"{"asr":{"modelId":""}}"#, "asr.modelId"),
+            (r#"{"asr":{"language":""}}"#, "asr.language"),
+            (r#"{"avatar":{"scale":0.1}}"#, "avatar.scale"),
+            (
+                r#"{"avatar":{"mode":"live2d","live2dModelPath":"  "}}"#,
+                "avatar.live2dModelPath",
+            ),
+            (r#"{"window":{"petWidth":0}}"#, "window.petWidth"),
+            (r#"{"window":{"petHeight":99999}}"#, "window.petHeight"),
+            (
+                r#"{"shortcuts":{"pushToTalk":"Alt++P"}}"#,
+                "shortcuts.pushToTalk",
+            ),
+            (
+                r#"{"shortcuts":{"togglePet":"Alt+Sh ift+P"}}"#,
+                "shortcuts.togglePet",
+            ),
+            (
+                r#"{"network":{"httpProxy":"socks5://127.0.0.1:1080"}}"#,
+                "network.httpProxy",
+            ),
+            (
+                r#"{"network":{"githubProxyPrefix":"example.com/"}}"#,
+                "network.githubProxyPrefix",
+            ),
+        ];
+        for (raw, field) in cases {
+            let err = from_json_str(raw)
+                .err()
+                .unwrap_or_else(|| panic!("expected {raw} to be rejected"));
+            assert!(
+                err.to_string().contains(field),
+                "expected error for {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_url_forms() {
+        for url in [
+            "https://api.openai.com/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080",
+            "https://user:pass@example.com:443/path?q=1#frag",
+            "http://[::1]:8080/v1",
+            "https://渚嬪瓙.娴嬭瘯/v1",
+        ] {
+            let raw = format!(r#"{{"llm":{{"baseUrl":"{url}"}}}}"#);
+            let cfg = from_json_str(&raw).unwrap_or_else(|err| panic!("{url} rejected: {err}"));
+            assert_eq!(cfg.llm.base_url, url);
+        }
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = TempDir::new("config-roundtrip");
+        let path = config_path(dir.path());
+        let cfg = sample_config();
+        save(&path, &cfg).unwrap();
+        assert!(path.exists());
+
+        let loaded = load(&path).unwrap();
+        assert_config_eq(&loaded, &cfg);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"apiKey\": \"sk-test\""));
+        assert!(raw.ends_with('\n'));
+    }
+
+    #[test]
+    fn save_rejects_invalid_and_keeps_previous_file() {
+        let dir = TempDir::new("config-invalid-save");
+        let path = dir.join(CONFIG_FILE_NAME);
+        save(&path, &sample_config()).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let mut broken = sample_config();
+        broken.tts.speed_scale = 9.0;
+        let err = save(&path, &broken).unwrap_err();
+        assert!(err.to_string().contains("tts.speedScale"), "got: {err}");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_creates_parent_directories() {
+        let dir = TempDir::new("config-parents");
+        let path = dir.join("nested").join("deeper").join(CONFIG_FILE_NAME);
+        save(&path, &default_config()).unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files_and_overwrites() {
+        let dir = TempDir::new("config-atomic");
+        let path = dir.join(CONFIG_FILE_NAME);
+
+        for index in 0..10 {
+            let mut cfg = default_config();
+            cfg.llm.model = format!("model-{index}");
+            save(&path, &cfg).unwrap();
+        }
+
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![CONFIG_FILE_NAME.to_string()]);
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.llm.model, "model-9");
+    }
+
+    #[test]
+    fn concurrent_writers_replace_the_same_config() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let dir = TempDir::new("config-concurrent");
+        let path = dir.join(CONFIG_FILE_NAME);
+        save(&path, &default_config()).unwrap();
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for index in 0..10 {
+                        let marker = format!("worker-{worker}-{index}");
+                        let mut cfg = default_config();
+                        cfg.llm.model.clone_from(&marker);
+                        cfg.asr.model_id = marker;
+                        save(path, &cfg).unwrap();
+                    }
+                });
+            }
+        });
+        let loaded = load(&path).unwrap();
+        assert!((0..4).any(|worker| loaded.llm.model == format!("worker-{worker}-9")));
+        assert_eq!(loaded.llm.model, loaded.asr.model_id);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_malformed_url_authorities_without_exposing_credentials() {
+        for raw in [
+            "http://[not-ipv6]:80",
+            "http://%zz",
+            "http://[::1]:+80",
+            "http://localhost:",
+            "http:///localhost",
+            "http://user:secret@[not-ipv6]",
+        ] {
+            let result = from_json_value(serde_json::json!({"llm": {"baseUrl": raw}}));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("llm.baseUrl"), "{raw}: {error}");
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn load_or_default_handles_missing_and_present_files() {
+        let dir = TempDir::new("config-load-default");
+        let path = dir.join(CONFIG_FILE_NAME);
+        assert_config_eq(&load_or_default(&path).unwrap(), &default_config());
+
+        save(&path, &sample_config()).unwrap();
+        assert_config_eq(&load_or_default(&path).unwrap(), &sample_config());
+    }
+
+    #[test]
+    fn load_rejects_malformed_json_and_non_object_roots() {
+        let dir = TempDir::new("config-malformed");
+        let path = dir.join(CONFIG_FILE_NAME);
+
+        fs::write(&path, "{not json").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, CoreError::Config(_)), "got: {err}");
+
+        fs::write(&path, "[1,2,3]").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("JSON object"), "got: {err}");
+    }
+
+    #[test]
+    fn load_or_recover_quarantines_broken_config() {
+        let dir = TempDir::new("config-recover");
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(&path, "{ definitely broken").unwrap();
+
+        let cfg = load_or_recover(&path).unwrap();
+        assert_config_eq(&cfg, &default_config());
+        assert!(!path.exists());
+
+        let backups: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".invalid-"))
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "expected one quarantine backup: {backups:?}"
+        );
+    }
+
+    #[test]
+    fn save_then_load_uses_validated_normalized_values() {
+        let dir = TempDir::new("config-normalized");
+        let path = dir.join(CONFIG_FILE_NAME);
+
+        let mut cfg = default_config();
+        cfg.llm.api_key = "  sk-spaces  ".to_string();
+        cfg.asr.hotwords = vec![" 灏忓 ".to_string(), "灏忓".to_string()];
+        save(&path, &cfg).unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.llm.api_key, "sk-spaces");
+        assert_eq!(loaded.asr.hotwords, vec!["灏忓"]);
+    }
 }

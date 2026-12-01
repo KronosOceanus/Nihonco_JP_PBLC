@@ -1,0 +1,774 @@
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use rusqlite::Connection;
+
+use super::{latest_schema_version, AsrLogEntry, BatchKind, DailyBatchRecord, SqliteStudyStore};
+use crate::dto::{LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, WordProgress, WordStage};
+use crate::error::CoreError;
+use crate::test_support::TempDir;
+use crate::traits::StudyStore;
+
+fn word(name: &str, due_at_ms: i64) -> WordProgress {
+    WordProgress {
+        word: name.to_string(),
+        reading: name.to_string(),
+        gloss_zh: format!("{name}-zh"),
+        jlpt_level: Some("N3".to_string()),
+        stage: WordStage::New,
+        streak: 0,
+        interval_days: 0.0,
+        due_at_ms,
+        alts: Vec::new(),
+    }
+}
+
+fn pattern(id: &str, due_at_ms: i64) -> PatternEntry {
+    PatternEntry {
+        id: id.to_string(),
+        pattern: format!("{id}-pattern"),
+        jlpt_level: "N4".to_string(),
+        gloss_zh: format!("{id}-zh"),
+        example_jp: format!("{id}-jp"),
+        example_zh: format!("{id}-example-zh"),
+        due_at_ms,
+        streak: 0,
+    }
+}
+
+fn log_entry(id: &str, category: &str, created_at_ms: i64) -> LogEntry {
+    LogEntry {
+        id: id.to_string(),
+        level: "info".to_string(),
+        category: category.to_string(),
+        message: format!("message-{id}"),
+        created_at_ms,
+    }
+}
+
+fn log_to_json(entry: &LogEntry) -> serde_json::Value {
+    serde_json::to_value(entry).expect("log entry serializes")
+}
+
+fn assert_word_eq(actual: &WordProgress, expected: &WordProgress) {
+    assert_eq!(
+        serde_json::to_value(actual).expect("actual word serializes"),
+        serde_json::to_value(expected).expect("expected word serializes")
+    );
+}
+
+#[test]
+fn schema_is_created_with_wal_and_foreign_keys() {
+    let dir = TempDir::new("storage-schema");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        latest_schema_version()
+    );
+    assert_eq!(store.supported_schema_version(), latest_schema_version());
+    assert_eq!(
+        store
+            .journal_mode()
+            .expect("journal mode")
+            .to_ascii_lowercase(),
+        "wal"
+    );
+    assert!(store.foreign_keys_enabled().expect("foreign keys pragma"));
+    assert_eq!(
+        store.applied_migration_versions().expect("migrations"),
+        vec![1]
+    );
+
+    let tables = store.table_names().expect("table names");
+    for expected in [
+        "word_progress",
+        "daily_batches",
+        "pattern_progress",
+        "memory_profile",
+        "memory_episodes",
+        "enrich_cache",
+        "conv_logs",
+        "asr_logs",
+        "schema_migrations",
+    ] {
+        assert!(
+            tables.iter().any(|table| table == expected),
+            "missing table {expected}, got {tables:?}"
+        );
+    }
+
+    store.integrity_check().expect("integrity check");
+    store.checkpoint().expect("wal checkpoint");
+}
+
+#[test]
+fn migrations_are_idempotent_and_preserve_data() {
+    let dir = TempDir::new("storage-migrate");
+    let path = dir.join("nihonco.db");
+
+    {
+        let store = SqliteStudyStore::open(&path).expect("store opens");
+        store.upsert_word(&word("猫", 100)).expect("insert word");
+        assert_eq!(store.count_words().expect("count"), 1);
+    }
+
+    for _ in 0..2 {
+        let store = SqliteStudyStore::open(&path).expect("reopen store");
+        assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert_eq!(
+            store.applied_migration_versions().expect("migrations"),
+            vec![1]
+        );
+        assert_eq!(store.count_words().expect("count"), 1);
+        assert_eq!(
+            store
+                .get_word("猫")
+                .expect("get")
+                .expect("word exists")
+                .reading,
+            "猫"
+        );
+    }
+}
+
+#[test]
+fn migration_checksum_tampering_is_detected() {
+    let dir = TempDir::new("storage-checksum");
+    let path = dir.join("nihonco.db");
+    {
+        let store = SqliteStudyStore::open(&path).expect("store opens");
+        assert_eq!(store.schema_version().expect("schema version"), 1);
+    }
+
+    {
+        let conn = Connection::open(&path).expect("raw connection");
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = '0000000000000000' WHERE version = 1",
+            [],
+        )
+        .expect("tamper checksum");
+    }
+
+    match SqliteStudyStore::open(&path) {
+        Ok(_) => panic!("tampered migration checksum must be rejected"),
+        Err(err) => assert!(
+            err.to_string().contains("checksum"),
+            "expected checksum error, got: {err}"
+        ),
+    }
+}
+
+#[test]
+fn newer_schema_version_is_rejected() {
+    let dir = TempDir::new("storage-newer");
+    let path = dir.join("nihonco.db");
+    drop(SqliteStudyStore::open(&path).expect("store opens"));
+
+    {
+        let conn = Connection::open(&path).expect("raw connection");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, checksum, applied_at_ms) \
+             VALUES (999, 'from-the-future', 'deadbeef', 0)",
+            [],
+        )
+        .expect("insert future migration");
+    }
+
+    match SqliteStudyStore::open(&path) {
+        Ok(_) => panic!("future schema version must be rejected"),
+        Err(err) => assert!(
+            err.to_string().contains("newer than"),
+            "expected newer-schema error, got: {err}"
+        ),
+    }
+}
+
+#[test]
+fn future_user_version_is_rejected_without_mutating_the_database() {
+    let dir = TempDir::new("storage-future-marker");
+    let path = dir.join("nihonco.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 999").unwrap();
+
+    let err = SqliteStudyStore::open(&path)
+        .err()
+        .expect("must reject future version");
+    assert!(err.to_string().contains("999 is newer"), "{err}");
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 999);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[test]
+fn disagreeing_version_markers_are_rejected() {
+    let dir = TempDir::new("storage-version-mismatch");
+    let path = dir.join("nihonco.db");
+    drop(SqliteStudyStore::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 0").unwrap();
+    let err = SqliteStudyStore::open(&path)
+        .err()
+        .expect("must reject inconsistent markers");
+    assert!(err.to_string().contains("markers disagree"), "{err}");
+}
+
+#[test]
+fn concurrent_first_opens_apply_migration_once() {
+    let dir = TempDir::new("storage-first-open");
+    // Exercise both a brand-new file (including the WAL switch) and a database already in WAL.
+    for preexisting_wal in [false, true] {
+        let path = dir.join(&format!("first-open-{preexisting_wal}.db"));
+        let setup = preexisting_wal.then(|| {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            conn
+        });
+        let start = Barrier::new(12);
+        thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    start.wait();
+                    let store = SqliteStudyStore::open(&path).unwrap();
+                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1]);
+                    assert_eq!(store.schema_version().unwrap(), 1);
+                    assert_eq!(store.journal_mode().unwrap(), "wal");
+                });
+            }
+        });
+        drop(setup);
+    }
+}
+
+#[test]
+fn wal_writer_commits_while_another_connection_holds_a_read_snapshot() {
+    let dir = TempDir::new("storage-wal-snapshot");
+    let path = dir.join("nihonco.db");
+    let writer = SqliteStudyStore::open(&path).unwrap();
+    writer.upsert_word(&word("猫", 1)).unwrap();
+
+    let mut reader = Connection::open(&path).unwrap();
+    let count = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM word_progress", [], |row| row.get(0))
+            .unwrap()
+    };
+    let snapshot = reader.transaction().unwrap();
+    assert_eq!(count(&snapshot), 1);
+    writer
+        .upsert_word(&word("犬", 2))
+        .expect("commit while read transaction is open");
+    assert_eq!(count(&snapshot), 1);
+    snapshot.commit().unwrap();
+    assert_eq!(count(&reader), 2);
+}
+
+#[test]
+fn word_crud_and_pagination() {
+    let dir = TempDir::new("storage-words");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    store.upsert_word(&word("りんご", 300)).expect("insert");
+    store.upsert_word(&word("猫", 100)).expect("insert");
+    store.upsert_word(&word("犬", 200)).expect("insert");
+    assert_eq!(store.count_words().expect("count"), 3);
+
+    let ordered: Vec<String> = store
+        .list_words(10, 0)
+        .expect("list")
+        .into_iter()
+        .map(|entry| entry.word)
+        .collect();
+    assert_eq!(ordered, vec!["猫", "犬", "りんご"]);
+
+    let page: Vec<String> = store
+        .list_words(2, 1)
+        .expect("list page")
+        .into_iter()
+        .map(|entry| entry.word)
+        .collect();
+    assert_eq!(page, vec!["犬", "りんご"]);
+
+    assert!(store.list_words(0, 0).expect("zero limit").is_empty());
+    assert!(store.list_words(10, 10).expect("past end").is_empty());
+
+    let mut cat = store.get_word("猫").expect("get").expect("exists");
+    assert_eq!(cat.gloss_zh, "猫-zh");
+    cat.stage = WordStage::Review;
+    cat.streak = 4;
+    cat.interval_days = 2.5;
+    cat.due_at_ms = 50;
+    store.upsert_word(&cat).expect("update");
+    let reloaded = store.get_word("猫").expect("get").expect("exists");
+    assert_eq!(reloaded.stage, WordStage::Review);
+    assert_eq!(reloaded.streak, 4);
+    assert_eq!(reloaded.interval_days, 2.5);
+    assert_eq!(reloaded.due_at_ms, 50);
+    assert_eq!(store.count_words().expect("count"), 3);
+
+    assert!(store.delete_word("犬").expect("delete"));
+    assert!(!store.delete_word("犬").expect("delete again"));
+    assert_eq!(store.count_words().expect("count"), 2);
+    assert!(store.get_word("犬").expect("get deleted").is_none());
+}
+
+#[test]
+fn word_roundtrips_all_fields_including_alts() {
+    let dir = TempDir::new("storage-word-fields");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    let entry = WordProgress {
+        word: "勉強".to_string(),
+        reading: "べんきょう".to_string(),
+        gloss_zh: "学习".to_string(),
+        jlpt_level: Some("N5".to_string()),
+        stage: WordStage::Mastered,
+        streak: 9,
+        interval_days: 4.25,
+        due_at_ms: 1_700_000_000_000,
+        alts: vec!["べんきょう".to_string(), "勉強する".to_string()],
+    };
+    store.upsert_word(&entry).expect("insert");
+
+    let loaded = store.get_word("勉強").expect("get").expect("exists");
+    assert_word_eq(&loaded, &entry);
+
+    let due = store.due_words(1_700_000_000_000, 10).expect("due words");
+    assert_eq!(due.len(), 1);
+    assert_word_eq(&due[0], &entry);
+    assert!(store
+        .due_words(1_699_999_999_999, 10)
+        .expect("nothing due")
+        .is_empty());
+
+    let minimal = WordProgress {
+        word: "空".to_string(),
+        reading: String::new(),
+        gloss_zh: String::new(),
+        jlpt_level: None,
+        stage: WordStage::New,
+        streak: 0,
+        interval_days: 0.0,
+        due_at_ms: 0,
+        alts: Vec::new(),
+    };
+    store.upsert_word(&minimal).expect("insert minimal");
+    assert_word_eq(
+        &store.get_word("空").expect("get").expect("exists"),
+        &minimal,
+    );
+}
+
+#[test]
+fn pattern_crud_and_due_queries() {
+    let dir = TempDir::new("storage-patterns");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    store.upsert_pattern(&pattern("p1", 10)).expect("insert");
+    store.upsert_pattern(&pattern("p2", 5)).expect("insert");
+
+    let ordered: Vec<String> = store
+        .list_patterns(10, 0)
+        .expect("list")
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ordered, vec!["p2", "p1"]);
+
+    let mut p1 = store.get_pattern("p1").expect("get").expect("exists");
+    assert_eq!(p1.pattern, "p1-pattern");
+    assert_eq!(p1.example_zh, "p1-example-zh");
+    p1.streak = 3;
+    p1.due_at_ms = 1;
+    store.upsert_pattern(&p1).expect("update");
+    assert_eq!(
+        store
+            .get_pattern("p1")
+            .expect("get")
+            .expect("exists")
+            .streak,
+        3
+    );
+
+    let due = store.due_patterns(5, 10).expect("due patterns");
+    assert_eq!(due.len(), 2);
+    assert_eq!(due[0].id, "p1");
+    assert_eq!(due[1].id, "p2");
+    assert!(store.due_patterns(-1, 10).expect("none due").is_empty());
+    assert!(store.list_patterns(0, 0).expect("zero limit").is_empty());
+    assert!(store.get_pattern("missing").expect("get missing").is_none());
+}
+
+#[test]
+fn memory_profile_defaults_and_upsert() {
+    let dir = TempDir::new("storage-profile");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    let initial = store.get_memory_profile().expect("default profile");
+    assert_eq!(initial.user_name, None);
+    assert_eq!(initial.jlpt_target, None);
+    assert!(initial.interests.is_empty());
+    assert!(initial.notes.is_empty());
+    assert_eq!(initial.updated_at_ms, 0);
+
+    let profile = MemoryProfile {
+        user_name: Some("Kai".to_string()),
+        jlpt_target: Some("N2".to_string()),
+        interests: vec!["アニメ".to_string(), "料理".to_string()],
+        notes: vec!["喜欢猫".to_string()],
+        updated_at_ms: 1_700_000_000_001,
+    };
+    store.save_memory_profile(&profile).expect("save");
+
+    let loaded = store.get_memory_profile().expect("load");
+    assert_eq!(loaded.user_name, profile.user_name);
+    assert_eq!(loaded.jlpt_target, profile.jlpt_target);
+    assert_eq!(loaded.interests, profile.interests);
+    assert_eq!(loaded.notes, profile.notes);
+    assert_eq!(loaded.updated_at_ms, profile.updated_at_ms);
+
+    let updated = MemoryProfile {
+        updated_at_ms: 1_700_000_000_002,
+        ..profile
+    };
+    store.save_memory_profile(&updated).expect("save again");
+    assert_eq!(
+        store.get_memory_profile().expect("load").updated_at_ms,
+        updated.updated_at_ms
+    );
+}
+
+#[test]
+fn memory_episodes_are_newest_first_and_limited() {
+    let dir = TempDir::new("storage-episodes");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    for (id, created) in [("e1", 100), ("e2", 200), ("e3", 300)] {
+        store
+            .append_memory_episode(&MemoryEpisode {
+                id: id.to_string(),
+                summary: format!("summary-{id}"),
+                tags: vec![id.to_string()],
+                created_at_ms: created,
+            })
+            .expect("append episode");
+    }
+
+    let recent = store.list_memory_episodes(2).expect("recent");
+    assert_eq!(
+        recent.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["e3", "e2"]
+    );
+    assert_eq!(recent[0].tags, vec!["e3"]);
+    assert_eq!(store.list_memory_episodes(10).expect("all").len(), 3);
+    assert!(store.list_memory_episodes(0).expect("zero").is_empty());
+
+    let duplicate = MemoryEpisode {
+        id: "e1".to_string(),
+        summary: "duplicate".to_string(),
+        tags: Vec::new(),
+        created_at_ms: 400,
+    };
+    assert!(store.append_memory_episode(&duplicate).is_err());
+}
+
+#[test]
+fn logs_roundtrip_and_route_asr_entries() {
+    let dir = TempDir::new("storage-logs");
+    let path = dir.join("nihonco.db");
+    let store = SqliteStudyStore::open(&path).expect("store opens");
+
+    let conv = log_entry("c1", "chat", 100);
+    let asr = log_entry("a1", "asr.transcribe", 200);
+    store.append_log(&conv).expect("append conv log");
+    store.append_log(&asr).expect("append asr log");
+
+    let recent = store.list_recent_logs(10).expect("recent logs");
+    assert_eq!(
+        recent
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a1", "c1"]
+    );
+    assert_eq!(log_to_json(&recent[0]), log_to_json(&asr));
+    assert_eq!(recent[1].category, "chat");
+    assert!(store.list_recent_logs(0).expect("zero").is_empty());
+
+    let conn = Connection::open(&path).expect("raw connection");
+    let conv_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM conv_logs", [], |row| row.get(0))
+        .expect("count conv logs");
+    let asr_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM asr_logs", [], |row| row.get(0))
+        .expect("count asr logs");
+    assert_eq!(conv_rows, 1);
+    assert_eq!(asr_rows, 1);
+}
+
+#[test]
+fn asr_log_foreign_key_is_enforced_and_cascades() {
+    let dir = TempDir::new("storage-fk");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    let orphan = AsrLogEntry {
+        id: "orphan".to_string(),
+        conv_log_id: Some("missing".to_string()),
+        level: "info".to_string(),
+        category: "asr".to_string(),
+        message: "orphan".to_string(),
+        duration_ms: Some(1200),
+        backend: Some("vulkan".to_string()),
+        created_at_ms: 10,
+    };
+    match store.append_asr_log(&orphan) {
+        Ok(()) => panic!("foreign key violation must be rejected"),
+        Err(err) => assert!(
+            err.to_string().contains("FOREIGN KEY"),
+            "expected foreign key error, got: {err}"
+        ),
+    }
+
+    store
+        .append_log(&log_entry("c1", "chat", 100))
+        .expect("append conv log");
+    let linked = AsrLogEntry {
+        id: "a1".to_string(),
+        conv_log_id: Some("c1".to_string()),
+        level: "info".to_string(),
+        category: "asr".to_string(),
+        message: "linked".to_string(),
+        duration_ms: Some(900),
+        backend: Some("vulkan".to_string()),
+        created_at_ms: 110,
+    };
+    store
+        .append_asr_log(&linked)
+        .expect("append linked asr log");
+    assert_eq!(store.list_recent_logs(10).expect("logs").len(), 2);
+
+    assert!(store.delete_log("c1").expect("delete conv log"));
+    let remaining = store.list_recent_logs(10).expect("logs after cascade");
+    assert!(
+        remaining.is_empty(),
+        "linked ASR log should cascade, got {remaining:?}"
+    );
+    assert!(!store.delete_log("a1").expect("delete cascaded asr log"));
+}
+
+#[test]
+fn enrich_cache_roundtrip_and_expiry() {
+    let dir = TempDir::new("storage-cache");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    store
+        .put_enrich_cache("word:猫", r#"{"gloss":"cat"}"#, Some(1_000))
+        .expect("put expiring");
+    assert_eq!(
+        store.get_enrich_cache("word:猫", 500).expect("fresh"),
+        Some(r#"{"gloss":"cat"}"#.to_string())
+    );
+    assert_eq!(
+        store.get_enrich_cache("word:猫", 2_000).expect("stale"),
+        None
+    );
+
+    store
+        .put_enrich_cache("word:猫", r#"{"gloss":"cat-2"}"#, None)
+        .expect("put permanent");
+    assert_eq!(
+        store
+            .get_enrich_cache("word:猫", i64::MAX)
+            .expect("permanent"),
+        Some(r#"{"gloss":"cat-2"}"#.to_string())
+    );
+    assert_eq!(store.get_enrich_cache("missing", 0).expect("missing"), None);
+}
+
+#[test]
+fn daily_batches_upsert_and_read_back() {
+    let dir = TempDir::new("storage-batches");
+    let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");
+
+    let batch = DailyBatchRecord {
+        date_key: "2026-12-01".to_string(),
+        kind: BatchKind::Vocab,
+        total_target: 20,
+        completed_count: 0,
+        items_json: r#"[{"word":"猫"}]"#.to_string(),
+    };
+    store.upsert_daily_batch(&batch).expect("insert batch");
+    assert_eq!(
+        store
+            .get_daily_batch("2026-12-01", BatchKind::Vocab)
+            .expect("get batch"),
+        Some(batch.clone())
+    );
+
+    let updated = DailyBatchRecord {
+        completed_count: 7,
+        items_json: r#"[{"word":"猫"},{"word":"犬"}]"#.to_string(),
+        ..batch.clone()
+    };
+    store.upsert_daily_batch(&updated).expect("update batch");
+    let loaded = store
+        .get_daily_batch("2026-12-01", BatchKind::Vocab)
+        .expect("get batch")
+        .expect("exists");
+    assert_eq!(loaded.completed_count, 7);
+    assert_eq!(loaded.items_json, updated.items_json);
+    assert_eq!(loaded.total_target, 20);
+
+    let pattern_batch = DailyBatchRecord {
+        date_key: "2026-12-01".to_string(),
+        kind: BatchKind::Pattern,
+        total_target: 5,
+        completed_count: 0,
+        items_json: "[]".to_string(),
+    };
+    store
+        .upsert_daily_batch(&pattern_batch)
+        .expect("insert pattern batch");
+    assert_eq!(
+        store
+            .get_daily_batch("2026-12-01", BatchKind::Pattern)
+            .expect("get pattern batch"),
+        Some(pattern_batch)
+    );
+    assert_eq!(
+        store
+            .get_daily_batch("2026-01-01", BatchKind::Vocab)
+            .expect("missing batch"),
+        None
+    );
+}
+
+#[test]
+fn concurrent_reads_and_writes_share_one_store() {
+    let dir = TempDir::new("storage-concurrent");
+    let store = Arc::new(SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens"));
+
+    let mut handles = Vec::new();
+    for worker in 0..8_u32 {
+        let store = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for index in 0..25_i64 {
+                let entry = word(&format!("w-{worker}-{index}"), index);
+                store.upsert_word(&entry).expect("concurrent upsert");
+                if index % 5 == 0 {
+                    let listed = store.list_words(10, 0).expect("concurrent list");
+                    assert!(listed.len() <= 10);
+                }
+            }
+        }));
+    }
+
+    let reader_store = Arc::clone(&store);
+    let reader = thread::spawn(move || {
+        for _ in 0..50 {
+            let count = reader_store.count_words().expect("concurrent count");
+            assert!(count <= 200);
+        }
+    });
+
+    for handle in handles {
+        handle.join().expect("writer thread");
+    }
+    reader.join().expect("reader thread");
+
+    assert_eq!(store.count_words().expect("final count"), 200);
+    for worker in 0..8 {
+        for index in [0_i64, 12, 24] {
+            assert!(
+                store
+                    .get_word(&format!("w-{worker}-{index}"))
+                    .expect("get")
+                    .is_some(),
+                "missing w-{worker}-{index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_connections_observe_each_others_commits() {
+    let dir = TempDir::new("storage-two-connections");
+    let path = dir.join("nihonco.db");
+    let first = SqliteStudyStore::open(&path).expect("first store");
+    let second = SqliteStudyStore::open(&path).expect("second store");
+
+    first
+        .upsert_word(&word("花", 100))
+        .expect("write via first");
+    let seen_by_second = second
+        .get_word("花")
+        .expect("read via second")
+        .expect("visible after commit");
+    assert_eq!(seen_by_second.stage, WordStage::New);
+
+    let mut updated = seen_by_second;
+    updated.stage = WordStage::Learning;
+    second.upsert_word(&updated).expect("write via second");
+
+    let seen_by_first = first
+        .get_word("花")
+        .expect("read via first")
+        .expect("updated row");
+    assert_eq!(seen_by_first.stage, WordStage::Learning);
+    assert_eq!(first.count_words().expect("count"), 1);
+}
+
+#[test]
+fn in_memory_store_works_and_is_isolated() {
+    let first = SqliteStudyStore::open_in_memory().expect("memory store");
+    let second = SqliteStudyStore::open_in_memory().expect("second memory store");
+
+    assert!(first.path().is_none());
+    assert_eq!(
+        first
+            .journal_mode()
+            .expect("journal mode")
+            .to_ascii_lowercase(),
+        "memory"
+    );
+    first.upsert_word(&word("空", 0)).expect("insert");
+    assert_eq!(first.count_words().expect("count"), 1);
+    assert_eq!(second.count_words().expect("isolated count"), 0);
+}
+
+#[test]
+fn unknown_stage_value_is_reported() {
+    let dir = TempDir::new("storage-bad-stage");
+    let path = dir.join("nihonco.db");
+    let store = SqliteStudyStore::open(&path).expect("store opens");
+    store.upsert_word(&word("猫", 1)).expect("insert");
+
+    {
+        let conn = Connection::open(&path).expect("raw connection");
+        conn.execute(
+            "UPDATE word_progress SET stage = 'bogus' WHERE word = '猫'",
+            [],
+        )
+        .expect("corrupt stage");
+    }
+
+    match store.list_words(10, 0) {
+        Ok(_) => panic!("unknown stage must be reported"),
+        Err(CoreError::Storage(message)) => {
+            assert!(message.contains("unknown word stage"), "got: {message}")
+        }
+        Err(other) => panic!("expected storage error, got: {other}"),
+    }
+}

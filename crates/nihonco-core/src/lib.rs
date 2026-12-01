@@ -16,5 +16,8 @@ pub mod storage;
 pub mod study;
 pub mod traits;
 
+#[cfg(test)]
+mod test_support;
+
 pub use error::{ApiError, CoreError, CoreResult};
 pub use service::CoreService;
