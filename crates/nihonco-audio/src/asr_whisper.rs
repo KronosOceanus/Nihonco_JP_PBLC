@@ -22,6 +22,12 @@ use nihonco_core::{CoreError, CoreResult};
 
 const WHISPER_SAMPLING_GREEDY: c_int = 0;
 
+/// Minimum RMS energy for 16kHz float32 PCM to be treated as speech rather than silence.
+/// Prevents Whisper from hallucinating stock phrases ("ご視聴ありがとうございました") on silent mic clips.
+const MIN_SPEECH_RMS: f32 = 1.0e-3;
+/// Minimum speech buffer length (100ms at 16kHz).
+const MIN_SPEECH_SAMPLES: usize = 1_600;
+
 const GGML_BACKEND_DEVICE_TYPE_CPU: c_int = 0;
 const GGML_BACKEND_DEVICE_TYPE_GPU: c_int = 1;
 const GGML_BACKEND_DEVICE_TYPE_IGPU: c_int = 2;
@@ -271,6 +277,7 @@ pub struct WhisperDynamicEngine {
     backend_info: AsrBackendInfo,
     discovered_devices: Vec<DiscoveredDevice>,
     n_threads: i32,
+    hotwords: Mutex<Vec<String>>,
     // Drop order: free whisper_context first to reclaim 100% of model RAM & GPU VRAM.
     // DLL handles are intentionally kept mapped for process lifetime in Drop to avoid
     // Windows FreeLibrary teardown races with Vulkan/CUDA static destructors (0xC0000005).
@@ -418,10 +425,27 @@ impl WhisperDynamicEngine {
             backend_info,
             discovered_devices: discovered,
             n_threads,
+            hotwords: Mutex::new(Vec::new()),
             ctx: Mutex::new(WhisperCtxHolder { ctx: ctx_ptr }),
             syms,
             loaded_libs: Mutex::new(loaded_libs),
         })
+    }
+
+    /// Configures default Japanese hotwords biased into Whisper's `initial_prompt`.
+    pub fn with_hotwords(self, hotwords: Vec<String>) -> Self {
+        let _ = self.set_hotwords(hotwords);
+        self
+    }
+
+    /// Updates hotwords dynamically (e.g. when user edits `config.asr.hotwords`).
+    pub fn set_hotwords(&self, hotwords: Vec<String>) -> CoreResult<()> {
+        let mut guard = self
+            .hotwords
+            .lock()
+            .map_err(|e| CoreError::Asr(format!("hotwords mutex poisoned: {e}")))?;
+        *guard = hotwords;
+        Ok(())
     }
 
     pub fn whisper_version(&self) -> &str {
@@ -445,7 +469,24 @@ impl AsrEngine for WhisperDynamicEngine {
             ));
         }
 
+        // Fast silence / ultra-short guard to avoid Whisper hallucinations on silent clips.
+        if is_silence_or_too_short(pcm_16k) {
+            return Ok(AsrResult {
+                text: String::new(),
+                segments: Vec::new(),
+                backend: self.backend_info.clone(),
+                elapsed_ms: 0,
+            });
+        }
+
         let started = Instant::now();
+        let default_hotwords = self
+            .hotwords
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let merged_prompt = build_initial_prompt(opts.initial_prompt.as_deref(), &default_hotwords);
+
         let guard = self
             .ctx
             .lock()
@@ -469,7 +510,7 @@ impl AsrEngine for WhisperDynamicEngine {
         };
         let lang_c = CString::new(lang_str)
             .map_err(|_| CoreError::InvalidInput("language contains interior NUL".into()))?;
-        let prompt_c = match opts.initial_prompt.as_deref().map(str::trim) {
+        let prompt_c = match merged_prompt.as_deref() {
             Some(p) if !p.is_empty() => Some(
                 CString::new(p)
                     .map_err(|_| CoreError::InvalidInput("initial_prompt contains NUL".into()))?,
@@ -853,6 +894,47 @@ fn select_backend(
     )
 }
 
+/// Returns `true` when 16kHz PCM audio is too short (<100ms) or below the RMS silence floor.
+pub fn is_silence_or_too_short(pcm_16k: &[f32]) -> bool {
+    if pcm_16k.len() < MIN_SPEECH_SAMPLES {
+        return true;
+    }
+    let sum_sq: f64 = pcm_16k
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s);
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / pcm_16k.len() as f64).sqrt() as f32;
+    rms < MIN_SPEECH_RMS
+}
+
+/// Combines an optional per-call `initial_prompt` with deduplicated hotwords into a single
+/// compact Japanese biasing prompt for Whisper.
+pub fn build_initial_prompt(base_prompt: Option<&str>, hotwords: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(base) = base_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(base.to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut clean_hotwords = Vec::new();
+    for hw in hotwords {
+        let trimmed = hw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            clean_hotwords.push(trimmed.to_string());
+        }
+    }
+    if !clean_hotwords.is_empty() {
+        parts.push(clean_hotwords.join("、"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("。"))
+    }
+}
+
 fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
     candidates
         .iter()
@@ -913,5 +995,39 @@ mod tests {
         assert!(!use_gpu2);
         assert_eq!(info2.kind, AsrBackendKind::Cpu);
         assert!(info2.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn silence_guard_and_hotword_prompt_builder() {
+        // Too short (<100ms)
+        assert!(is_silence_or_too_short(&vec![0.5; 400]));
+        // Pure silence (1 second of zeros)
+        assert!(is_silence_or_too_short(&vec![0.0; 16_000]));
+        // Tiny DC/noise floor
+        assert!(is_silence_or_too_short(&vec![1e-4; 16_000]));
+        // Real signal passes
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.1)
+            .collect();
+        assert!(!is_silence_or_too_short(&tone));
+
+        // Hotword merging & deduplication
+        assert_eq!(build_initial_prompt(None, &[]), None);
+        assert_eq!(
+            build_initial_prompt(
+                Some("日本語会話"),
+                &[
+                    "小夜".into(),
+                    "  ".into(),
+                    "Nihonco".into(),
+                    "小夜".into()
+                ]
+            ),
+            Some("日本語会話。小夜、Nihonco".into())
+        );
+        assert_eq!(
+            build_initial_prompt(None, &["JLPT".into(), "N2".into()]),
+            Some("JLPT、N2".into())
+        );
     }
 }
