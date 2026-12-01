@@ -13,7 +13,7 @@ export const commands = {
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
-	openSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", undefined, options),
+	openSettingsWindow: (section: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", { section }, options),
 	setPetClickThrough: (ignore: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_click_through", { ignore }, options),
 	hideSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_settings_window", undefined, options),
 	getPetCursorPosition: (options?: InvokeOptions) => __TAURI_INVOKE<[(number | null), (number | null)]>("get_pet_cursor_position", undefined, options),
@@ -23,7 +23,7 @@ export const commands = {
 	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
-	listTtsSpeakers: (options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", undefined, options),
+	listTtsSpeakers: (externalUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
 	unloadIdleTts: (options?: InvokeOptions) => __TAURI_INVOKE<null>("unload_idle_tts", undefined, options),
@@ -46,6 +46,9 @@ export const commands = {
 	saveMemoryProfile: (profile: MemoryProfile_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_memory_profile", { profile }, options),
 	listMemoryEpisodes: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<MemoryEpisode[]>("list_memory_episodes", { limit }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
+	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
+	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
+	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
 	importV1Data: (req: V1ImportRequest, options?: InvokeOptions) => __TAURI_INVOKE<V1ImportSummary>("import_v1_data", { req }, options),
 	listRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntry[]>("list_recent_logs", { limit }, options),
 };
@@ -308,6 +311,26 @@ export type CorrectionCard_Serialize = {
 	corrected: string,
 	explanationZh: string,
 	ruby: RubySpan_Serialize[],
+};
+
+export type DownloadProgressEvent = DownloadProgressEvent_Serialize | DownloadProgressEvent_Deserialize;
+
+export type DownloadProgressEvent_Deserialize = {
+	assetId: string,
+	downloadedBytes: number | null,
+	totalBytes?: number | null,
+	speedBps?: number | null,
+	stage: string,
+	error?: string | null,
+};
+
+export type DownloadProgressEvent_Serialize = {
+	assetId: string,
+	downloadedBytes: number | null,
+	totalBytes: number | null,
+	speedBps: number | null,
+	stage: string,
+	error: string | null,
 };
 
 export type LlmConfig = {

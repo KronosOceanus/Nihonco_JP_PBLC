@@ -62,8 +62,13 @@ pub async fn update_config(
 
 #[tauri::command]
 #[specta::specta]
-pub fn open_settings_window(app: AppHandle) -> Result<(), ApiError> {
-    window::show_settings(&app).map_err(window_error)
+pub fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), ApiError> {
+    window::show_settings(&app).map_err(window_error)?;
+    if let Some(section) = section {
+        app.emit_to("settings", "settings-section-requested", section)
+            .map_err(window_error)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

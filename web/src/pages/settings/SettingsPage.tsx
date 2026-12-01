@@ -1,14 +1,18 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type { AvatarFrameRates } from "../../avatar/controller";
 import {
   commands,
   type AppConfig_Serialize,
-  type AssetManifestItem,
+  type AppHealth_Serialize,
   type LlmConfig,
   type MicKeepAliveMode,
   type MicStatusDto,
+  type SpeakerInfo,
+  type TtsProviderMode,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { ResourceCenter } from "./ResourceCenter";
 
 const micModes = {
   alwaysOn: {
@@ -42,14 +46,19 @@ function redactLlmDetails(message: string, config: LlmConfig): string {
 
 export function SettingsPage() {
   const [config, setConfig] = useState<AppConfig_Serialize | null>(null);
-  const [assets, setAssets] = useState<AssetManifestItem[]>([]);
+  const [health, setHealth] = useState<AppHealth_Serialize>();
+  const [healthError, setHealthError] = useState("");
+  const [preparationNeeded, setPreparationNeeded] = useState(false);
+  const [llmVerified, setLlmVerified] = useState(false);
+  const healthRevision = useRef(0);
+  const llmSection = useRef<HTMLElement>(null);
+  const apiKeyInput = useRef<HTMLInputElement>(null);
   const [mode, setMode] = useState<"sprite" | "live2d">("sprite");
   const [corePath, setCorePath] = useState("");
   const [modelPath, setModelPath] = useState("");
   const [status, setStatus] = useState("");
   const [frameRates, setFrameRates] = useState<AvatarFrameRates>();
   const [frameRateStatus, setFrameRateStatus] = useState("");
-  const [assetError, setAssetError] = useState("");
   const [saving, setSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
   const [micStatus, setMicStatus] = useState<MicStatusDto>();
@@ -62,12 +71,37 @@ export function SettingsPage() {
   const [startupGreeting, setStartupGreeting] = useState(false);
   const [asrLanguage, setAsrLanguage] = useState("ja");
   const [speedScale, setSpeedScale] = useState("1");
+  const [ttsMode, setTtsMode] = useState<TtsProviderMode>("voicevoxBuiltin");
+  const [externalUrl, setExternalUrl] = useState("");
+  const [speakerId, setSpeakerId] = useState<number>();
+  const [speakers, setSpeakers] = useState<SpeakerInfo[]>();
+  const [speakerStatus, setSpeakerStatus] = useState("");
+  const [loadingSpeakers, setLoadingSpeakers] = useState(false);
+  const speakerRevision = useRef(0);
+  const [httpProxy, setHttpProxy] = useState("");
+  const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
+  const [networkStatus, setNetworkStatus] = useState("");
   const [llmDraft, setLlmDraft] = useState({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "" });
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
   const [jlptTarget, setJlptTarget] = useState("");
   const [profileReady, setProfileReady] = useState(false);
   const [profileStatus, setProfileStatus] = useState("");
+
+  const refreshHealth = useCallback(async () => {
+    const revision = ++healthRevision.current;
+    try {
+      const result = await commands.getAppHealth();
+      if (healthRevision.current !== revision) return;
+      setHealth(result);
+      setHealthError("");
+      if (!result.llmConfigured || result.asr.kind === "mock" || result.ttsEngineId === "mock-tts") {
+        setPreparationNeeded(true);
+      }
+    } catch (failure) {
+      if (healthRevision.current === revision) setHealthError(errorMessage(failure));
+    }
+  }, []);
 
   const refreshMicStatus = useCallback(async () => {
     const revision = ++micStatusRevision.current;
@@ -96,6 +130,11 @@ export function SettingsPage() {
       setStartupGreeting(result.tts.startupGreeting);
       setAsrLanguage(result.asr.language);
       setSpeedScale(String(result.tts.speedScale ?? 1));
+      setTtsMode(result.tts.mode);
+      setExternalUrl(result.tts.externalUrl ?? "");
+      setSpeakerId(result.tts.speakerId);
+      setHttpProxy(result.network.httpProxy ?? "");
+      setGithubProxyPrefix(result.network.githubProxyPrefix ?? "");
       setLlmDraft({
         ...result.llm,
         temperature: String(result.llm.temperature ?? 0.7),
@@ -111,10 +150,13 @@ export function SettingsPage() {
       if (active) setFrameRateStatus(errorMessage(failure));
     });
 
-    commands.listAssetManifest().then((result) => {
-      if (active) setAssets(result);
-    }).catch((failure) => {
-      if (active) setAssetError(errorMessage(failure));
+    const sectionListener = listen<string>("settings-section-requested", ({ payload }) => {
+      if (!active || payload !== "llm") return;
+      llmSection.current?.scrollIntoView({ block: "start" });
+      apiKeyInput.current?.focus({ preventScroll: true });
+    });
+    void sectionListener.catch((failure) => {
+      if (active) setStatus(errorMessage(failure));
     });
     commands.getMemoryProfile().then((profile) => {
       if (!active) return;
@@ -124,6 +166,7 @@ export function SettingsPage() {
       if (active) setProfileStatus(errorMessage(failure));
     });
     void refreshMicStatus();
+    void refreshHealth();
     window.addEventListener("focus", refreshMicStatus);
     const timer = window.setInterval(() => {
       if (document.hasFocus()) void refreshMicStatus();
@@ -131,25 +174,33 @@ export function SettingsPage() {
     return () => {
       active = false;
       micStatusRevision.current++;
+      healthRevision.current++;
+      speakerRevision.current++;
+      void sectionListener.then((unlisten) => unlisten(), () => undefined);
       clearInterval(timer);
       window.removeEventListener("focus", refreshMicStatus);
     };
-  }, [refreshMicStatus]);
+  }, [refreshHealth, refreshMicStatus]);
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "avatar" | "voice",
+    scope: "avatar" | "voice" | "network",
     report: (status: string) => void,
   ) {
     setSaving(true);
     report("");
     try {
-      setConfig(await commands.updateConfig(next, scope));
+      const saved = await commands.updateConfig(next, scope);
+      setConfig(saved);
       report("已保存并应用");
+      return saved;
     } catch (failure) {
       report(errorMessage(failure));
     } finally {
-      if (scope === "voice") void refreshMicStatus();
+      if (scope === "voice") {
+        void refreshMicStatus();
+        void refreshHealth();
+      }
       setSaving(false);
     }
   }
@@ -206,12 +257,65 @@ export function SettingsPage() {
       setVoiceStatus("请输入 0.5–2.0 之间的语速倍率");
       return;
     }
-    await saveConfig({
+    const saved = await saveConfig({
       ...config,
       asr: { ...config.asr, language: asrLanguage },
-      tts: { ...config.tts, preloadOnStartup, startupGreeting, speedScale: speed },
+      tts: {
+        ...config.tts,
+        mode: ttsMode,
+        externalUrl: ttsMode === "externalHttp" ? externalUrl.trim() : config.tts.externalUrl,
+        speakerId: speakerId ?? config.tts.speakerId,
+        preloadOnStartup,
+        startupGreeting,
+        speedScale: speed,
+      },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
+    if (saved) setSpeakerId(saved.tts.speakerId);
+  }
+
+  function clearSpeakers() {
+    speakerRevision.current++;
+    setSpeakers(undefined);
+    setSpeakerStatus("");
+    setLoadingSpeakers(false);
+    setSpeakerId(undefined);
+  }
+
+  async function refreshSpeakers() {
+    const revision = ++speakerRevision.current;
+    setLoadingSpeakers(true);
+    setSpeakerStatus("");
+    try {
+      const url = externalUrl.trim();
+      const live = config?.tts.mode === "externalHttp" && config.tts.externalUrl === url;
+      const result = await commands.listTtsSpeakers(live ? null : url);
+      if (speakerRevision.current !== revision) return;
+      setSpeakers(result);
+      const styles = result.flatMap((speaker) => speaker.styles);
+      setSpeakerId((current) => {
+        const preferred = current ?? (live ? config.tts.speakerId : undefined);
+        return styles.some((style) => style.id === preferred) ? preferred : styles[0]?.id;
+      });
+      if (!styles.length) setSpeakerStatus("外部 TTS 服务没有可用说话人");
+    } catch (failure) {
+      if (speakerRevision.current === revision) setSpeakerStatus(errorMessage(failure));
+    } finally {
+      if (speakerRevision.current === revision) setLoadingSpeakers(false);
+    }
+  }
+
+  async function saveNetwork(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!config || saving) return;
+    await saveConfig({
+      ...config,
+      network: {
+        ...config.network,
+        httpProxy: httpProxy.trim() || null,
+        githubProxyPrefix: githubProxyPrefix.trim() || null,
+      },
+    }, "network", setNetworkStatus);
   }
 
   async function saveLlm(event: FormEvent<HTMLFormElement>) {
@@ -231,15 +335,21 @@ export function SettingsPage() {
     try {
       setConfig(await commands.updateConfig({ ...config, llm }, "llm"));
       saved = true;
+      if (llm.baseUrl !== config.llm.baseUrl || llm.apiKey !== config.llm.apiKey || llm.model !== config.llm.model) {
+        setLlmVerified(false);
+      }
+      void refreshHealth();
       if (!test) {
         setLlmStatus({ text: "已保存并应用" });
         return;
       }
       const result = await commands.testLlmConnection();
+      setLlmVerified(result.ok);
       setLlmStatus(result.ok
         ? { text: `连接成功 · ${result.latencyMs} ms · ${redactLlmDetails(result.model, llm)}` }
         : { text: `连接失败 · ${redactLlmDetails(result.message, llm)}`, failed: true });
     } catch (failure) {
+      if (test && saved) setLlmVerified(false);
       setLlmStatus({ text: `${saved ? "测试失败" : "保存失败"} · ${redactLlmDetails(errorMessage(failure), llm)}`, failed: true });
     } finally {
       setSaving(false);
@@ -262,6 +372,11 @@ export function SettingsPage() {
     }
   }
 
+  const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts";
+  const llmReady = !!health?.llmConfigured && llmVerified;
+  const avatarReady = !!config && (config.avatar.mode === "sprite" ||
+    (!!config.avatar.cubismCorePath && !!config.avatar.live2dModelPath));
+
   return (
     <main className="w-full h-full bg-[#f7f5f1] text-slate-900 p-6 overflow-auto">
       <header className="mb-6 flex items-center justify-between gap-4">
@@ -275,7 +390,30 @@ export function SettingsPage() {
         </button>
       </header>
 
-      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      {healthError && <p role="status" className="mb-4 text-sm text-red-800">读取引擎状态失败 · {healthError}</p>}
+      {preparationNeeded && !(voiceReady && llmReady && avatarReady) && (
+        <section aria-labelledby="preparation-heading" className="mb-6 rounded-xl border border-teal-200 bg-teal-50 p-4">
+          <h2 id="preparation-heading" className="mb-2 font-semibold">新手准备清单</h2>
+          <ol className="space-y-2 text-sm">
+            {[
+              { done: voiceReady, href: "#resources", label: "模型 / 声线就绪" },
+              { done: llmReady, href: "#llm", label: "填写 LLM API Key 并测试连接" },
+              { done: avatarReady, href: "#avatar", label: "选配 Live2D 形象，默认立绘可直接开聊" },
+            ].map(({ done, href, label }, index) => (
+              <li key={href} className="flex items-baseline gap-2">
+                <span aria-label={done ? "已完成" : "待完成"}>{done ? "✓" : "○"}</span>
+                <a href={href} className="text-teal-900 underline underline-offset-2"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    document.getElementById(href.slice(1))?.scrollIntoView({ block: "start" });
+                  }}>{index + 1}. {label}</a>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+
+      <section id="llm" ref={llmSection} className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">大模型（LLM）设置</h2>
         <form className="space-y-3" onSubmit={(event) => void saveLlm(event)}>
           <fieldset disabled={!config || saving} className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
@@ -287,7 +425,7 @@ export function SettingsPage() {
             <div className="flex flex-wrap items-end gap-2">
               <label className="grid gap-1 min-w-0 flex-1">
                 API Key
-                <input className={fieldStyle} type={showApiKey ? "text" : "password"} autoComplete="off" spellCheck={false}
+                <input ref={apiKeyInput} className={fieldStyle} type={showApiKey ? "text" : "password"} autoComplete="off" spellCheck={false}
                   value={llmDraft.apiKey} onChange={(event) => setLlmDraft({ ...llmDraft, apiKey: event.target.value })} />
               </label>
               <button type="button" className={fieldStyle} aria-pressed={showApiKey} onClick={() => setShowApiKey(!showApiKey)}>
@@ -322,7 +460,7 @@ export function SettingsPage() {
         </form>
       </section>
 
-      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      <section id="avatar" className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
         <form className="space-y-3" onSubmit={(event) => void saveAvatar(event)}>
           <label className="flex items-center gap-3 text-sm">
@@ -401,6 +539,50 @@ export function SettingsPage() {
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
+          <fieldset disabled={!config || saving} className="grid gap-3">
+            <label className="grid gap-1">
+              TTS 引擎
+              <select className={fieldStyle} value={ttsMode} onChange={(event) => {
+                setTtsMode(event.target.value as TtsProviderMode);
+                clearSpeakers();
+              }}>
+                <option value="voicevoxBuiltin">内置 VOICEVOX（推荐，零后台进程）</option>
+                <option value="externalHttp">外部 VOICEVOX / AivisSpeech HTTP URL</option>
+              </select>
+            </label>
+            {ttsMode === "externalHttp" && (
+              <>
+                <label className="grid gap-1">
+                  外部 TTS URL
+                  <input className={fieldStyle} type="url" required spellCheck={false}
+                    placeholder="http://127.0.0.1:10101 或 http://127.0.0.1:50021"
+                    value={externalUrl} onChange={(event) => {
+                      setExternalUrl(event.target.value);
+                      clearSpeakers();
+                    }} />
+                </label>
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="grid min-w-48 flex-1 gap-1">
+                    说话人 / 风格
+                    <select className={fieldStyle} disabled={loadingSpeakers || !speakers?.length}
+                      value={speakerId ?? ""} onChange={(event) => setSpeakerId(Number(event.target.value))}>
+                      {!speakers?.length && <option value={speakerId ?? ""}>
+                        {speakerId === undefined ? "刷新后选择" : `当前风格 ID ${speakerId}`}
+                      </option>}
+                      {speakers?.map((speaker) => (
+                        <optgroup key={speaker.uuid} label={speaker.name}>
+                          {speaker.styles.map((style) => <option key={style.id} value={style.id}>{style.name}</option>)}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+                  <button type="button" className={fieldStyle} disabled={!externalUrl.trim() || loadingSpeakers}
+                    onClick={() => void refreshSpeakers()}>{loadingSpeakers ? "正在读取…" : "刷新说话人"}</button>
+                </div>
+                {speakerStatus && <p role="status" className="text-red-800">{speakerStatus}</p>}
+              </>
+            )}
+          </fieldset>
           <fieldset disabled={!config || saving} className="flex flex-wrap gap-4">
             <label className="grid gap-1">
               ASR 识别语言
@@ -508,21 +690,28 @@ export function SettingsPage() {
         </form>
       </section>
 
-      <section className="rounded-xl bg-white p-4 border border-slate-200">
-        <h2 className="font-semibold mb-2">资源清单</h2>
-        {assetError && <p role="status" className="text-sm text-red-800">{assetError}</p>}
-        <ul className="space-y-2 text-sm">
-          {assets.map((item) => (
-            <li
-              key={item.id}
-              className="flex items-center justify-between rounded-lg border border-slate-100 p-2"
-            >
-              <span>{item.name}</span>
-              <span className="text-xs text-slate-500">{item.status}</span>
-            </li>
-          ))}
-        </ul>
+      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+        <h2 className="font-semibold mb-3">下载网络设置</h2>
+        <form className="space-y-3 text-sm" onSubmit={(event) => void saveNetwork(event)}>
+          <fieldset disabled={!config || saving} className="grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1">
+              网络代理
+              <input className={fieldStyle} type="url" autoComplete="off" spellCheck={false}
+                value={httpProxy} onChange={(event) => setHttpProxy(event.target.value)}
+                placeholder="http://127.0.0.1:7890" />
+            </label>
+            <label className="grid gap-1">
+              GitHub 加速前缀
+              <input className={fieldStyle} type="url" spellCheck={false}
+                value={githubProxyPrefix} onChange={(event) => setGithubProxyPrefix(event.target.value)}
+                placeholder="https://mirror.example/" />
+            </label>
+          </fieldset>
+          <button type="submit" className={primaryButton} disabled={!config || saving}>保存网络设置</button>
+          <p role="status" className="text-slate-700">{networkStatus}</p>
+        </form>
       </section>
+      <ResourceCenter refreshHealth={refreshHealth} />
     </main>
   );
 }
