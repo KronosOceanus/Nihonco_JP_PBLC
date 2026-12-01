@@ -6,6 +6,7 @@ license.workspace = true
 description = "Local native AI audio & NLP engines (voicevox_core 0.16, whisper.cpp dynamic FFI, lindera external dict)"
 
 [dependencies]
+cpal = "0.15"
 libloading = "0.9"
 # RED LINE: NEVER enable `embed-ipadic` or any `embed-*` feature!
 # External IPADIC dictionary is loaded via mmap at runtime.
