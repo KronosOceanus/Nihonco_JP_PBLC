@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use rusqlite::Connection;
@@ -182,6 +182,97 @@ fn newer_schema_version_is_rejected() {
             "expected newer-schema error, got: {err}"
         ),
     }
+}
+
+#[test]
+fn future_user_version_is_rejected_without_mutating_the_database() {
+    let dir = TempDir::new("storage-future-marker");
+    let path = dir.join("nihonco.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 999").unwrap();
+
+    let err = SqliteStudyStore::open(&path)
+        .err()
+        .expect("must reject future version");
+    assert!(err.to_string().contains("999 is newer"), "{err}");
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 999);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[test]
+fn disagreeing_version_markers_are_rejected() {
+    let dir = TempDir::new("storage-version-mismatch");
+    let path = dir.join("nihonco.db");
+    drop(SqliteStudyStore::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 0").unwrap();
+    let err = SqliteStudyStore::open(&path)
+        .err()
+        .expect("must reject inconsistent markers");
+    assert!(err.to_string().contains("markers disagree"), "{err}");
+}
+
+#[test]
+fn concurrent_first_opens_apply_migration_once() {
+    let dir = TempDir::new("storage-first-open");
+    // Exercise both a brand-new file (including the WAL switch) and a database already in WAL.
+    for preexisting_wal in [false, true] {
+        let path = dir.join(&format!("first-open-{preexisting_wal}.db"));
+        let setup = preexisting_wal.then(|| {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            conn
+        });
+        let start = Barrier::new(12);
+        thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    start.wait();
+                    let store = SqliteStudyStore::open(&path).unwrap();
+                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1]);
+                    assert_eq!(store.schema_version().unwrap(), 1);
+                    assert_eq!(store.journal_mode().unwrap(), "wal");
+                });
+            }
+        });
+        drop(setup);
+    }
+}
+
+#[test]
+fn wal_writer_commits_while_another_connection_holds_a_read_snapshot() {
+    let dir = TempDir::new("storage-wal-snapshot");
+    let path = dir.join("nihonco.db");
+    let writer = SqliteStudyStore::open(&path).unwrap();
+    writer.upsert_word(&word("猫", 1)).unwrap();
+
+    let mut reader = Connection::open(&path).unwrap();
+    let count = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM word_progress", [], |row| row.get(0))
+            .unwrap()
+    };
+    let snapshot = reader.transaction().unwrap();
+    assert_eq!(count(&snapshot), 1);
+    writer
+        .upsert_word(&word("犬", 2))
+        .expect("commit while read transaction is open");
+    assert_eq!(count(&snapshot), 1);
+    snapshot.commit().unwrap();
+    assert_eq!(count(&reader), 2);
 }
 
 #[test]

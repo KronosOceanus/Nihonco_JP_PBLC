@@ -352,92 +352,31 @@ fn validate_range_u32(field: &str, value: u32, (min, max): (u32, u32)) -> CoreRe
     Ok(())
 }
 
-/// Validates an absolute `http`/`https` URL including explicit port range checks.
+/// Validates an absolute HTTP(S) URL without accepting parser repairs of the authority.
 fn validate_http_url(field: &str, raw: &str) -> CoreResult<()> {
     let value = raw.trim();
-    if value.is_empty() {
-        return Err(CoreError::Config(format!("{field} must not be empty")));
-    }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(CoreError::Config(format!(
-            "{field} must not contain whitespace or control characters"
-        )));
-    }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return Err(CoreError::Config(format!(
-            "{field} must be an absolute http(s) URL, got {value:?}"
-        )));
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(CoreError::Config(format!(
-            "{field} must use the http or https scheme, got {scheme:?}"
-        )));
+    let invalid = || CoreError::Config(format!("{field} must be a valid absolute http(s) URL"));
+    let (scheme, rest) = value.split_once("://").ok_or_else(invalid)?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid());
     }
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_userinfo, host)| host);
-    if host_port.is_empty() {
-        return Err(CoreError::Config(format!(
-            "{field} is missing a host, got {value:?}"
-        )));
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if host_port.is_empty() || host_port.ends_with(':') {
+        return Err(invalid());
     }
 
-    let (host, port, bracketed) = split_host_port(field, host_port)?;
-    if host.is_empty() {
-        return Err(CoreError::Config(format!(
-            "{field} is missing a host, got {value:?}"
-        )));
-    }
-    if !bracketed && host.contains(':') {
-        return Err(CoreError::Config(format!(
-            "{field} has an invalid host {host:?} (IPv6 literals must be bracketed)"
-        )));
-    }
-    if let Some(port) = port {
-        let parsed: u16 = port.parse().map_err(|_| {
-            CoreError::Config(format!(
-                "{field} has an invalid port {port:?} (expected 1..=65535)"
-            ))
-        })?;
-        if parsed == 0 {
-            return Err(CoreError::Config(format!(
-                "{field} has an invalid port 0 (expected 1..=65535)"
-            )));
-        }
+    // Use the same host/IPv6/port parsing rules as HTTP clients. Do not include raw URLs
+    // in validation errors: proxy URLs may contain credentials.
+    let parsed = url::Url::parse(value).map_err(|_| invalid())?;
+    if !parsed.has_host() || parsed.port() == Some(0) {
+        return Err(invalid());
     }
     Ok(())
-}
-
-fn split_host_port<'a>(
-    field: &str,
-    host_port: &'a str,
-) -> CoreResult<(&'a str, Option<&'a str>, bool)> {
-    if let Some(bracketed) = host_port.strip_prefix('[') {
-        let Some((host, tail)) = bracketed.split_once(']') else {
-            return Err(CoreError::Config(format!(
-                "{field} has an unterminated IPv6 literal in {host_port:?}"
-            )));
-        };
-        let port = if tail.is_empty() {
-            None
-        } else {
-            let Some(port) = tail.strip_prefix(':') else {
-                return Err(CoreError::Config(format!(
-                    "{field} has trailing characters after the IPv6 literal in {host_port:?}"
-                )));
-            };
-            Some(port)
-        };
-        return Ok((host, port, true));
-    }
-    if let Some((host, port)) = host_port.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok((host, Some(port), false));
-        }
-    }
-    Ok((host_port, None, false))
 }
 
 /// Validates a shortcut string such as `Alt+Shift+P`; empty means "disabled".
@@ -569,7 +508,7 @@ mod tests {
         cfg.llm.api_key = "sk-test".to_string();
         cfg.llm.model = "gpt-4o".to_string();
         cfg.tts.speed_scale = 1.25;
-        cfg.asr.hotwords = vec!["小夜".to_string(), "にほんご".to_string()];
+        cfg.asr.hotwords = vec!["灏忓".to_string(), "銇伝銈撱仈".to_string()];
         cfg.window.pet_width = 500;
         cfg
     }
@@ -623,7 +562,7 @@ mod tests {
     fn normalize_trims_and_dedupes() {
         let raw = r#"{
             "llm": {"apiKey": "  sk-trim  ", "model": "  gpt-4o-mini  "},
-            "asr": {"hotwords": [" 小夜 ", "小夜", "", "にほんご"]},
+            "asr": {"hotwords": [" 灏忓 ", "灏忓", "", "銇伝銈撱仈"]},
             "asrExtraIgnored": true,
             "shortcuts": {"pushToTalk": "  Alt+Space  "},
             "network": {"githubProxyPrefix": "  ", "httpProxy": null}
@@ -631,7 +570,7 @@ mod tests {
         let cfg = from_json_str(raw).unwrap();
         assert_eq!(cfg.llm.api_key, "sk-trim");
         assert_eq!(cfg.llm.model, "gpt-4o-mini");
-        assert_eq!(cfg.asr.hotwords, vec!["小夜", "にほんご"]);
+        assert_eq!(cfg.asr.hotwords, vec!["灏忓", "銇伝銈撱仈"]);
         assert_eq!(cfg.shortcuts.push_to_talk, "Alt+Space");
         assert_eq!(cfg.network.github_proxy_prefix, None);
         assert_eq!(cfg.network.http_proxy, None);
@@ -727,7 +666,7 @@ mod tests {
             "http://127.0.0.1:8080",
             "https://user:pass@example.com:443/path?q=1#frag",
             "http://[::1]:8080/v1",
-            "https://例子.测试/v1",
+            "https://渚嬪瓙.娴嬭瘯/v1",
         ] {
             let raw = format!(r#"{{"llm":{{"baseUrl":"{url}"}}}}"#);
             let cfg = from_json_str(&raw).unwrap_or_else(|err| panic!("{url} rejected: {err}"));
@@ -795,38 +734,50 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_atomic_writes_do_not_corrupt_files() {
-        use std::sync::Arc;
+    fn concurrent_writers_replace_the_same_config() {
+        use std::sync::Barrier;
         use std::thread;
 
-        let dir = Arc::new(TempDir::new("config-concurrent"));
-        let mut handles = Vec::new();
-        for worker in 0..4 {
-            let dir = Arc::clone(&dir);
-            handles.push(thread::spawn(move || {
-                for index in 0..10 {
-                    let path = dir.join(&format!("config-{worker}.json"));
-                    let mut cfg = default_config();
-                    cfg.llm.model = format!("worker-{worker}-{index}");
-                    save(&path, &cfg).unwrap();
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
+        let dir = TempDir::new("config-concurrent");
+        let path = dir.join(CONFIG_FILE_NAME);
+        save(&path, &default_config()).unwrap();
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for index in 0..10 {
+                        let marker = format!("worker-{worker}-{index}");
+                        let mut cfg = default_config();
+                        cfg.llm.model.clone_from(&marker);
+                        cfg.asr.model_id = marker;
+                        save(path, &cfg).unwrap();
+                    }
+                });
+            }
+        });
+        let loaded = load(&path).unwrap();
+        assert!((0..4).any(|worker| loaded.llm.model == format!("worker-{worker}-9")));
+        assert_eq!(loaded.llm.model, loaded.asr.model_id);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
-        for worker in 0..4 {
-            let path = dir.join(&format!("config-{worker}.json"));
-            let loaded = load(&path).unwrap();
-            assert_eq!(loaded.llm.model, format!("worker-{worker}-9"));
+    #[test]
+    fn rejects_malformed_url_authorities_without_exposing_credentials() {
+        for raw in [
+            "http://[not-ipv6]:80",
+            "http://%zz",
+            "http://[::1]:+80",
+            "http://localhost:",
+            "http:///localhost",
+            "http://user:secret@[not-ipv6]",
+        ] {
+            let result = from_json_value(serde_json::json!({"llm": {"baseUrl": raw}}));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("llm.baseUrl"), "{raw}: {error}");
+            assert!(!error.contains("secret"));
         }
-        let temp_files: Vec<String> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp-"))
-            .collect();
-        assert!(temp_files.is_empty(), "leftover temp files: {temp_files:?}");
     }
 
     #[test]
@@ -882,11 +833,11 @@ mod tests {
 
         let mut cfg = default_config();
         cfg.llm.api_key = "  sk-spaces  ".to_string();
-        cfg.asr.hotwords = vec![" 小夜 ".to_string(), "小夜".to_string()];
+        cfg.asr.hotwords = vec![" 灏忓 ".to_string(), "灏忓".to_string()];
         save(&path, &cfg).unwrap();
 
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.llm.api_key, "sk-spaces");
-        assert_eq!(loaded.asr.hotwords, vec!["小夜"]);
+        assert_eq!(loaded.asr.hotwords, vec!["灏忓"]);
     }
 }

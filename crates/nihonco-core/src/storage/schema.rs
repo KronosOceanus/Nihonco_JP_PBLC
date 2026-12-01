@@ -1,13 +1,12 @@
 //! Versioned SQLite schema and the migration runner.
 //!
-//! Every migration is applied inside its own transaction and recorded in `schema_migrations`
-//! together with an FNV-1a checksum of its SQL. Re-opening an existing database verifies every
-//! checksum so an accidentally edited (or hand-patched) migration is reported instead of being
-//! silently trusted. `PRAGMA user_version` is kept in sync as a cheap external version marker.
+//! Migration history is validated and pending migrations are applied in one immediate transaction.
+//! Stored SQL checksums catch changes to the recorded migration history; SQLite's
+//! PRAGMA user_version is checked against that history.
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -149,37 +148,35 @@ struct AppliedMigration {
     checksum: String,
 }
 
-pub(crate) fn migrate(conn: &Connection) -> CoreResult<()> {
-    conn.execute_batch(CREATE_MIGRATIONS_TABLE)
+pub(crate) fn migrate(conn: &mut Connection) -> CoreResult<()> {
+    // Lock before reading either version marker. Otherwise two first-open callers can both
+    // decide that the same migration is pending.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+    let user_version: i64 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(storage_err)?;
+    reject_future_version(user_version)?;
 
-    let applied = read_applied(conn)?;
-
+    tx.execute_batch(CREATE_MIGRATIONS_TABLE)
+        .map_err(storage_err)?;
+    let applied = read_applied(&tx)?;
     let max_applied = applied.keys().copied().max().unwrap_or(0);
-    if max_applied > LATEST_SCHEMA_VERSION {
+    reject_future_version(i64::from(max_applied))?;
+    if user_version != i64::from(max_applied) {
         return Err(CoreError::Storage(format!(
-            "database schema version {max_applied} is newer than the supported version \
-             {LATEST_SCHEMA_VERSION}; update Nihonco or restore a compatible backup"
+            "database schema markers disagree: user_version is {user_version}, migration history ends at {max_applied}"
         )));
     }
 
-    // Applied versions must form a contiguous prefix; a gap means the file was tampered with
-    // or written by a build with different migrations.
-    for version in 1..=max_applied {
-        if !applied.contains_key(&version) {
-            return Err(CoreError::Storage(format!(
-                "database schema migrations are not contiguous: version {version} is missing"
-            )));
-        }
-    }
-
     for migration in MIGRATIONS.iter().filter(|m| m.version <= max_applied) {
-        let Some(record) = applied.get(&migration.version) else {
-            return Err(CoreError::Storage(format!(
-                "database schema migration {} was never applied but is older than the current version",
+        let record = applied.get(&migration.version).ok_or_else(|| {
+            CoreError::Storage(format!(
+                "database schema migration {} is missing",
                 migration.version
-            )));
-        };
+            ))
+        })?;
         let expected = checksum(migration.sql);
         if record.name != migration.name || record.checksum != expected {
             return Err(CoreError::Storage(format!(
@@ -190,34 +187,37 @@ pub(crate) fn migrate(conn: &Connection) -> CoreResult<()> {
     }
 
     for migration in MIGRATIONS.iter().filter(|m| m.version > max_applied) {
-        apply(conn, migration)?;
+        apply(&tx, migration)?;
     }
 
+    tx.commit().map_err(storage_err)
+}
+
+fn reject_future_version(version: i64) -> CoreResult<()> {
+    if version > i64::from(LATEST_SCHEMA_VERSION) {
+        return Err(CoreError::Storage(format!(
+            "database schema version {version} is newer than the supported version \
+             {LATEST_SCHEMA_VERSION}; update Nihonco or restore a compatible backup"
+        )));
+    }
     Ok(())
 }
 
-fn apply(conn: &Connection, migration: &Migration) -> CoreResult<()> {
-    let transaction = conn.unchecked_transaction().map_err(storage_err)?;
-    transaction
-        .execute_batch(migration.sql)
-        .map_err(storage_err)?;
-    transaction
-        .execute(
-            "INSERT INTO schema_migrations (version, name, checksum, applied_at_ms) \
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                i64::from(migration.version),
-                migration.name,
-                checksum(migration.sql),
-                now_ms()
-            ],
-        )
-        .map_err(storage_err)?;
-    transaction
-        .pragma_update(None, "user_version", i64::from(migration.version))
-        .map_err(storage_err)?;
-    transaction.commit().map_err(storage_err)?;
-    Ok(())
+fn apply(tx: &Transaction<'_>, migration: &Migration) -> CoreResult<()> {
+    tx.execute_batch(migration.sql).map_err(storage_err)?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at_ms) \
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            i64::from(migration.version),
+            migration.name,
+            checksum(migration.sql),
+            now_ms()
+        ],
+    )
+    .map_err(storage_err)?;
+    tx.pragma_update(None, "user_version", i64::from(migration.version))
+        .map_err(storage_err)
 }
 
 fn read_applied(conn: &Connection) -> CoreResult<HashMap<u32, AppliedMigration>> {

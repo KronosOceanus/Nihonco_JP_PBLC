@@ -20,7 +20,7 @@ use crate::traits::StudyStore;
 
 use super::schema::{latest_schema_version, migrate};
 
-const BUSY_TIMEOUT_MS: i64 = 5_000;
+const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Which daily batch a row belongs to (`daily_batches.kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +102,12 @@ impl SqliteStudyStore {
         Self::initialize(conn, None)
     }
 
-    fn initialize(conn: Connection, path: Option<PathBuf>) -> CoreResult<Self> {
+    fn initialize(mut conn: Connection, path: Option<PathBuf>) -> CoreResult<Self> {
         configure(&conn)?;
-        migrate(&conn)?;
+        migrate(&mut conn)?;
+        if path.is_some() {
+            enable_wal(&conn)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -590,14 +593,39 @@ impl StudyStore for SqliteStudyStore {
 // ============================================================================
 
 fn configure(conn: &Connection) -> CoreResult<()> {
-    conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))
+        .map_err(storage_err)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
-         PRAGMA temp_store = MEMORY;"
-    ))
+         PRAGMA temp_store = MEMORY;",
+    )
     .map_err(storage_err)
+}
+
+fn enable_wal(conn: &Connection) -> CoreResult<()> {
+    // Changing journal mode needs an exclusive lock; SQLite can return BUSY immediately
+    // instead of invoking the busy handler when another opener is also changing modes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(BUSY_TIMEOUT_MS);
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(CoreError::Storage(format!(
+                    "could not enable WAL: SQLite returned journal mode {mode}"
+                )));
+            }
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(storage_err(err)),
+        }
+    }
 }
 
 // ============================================================================
