@@ -2432,6 +2432,7 @@ version = "2.0.0-alpha.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",
@@ -2439,6 +2440,7 @@ dependencies = [
  "sha2",
  "specta",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "url",
 ]
 
