@@ -18,27 +18,49 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, ApiError> {
 
 #[tauri::command]
 #[specta::specta]
-pub fn update_config(
-    state: State<'_, AppState>,
-    config: AppConfig,
-) -> Result<AppConfig, ApiError> {
+pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, ApiError> {
     state.core.update_config(config).map_err(ApiError::from)
 }
 
 #[tauri::command]
 #[specta::specta]
 pub fn open_settings_window(app: AppHandle) -> Result<(), ApiError> {
-    window::show_settings(&app).map_err(|message| ApiError {
-        code: "WINDOW_ERROR".to_string(),
-        message,
-    })
+    window::show_settings(&app).map_err(window_error)
 }
 
 #[tauri::command]
 #[specta::specta]
 pub fn set_pet_click_through(app: AppHandle, ignore: bool) -> Result<(), ApiError> {
-    window::set_pet_ignore_cursor(&app, ignore).map_err(|message| ApiError {
+    window::set_pet_ignore_cursor(&app, ignore).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn hide_settings_window(app: AppHandle) -> Result<(), ApiError> {
+    window::hide_settings(&app).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_pet_cursor_position(app: AppHandle) -> Result<[f64; 2], ApiError> {
+    window::pet_cursor_position(&app).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn start_pet_drag(app: AppHandle) -> Result<(), ApiError> {
+    window::start_pet_drag(&app).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn resize_pet_window(app: AppHandle, width: u32, height: u32) -> Result<(), ApiError> {
+    window::resize_pet(&app, width, height).map_err(window_error)
+}
+
+fn window_error(error: tauri::Error) -> ApiError {
+    ApiError {
         code: "WINDOW_ERROR".to_string(),
-        message,
-    })
+        message: error.to_string(),
+    }
 }

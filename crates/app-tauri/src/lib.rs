@@ -30,6 +30,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::app::update_config,
         commands::app::open_settings_window,
         commands::app::set_pet_click_through,
+        commands::app::hide_settings_window,
+        commands::app::get_pet_cursor_position,
+        commands::app::start_pet_drag,
+        commands::app::resize_pet_window,
         commands::audio::list_tts_speakers,
         commands::audio::synthesize_tts,
         commands::audio::unload_idle_tts,
@@ -67,11 +71,10 @@ pub fn run() {
 
     #[cfg(debug_assertions)]
     {
-        let bindings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/src/bindings.ts");
-        if let Err(err) = export_typescript_bindings_to(&bindings_path) {
-            eprintln!("warning: {err}");
-        }
+        let bindings_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/bindings.ts");
+        export_typescript_bindings_to(&bindings_path)
+            .expect("exporting web/src/bindings.ts should succeed");
     }
 
     tauri::Builder::default()
@@ -93,8 +96,8 @@ mod tests {
 
     #[test]
     fn export_typescript_bindings() {
-        let bindings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/src/bindings.ts");
+        let bindings_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/bindings.ts");
         export_typescript_bindings_to(&bindings_path)
             .expect("exporting web/src/bindings.ts should succeed");
         assert!(
