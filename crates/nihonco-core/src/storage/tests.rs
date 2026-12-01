@@ -634,6 +634,12 @@ fn enrich_cache_roundtrip_and_expiry() {
         Some(r#"{"gloss":"cat-2"}"#.to_string())
     );
     assert_eq!(store.get_enrich_cache("missing", 0).expect("missing"), None);
+    assert_eq!(store.clear_enrich_cache().expect("clear cache"), 1);
+    assert_eq!(
+        store.get_enrich_cache("word:猫", 0).expect("cleared"),
+        None
+    );
+    assert_eq!(store.clear_enrich_cache().expect("clear empty"), 0);
 }
 
 #[test]

@@ -356,6 +356,16 @@ impl SqliteStudyStore {
         })
     }
 
+    /// Removes all entries from `enrich_cache` and returns the deleted row count.
+    pub fn clear_enrich_cache(&self) -> CoreResult<u64> {
+        self.with_conn(|conn| {
+            let deleted = conn
+                .execute("DELETE FROM enrich_cache", [])
+                .map_err(storage_err)?;
+            Ok(deleted as u64)
+        })
+    }
+
     // ---- ASR logs & maintenance ----
 
     /// Appends an ASR log row; `conv_log_id` must reference an existing `conv_logs` row.
