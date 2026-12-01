@@ -10,12 +10,13 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 export const commands = {
 	getAppHealth: (options?: InvokeOptions) => __TAURI_INVOKE<AppHealth_Serialize>("get_app_health", undefined, options),
 	getConfig: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("get_config", undefined, options),
-	updateConfig: (config: AppConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config }, options),
+	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
 	openSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", undefined, options),
 	setPetClickThrough: (ignore: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_click_through", { ignore }, options),
 	hideSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_settings_window", undefined, options),
 	getPetCursorPosition: (options?: InvokeOptions) => __TAURI_INVOKE<[(number | null), (number | null)]>("get_pet_cursor_position", undefined, options),
 	startPetDrag: (options?: InvokeOptions) => __TAURI_INVOKE<null>("start_pet_drag", undefined, options),
+	beginPetDrag: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("begin_pet_drag", { grabX, grabY }, options),
 	resizePetWindow: (width: number, height: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("resize_pet_window", { width, height }, options),
 	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
@@ -25,6 +26,10 @@ export const commands = {
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
 	unloadIdleTts: (options?: InvokeOptions) => __TAURI_INVOKE<null>("unload_idle_tts", undefined, options),
 	transcribeAsr: (req: AsrTranscribeRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AsrResult_Serialize>("transcribe_asr", { req }, options),
+	getMicStatus: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("get_mic_status", undefined, options),
+	startMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_mic_recording", undefined, options),
+	stopMicAndTranscribe: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options }, _options),
+	cancelMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("cancel_mic_recording", undefined, options),
 	tokenizeJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<Token[]>("tokenize_jp", { text }, options),
 	furiganaJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<RubySpan_Serialize[]>("furigana_jp", { text }, options),
 	runChatTurn: (req: ChatTurnRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ChatTurnResponse_Serialize>("run_chat_turn", { req }, options),
@@ -400,6 +405,44 @@ export type MicKeepAliveMode =
 "timed" | 
 /**  Open the mic only when recording starts and release it immediately on stop. */
 "onDemand";
+
+/**  Live status of the native OS microphone capture engine. */
+export type MicStatusDto = MicStatusDto_Serialize | MicStatusDto_Deserialize;
+
+/**  Live status of the native OS microphone capture engine. */
+export type MicStatusDto_Deserialize = {
+	deviceName?: string | null,
+	isBluetooth: boolean,
+	effectiveMode: MicKeepAliveMode,
+	streamOpen: boolean,
+	recording: boolean,
+};
+
+/**  Live status of the native OS microphone capture engine. */
+export type MicStatusDto_Serialize = {
+	deviceName: string | null,
+	isBluetooth: boolean,
+	effectiveMode: MicKeepAliveMode,
+	streamOpen: boolean,
+	recording: boolean,
+};
+
+/**  Result of stopping native OS microphone capture and running ASR in-process. */
+export type MicTranscribeResult = MicTranscribeResult_Serialize | MicTranscribeResult_Deserialize;
+
+/**  Result of stopping native OS microphone capture and running ASR in-process. */
+export type MicTranscribeResult_Deserialize = {
+	asr: AsrResult_Deserialize,
+	durationMs: number,
+	micStatus: MicStatusDto_Deserialize,
+};
+
+/**  Result of stopping native OS microphone capture and running ASR in-process. */
+export type MicTranscribeResult_Serialize = {
+	asr: AsrResult_Serialize,
+	durationMs: number,
+	micStatus: MicStatusDto_Serialize,
+};
 
 export type NetworkConfig = NetworkConfig_Serialize | NetworkConfig_Deserialize;
 

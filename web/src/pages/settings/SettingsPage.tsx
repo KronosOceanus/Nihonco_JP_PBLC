@@ -1,7 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { commands, type AppConfig_Serialize, type AssetManifestItem, type MicKeepAliveMode } from "../../bindings";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  commands,
+  type AppConfig_Serialize,
+  type AssetManifestItem,
+  type MicKeepAliveMode,
+  type MicStatusDto,
+} from "../../bindings";
 import { errorMessage } from "../../errors";
-import { MIC_STATUS_CHANNEL, type MicStatus } from "../../recorder";
 
 const micModes = {
   alwaysOn: {
@@ -31,12 +36,26 @@ export function SettingsPage() {
   const [assetError, setAssetError] = useState("");
   const [saving, setSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
-  const [micStatus, setMicStatus] = useState<MicStatus>();
+  const [micStatus, setMicStatus] = useState<MicStatusDto>();
+  const [micStatusError, setMicStatusError] = useState("");
+  const micStatusRevision = useRef(0);
   const [micMode, setMicMode] = useState<MicKeepAliveMode>("alwaysOn");
   const [releaseSeconds, setReleaseSeconds] = useState("");
   const [autoDowngrade, setAutoDowngrade] = useState(true);
   const [preloadOnStartup, setPreloadOnStartup] = useState(false);
   const [startupGreeting, setStartupGreeting] = useState(false);
+
+  const refreshMicStatus = useCallback(async () => {
+    const revision = ++micStatusRevision.current;
+    try {
+      const status = await commands.getMicStatus();
+      if (micStatusRevision.current !== revision) return;
+      setMicStatus(status);
+      setMicStatusError("");
+    } catch (failure) {
+      if (micStatusRevision.current === revision) setMicStatusError(errorMessage(failure));
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -60,29 +79,33 @@ export function SettingsPage() {
     }).catch((failure) => {
       if (active) setAssetError(errorMessage(failure));
     });
-    const channel = new BroadcastChannel(MIC_STATUS_CHANNEL);
-    channel.onmessage = ({ data }: MessageEvent<MicStatus | "request">) => {
-      if (data !== "request") setMicStatus(data);
-    };
-    channel.postMessage("request");
+    void refreshMicStatus();
+    window.addEventListener("focus", refreshMicStatus);
+    const timer = window.setInterval(() => {
+      if (document.hasFocus()) void refreshMicStatus();
+    }, 1200);
     return () => {
       active = false;
-      channel.close();
+      micStatusRevision.current++;
+      clearInterval(timer);
+      window.removeEventListener("focus", refreshMicStatus);
     };
-  }, []);
+  }, [refreshMicStatus]);
 
-  async function saveConfig(next: AppConfig_Serialize, report: (status: string) => void) {
+  async function saveConfig(
+    next: AppConfig_Serialize,
+    scope: "avatar" | "voice",
+    report: (status: string) => void,
+  ) {
     setSaving(true);
     report("");
     try {
-      setConfig(await commands.updateConfig(next));
-      const channel = new BroadcastChannel("nihonco-config");
-      channel.postMessage("updated");
-      channel.close();
+      setConfig(await commands.updateConfig(next, scope));
       report("已保存并应用");
     } catch (failure) {
       report(errorMessage(failure));
     } finally {
+      if (scope === "voice") void refreshMicStatus();
       setSaving(false);
     }
   }
@@ -108,7 +131,7 @@ export function SettingsPage() {
         cubismCorePath: core || null,
         live2dModelPath: model || null,
       },
-    }, setStatus);
+    }, "avatar", setStatus);
   }
 
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
@@ -123,7 +146,7 @@ export function SettingsPage() {
       ...config,
       tts: { ...config.tts, preloadOnStartup, startupGreeting },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
-    }, setVoiceStatus);
+    }, "voice", setVoiceStatus);
   }
 
   return (
@@ -246,12 +269,15 @@ export function SettingsPage() {
           </fieldset>
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded bg-slate-50 p-2" aria-live="polite">
             <dt>默认麦克风</dt>
-            <dd>{micStatus?.label ?? "等待系统提供设备名称"}</dd>
+            <dd>{micStatus ? micStatus.deviceName ?? "未连接" : "读取中…"}</dd>
             <dt>蓝牙通话麦</dt>
-            <dd>{micStatus?.label ? (micStatus.bluetooth ? "是" : "否") : "待检测"}</dd>
+            <dd>{micStatus?.deviceName ? (micStatus.isBluetooth ? "是" : "否") : "待检测"}</dd>
             <dt>实际生效模式</dt>
-            <dd>{micStatus ? micModes[micStatus.mode].name : "读取中…"}</dd>
+            <dd>{micStatus ? micModes[micStatus.effectiveMode].name : "读取中…"}</dd>
+            <dt>采集状态</dt>
+            <dd>{micStatus ? micStatus.recording ? "录音中" : micStatus.streamOpen ? "设备保活中" : "设备已释放" : "读取中…"}</dd>
           </dl>
+          {micStatusError && <p role="status" className="text-red-800">{micStatusError}</p>}
           <button
             type="submit"
             className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer"

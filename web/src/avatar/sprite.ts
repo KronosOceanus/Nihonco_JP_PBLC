@@ -42,6 +42,7 @@ const artwork = `
 
 export class FallbackSpriteAvatar implements AvatarController {
   private svg: SVGSVGElement | null = null;
+  private offsetY = 0;
   private expression = "neutral";
   private tapTimer = 0;
   private sway: Animation | undefined;
@@ -51,6 +52,7 @@ export class FallbackSpriteAvatar implements AvatarController {
     const template = document.createElement("template");
     template.innerHTML = artwork;
     this.svg = template.content.querySelector("svg")!;
+    this.setOffsetY(this.offsetY);
     container.append(this.svg);
   }
 
@@ -75,6 +77,11 @@ export class FallbackSpriteAvatar implements AvatarController {
 
   setLookTarget(): void {
     // The built-in art has fixed eye positions.
+  }
+
+  setOffsetY(offsetY: number): void {
+    this.offsetY = offsetY;
+    if (this.svg) this.svg.style.transform = `translateY(${offsetY * 100}%)`;
   }
 
   tap(): void {

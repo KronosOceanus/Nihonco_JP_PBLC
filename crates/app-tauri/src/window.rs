@@ -3,7 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{
@@ -13,10 +15,18 @@ use tauri::{
 
 use crate::AppState;
 
+#[cfg(windows)]
+mod drag;
+
 const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
+pub const PET_CONFIG_UPDATED: &str = "pet-config-updated";
+
+#[derive(Default)]
+struct PetDragState(Arc<AtomicBool>);
 
 pub fn init_windows(app: &App) -> tauri::Result<()> {
+    app.manage(PetDragState::default());
     // Build WebView windows only after `app.manage(AppState)` has run so embedded frontend
     // scripts can never race IPC commands (`get_config`, `get_app_health`) during startup.
     let pet = ensure_window(app, "pet")?;
@@ -26,7 +36,11 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     if let Some(geometry) = Geometry::load(&path)? {
         geometry.restore(&pet)?;
     }
-    app.manage(remember_geometry(&pet, path)?);
+    app.manage(remember_geometry(
+        &pet,
+        path,
+        app.state::<PetDragState>().0.clone(),
+    )?);
     let settings_for_close = settings.clone();
     settings.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -128,6 +142,9 @@ pub fn quit(app: &AppHandle) {
 }
 
 pub fn set_pet_ignore_cursor(app: &AppHandle, ignore: bool) -> tauri::Result<()> {
+    if ignore && app.state::<PetDragState>().0.load(Ordering::Acquire) {
+        return Ok(());
+    }
     get_window(app, "pet")?.set_ignore_cursor_events(ignore)
 }
 
@@ -144,6 +161,49 @@ pub fn pet_cursor_position(app: &AppHandle) -> tauri::Result<[f64; 2]> {
 
 pub fn start_pet_drag(app: &AppHandle) -> tauri::Result<()> {
     get_window(app, "pet")?.start_dragging()
+}
+
+pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Result<()> {
+    #[cfg(windows)]
+    {
+        if !grab_x.is_finite() || !grab_y.is_finite() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid pet drag anchor").into(),
+            );
+        }
+        let pet = get_window(app, "pet")?;
+        let state = app.state::<PetDragState>();
+        let Some(_active) = drag::ActiveDrag::begin(&state.0) else {
+            return Ok(());
+        };
+        pet.set_ignore_cursor_events(false)?;
+        let outer = pet.outer_position()?;
+        let inner = pet.inner_position()?;
+        let result = drag::follow_cursor(
+            pet.hwnd()?.0 as isize,
+            grab_x + f64::from(inner.x - outer.x),
+            grab_y + f64::from(inner.y - outer.y),
+        );
+
+        // The native moves are posted to the window thread. Capture the final geometry there.
+        let writer = app.state::<GeometryWriter>().inner().clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            if send.send(writer.flush(&pet)).is_err() {
+                eprintln!("Pet drag finished after its geometry receiver closed");
+            }
+        })?;
+        let saved = receive
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        result?;
+        saved
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (grab_x, grab_y);
+        start_pet_drag(app)
+    }
 }
 
 pub fn resize_pet(app: &AppHandle, width: u32, height: u32) -> tauri::Result<()> {
@@ -339,7 +399,11 @@ impl GeometryWriter {
     }
 }
 
-fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<GeometryWriter> {
+fn remember_geometry(
+    pet: &WebviewWindow,
+    path: PathBuf,
+    dragging: Arc<AtomicBool>,
+) -> io::Result<GeometryWriter> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -387,6 +451,9 @@ fn remember_geometry(pet: &WebviewWindow, path: PathBuf) -> io::Result<GeometryW
             }
         }
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if dragging.load(Ordering::Acquire) {
+                return;
+            }
             let result = (|| -> tauri::Result<()> {
                 if let Some(geometry) = Geometry::capture(&window)? {
                     event_writer

@@ -32,6 +32,7 @@ input, textarea, [contenteditable="true"] {
   flex: 1 1 0;
   width: 100%;
   min-height: 0;
+  overflow: hidden;
   cursor: grab;
   touch-action: none;
 }

@@ -56,6 +56,8 @@ export class Live2dAvatar implements AvatarController {
   private mouth = 0;
   private pixel = new Uint8Array(4);
   private lookTarget = { x: 0, y: 0 };
+  private offsetY = 0;
+  private baseY = 0;
 
   constructor(private readonly options: Live2dOptions) {}
 
@@ -126,7 +128,8 @@ export class Live2dAvatar implements AvatarController {
         renderer.resize(width, height);
         const scale = Math.min(width / internal.width, height / internal.height) * (this.options.scale ?? 1);
         model.scale.set(scale);
-        model.position.set((width - internal.width * scale) / 2, height - internal.height * scale);
+        this.baseY = height - internal.height * scale;
+        model.position.set((width - internal.width * scale) / 2, this.baseY + height * this.offsetY);
       };
       this.observer = new ResizeObserver(resize);
       this.observer.observe(container);
@@ -146,9 +149,16 @@ export class Live2dAvatar implements AvatarController {
     const rect = this.renderer?.view.getBoundingClientRect();
     if (!rect?.width || !rect.height) return;
     const x = (clientX - rect.left - rect.width / 2) / (rect.width * 0.75);
-    const y = (rect.top + rect.height * 0.32 - clientY) / (rect.height * 0.75);
+    const y = (rect.top + rect.height * (0.32 + this.offsetY) - clientY) / (rect.height * 0.75);
     const extent = Math.max(1, Math.hypot(x, y));
     this.lookTarget = { x: x / extent, y: y / extent };
+  }
+
+  setOffsetY(offsetY: number): void {
+    this.offsetY = offsetY;
+    if (this.model && this.renderer) {
+      this.model.y = this.baseY + this.renderer.screen.height * offsetY;
+    }
   }
 
   tap(): void {
