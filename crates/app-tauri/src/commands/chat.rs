@@ -1,18 +1,19 @@
 use nihonco_core::dto::{ChatTurnRequest, ChatTurnResponse, LlmTestResult, LookupResult};
-use nihonco_core::{ApiError, CoreError, CoreResult};
+use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
-use tauri::State;
+use tauri::{AppHandle, State};
 
+use super::database_worker;
+use super::dto::{ScenePresetDto, ScenePresets};
 use crate::AppState;
 
 #[tauri::command]
 #[specta::specta]
 pub async fn run_chat_turn(
-    state: State<'_, AppState>,
+    app: AppHandle,
     req: ChatTurnRequest,
 ) -> Result<ChatTurnResponse, ApiError> {
-    let core = state.core.clone();
-    chat_worker(move || core.run_chat_turn(&req)).await
+    database_worker(app, move |state| state.core.run_chat_turn(&req)).await
 }
 
 #[tauri::command]
@@ -23,6 +24,57 @@ pub async fn lookup_word(
 ) -> Result<LookupResult, ApiError> {
     let core = state.core.clone();
     chat_worker(move || core.lookup_word(&query)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn enrich_word(app: AppHandle, query: String) -> Result<LookupResult, ApiError> {
+    database_worker(app, move |state| state.core.enrich_word(&query)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn list_scenes(state: State<'_, AppState>) -> ScenePresets {
+    ScenePresets(
+        state
+            .core
+            .list_scenes()
+            .iter()
+            .map(|scene| ScenePresetDto {
+                id: scene.id.into(),
+                titleJa: scene.title_ja.into(),
+                titleZh: scene.title_zh.into(),
+                descriptionZh: scene.description_zh.into(),
+            })
+            .collect(),
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_active_scene(state: State<'_, AppState>) -> Option<String> {
+    active_scene(&state.core)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_active_scene(
+    state: State<'_, AppState>,
+    scene_id: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    select_scene(&state.core, scene_id).map_err(ApiError::from)
+}
+
+fn active_scene(core: &CoreService) -> Option<String> {
+    core.active_scene().map(|scene| scene.id.to_string())
+}
+
+pub(crate) fn select_scene(
+    core: &CoreService,
+    scene_id: Option<String>,
+) -> CoreResult<Option<String>> {
+    core.set_active_scene(scene_id)?;
+    Ok(active_scene(core))
 }
 
 #[tauri::command]

@@ -7,4 +7,22 @@ pub mod app;
 pub mod assets;
 pub mod audio;
 pub mod chat;
+pub(crate) mod dto;
 pub mod study;
+
+use nihonco_core::{ApiError, CoreError, CoreResult};
+use tauri::{async_runtime::spawn_blocking, AppHandle, Manager};
+
+use crate::AppState;
+
+async fn database_worker<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppState) -> CoreResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    Ok(spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.with_database_write(|| work(&state))
+    })
+    .await
+    .map_err(|error| CoreError::Storage(format!("database worker failed: {error}")))??)
+}

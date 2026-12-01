@@ -3,8 +3,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
 use nihonco_audio::mic::NativeMicRecorder;
@@ -19,9 +19,11 @@ use nihonco_core::dto::{
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
-use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
+use nihonco_core::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 use nihonco_core::{CoreError, CoreResult, CoreService};
 use tauri::{App, Manager};
+
+use crate::commands::dto::{CacheClearSummaryDto, WordbookPageDto};
 
 #[cfg(test)]
 mod tests;
@@ -31,12 +33,14 @@ const DEFAULT_AVATAR_FRAME_RATES: [u32; 2] = [60, 30];
 
 pub struct AppState {
     pub core: Arc<CoreService>,
+    pub store: Arc<SqliteStudyStore>,
     pub mic: Arc<NativeMicRecorder>,
+    database_writes: RwLock<()>,
     config_path: PathBuf,
     config_write: Mutex<()>,
     runtime_root: PathBuf,
     user_data: PathBuf,
-    downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    downloads: Arc<Mutex<AssetOperations>>,
     avatar_frame_rates_path: PathBuf,
     avatar_frame_rates: Mutex<[u32; 2]>,
     tts_idle_secs: Arc<AtomicU32>,
@@ -100,11 +104,13 @@ impl AppState {
             bundled_data
         };
         core.set_data_dir(data_dir)?;
-        core.set_lookup_cache(store)?;
+        core.set_lookup_cache(store.clone())?;
 
         Ok(Self {
             mic,
             core: Arc::new(core),
+            store,
+            database_writes: RwLock::new(()),
             config_path,
             config_write: Mutex::new(()),
             runtime_root: root,
@@ -121,6 +127,119 @@ impl AppState {
         let mut health = self.core.health()?;
         health.tokenizer_ready = self.tokenizer_ready;
         Ok(health)
+    }
+
+    // Persistent commands may run concurrently. A backup excludes writers while it
+    // checkpoints SQLite and copies the main database file.
+    pub(crate) fn with_database_write<T>(
+        &self,
+        work: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let _write = self.database_writes.read().map_err(database_lock_error)?;
+        work()
+    }
+
+    pub(crate) fn wordbook_page(&self, limit: u32, offset: u32) -> CoreResult<WordbookPageDto> {
+        Ok(WordbookPageDto {
+            total: self.store.count_words()? as f64,
+            items: self.store.list_words(limit, offset)?,
+        })
+    }
+
+    pub(crate) fn open_data_dir(&self) -> CoreResult<()> {
+        let dir = self
+            .config_path
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .ok_or_else(|| CoreError::NotFound("应用数据目录不存在".into()))?;
+        #[cfg(windows)]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(dir)
+                .spawn()?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            Err(CoreError::NotImplemented(
+                "打开数据目录暂仅支持 Windows".into(),
+            ))
+        }
+    }
+
+    pub(crate) fn clear_app_cache(&self) -> CoreResult<CacheClearSummaryDto> {
+        let enrich_entries = self.store.clear_enrich_cache()?;
+        let downloads = self.downloads.lock().map_err(asset_lock_error)?;
+        let mut protected = Vec::new();
+        for definition in assets::builtin_asset_definitions() {
+            let asset = definition.manifest;
+            if let Some(name) = asset
+                .local_path
+                .filter(|_| downloads.contains_key(&asset.id))
+            {
+                let dir = self.asset_destination(asset.kind);
+                protected.extend([
+                    dir.join(format!("{name}.part")),
+                    dir.join(format!("{name}.import.part")),
+                ]);
+            }
+        }
+
+        let mut summary = CacheClearSummaryDto {
+            enrichEntries: enrich_entries as f64,
+            ..Default::default()
+        };
+        clear_partial_files(&self.user_data, &protected, &mut summary)?;
+        Ok(summary)
+    }
+
+    pub(crate) fn export_data_backup(&self, target_dir: &Path) -> CoreResult<PathBuf> {
+        if target_dir.as_os_str().is_empty() {
+            return Err(CoreError::InvalidInput("请输入备份目标目录".into()));
+        }
+        let target = std::path::absolute(target_dir)?;
+        fs::create_dir_all(&target)?;
+        let _database = self.database_writes.write().map_err(database_lock_error)?;
+        let _config = self.config_write.lock().map_err(config_lock_error)?;
+        let database = self
+            .store
+            .path()
+            .ok_or_else(|| CoreError::Storage("没有可备份的数据库文件".into()))?;
+        self.store.checkpoint()?;
+        let mut wal = database.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = Path::new(&wal);
+        verify_empty_wal(wal)?;
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let name = format!("nihonco-backup-{timestamp}");
+        let pending = target.join(format!("{name}.incomplete"));
+        let backup = target.join(name);
+        fs::create_dir(&pending)?;
+        let result = (|| -> CoreResult<()> {
+            match fs::copy(&self.config_path, pending.join("config.json")) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    config::save(&pending.join("config.json"), &self.core.get_config()?)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            fs::copy(database, pending.join("nihonco.db"))?;
+            verify_empty_wal(wal)?;
+            fs::rename(&pending, &backup)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(pending.join("config.json"));
+            let _ = fs::remove_file(pending.join("nihonco.db"));
+            let _ = fs::remove_dir(&pending);
+        }
+        result?;
+        Ok(backup)
     }
 
     pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
@@ -177,12 +296,20 @@ impl AppState {
     }
 
     pub fn begin_download(&self, id: String) -> CoreResult<AssetDownload> {
+        self.begin_asset_operation(id, true)
+    }
+
+    pub(crate) fn begin_asset_import(&self, id: String) -> CoreResult<AssetDownload> {
+        self.begin_asset_operation(id, false)
+    }
+
+    fn begin_asset_operation(&self, id: String, cancellable: bool) -> CoreResult<AssetDownload> {
         let mut downloads = self.downloads.lock().map_err(asset_lock_error)?;
         let Entry::Vacant(entry) = downloads.entry(id.clone()) else {
-            return Err(CoreError::Asset(format!("资源正在下载：{id}")));
+            return Err(CoreError::Asset(format!("资源正在下载或导入：{id}")));
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        entry.insert(cancelled.clone());
+        entry.insert(cancellable.then(|| cancelled.clone()));
         Ok(AssetDownload {
             id,
             cancelled,
@@ -192,10 +319,13 @@ impl AppState {
 
     pub fn cancel_download(&self, id: &str) -> CoreResult<bool> {
         let downloads = self.downloads.lock().map_err(asset_lock_error)?;
-        Ok(downloads.get(id).is_some_and(|token| {
-            token.store(true, Ordering::Relaxed);
-            true
-        }))
+        Ok(downloads
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_some_and(|token| {
+                token.store(true, Ordering::Relaxed);
+                true
+            }))
     }
 
     pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<()> {
@@ -374,10 +504,86 @@ impl AppState {
     }
 }
 
+type AssetOperations = HashMap<String, Option<Arc<AtomicBool>>>;
+
 pub struct AssetDownload {
     id: String,
     pub cancelled: Arc<AtomicBool>,
-    downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    downloads: Arc<Mutex<AssetOperations>>,
+}
+
+fn verify_empty_wal(path: &Path) -> CoreResult<()> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.len() > 0 => Err(CoreError::Storage(
+            "数据库仍有待落盘数据，请关闭其他访问数据库的程序后重试备份".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn clear_partial_files(
+    dir: &Path,
+    protected: &[PathBuf],
+    summary: &mut CacheClearSummaryDto,
+) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() || is_link(&metadata) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            clear_partial_files(&path, protected, summary)?;
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+            && !protected
+                .iter()
+                .any(|active| same_asset_path(active, &path))
+        {
+            fs::remove_file(path)?;
+            summary.partialFiles += 1.0;
+            summary.freedBytes += metadata.len() as f64;
+        }
+    }
+    Ok(())
+}
+
+fn same_asset_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    return left.as_os_str().eq_ignore_ascii_case(right.as_os_str());
+    #[cfg(not(windows))]
+    return left == right;
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn database_lock_error<T>(error: std::sync::PoisonError<T>) -> CoreError {
+    CoreError::Storage(format!("locking database writes: {error}"))
 }
 
 impl Drop for AssetDownload {

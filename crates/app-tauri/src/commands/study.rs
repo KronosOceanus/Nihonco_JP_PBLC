@@ -1,71 +1,113 @@
 use nihonco_core::dto::{
     MemoryEpisode, MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
-    VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch,
+    PatternEntry, VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch,
 };
-use nihonco_core::ApiError;
-use tauri::State;
+use nihonco_core::traits::StudyStore;
+use nihonco_core::{ApiError, CoreError, CoreResult};
+use tauri::{async_runtime::spawn_blocking, AppHandle, State};
 
+use super::database_worker;
+use super::dto::WordbookPageDto;
 use crate::AppState;
 
 #[tauri::command]
 #[specta::specta]
-pub fn get_vocab_daily_batch(state: State<'_, AppState>) -> Result<VocabDailyBatch, ApiError> {
-    state.core.get_vocab_daily_batch().map_err(ApiError::from)
+pub async fn get_vocab_daily_batch(
+    state: State<'_, AppState>,
+) -> Result<VocabDailyBatch, ApiError> {
+    let core = state.core.clone();
+    study_worker(move || core.get_vocab_daily_batch()).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn submit_vocab_answer(
-    state: State<'_, AppState>,
+pub async fn submit_vocab_answer(
+    app: AppHandle,
     req: VocabAnswerRequest,
 ) -> Result<VocabAnswerResult, ApiError> {
-    state.core.submit_vocab_answer(&req).map_err(ApiError::from)
+    database_worker(app, move |state| state.core.submit_vocab_answer(&req)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn get_pattern_daily_batch(state: State<'_, AppState>) -> Result<PatternDailyBatch, ApiError> {
-    state.core.get_pattern_daily_batch().map_err(ApiError::from)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn submit_pattern_answer(
+pub async fn get_pattern_daily_batch(
     state: State<'_, AppState>,
+) -> Result<PatternDailyBatch, ApiError> {
+    let core = state.core.clone();
+    study_worker(move || core.get_pattern_daily_batch()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn submit_pattern_answer(
+    app: AppHandle,
     req: PatternAnswerRequest,
 ) -> Result<PatternAnswerResult, ApiError> {
-    state
-        .core
-        .submit_pattern_answer(&req)
-        .map_err(ApiError::from)
+    database_worker(app, move |state| state.core.submit_pattern_answer(&req)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn get_memory_profile(state: State<'_, AppState>) -> Result<MemoryProfile, ApiError> {
-    state.core.get_memory_profile().map_err(ApiError::from)
+pub async fn get_memory_profile(state: State<'_, AppState>) -> Result<MemoryProfile, ApiError> {
+    let core = state.core.clone();
+    study_worker(move || core.get_memory_profile()).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn save_memory_profile(
-    state: State<'_, AppState>,
-    profile: MemoryProfile,
-) -> Result<(), ApiError> {
-    state
-        .core
-        .save_memory_profile(&profile)
-        .map_err(ApiError::from)
+pub async fn save_memory_profile(app: AppHandle, profile: MemoryProfile) -> Result<(), ApiError> {
+    database_worker(app, move |state| state.core.save_memory_profile(&profile)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn list_memory_episodes(
+pub async fn list_memory_episodes(
     state: State<'_, AppState>,
     limit: u32,
 ) -> Result<Vec<MemoryEpisode>, ApiError> {
-    state
-        .core
-        .list_memory_episodes(limit)
-        .map_err(ApiError::from)
+    let core = state.core.clone();
+    study_worker(move || core.list_memory_episodes(limit)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn extract_memory_from_recent(app: AppHandle) -> Result<(), ApiError> {
+    database_worker(app, |state| state.core.extract_memory_from_recent()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_wordbook(
+    app: AppHandle,
+    limit: u32,
+    offset: u32,
+) -> Result<WordbookPageDto, ApiError> {
+    use tauri::Manager;
+
+    study_worker(move || app.state::<AppState>().wordbook_page(limit, offset)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_wordbook_entry(app: AppHandle, word: String) -> Result<bool, ApiError> {
+    database_worker(app, move |state| state.store.delete_word(&word)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_pattern_progress(
+    state: State<'_, AppState>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<PatternEntry>, ApiError> {
+    let store = state.store.clone();
+    study_worker(move || store.list_patterns(limit, offset)).await
+}
+
+async fn study_worker<T: Send + 'static>(
+    work: impl FnOnce() -> CoreResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    Ok(spawn_blocking(work)
+        .await
+        .map_err(|error| CoreError::Storage(format!("study worker failed: {error}")))??)
 }

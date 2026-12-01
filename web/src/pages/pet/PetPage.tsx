@@ -7,22 +7,25 @@ import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
   commands,
   type AppConfig_Serialize,
+  type AppMode,
   type AsrBackendInfo_Serialize,
   type AsrBackendKind,
   type ChatTurnResponse_Serialize,
   type LookupResult_Serialize,
   type MicStatusDto,
+  type ScenePresetDto,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { positionPetDialog, positionPetLookup } from "./dialogLayout";
 import { JapaneseText } from "./JapaneseText";
+import { DailyStudyCard, useDailyStudy } from "./DailyStudy";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
-type ChatMode = "chat" | "explain";
+type ChatMode = Extract<AppMode, "chat" | "explain">;
 
 interface Turn {
   stage: Exclude<Stage, "idle">;
-  mode: ChatMode;
+  mode: AppMode;
   requestedEnd: "submit" | "cancel" | null;
   micStart?: Promise<MicStatusDto>;
 }
@@ -92,6 +95,7 @@ const stageLabels: Record<Stage, string> = {
   processing: "生成回复…",
   playing: "打断并录音",
 };
+const modeLabels = { chat: "会話", explain: "解説", vocab: "単語", pattern: "例文" } satisfies Record<AppMode, string>;
 
 function greetingText(): string {
   const hour = new Date().getHours();
@@ -151,16 +155,39 @@ export function PetPage() {
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
-  const [mode, setMode] = useState<ChatMode>("chat");
+  const [mode, setMode] = useState<AppMode>("chat");
   const [input, setInput] = useState("");
   const [furigana, setFurigana] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [reply, setReply] = useState<{ mode: ChatMode; response: ChatTurnResponse_Serialize }>();
-  const [lookup, setLookup] = useState<{ query: string; result?: LookupResult_Serialize; error?: string }>();
+  const [lookup, setLookup] = useState<{
+    query: string;
+    result?: LookupResult_Serialize;
+    error?: string;
+    enriching?: boolean;
+  }>();
   const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
   const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
   const [healthError, setHealthError] = useState("");
   const [showLlmSetup, setShowLlmSetup] = useState(false);
+  const [scenes, setScenes] = useState<ScenePresetDto[]>([]);
+  const [activeScene, setActiveScene] = useState<string | null>(null);
+  const [sceneBusy, setSceneBusy] = useState(false);
+  const studyMode = mode === "vocab" || mode === "pattern" ? mode : null;
+  const study = useDailyStudy(studyMode);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([commands.listScenes(), commands.getActiveScene()]).then(([presets, selected]) => {
+      if (active) {
+        setScenes(presets);
+        setActiveScene(selected);
+      }
+    }).catch((failure) => {
+      if (active) setError(errorMessage(failure));
+    });
+    return () => { active = false; };
+  }, []);
 
   const scheduleDialog = useCallback(() => {
     if (dialogFrame.current) return;
@@ -182,7 +209,7 @@ export function PetPage() {
     scheduleDialog();
   }, [scheduleDialog]);
 
-  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, showLlmSetup, scheduleDialog]);
+  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, showLlmSetup, mode, scheduleDialog]);
 
   useEffect(() => {
     const container = host.current!;
@@ -320,7 +347,7 @@ export function PetPage() {
         frameRates = rates;
         runtime.avatar.setFrameRates?.(rates);
         candidate?.setFrameRates(rates);
-        if (!modeSelected.current) setMode(config.mode === "explain" ? "explain" : "chat");
+        if (!modeSelected.current) setMode(config.mode);
         if (avatarGesture.current?.button !== 2 && !runtime.offsetSaving) {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);
         }
@@ -469,14 +496,40 @@ export function PetPage() {
     }
   }
 
+  async function enrichLookup() {
+    if (!lookup?.result || lookup.enriching) return;
+    const revision = ++lookupRevision.current;
+    setLookup({ ...lookup, enriching: true, error: undefined });
+    try {
+      const result = await commands.enrichWord(lookup.query);
+      if (lookupRevision.current === revision) setLookup({ query: lookup.query, result });
+    } catch (failure) {
+      if (lookupRevision.current === revision) setLookup({ ...lookup, error: errorMessage(failure), enriching: false });
+    }
+  }
+
+  async function changeScene(id: string) {
+    setSceneBusy(true);
+    setError("");
+    try {
+      setActiveScene(await commands.setActiveScene(id || null));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setSceneBusy(false);
+    }
+  }
+
   function beginTurn(runtime: Session, turn: Turn, text = "") {
     runtime.turn = turn;
     runtime.player.stop();
     wakeAvatar(runtime);
     setError("");
-    setTranscript(text);
-    setReply(undefined);
-    closeLookup();
+    if (turn.mode === "chat" || turn.mode === "explain") {
+      setTranscript(text);
+      setReply(undefined);
+      closeLookup();
+    }
     setStage(turn.stage);
   }
 
@@ -490,8 +543,9 @@ export function PetPage() {
 
   async function startRecording(): Promise<void> {
     const runtime = session.current;
-    if (!runtime?.config || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
-    if (!runtime.config.llm.apiKey.trim()) {
+    if (!runtime?.config || runtime.clearing || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    if (studyMode && !canRecordStudy) return;
+    if (!studyMode && !runtime.config.llm.apiKey.trim()) {
       setShowLlmSetup(true);
       return;
     }
@@ -534,23 +588,32 @@ export function PetPage() {
         return;
       }
       const recording = await commands.stopMicAndTranscribe({
-        language: config.asr.language,
+        language: turn.mode === "vocab" ? "zh" : turn.mode === "pattern" ? "ja" : config.asr.language,
         translate: false,
       });
       if (!isCurrent(runtime, turn)) return;
       const { asr } = recording;
       setAsrStatus({ backend: asr.backend, elapsedMs: asr.elapsedMs });
       if (!asr.text.trim()) throw new Error("没有识别到内容，请再试一次");
-      setTranscript(asr.text);
-      await respond(runtime, turn, asr.text, recording.durationMs);
+      if (turn.mode === "vocab" || turn.mode === "pattern") {
+        study.setAnswer(asr.text.trim());
+        runtime.avatar.setExpression("neutral");
+      } else {
+        setTranscript(asr.text);
+        await respond(runtime, turn, asr.text, recording.durationMs);
+      }
     });
   }
 
   async function submitText(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (mode === "vocab" || mode === "pattern") {
+      if (canStartTurn) await study.submit("answer");
+      return;
+    }
     const runtime = session.current;
     const text = input.trim();
-    if (!text || !runtime?.config || runtime.clearing ||
+    if (!text || !runtime?.config || runtime.clearing || sceneBusy ||
         (runtime.turn && runtime.turn.stage !== "playing")) return;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "processing", mode, requestedEnd: null };
@@ -564,13 +627,32 @@ export function PetPage() {
   }
 
   async function respond(runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) {
-    const response = await commands.runChatTurn({ mode: turn.mode, userText, audioDurationMs });
+    const { mode: chatMode } = turn;
+    if (chatMode !== "chat" && chatMode !== "explain") return;
+    const response = await commands.runChatTurn({ mode: chatMode, userText, audioDurationMs });
     if (!isCurrent(runtime, turn)) return;
-    setReply({ mode: turn.mode, response });
+    setReply({ mode: chatMode, response });
     wakeAvatar(runtime);
     runtime.avatar.setExpression(response.expression ?? "neutral");
     runtime.avatar.playMotion("greet");
-    const sentences = splitSpeech(response.speechText);
+    await playSpeech(runtime, turn, response.speechText);
+  }
+
+  async function speakStudy(text: string) {
+    const runtime = session.current;
+    if (!runtime?.config || !studyMode || !canStartTurn) return;
+    const unlock = runtime.player.unlock();
+    const turn: Turn = { stage: "playing", mode: studyMode, requestedEnd: null };
+    beginTurn(runtime, turn);
+    runtime.avatar.setExpression("neutral");
+    await completeTurn(runtime, turn, async () => {
+      await unlock;
+      if (isCurrent(runtime, turn)) await playSpeech(runtime, turn, text);
+    });
+  }
+
+  async function playSpeech(runtime: Session, turn: Turn, text: string) {
+    const sentences = splitSpeech(text);
     const tts = runtime.config?.tts;
     if (!tts || !sentences.length) return;
 
@@ -742,7 +824,12 @@ export function PetPage() {
 
   const response = reply?.response;
   const correction = reply?.mode === "explain" ? response?.correction : undefined;
-  const canStartTurn = ready && !clearing && (stage === "idle" || stage === "playing");
+  const modeLocked = clearing || sceneBusy || study.submitting || (stage !== "idle" && stage !== "playing");
+  const canStartTurn = ready && !modeLocked;
+  const canRecordStudy = !!(study.word || study.pattern) && !study.feedback && !study.submitting;
+  const scene = scenes.find(({ id }) => id === activeScene);
+  const answer = studyMode ? study.answer : input;
+  const canSubmit = canStartTurn && !!answer.trim() && (!studyMode || canRecordStudy);
 
   return (
     <main
@@ -762,7 +849,7 @@ export function PetPage() {
       <div className="pet-portrait">
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
         <div ref={dialog} className="pet-dialog" data-pet-control>
-          {showLlmSetup && (
+          {!studyMode && showLlmSetup && (
             <div className="grid justify-items-center gap-2 bg-[#fff9ef]">
               <p role="status">填写 LLM API Key 后即可开始语音对话。</p>
               <button type="button" onClick={() =>
@@ -772,20 +859,21 @@ export function PetPage() {
             </div>
           )}
           {(error || avatarError) && <p className="pet-error" role="alert">{error || avatarError}</p>}
-          {transcript && <p className="pet-transcript">{transcript}</p>}
-          {response?.echoJp && (
+          {studyMode && <DailyStudyCard study={study} blocked={!canStartTurn} speak={(text) => void speakStudy(text)} />}
+          {!studyMode && transcript && <p className="pet-transcript">{transcript}</p>}
+          {!studyMode && response?.echoJp && (
             <div className="pet-echo">
               <p className="pet-card-label">更自然的日语说法</p>
               <p lang="ja">{response.echoJp}</p>
             </div>
           )}
-          {response && (
+          {!studyMode && response && (
             <div className="pet-reply" aria-live="polite">
               <p><JapaneseText text={response.replyJp} ruby={response.ruby} showFurigana={furigana} onLookup={lookupWord} /></p>
               {response.replyZh && <p className="pet-translation">{response.replyZh}</p>}
             </div>
           )}
-          {correction && (
+          {!studyMode && correction && (
             <div className="pet-correction">
               <p className="pet-card-label">纠错</p>
               <p lang="ja" className="pet-original">{correction.original}</p>
@@ -801,7 +889,15 @@ export function PetPage() {
           <aside ref={lookupPanel} className="pet-lookup" aria-label="查词结果" data-pet-control>
             <div className="pet-lookup-heading">
               <strong lang="ja">{lookup.result?.baseForm ?? lookup.query}</strong>
-              <button type="button" onClick={closeLookup} aria-label="关闭查词">×</button>
+              <div className="pet-lookup-actions">
+                {lookup.result && (
+                  <button type="button" className="pet-enrich" disabled={lookup.enriching || !lookup.result.glossZh.length}
+                    onClick={() => void enrichLookup()}>
+                    {lookup.enriching ? "生成中…" : lookup.result.examples.length ? "换一句" : "AI 补例句"}
+                  </button>
+                )}
+                <button type="button" className="pet-lookup-close" onClick={closeLookup} aria-label="关闭查词">×</button>
+              </div>
             </div>
             <div aria-live="polite">
               {lookup.result ? (
@@ -812,6 +908,7 @@ export function PetPage() {
                     <span>{lookup.result.inWordbook ? "已在词本" : "未收录"}</span>
                   </p>
                   <p>{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
+                  {lookup.error && <p className="pet-study-error" role="alert">{lookup.error}</p>}
                   {lookup.result.examples.map((example, index) => (
                     <div className="pet-example" key={index}>
                       <p><JapaneseText text={example.jp} ruby={example.ruby} showFurigana={furigana} /></p>
@@ -840,34 +937,62 @@ export function PetPage() {
         {healthError && <p role="status">{healthError}</p>}
       </div>
       <div className="pet-chat-options" data-pet-control>
-        <div className="pet-chat-modes" role="group" aria-label="对话模式">
-          {(["chat", "explain"] as const).map((option) => (
-            <button key={option} type="button" aria-pressed={mode === option} onClick={() => {
+        <div className="pet-chat-modes" role="group" aria-label="学习与对话模式">
+          {(Object.keys(modeLabels) as AppMode[]).map((option) => (
+            <button key={option} type="button" lang="ja" aria-pressed={mode === option} disabled={modeLocked} onClick={() => {
+              if (option === mode) return;
               modeSelected.current = true;
+              closeLookup();
+              setError("");
+              const runtime = session.current;
+              if (runtime?.turn?.stage === "playing") {
+                runtime.player.stop();
+                runtime.avatar.setExpression("neutral");
+                endTurn(runtime);
+              }
               setMode(option);
             }}>
-              {option === "chat" ? "会話" : "解説"}
+              {modeLabels[option]}
             </button>
           ))}
         </div>
         <label className="pet-furigana">
           <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
         </label>
-        <button type="button" disabled={!canStartTurn} onClick={() => void clearHistory()}>清空上下文</button>
+        {!studyMode && (
+          <div className="pet-conversation-actions">
+            {mode === "chat" && (
+              <select className="pet-scene" aria-label="对话场景"
+                title={scene ? `${scene.titleJa} · ${scene.descriptionZh}` : "对话场景"}
+                value={activeScene ?? ""} disabled={!canStartTurn || !scenes.length}
+                onChange={(event) => void changeScene(event.target.value)}>
+                <option value="">自由对话</option>
+                {scenes.map((preset) => <option key={preset.id} value={preset.id}>{preset.titleZh}</option>)}
+              </select>
+            )}
+            <button type="button" disabled={!canStartTurn} aria-label="清空上下文" title="清空上下文"
+              onClick={() => void clearHistory()}>清空</button>
+          </div>
+        )}
       </div>
       <div className="pet-toolbar" data-pet-control>
         <form className="pet-chat-input" onSubmit={(event) => void submitText(event)}>
-          <input aria-label="对话输入" placeholder="日语或中文" value={input} onChange={(event) => setInput(event.target.value)} />
-          <button type="submit" disabled={!canStartTurn || !input.trim()}>发送</button>
+          <input aria-label={studyMode ? "练习答案" : "对话输入"}
+            placeholder={studyMode === "vocab" ? "中文释义" : studyMode === "pattern" ? "用这个句型造句" : "日语或中文"}
+            value={answer} disabled={!!studyMode && !canRecordStudy}
+            onChange={(event) => studyMode ? study.setAnswer(event.target.value) : setInput(event.target.value)} />
+          <button type="submit" disabled={!canSubmit}>{studyMode ? "提交" : "发送"}</button>
+          {studyMode === "vocab" && <button type="button" disabled={!canStartTurn || !canRecordStudy}
+            onClick={() => void study.submit("skip")}>跳过</button>}
         </form>
         <button
           type="button"
           className="pet-record"
           data-pet-control
           data-recording={stage === "starting" || stage === "recording"}
-          disabled={!ready || clearing || stage === "processing"}
+          disabled={!ready || clearing || sceneBusy || stage === "processing" || (!!studyMode && !canRecordStudy)}
           aria-label={stageLabels[stage]}
-          title="点击开始或结束录音，按住录音时松开即可提交"
+          title={studyMode ? "录音转写后填入答案" : "点击开始或结束录音，按住录音时松开即可提交"}
           onPointerDown={onRecordDown}
           onPointerUp={onRecordEnd}
           onPointerCancel={onRecordEnd}
@@ -878,7 +1003,7 @@ export function PetPage() {
             else void startRecording();
           }}
         >
-          {stageLabels[stage]}
+          {studyMode && stage === "processing" ? "转写中…" : stageLabels[stage]}
         </button>
         <button
           type="button"

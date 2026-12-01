@@ -12,7 +12,10 @@ import {
   type TtsProviderMode,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { DataTools, RecentLogs } from "./DataTools";
+import { MemorySettings } from "./MemorySettings";
 import { ResourceCenter } from "./ResourceCenter";
+import { StudyProgress } from "./StudyProgress";
 
 const micModes = {
   alwaysOn: {
@@ -32,10 +35,11 @@ const micModes = {
   },
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
-const jlptLevels = ["N5", "N4", "N3", "N2", "N1"];
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
 const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
 const primaryButton = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer";
+const sections = { general: "常规", progress: "学习进度", memory: "长期记忆", data: "导入与维护", logs: "日志" } as const;
+type Section = keyof typeof sections;
 
 function redactLlmDetails(message: string, config: LlmConfig): string {
   for (const secret of [config.baseUrl, config.apiKey]) {
@@ -84,9 +88,8 @@ export function SettingsPage() {
   const [llmDraft, setLlmDraft] = useState({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "" });
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
-  const [jlptTarget, setJlptTarget] = useState("");
-  const [profileReady, setProfileReady] = useState(false);
-  const [profileStatus, setProfileStatus] = useState("");
+  const [section, setSection] = useState<Section>("general");
+  const [importRevision, setImportRevision] = useState(0);
 
   const refreshHealth = useCallback(async () => {
     const revision = ++healthRevision.current;
@@ -152,18 +155,15 @@ export function SettingsPage() {
 
     const sectionListener = listen<string>("settings-section-requested", ({ payload }) => {
       if (!active || payload !== "llm") return;
-      llmSection.current?.scrollIntoView({ block: "start" });
-      apiKeyInput.current?.focus({ preventScroll: true });
+      setSection("general");
+      requestAnimationFrame(() => {
+        if (!active) return;
+        llmSection.current?.scrollIntoView({ block: "start" });
+        apiKeyInput.current?.focus({ preventScroll: true });
+      });
     });
     void sectionListener.catch((failure) => {
       if (active) setStatus(errorMessage(failure));
-    });
-    commands.getMemoryProfile().then((profile) => {
-      if (!active) return;
-      setJlptTarget(profile.jlptTarget ?? "");
-      setProfileReady(true);
-    }).catch((failure) => {
-      if (active) setProfileStatus(errorMessage(failure));
     });
     void refreshMicStatus();
     void refreshHealth();
@@ -356,22 +356,6 @@ export function SettingsPage() {
     }
   }
 
-  async function saveProfile(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (saving || !profileReady || !jlptLevels.includes(jlptTarget)) return;
-    setSaving(true);
-    setProfileStatus("");
-    try {
-      const profile = await commands.getMemoryProfile();
-      await commands.saveMemoryProfile({ ...profile, jlptTarget, updatedAtMs: Date.now() });
-      setProfileStatus("已保存并应用");
-    } catch (failure) {
-      setProfileStatus(errorMessage(failure));
-    } finally {
-      setSaving(false);
-    }
-  }
-
   const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts";
   const llmReady = !!health?.llmConfigured && llmVerified;
   const avatarReady = !!config && (config.avatar.mode === "sprite" ||
@@ -389,7 +373,15 @@ export function SettingsPage() {
           隐藏设置
         </button>
       </header>
+      <nav aria-label="设置分区" className="mb-5 flex flex-wrap gap-2 text-sm">
+        {(Object.keys(sections) as Section[]).map((item) => (
+          <button key={item} type="button" aria-pressed={section === item}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 aria-pressed:border-teal-800 aria-pressed:bg-teal-800 aria-pressed:text-white"
+            onClick={() => setSection(item)}>{sections[item]}</button>
+        ))}
+      </nav>
 
+      <div hidden={section !== "general"}>
       {healthError && <p role="status" className="mb-4 text-sm text-red-800">读取引擎状态失败 · {healthError}</p>}
       {preparationNeeded && !(voiceReady && llmReady && avatarReady) && (
         <section aria-labelledby="preparation-heading" className="mb-6 rounded-xl border border-teal-200 bg-teal-50 p-4">
@@ -672,25 +664,6 @@ export function SettingsPage() {
       </section>
 
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
-        <h2 className="font-semibold mb-3">学习设置</h2>
-        <form className="space-y-2 text-sm" onSubmit={(event) => void saveProfile(event)}>
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="flex items-center gap-2">
-              目标 JLPT 等级
-              <select className={fieldStyle} value={jlptTarget} disabled={!profileReady || saving}
-                onChange={(event) => setJlptTarget(event.target.value)}>
-                {!jlptLevels.includes(jlptTarget) && <option value={jlptTarget} disabled>请选择</option>}
-                {jlptLevels.map((level) => <option key={level} value={level}>{level}</option>)}
-              </select>
-            </label>
-            <button type="submit" className={primaryButton}
-              disabled={!profileReady || saving || !jlptLevels.includes(jlptTarget)}>保存学习目标</button>
-          </div>
-          <p role="status" className="text-slate-700">{profileStatus}</p>
-        </form>
-      </section>
-
-      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">下载网络设置</h2>
         <form className="space-y-3 text-sm" onSubmit={(event) => void saveNetwork(event)}>
           <fieldset disabled={!config || saving} className="grid gap-3 sm:grid-cols-2">
@@ -712,6 +685,11 @@ export function SettingsPage() {
         </form>
       </section>
       <ResourceCenter refreshHealth={refreshHealth} />
+      </div>
+      <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
+      <div hidden={section !== "memory"}><MemorySettings active={section === "memory"} importRevision={importRevision} /></div>
+      <div hidden={section !== "data"}><DataTools onImport={() => setImportRevision((value) => value + 1)} /></div>
+      <div hidden={section !== "logs"}><RecentLogs active={section === "logs"} /></div>
     </main>
   );
 }

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
@@ -6,6 +7,7 @@ use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use super::{database_worker, dto::CacheClearSummaryDto};
 use crate::{window, AppState};
 
 const ASSET_DOWNLOAD_PROGRESS: &str = "asset-download-progress";
@@ -23,19 +25,18 @@ pub async fn download_asset(
     asset_id: String,
     terms_accepted: bool,
 ) -> Result<Option<String>, ApiError> {
-    let definition = asset_definition(&asset_id)?;
-    let state = app.state::<AppState>();
-    let kind = definition.manifest.kind;
-    let network = state.core.get_config()?.network;
-    let options = DownloadOptions {
-        destination_dir: state.asset_destination(kind),
-        http_proxy: network.http_proxy,
-        github_proxy_prefix: network.github_proxy_prefix,
-        terms_accepted,
-    };
-    let download = state.begin_download(asset_id)?;
     asset_worker(move || {
-        let mut definition = definition;
+        let mut definition = asset_definition(&asset_id)?;
+        let state = app.state::<AppState>();
+        let kind = definition.manifest.kind;
+        let network = state.core.get_config()?.network;
+        let options = DownloadOptions {
+            destination_dir: state.asset_destination(kind),
+            http_proxy: network.http_proxy,
+            github_proxy_prefix: network.github_proxy_prefix,
+            terms_accepted,
+        };
+        let download = state.begin_download(asset_id)?;
         if kind == AssetKind::WhisperModel && !network.prefer_hf_mirror {
             definition.sources.reverse();
         }
@@ -55,11 +56,8 @@ pub async fn download_asset(
 
 #[tauri::command]
 #[specta::specta]
-pub fn cancel_asset_download(
-    state: State<'_, AppState>,
-    asset_id: String,
-) -> Result<bool, ApiError> {
-    Ok(state.cancel_download(&asset_id)?)
+pub async fn cancel_asset_download(app: AppHandle, asset_id: String) -> Result<bool, ApiError> {
+    asset_worker(move || app.state::<AppState>().cancel_download(&asset_id)).await
 }
 
 #[tauri::command]
@@ -72,7 +70,9 @@ pub async fn import_local_asset(
     let definition = asset_definition(&asset_id)?;
     let kind = definition.manifest.kind;
     asset_worker(move || {
-        let destination = app.state::<AppState>().asset_destination(kind);
+        let state = app.state::<AppState>();
+        let _import = state.begin_asset_import(asset_id)?;
+        let destination = state.asset_destination(kind);
         assets::import_local_asset(source_path, &definition, destination)?;
         Ok(reload_engine(&app, kind))
     })
@@ -106,15 +106,55 @@ async fn asset_worker<T: Send + 'static>(
 
 #[tauri::command]
 #[specta::specta]
-pub fn import_v1_data(
-    state: State<'_, AppState>,
-    req: V1ImportRequest,
+pub async fn import_v1_data(
+    app: AppHandle,
+    mut req: V1ImportRequest,
 ) -> Result<V1ImportSummary, ApiError> {
-    state.core.import_v1_data(&req).map_err(ApiError::from)
+    database_worker(app, move |state| {
+        #[cfg(windows)]
+        if let Some(relative) = req.v1_data_dir.strip_prefix(r"%APPDATA%\") {
+            let roaming = std::env::var_os("APPDATA")
+                .ok_or_else(|| CoreError::Config("找不到 APPDATA 目录".into()))?;
+            req.v1_data_dir = Path::new(&roaming)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned();
+        }
+        state.core.import_v1_data(&req)
+    })
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn list_recent_logs(state: State<'_, AppState>, limit: u32) -> Result<Vec<LogEntry>, ApiError> {
-    state.core.list_recent_logs(limit).map_err(ApiError::from)
+pub async fn list_recent_logs(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> Result<Vec<LogEntry>, ApiError> {
+    let core = state.core.clone();
+    asset_worker(move || core.list_recent_logs(limit)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn open_data_dir(app: AppHandle) -> Result<(), ApiError> {
+    asset_worker(move || app.state::<AppState>().open_data_dir()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn clear_app_cache(app: AppHandle) -> Result<CacheClearSummaryDto, ApiError> {
+    database_worker(app, AppState::clear_app_cache).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn export_data_backup(app: AppHandle, target_dir: String) -> Result<String, ApiError> {
+    asset_worker(move || {
+        let path = app
+            .state::<AppState>()
+            .export_data_backup(Path::new(target_dir.trim()))?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
 }

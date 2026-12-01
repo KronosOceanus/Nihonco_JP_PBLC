@@ -36,6 +36,10 @@ export const commands = {
 	furiganaJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<RubySpan_Serialize[]>("furigana_jp", { text }, options),
 	runChatTurn: (req: ChatTurnRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ChatTurnResponse_Serialize>("run_chat_turn", { req }, options),
 	lookupWord: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<LookupResult_Serialize>("lookup_word", { query }, options),
+	enrichWord: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<LookupResult_Serialize>("enrich_word", { query }, options),
+	listScenes: (options?: InvokeOptions) => __TAURI_INVOKE<ScenePresets>("list_scenes", undefined, options),
+	getActiveScene: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_active_scene", undefined, options),
+	setActiveScene: (sceneId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("set_active_scene", { sceneId }, options),
 	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult>("test_llm_connection", undefined, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
 	getVocabDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", undefined, options),
@@ -45,12 +49,19 @@ export const commands = {
 	getMemoryProfile: (options?: InvokeOptions) => __TAURI_INVOKE<MemoryProfile_Serialize>("get_memory_profile", undefined, options),
 	saveMemoryProfile: (profile: MemoryProfile_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_memory_profile", { profile }, options),
 	listMemoryEpisodes: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<MemoryEpisode[]>("list_memory_episodes", { limit }, options),
+	extractMemoryFromRecent: (options?: InvokeOptions) => __TAURI_INVOKE<null>("extract_memory_from_recent", undefined, options),
+	listWordbook: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<WordbookPageDto_Serialize>("list_wordbook", { limit, offset }, options),
+	deleteWordbookEntry: (word: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_wordbook_entry", { word }, options),
+	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
 	importV1Data: (req: V1ImportRequest, options?: InvokeOptions) => __TAURI_INVOKE<V1ImportSummary>("import_v1_data", { req }, options),
 	listRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntry[]>("list_recent_logs", { limit }, options),
+	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
+	clearAppCache: (options?: InvokeOptions) => __TAURI_INVOKE<CacheClearSummaryDto>("clear_app_cache", undefined, options),
+	exportDataBackup: (targetDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_data_backup", { targetDir }, options),
 };
 
 /* Types */
@@ -256,6 +267,12 @@ export type AvatarConfig_Serialize = {
 };
 
 export type AvatarMode = "sprite" | "live2d";
+
+export type CacheClearSummaryDto = {
+	enrichEntries: number | null,
+	partialFiles: number | null,
+	freedBytes: number | null,
+};
 
 export type ChatTurnRequest = ChatTurnRequest_Serialize | ChatTurnRequest_Deserialize;
 
@@ -535,6 +552,15 @@ export type RubySpan_Serialize = {
 	reading: string | null,
 };
 
+export type ScenePresetDto = {
+	id: string,
+	titleJa: string,
+	titleZh: string,
+	descriptionZh: string,
+};
+
+export type ScenePresets = ScenePresetDto[];
+
 export type ShortcutConfig = {
 	pushToTalk: string,
 	togglePet: string,
@@ -716,3 +742,15 @@ export type WordProgress_Serialize = {
 };
 
 export type WordStage = "new" | "learning" | "review" | "mastered";
+
+export type WordbookPageDto = WordbookPageDto_Serialize | WordbookPageDto_Deserialize;
+
+export type WordbookPageDto_Deserialize = {
+	total: number | null,
+	items: WordProgress_Deserialize[],
+};
+
+export type WordbookPageDto_Serialize = {
+	total: number | null,
+	items: WordProgress_Serialize[],
+};

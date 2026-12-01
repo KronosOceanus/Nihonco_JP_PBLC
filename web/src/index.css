@@ -134,6 +134,17 @@ input, textarea, [contenteditable="true"] {
   font-size: 1rem;
 }
 
+.pet-lookup-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pet button.pet-enrich {
+  padding: 2px 7px;
+  font-size: 0.75rem;
+}
+
 .pet-lookup-meta {
   margin: 3px 0 5px;
   color: #65535c;
@@ -157,6 +168,29 @@ input, textarea, [contenteditable="true"] {
   background: #fff1eb;
 }
 
+.pet-study {
+  background: #fff9ef;
+}
+
+.pet-study-actions,
+.pet-conversation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+}
+
+.pet-study-feedback {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid #dac9bf;
+}
+
+.pet-study-error {
+  color: #7d2936;
+}
+
 .pet-toolbar,
 .pet-chat-options,
 .pet-chat-input {
@@ -173,6 +207,17 @@ input, textarea, [contenteditable="true"] {
 
 .pet-chat-options {
   margin-bottom: 6px;
+  justify-content: center;
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 4px;
+}
+
+@media (max-width: 370px) {
+  .pet-chat-options {
+    min-height: 60px;
+    align-content: end;
+  }
 }
 
 .pet-chat-modes {
@@ -186,12 +231,26 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-chat-input input,
-.pet-furigana {
+.pet-furigana,
+.pet-scene {
   border: 1px solid #8e6a72;
   border-radius: 99px;
   background: #fff9ef;
   font-size: 0.875rem;
   padding: 5px 9px;
+}
+
+.pet .pet-chat-options button,
+.pet .pet-study-actions button,
+.pet .pet-scene,
+.pet .pet-furigana {
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+.pet-scene {
+  min-width: 0;
+  cursor: pointer;
 }
 
 .pet-chat-input input {
@@ -269,7 +328,7 @@ input, textarea, [contenteditable="true"] {
   white-space: normal;
 }
 
-.pet-lookup-heading button {
+.pet button.pet-lookup-close {
   padding: 0 7px;
   line-height: 1.3;
 }
