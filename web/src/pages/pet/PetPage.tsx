@@ -144,6 +144,8 @@ export function PetPage() {
   const lookupPanel = useRef<HTMLElement>(null);
   const dialogFrame = useRef(0);
   const session = useRef<Session | null>(null);
+  const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
+  const shortcutTurn = useRef<Turn | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
   const avatarGesture = useRef<AvatarGesture | null>(null);
   const nativeDrag = useRef(false);
@@ -830,6 +832,36 @@ export function PetPage() {
   const scene = scenes.find(({ id }) => id === activeScene);
   const answer = studyMode ? study.answer : input;
   const canSubmit = canStartTurn && !!answer.trim() && (!studyMode || canRecordStudy);
+
+  useLayoutEffect(() => {
+    onPushToTalk.current = (pressed) => {
+      const runtime = session.current;
+      if (!pressed) {
+        if (shortcutTurn.current && runtime?.turn === shortcutTurn.current) void finishRecording();
+        shortcutTurn.current = null;
+        return;
+      }
+      if (!ready || !runtime || shortcutTurn.current || recordGesture.current) return;
+      const previous = runtime.turn;
+      void startRecording();
+      if (runtime.turn !== previous && runtime.turn?.micStart) shortcutTurn.current = runtime.turn;
+    };
+  });
+
+  useEffect(() => {
+    let active = true;
+    const listener = listen<boolean>("pet-push-to-talk", ({ payload }) => {
+      if (active) onPushToTalk.current(payload);
+    });
+    void listener.catch((failure) => {
+      if (active) setError(errorMessage(failure));
+    });
+    return () => {
+      active = false;
+      shortcutTurn.current = null;
+      void listener.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
 
   return (
     <main

@@ -23,7 +23,7 @@ function assetUrl(path: string): string {
 function loadCore(path: string): Promise<void> {
   if (loadedCore) {
     if (loadedCore.path !== path) {
-      return Promise.reject(new Error("当前会话已加载另一个 Cubism Core"));
+      return Promise.reject(new Error("请重新启动 Nihonco 以加载新配置的 Cubism Core"));
     }
     return loadedCore.ready;
   }

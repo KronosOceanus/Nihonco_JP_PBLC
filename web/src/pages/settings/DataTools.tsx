@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { commands, type LogEntry, type V1ImportSummary } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { PathField } from "./PathPicker";
 
 const panel = "space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm";
 const button = "rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-40";
 const primary = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40";
-const input = "min-w-0 rounded border border-slate-300 px-2 py-1";
 
 export function DataTools({ onImport }: { onImport: () => void }) {
   const [source, setSource] = useState("");
@@ -53,11 +53,9 @@ export function DataTools({ onImport }: { onImport: () => void }) {
     <div className="space-y-4">
       <section className={panel} aria-labelledby="v1-heading">
         <h2 id="v1-heading" className="font-semibold">V1 旧版数据导入</h2>
-        <label className="grid gap-1">
-          V1 数据目录
-          <input className={input} value={source} placeholder={String.raw`%APPDATA%\Nihonco\data`} spellCheck={false}
-            disabled={importing} onChange={(event) => { setSource(event.target.value); setReport(undefined); setImportError(""); }} />
-        </label>
+        <PathField label="V1 数据目录" value={source} placeholder={String.raw`%APPDATA%\Nihonco\data`}
+          options={{ directory: true, title: "选择 V1 数据目录" }} disabled={importing}
+          onChange={(path) => { setSource(path); setReport(undefined); setImportError(""); }} onError={setImportError} />
         <div className="flex flex-wrap gap-2">
           <button type="button" className={button} disabled={!source.trim() || importing}
             onClick={() => void importData(true)}>预检</button>
@@ -94,11 +92,9 @@ export function DataTools({ onImport }: { onImport: () => void }) {
           event.preventDefault();
           if (backupTarget.trim()) void run("正在导出备份…", () => commands.exportDataBackup(backupTarget.trim()));
         }}>
-          <label className="grid gap-1">
-            备份目标目录
-            <input className={input} value={backupTarget} placeholder="例如 D:\NihoncoBackups" spellCheck={false}
-              disabled={!!operation} onChange={(event) => setBackupTarget(event.target.value)} />
-          </label>
+          <PathField label="备份目标目录" value={backupTarget} placeholder="例如 D:\NihoncoBackups"
+            options={{ directory: true, title: "选择数据备份目标目录" }} disabled={!!operation}
+            onChange={setBackupTarget} onError={setFailure} />
           <p className="text-slate-600">完整本地备份包含配置和数据库，其中可能有 API Key、对话和学习记录。</p>
           <button type="submit" className={primary} disabled={!backupTarget.trim() || !!operation}>导出数据备份</button>
         </form>

@@ -15,7 +15,8 @@ use nihonco_core::assets::{self, AssetDefinition};
 use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrOptions, AsrResult, AssetKind,
-    AssetManifestItem, AssetStatus, SpeakerInfo, TtsConfig, TtsProviderMode, TtsRequest,
+    AssetManifestItem, AssetStatus, AvatarConfig, SpeakerInfo, TtsConfig, TtsProviderMode,
+    TtsRequest,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -24,6 +25,7 @@ use nihonco_core::{CoreError, CoreResult, CoreService};
 use tauri::{App, Manager};
 
 use crate::commands::dto::{CacheClearSummaryDto, WordbookPageDto};
+use crate::live2d::Live2dLibrary;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ pub struct AppState {
     config_write: Mutex<()>,
     runtime_root: PathBuf,
     user_data: PathBuf,
+    pub(crate) live2d: Live2dLibrary,
     downloads: Arc<Mutex<AssetOperations>>,
     avatar_frame_rates_path: PathBuf,
     avatar_frame_rates: Mutex<[u32; 2]>,
@@ -97,13 +100,13 @@ impl AppState {
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
-        let workspace_data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let data_dir = if !bundled_data.is_dir() && workspace_data.is_dir() {
-            workspace_data
+        #[cfg(debug_assertions)]
+        let bundled_data = if !bundled_data.is_dir() {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
         } else {
             bundled_data
         };
-        core.set_data_dir(data_dir)?;
+        core.set_data_dir(bundled_data)?;
         core.set_lookup_cache(store.clone())?;
 
         Ok(Self {
@@ -114,6 +117,7 @@ impl AppState {
             config_path,
             config_write: Mutex::new(()),
             runtime_root: root,
+            live2d: Live2dLibrary::new(user_data.join("live2d")),
             user_data,
             downloads: Arc::default(),
             avatar_frame_rates_path,
@@ -408,9 +412,23 @@ impl AppState {
                 current.network = next.network;
                 Ok(())
             }
+            Some("shortcuts") => {
+                current.shortcuts = next.shortcuts;
+                Ok(())
+            }
             Some(scope) => Err(CoreError::InvalidInput(format!(
                 "unknown config scope: {scope}"
             ))),
+        })
+    }
+
+    pub(crate) fn edit_avatar(
+        &self,
+        edit: impl FnOnce(&mut AvatarConfig),
+    ) -> CoreResult<AppConfig> {
+        self.write_config(|config| {
+            edit(&mut config.avatar);
+            Ok(())
         })
     }
 
@@ -446,7 +464,17 @@ impl AppState {
         }
         self.tts_idle_secs
             .store(config.tts.idle_unload_secs, Ordering::Relaxed);
-        self.mic.configure(config.mic.clone())?;
+        if (
+            current.mic.mode,
+            current.mic.release_after_secs,
+            current.mic.auto_downgrade_bluetooth,
+        ) != (
+            config.mic.mode,
+            config.mic.release_after_secs,
+            config.mic.auto_downgrade_bluetooth,
+        ) {
+            self.mic.configure(config.mic.clone())?;
+        }
         Ok(config)
     }
 

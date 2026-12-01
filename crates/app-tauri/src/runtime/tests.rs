@@ -46,6 +46,7 @@ fn app_state(dir: &Path) -> AppState {
         config_write: Mutex::new(()),
         runtime_root: dir.join("runtime"),
         user_data: dir.join("data"),
+        live2d: Live2dLibrary::new(dir.join("data/live2d")),
         downloads: Arc::default(),
         avatar_frame_rates_path: dir.join("avatar-frame-rates.state"),
         avatar_frame_rates: Mutex::new(DEFAULT_AVATAR_FRAME_RATES),

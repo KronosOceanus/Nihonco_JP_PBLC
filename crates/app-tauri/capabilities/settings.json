@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "Native file selection and the official Live2D download link",
+  "windows": ["settings"],
+  "permissions": [
+    "dialog:allow-open",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://www.live2d.com/en/sdk/download/web/" }]
+    }
+  ]
+}

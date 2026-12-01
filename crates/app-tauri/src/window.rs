@@ -105,6 +105,17 @@ pub fn show_pet(app: &AppHandle) -> tauri::Result<()> {
     pet.set_focus()
 }
 
+pub fn reveal_pet(app: &AppHandle) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    if pet.is_minimized()? {
+        pet.unminimize()?;
+    }
+    if !pet.is_visible()? {
+        pet.show()?;
+    }
+    Ok(())
+}
+
 pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
     if pet.is_visible()? && !pet.is_minimized()? {
