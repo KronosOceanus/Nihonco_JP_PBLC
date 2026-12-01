@@ -35,6 +35,7 @@ export const commands = {
 	runChatTurn: (req: ChatTurnRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ChatTurnResponse_Serialize>("run_chat_turn", { req }, options),
 	lookupWord: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<LookupResult_Serialize>("lookup_word", { query }, options),
 	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult>("test_llm_connection", undefined, options),
+	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
 	getVocabDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", undefined, options),
 	submitVocabAnswer: (req: VocabAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
 	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch>("get_pattern_daily_batch", undefined, options),

@@ -62,13 +62,16 @@ input, textarea, [contenteditable="true"] {
   line-height: 1.4;
 }
 
-.pet-dialog p {
+.pet-dialog > *,
+.pet-lookup {
   overflow-wrap: anywhere;
-  max-height: 4.8em;
-  overflow: auto;
   padding: 7px 11px;
   border: 1px solid #a68079;
   border-radius: 14px;
+}
+
+.pet-dialog:empty {
+  display: none;
 }
 
 .pet-transcript {
@@ -78,6 +81,75 @@ input, textarea, [contenteditable="true"] {
 .pet-reply {
   background: #fff9ef;
   font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.pet-translation {
+  margin-top: 4px;
+  color: #65535c;
+  font-size: 0.82rem;
+  font-weight: 400;
+}
+
+.pet-echo {
+  background: #e9f4ee;
+}
+
+.pet-correction {
+  border-color: #ad873d;
+  background: #fff0bd;
+}
+
+.pet-card-label {
+  font-size: 0.75rem;
+  font-weight: 650;
+}
+
+.pet-original {
+  color: #65535c;
+}
+
+.pet-lookup {
+  position: absolute;
+  z-index: 2;
+  inset: 0 auto auto 0;
+  width: 252px;
+  overflow: auto;
+  background: #fffdf8;
+  box-shadow: 0 4px 14px #35263a2b;
+  font-size: 0.85rem;
+}
+
+.pet-lookup-heading,
+.pet-lookup-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pet-lookup-heading {
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  font-size: 1rem;
+}
+
+.pet-lookup-meta {
+  margin: 3px 0 5px;
+  color: #65535c;
+  font-size: 0.75rem;
+}
+
+.pet-lookup-meta span {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: #eee8df;
+}
+
+.pet-example {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #dac9bf;
 }
 
 .pet-error {
@@ -85,9 +157,53 @@ input, textarea, [contenteditable="true"] {
   background: #fff1eb;
 }
 
-.pet-toolbar {
+.pet-toolbar,
+.pet-chat-options,
+.pet-chat-input {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.pet-toolbar {
+  justify-content: center;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.pet-chat-options {
+  margin-bottom: 6px;
+}
+
+.pet-chat-modes {
+  display: flex;
+  gap: 3px;
+}
+
+.pet-chat-input {
+  flex: 1 0 9rem;
+  gap: 5px;
+}
+
+.pet-chat-input input,
+.pet-furigana {
+  border: 1px solid #8e6a72;
+  border-radius: 99px;
+  background: #fff9ef;
+  font-size: 0.875rem;
+  padding: 5px 9px;
+}
+
+.pet-chat-input input {
+  width: 100%;
+  min-width: 0;
+}
+
+.pet-furigana {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
 .pet-engine-status {
@@ -110,17 +226,24 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet button {
-  padding: 6px 14px;
+  padding: 5px 9px;
   border: 1px solid #8e6a72;
   border-radius: 99px;
   background: #fff9ef;
   cursor: pointer;
   font-size: 0.875rem;
+  white-space: nowrap;
   touch-action: none;
 }
 
 .pet button:hover:not(:disabled) {
   background: #f8e7d6;
+}
+
+.pet .pet-chat-modes button[aria-pressed="true"] {
+  color: #fff9ef;
+  border-color: #244b4c;
+  background: #326e68;
 }
 
 .pet button:focus-visible {
@@ -130,6 +253,31 @@ input, textarea, [contenteditable="true"] {
 
 .pet button:disabled {
   cursor: default;
+  opacity: 0.65;
+}
+
+.pet button.pet-word {
+  display: inline-block;
+  vertical-align: baseline;
+  padding: 0 1px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font: inherit;
+  text-decoration: underline dotted #a68079;
+  text-underline-offset: 2px;
+  white-space: normal;
+}
+
+.pet-lookup-heading button {
+  padding: 0 7px;
+  line-height: 1.3;
+}
+
+.pet rt {
+  color: #65535c;
+  font-size: 0.65em;
+  font-weight: 400;
 }
 
 .pet button.pet-record {

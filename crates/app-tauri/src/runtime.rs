@@ -37,9 +37,9 @@ impl AppState {
             CoreError::Config(format!("loading {}: {error}", config_path.display()))
         })?;
         let db_path = config_dir.join("nihonco.db");
-        let store = SqliteStudyStore::open(&db_path).map_err(|error| {
+        let store = Arc::new(SqliteStudyStore::open(&db_path).map_err(|error| {
             CoreError::Storage(format!("opening {}: {error}", db_path.display()))
-        })?;
+        })?);
 
         let root = runtime_root(app)?;
         let data_dir = app.path().app_data_dir()?;
@@ -68,9 +68,21 @@ impl AppState {
                 }
             };
 
+        let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
+        let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
+        let bundled_data = app.path().resource_dir()?.join("data");
+        let workspace_data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let data_dir = if !bundled_data.is_dir() && workspace_data.is_dir() {
+            workspace_data
+        } else {
+            bundled_data
+        };
+        core.set_data_dir(data_dir)?;
+        core.set_lookup_cache(store)?;
+
         Ok(Self {
-            mic: Arc::new(NativeMicRecorder::new(cfg.mic.clone())),
-            core: Arc::new(CoreService::new(cfg, tts, asr, tokenizer, Arc::new(store))),
+            mic,
+            core: Arc::new(core),
             config_path,
             config_write: Mutex::new(()),
             tts_idle_secs,
@@ -103,7 +115,13 @@ impl AppState {
             Some("voice") => {
                 current.tts.preload_on_startup = next.tts.preload_on_startup;
                 current.tts.startup_greeting = next.tts.startup_greeting;
+                current.tts.speed_scale = next.tts.speed_scale;
+                current.asr.language = next.asr.language;
                 current.mic = next.mic;
+                Ok(())
+            }
+            Some("llm") => {
+                current.llm = next.llm;
                 Ok(())
             }
             Some(scope) => Err(CoreError::InvalidInput(format!(

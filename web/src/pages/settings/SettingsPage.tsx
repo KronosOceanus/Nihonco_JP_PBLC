@@ -3,6 +3,7 @@ import {
   commands,
   type AppConfig_Serialize,
   type AssetManifestItem,
+  type LlmConfig,
   type MicKeepAliveMode,
   type MicStatusDto,
 } from "../../bindings";
@@ -26,6 +27,17 @@ const micModes = {
   },
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
+const jlptLevels = ["N5", "N4", "N3", "N2", "N1"];
+const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
+const primaryButton = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer";
+
+function redactLlmDetails(message: string, config: LlmConfig): string {
+  for (const secret of [config.baseUrl, config.apiKey]) {
+    if (secret) message = message.replaceAll(secret, "••••");
+  }
+  return message;
+}
+
 export function SettingsPage() {
   const [config, setConfig] = useState<AppConfig_Serialize | null>(null);
   const [assets, setAssets] = useState<AssetManifestItem[]>([]);
@@ -44,6 +56,14 @@ export function SettingsPage() {
   const [autoDowngrade, setAutoDowngrade] = useState(true);
   const [preloadOnStartup, setPreloadOnStartup] = useState(false);
   const [startupGreeting, setStartupGreeting] = useState(false);
+  const [asrLanguage, setAsrLanguage] = useState("ja");
+  const [speedScale, setSpeedScale] = useState("1");
+  const [llmDraft, setLlmDraft] = useState({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "" });
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
+  const [jlptTarget, setJlptTarget] = useState("");
+  const [profileReady, setProfileReady] = useState(false);
+  const [profileStatus, setProfileStatus] = useState("");
 
   const refreshMicStatus = useCallback(async () => {
     const revision = ++micStatusRevision.current;
@@ -70,6 +90,13 @@ export function SettingsPage() {
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
       setPreloadOnStartup(result.tts.preloadOnStartup);
       setStartupGreeting(result.tts.startupGreeting);
+      setAsrLanguage(result.asr.language);
+      setSpeedScale(String(result.tts.speedScale ?? 1));
+      setLlmDraft({
+        ...result.llm,
+        temperature: String(result.llm.temperature ?? 0.7),
+        timeoutSecs: String(result.llm.timeoutSecs),
+      });
     }).catch((failure) => {
       if (active) setStatus(errorMessage(failure));
     });
@@ -78,6 +105,13 @@ export function SettingsPage() {
       if (active) setAssets(result);
     }).catch((failure) => {
       if (active) setAssetError(errorMessage(failure));
+    });
+    commands.getMemoryProfile().then((profile) => {
+      if (!active) return;
+      setJlptTarget(profile.jlptTarget ?? "");
+      setProfileReady(true);
+    }).catch((failure) => {
+      if (active) setProfileStatus(errorMessage(failure));
     });
     void refreshMicStatus();
     window.addEventListener("focus", refreshMicStatus);
@@ -142,11 +176,65 @@ export function SettingsPage() {
       setVoiceStatus("请输入 5–3600 之间的整数秒数");
       return;
     }
+    const speed = Number(speedScale);
+    if (!Number.isFinite(speed) || speed < 0.5 || speed > 2) {
+      setVoiceStatus("请输入 0.5–2.0 之间的语速倍率");
+      return;
+    }
     await saveConfig({
       ...config,
-      tts: { ...config.tts, preloadOnStartup, startupGreeting },
+      asr: { ...config.asr, language: asrLanguage },
+      tts: { ...config.tts, preloadOnStartup, startupGreeting, speedScale: speed },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
+  }
+
+  async function saveLlm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!config || saving) return;
+    const test = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "test";
+    const llm: LlmConfig = {
+      baseUrl: llmDraft.baseUrl.trim(),
+      apiKey: llmDraft.apiKey.trim(),
+      model: llmDraft.model.trim(),
+      temperature: Number(llmDraft.temperature),
+      timeoutSecs: Number(llmDraft.timeoutSecs),
+    };
+    setSaving(true);
+    setLlmStatus({ text: test ? "正在保存并测试连接…" : "" });
+    let saved = false;
+    try {
+      setConfig(await commands.updateConfig({ ...config, llm }, "llm"));
+      saved = true;
+      if (!test) {
+        setLlmStatus({ text: "已保存并应用" });
+        return;
+      }
+      const result = await commands.testLlmConnection();
+      setLlmStatus(result.ok
+        ? { text: `连接成功 · ${result.latencyMs} ms · ${redactLlmDetails(result.model, llm)}` }
+        : { text: `连接失败 · ${redactLlmDetails(result.message, llm)}`, failed: true });
+    } catch (failure) {
+      setLlmStatus({ text: `${saved ? "测试失败" : "保存失败"} · ${redactLlmDetails(errorMessage(failure), llm)}`, failed: true });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || !profileReady || !jlptLevels.includes(jlptTarget)) return;
+    setSaving(true);
+    setProfileStatus("");
+    try {
+      const profile = await commands.getMemoryProfile();
+      await commands.saveMemoryProfile({ ...profile, jlptTarget, updatedAtMs: Date.now() });
+      setProfileStatus("已保存并应用");
+    } catch (failure) {
+      setProfileStatus(errorMessage(failure));
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -161,6 +249,53 @@ export function SettingsPage() {
           隐藏设置
         </button>
       </header>
+
+      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+        <h2 className="font-semibold mb-3">大模型（LLM）设置</h2>
+        <form className="space-y-3" onSubmit={(event) => void saveLlm(event)}>
+          <fieldset disabled={!config || saving} className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <label className="grid gap-1">
+              Base URL
+              <input className={fieldStyle} type="url" required spellCheck={false}
+                value={llmDraft.baseUrl} onChange={(event) => setLlmDraft({ ...llmDraft, baseUrl: event.target.value })} />
+            </label>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="grid gap-1 min-w-0 flex-1">
+                API Key
+                <input className={fieldStyle} type={showApiKey ? "text" : "password"} autoComplete="off" spellCheck={false}
+                  value={llmDraft.apiKey} onChange={(event) => setLlmDraft({ ...llmDraft, apiKey: event.target.value })} />
+              </label>
+              <button type="button" className={fieldStyle} aria-pressed={showApiKey} onClick={() => setShowApiKey(!showApiKey)}>
+                {showApiKey ? "隐藏" : "显示"}密钥
+              </button>
+            </div>
+            <label className="grid gap-1">
+              Model
+              <input className={fieldStyle} required spellCheck={false}
+                value={llmDraft.model} onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })} />
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="grid gap-1">
+                Temperature
+                <input className={fieldStyle} type="number" min={0} max={2} step="any" required
+                  value={llmDraft.temperature} onChange={(event) => setLlmDraft({ ...llmDraft, temperature: event.target.value })} />
+              </label>
+              <label className="grid gap-1">
+                Timeout（秒）
+                <input className={fieldStyle} type="number" min={1} max={600} step={1} required
+                  value={llmDraft.timeoutSecs} onChange={(event) => setLlmDraft({ ...llmDraft, timeoutSecs: event.target.value })} />
+              </label>
+            </div>
+          </fieldset>
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className={primaryButton} disabled={!config || saving}>保存大模型设置</button>
+            <button type="submit" value="test" className={fieldStyle} disabled={!config || saving} title="保存当前配置后测试">
+              测试连接
+            </button>
+          </div>
+          <p role="status" className={`text-sm ${llmStatus.failed ? "text-red-800" : "text-slate-700"}`}>{llmStatus.text}</p>
+        </form>
+      </section>
 
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
@@ -216,6 +351,21 @@ export function SettingsPage() {
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
+          <fieldset disabled={!config || saving} className="flex flex-wrap gap-4">
+            <label className="grid gap-1">
+              ASR 识别语言
+              <select className={fieldStyle} value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}>
+                {asrLanguage !== "ja" && asrLanguage !== "zh" && <option value={asrLanguage}>{asrLanguage}</option>}
+                <option value="ja">日语</option>
+                <option value="zh">中文</option>
+              </select>
+            </label>
+            <label className="grid gap-1">
+              TTS 语速倍率
+              <input className={fieldStyle} type="number" min={0.5} max={2} step="any" required
+                value={speedScale} onChange={(event) => setSpeedScale(event.target.value)} />
+            </label>
+          </fieldset>
           <fieldset className="space-y-2" disabled={!config || saving}>
             <legend className="font-medium mb-1">启动语音</legend>
             <label className="flex items-center gap-2">
@@ -286,6 +436,25 @@ export function SettingsPage() {
             应用语音设置
           </button>
           <p role="status" className="text-slate-700">{voiceStatus}</p>
+        </form>
+      </section>
+
+      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+        <h2 className="font-semibold mb-3">学习设置</h2>
+        <form className="space-y-2 text-sm" onSubmit={(event) => void saveProfile(event)}>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2">
+              目标 JLPT 等级
+              <select className={fieldStyle} value={jlptTarget} disabled={!profileReady || saving}
+                onChange={(event) => setJlptTarget(event.target.value)}>
+                {!jlptLevels.includes(jlptTarget) && <option value={jlptTarget} disabled>请选择</option>}
+                {jlptLevels.map((level) => <option key={level} value={level}>{level}</option>)}
+              </select>
+            </label>
+            <button type="submit" className={primaryButton}
+              disabled={!profileReady || saving || !jlptLevels.includes(jlptTarget)}>保存学习目标</button>
+          </div>
+          <p role="status" className="text-slate-700">{profileStatus}</p>
         </form>
       </section>
 

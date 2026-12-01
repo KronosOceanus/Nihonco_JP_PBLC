@@ -54,6 +54,7 @@ export class Live2dAvatar implements AvatarController {
   private observer: ResizeObserver | null = null;
   private generation = 0;
   private mouth = 0;
+  private active = true;
   private pixel = new Uint8Array(4);
   private lookTarget = { x: 0, y: 0 };
   private offsetY = 0;
@@ -109,11 +110,13 @@ export class Live2dAvatar implements AvatarController {
         autoStart: false,
         autoDensity: true,
         backgroundAlpha: 0,
-        antialias: true,
+        // Cubism textures supply edge alpha without a full-canvas MSAA resolve each frame.
+        antialias: false,
         preserveDrawingBuffer: true,
         resolution: window.devicePixelRatio,
       });
       this.app = app;
+      app.ticker.maxFPS = this.active ? 60 : 30;
       if (!(app.renderer instanceof pixi.Renderer)) throw new Error("Live2D 需要 WebGL");
       const renderer = app.renderer;
       this.renderer = renderer;
@@ -163,6 +166,12 @@ export class Live2dAvatar implements AvatarController {
 
   setMouth(rms: number): void {
     this.mouth = Math.max(0, Math.min(1, rms * 6));
+  }
+
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (this.app) this.app.ticker.maxFPS = active ? 60 : 30;
   }
 
   setLookTarget(clientX: number, clientY: number): void {
