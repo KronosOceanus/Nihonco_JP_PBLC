@@ -1,11 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
 use crate::dto::{
-    AppConfig, AppHealth, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult, AsrSegment,
-    AsrTranscribeRequest, AssetKind, AssetManifestItem, AssetStatus, ChatTurnRequest,
+    AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
+    AsrSegment, AsrTranscribeRequest, AssetKind, AssetManifestItem, AssetStatus, ChatTurnRequest,
     ChatTurnResponse, LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile,
     PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan,
     SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsSynthesisResponse, V1ImportRequest,
@@ -13,7 +14,18 @@ use crate::dto::{
     WordStage,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::jp::{
+    lang_guard::{allows_japanese, looks_chinese},
+    speech_text::normalize_speech_text,
+};
+use crate::llm::{
+    client::{self, LlmClient, Message},
+    prompt, turn,
+};
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
+
+static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const CHINESE_ECHO_PROMPT: &str = "这条用户消息是中文原文，不是日语错误。把它翻译成自然的日语并放入 echo_jp；reply_ja 是对原意的日语回复，不要复述译文。corrections 必须为空，explain_zh 必须留空。";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -476,22 +488,105 @@ impl CoreService {
         tokenizer.furigana(text)
     }
 
-    // ---- Conversation & Lookup (M0 stubs; Track A implements in M2) ----
+    // ---- Conversation & Lookup ----
 
     pub fn run_chat_turn(&self, req: &ChatTurnRequest) -> CoreResult<ChatTurnResponse> {
-        let reply_jp = format!("「{}」ですね！いい感じですよ。", req.user_text.trim());
-        let ruby = self.furigana(&reply_jp)?;
-        Ok(ChatTurnResponse {
-            turn_id: format!("turn-{}", now_ms()),
-            speech_text: reply_jp.clone(),
-            reply_jp,
-            reply_zh: format!("（M0 Mock 回复）收到：{}", req.user_text.trim()),
-            ruby,
-            correction: None,
-            echo_jp: None,
-            expression: Some("happy".to_string()),
-            created_at_ms: now_ms(),
-        })
+        if !matches!(req.mode, AppMode::Chat | AppMode::Explain) {
+            return Err(CoreError::InvalidInput("请选择会話或解説模式".into()));
+        }
+        let user_text = req.user_text.trim();
+        if user_text.is_empty() {
+            return Err(CoreError::InvalidInput("请输入对话内容".into()));
+        }
+        let cfg = self.get_config()?;
+        let client = LlmClient::new(&cfg.llm)?;
+        let suspect_chinese = looks_chinese(user_text);
+        let from_audio = req.audio_duration_ms.is_some();
+        let asr_language = cfg
+            .asr
+            .language
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("");
+        let chinese_audio = from_audio && asr_language.eq_ignore_ascii_case("zh");
+        if from_audio && asr_language.eq_ignore_ascii_case("ja") && suspect_chinese {
+            return Err(CoreError::InvalidInput(
+                "语音识别结果像中文，请再说一次，或切换到中文识别。".into(),
+            ));
+        }
+        let is_japanese_input = !suspect_chinese && !chinese_audio;
+        let profile = self.store.get_memory_profile().ok();
+        let system = prompt::system_prompt(
+            req.mode,
+            profile.as_ref().and_then(|p| p.jlpt_target.as_deref()),
+            user_text,
+        )?;
+        let mut messages = vec![Message {
+            role: "system",
+            content: &system,
+        }];
+        if is_japanese_input {
+            for &(user, assistant) in prompt::few_shot(req.mode) {
+                messages.extend([
+                    Message {
+                        role: "user",
+                        content: user,
+                    },
+                    Message {
+                        role: "assistant",
+                        content: assistant,
+                    },
+                ]);
+            }
+        } else {
+            messages.push(Message {
+                role: "system",
+                content: prompt::no_card_patch(),
+            });
+            messages.push(Message {
+                role: "system",
+                content: CHINESE_ECHO_PROMPT,
+            });
+        }
+        messages.push(Message {
+            role: "user",
+            content: user_text,
+        });
+        let raw = client.complete(&messages)?;
+        let created_at_ms = now_ms();
+        let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut response = turn::build_chat_turn(
+            &raw,
+            req.mode,
+            is_japanese_input,
+            format!("turn-{created_at_ms}-{seq}"),
+            created_at_ms,
+        )?;
+        if !allows_japanese(&response.reply_jp) {
+            // As in V1, never send a contaminated reply through the Japanese voice.
+            response.reply_jp = "ごめん、今ちょっとうまく言えなかった。もう一回いい？".into();
+            response.reply_zh = "抱歉，刚才没组织好。能再说一次吗？".into();
+            response.speech_text = normalize_speech_text(&response.reply_jp);
+            response.correction = None;
+            response.expression = None;
+        }
+        response.echo_jp = response
+            .echo_jp
+            .filter(|echo| !is_japanese_input && allows_japanese(echo) && echo != user_text);
+        response.correction = response
+            .correction
+            .filter(|card| allows_japanese(&card.corrected));
+        let tokenizer = self
+            .tokenizer
+            .read()
+            .map_err(|e| CoreError::Tokenizer(e.to_string()))?
+            .clone();
+        response.ruby = tokenizer.furigana(&response.reply_jp)?;
+        if let Some(card) = &mut response.correction {
+            card.ruby = tokenizer.furigana(&card.corrected)?;
+        }
+        Ok(response)
     }
 
     pub fn lookup_word(&self, query: &str) -> CoreResult<LookupResult> {
@@ -626,21 +721,7 @@ impl CoreService {
     }
 
     pub fn test_llm_connection(&self) -> CoreResult<LlmTestResult> {
-        let cfg = self.get_config()?;
-        if cfg.llm.api_key.trim().is_empty() {
-            return Ok(LlmTestResult {
-                ok: false,
-                latency_ms: 0,
-                model: cfg.llm.model,
-                message: "API Key 未配置".to_string(),
-            });
-        }
-        Ok(LlmTestResult {
-            ok: true,
-            latency_ms: 1,
-            model: cfg.llm.model,
-            message: "M0 Mock 连通测试（待 Track A 接入真实 HTTP 请求）".to_string(),
-        })
+        Ok(client::test_connection(&self.get_config()?.llm))
     }
 
     pub fn import_v1_data(&self, req: &V1ImportRequest) -> CoreResult<V1ImportSummary> {
@@ -708,7 +789,6 @@ fn decode_wav_or_pcm16_to_f32(raw: &[u8]) -> CoreResult<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::AppMode;
 
     #[test]
     fn mock_core_service_smoke() {
@@ -739,13 +819,16 @@ mod tests {
             .expect("mock asr should decode wav and transcribe");
         assert!(!asr.text.is_empty());
 
-        let turn = svc
+        let err = svc
             .run_chat_turn(&ChatTurnRequest {
                 mode: AppMode::Chat,
                 user_text: "おはようございます".into(),
                 audio_duration_ms: Some(400),
             })
-            .expect("mock chat turn should succeed");
-        assert!(!turn.reply_jp.is_empty());
+            .expect_err("chat requires an API key");
+        assert!(err.to_string().contains("API Key 未配置"));
+        let probe = svc.test_llm_connection().expect("returns a diagnostic");
+        assert!(!probe.ok);
+        assert!(probe.message.contains("API Key 未配置"));
     }
 }

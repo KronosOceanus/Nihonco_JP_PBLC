@@ -1,0 +1,530 @@
+//! Recover model turns, apply conversation rules, and adapt to the locked V2 DTO.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::dto::{AppMode, ChatTurnResponse, CorrectionCard};
+use crate::error::{CoreError, CoreResult};
+use crate::jp::speech_text::normalize_speech_text;
+
+const REPLY_JP: &[&str] = &["reply_ja", "reply_jp", "replyJp", "replyJa"];
+const REPLY_ZH: &[&str] = &["reply_zh", "replyZh"];
+const NEXT_JP: &[&str] = &[
+    "next_question_ja",
+    "next_question_jp",
+    "nextQuestionJp",
+    "nextQuestionJa",
+];
+const NEXT_ZH: &[&str] = &["next_question_zh", "nextQuestionZh"];
+const EXPLAIN_ZH: &[&str] = &["explain_zh", "explainZh"];
+const ECHO_JP: &[&str] = &["echo_jp", "echoJp", "echo_ja", "echoJa"];
+const EXPRESSION: &[&str] = &["expression"];
+const FALLBACK_JP: &str = "ごめん、うまく言えなかった。もう一回いい？";
+const FALLBACK_ZH: &str = "（这次回复格式坏了，能再说一次吗？）";
+
+#[derive(Default)]
+struct ModelTurn {
+    reply_jp: String,
+    reply_zh: String,
+    next_jp: String,
+    next_zh: String,
+    echo_jp: String,
+    expression: String,
+    correction: Option<CorrectionCard>,
+}
+
+/// Build the V2 response from model text. Display and speech use the same deduplicated reply;
+/// speech-only transformations never change the display. The caller owns IDs and tokenization.
+pub fn build_chat_turn(
+    raw: &str,
+    mode: AppMode,
+    is_japanese_input: bool,
+    turn_id: String,
+    created_at_ms: i64,
+) -> CoreResult<ChatTurnResponse> {
+    if !matches!(mode, AppMode::Chat | AppMode::Explain) {
+        return Err(CoreError::InvalidInput(format!(
+            "not a conversation mode: {mode:?}"
+        )));
+    }
+    let mut turn = parse_turn(raw)?;
+    turn.reply_jp = normalize_laugh(&turn.reply_jp);
+    turn.next_jp = normalize_laugh(&turn.next_jp);
+    normalize_follow_up(&mut turn);
+    let reply_jp = join_reply(turn.reply_jp, &turn.next_jp);
+    let reply_zh = join_reply(turn.reply_zh, &turn.next_zh);
+    let speech_text = normalize_speech_text(&reply_jp);
+    Ok(ChatTurnResponse {
+        turn_id,
+        reply_jp,
+        reply_zh,
+        speech_text,
+        ruby: Vec::new(),
+        correction: if card_allowed(mode, is_japanese_input) {
+            turn.correction
+        } else {
+            None
+        },
+        echo_jp: nonempty(turn.echo_jp),
+        expression: nonempty(turn.expression),
+        created_at_ms,
+    })
+}
+
+fn nonempty(value: String) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn card_allowed(mode: AppMode, is_japanese_input: bool) -> bool {
+    mode == AppMode::Explain && is_japanese_input
+}
+
+fn join_reply(mut reply: String, follow_up: &str) -> String {
+    if !follow_up.is_empty() {
+        if !reply.is_empty() {
+            reply.push(' ');
+        }
+        reply.push_str(follow_up);
+    }
+    reply
+}
+
+fn str_field<'a>(value: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .filter_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn correction_card(value: &Value) -> Option<CorrectionCard> {
+    // V1 caps the correction list at one; V2 callers can send a single correction object.
+    let card = value
+        .get("corrections")
+        .and_then(Value::as_array)
+        .and_then(|cards| cards.first())
+        .filter(|card| card.is_object())
+        .or_else(|| value.get("correction"))?;
+    let original = str_field(card, &["wrong", "original"]);
+    let corrected = str_field(card, &["right", "corrected"]);
+    if original.is_empty() || corrected.is_empty() {
+        return None;
+    }
+    let reason = str_field(
+        card,
+        &["why_zh", "whyZh", "explanation_zh", "explanationZh"],
+    );
+    let explanation = str_field(value, EXPLAIN_ZH);
+    // V2 has only one explanation slot: omit a redundant reason, otherwise keep both.
+    let explanation_zh = match (reason, explanation) {
+        ("", text) | (text, "") => text.to_owned(),
+        (reason, explanation)
+            if normalized_contains(explanation, reason)
+                || normalized_contains(reason, explanation) =>
+        {
+            explanation.to_owned()
+        }
+        (reason, explanation) => format!("{reason}\n{explanation}"),
+    };
+    Some(CorrectionCard {
+        original: original.to_owned(),
+        corrected: corrected.to_owned(),
+        explanation_zh,
+        ruby: Vec::new(),
+    })
+}
+
+fn from_object(value: &Value) -> ModelTurn {
+    ModelTurn {
+        reply_jp: str_field(value, REPLY_JP).to_owned(),
+        reply_zh: str_field(value, REPLY_ZH).to_owned(),
+        next_jp: str_field(value, NEXT_JP).to_owned(),
+        next_zh: str_field(value, NEXT_ZH).to_owned(),
+        echo_jp: str_field(value, ECHO_JP).to_owned(),
+        expression: str_field(value, EXPRESSION).to_owned(),
+        correction: correction_card(value),
+    }
+}
+
+fn strip_fence(raw: &str) -> &str {
+    let text = raw.trim_matches(space);
+    let text = if let Some(inner) = text.strip_prefix("```") {
+        if inner
+            .get(..4)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("json"))
+        {
+            &inner[4..]
+        } else {
+            inner
+        }
+    } else {
+        text
+    };
+    text.trim_end_matches(space)
+        .strip_suffix("```")
+        .unwrap_or(text)
+        .trim_matches(space)
+}
+
+fn parse_json(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().or_else(|| {
+        // V1 replaces bare control characters with spaces only after a strict parse fails.
+        let cleaned: String = text
+            .chars()
+            .map(|c| if c <= '\u{1f}' { ' ' } else { c })
+            .collect();
+        serde_json::from_str(&cleaned).ok()
+    })
+}
+
+fn parse_turn(raw: &str) -> CoreResult<ModelTurn> {
+    let text = strip_fence(raw);
+    if text.is_empty() {
+        return Err(CoreError::Llm(
+            "model returned empty reply content".to_owned(),
+        ));
+    }
+    let parsed = parse_json(text).or_else(|| {
+        // Some models prefix or append commentary. Try the object between the outer braces.
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        (start < end)
+            .then(|| parse_json(&text[start..=end]))
+            .flatten()
+    });
+    if let Some(value) = parsed {
+        let turn = from_object(&value);
+        return Ok(if !turn.reply_jp.is_empty() || !turn.next_jp.is_empty() {
+            turn
+        } else {
+            fallback()
+        });
+    }
+
+    // A truncated output can still contain complete string fields. Match quoted
+    // tokens (including escaped quotes) before falling back; never echo the structured fragment.
+    let recovered = recover_turn(text);
+    if !recovered.reply_jp.is_empty() {
+        return Ok(recovered);
+    }
+    if text.starts_with(['{', '['])
+        || text
+            .find('{')
+            .is_some_and(|start| text[start + 1..].trim_start_matches(space).starts_with('"'))
+        || REPLY_JP
+            .iter()
+            .any(|key| text.contains(&format!("\"{key}\"")))
+    {
+        return Ok(fallback());
+    }
+    Ok(ModelTurn {
+        reply_jp: text.chars().take(200).collect(),
+        ..ModelTurn::default()
+    })
+}
+
+fn fallback() -> ModelTurn {
+    ModelTurn {
+        reply_jp: FALLBACK_JP.to_owned(),
+        reply_zh: FALLBACK_ZH.to_owned(),
+        ..ModelTurn::default()
+    }
+}
+
+fn recover_turn(text: &str) -> ModelTurn {
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""([a-zA-Z_]+)"\s*:\s*("(?:[^"\\]|\\.)*")"#).expect("quoted JSON field regex")
+    });
+    let mut turn = ModelTurn::default();
+    for captures in FIELD.captures_iter(text) {
+        // Explicitly ignore teaching content: a truncated correction isn't trustworthy.
+        let slot = match &captures[1] {
+            key if REPLY_JP.contains(&key) => &mut turn.reply_jp,
+            key if REPLY_ZH.contains(&key) => &mut turn.reply_zh,
+            key if NEXT_JP.contains(&key) => &mut turn.next_jp,
+            key if NEXT_ZH.contains(&key) => &mut turn.next_zh,
+            key if ECHO_JP.contains(&key) => &mut turn.echo_jp,
+            key if EXPRESSION.contains(&key) => &mut turn.expression,
+            _ => continue,
+        };
+        if slot.is_empty() {
+            if let Some(Value::String(decoded)) = parse_json(&captures[2]) {
+                *slot = decoded.trim().to_owned();
+            }
+        }
+    }
+    turn
+}
+
+fn space(c: char) -> bool {
+    // ECMAScript \s includes the byte-order mark, but not U+0085.
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+fn normalized(text: &str) -> String {
+    text.chars()
+        .filter(|c| !space(*c) && !"。、，．,.!！?？「」『』（）()・…".contains(*c))
+        .collect()
+}
+
+fn normalized_contains(text: &str, query: &str) -> bool {
+    let query = normalized(query);
+    !query.is_empty() && normalized(text).contains(&query)
+}
+
+fn normalize_follow_up(turn: &mut ModelTurn) {
+    if normalized_contains(&turn.reply_jp, &turn.next_jp) {
+        turn.next_jp.clear();
+        turn.next_zh.clear();
+    } else if normalized_contains(&turn.reply_zh, &turn.next_zh) {
+        turn.next_zh.clear();
+    }
+}
+
+fn is_w(c: char) -> bool {
+    matches!(c, 'w' | 'W' | 'ｗ' | 'Ｗ')
+}
+
+fn laugh_left(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}')
+        || "」』）)。、！？!?…".contains(c)
+        || space(c)
+}
+
+fn laugh_right(c: char) -> bool {
+    "。、！？!?…」』（ (".contains(c) || space(c)
+}
+
+fn normalize_laugh(text: &str) -> String {
+    // Test the original characters on both sides of each run. This reproduces the V1
+    // lookarounds without consuming a shared separator between two laughs.
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    let mut previous = None;
+    while let Some((start, c)) = chars.next() {
+        if !is_w(c) {
+            output.push(c);
+            previous = Some(c);
+            continue;
+        }
+        while chars.peek().is_some_and(|&(_, next)| is_w(next)) {
+            chars.next();
+        }
+        let next = chars.peek().copied();
+        if previous.is_none_or(laugh_left) && next.is_none_or(|(_, c)| laugh_right(c)) {
+            output.push_str("（笑）");
+        } else {
+            output.push_str(&text[start..next.map_or(text.len(), |(index, _)| index)]);
+        }
+        previous = Some(c);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn build(raw: &str, mode: AppMode, is_japanese: bool) -> ChatTurnResponse {
+        build_chat_turn(raw, mode, is_japanese, "turn-1".to_owned(), 1234).unwrap()
+    }
+
+    #[test]
+    fn parses_regular_fenced_prose_wrapped_and_bare_control_json() {
+        for raw in [
+            r#"{"reply_ja":"はい","reply_zh":"好"}"#,
+            "```JSON\n{\"reply_ja\":\"はい\",\"reply_zh\":\"好\"}\n```",
+            "```\n{\"reply_ja\":\"はい\",\"reply_zh\":\"好\"}\n```",
+            "结果：\n{\"reply_ja\":\"はい\",\"reply_zh\":\"好\"}\n完成。",
+        ] {
+            let turn = build(raw, AppMode::Chat, true);
+            assert_eq!(turn.reply_jp, "はい");
+            assert_eq!(turn.reply_zh, "好");
+        }
+        let turn = build(
+            "{\"reply_ja\":\"はい\n\t元気？\",\"reply_zh\":\"好\"}",
+            AppMode::Chat,
+            true,
+        );
+        assert_eq!(turn.reply_jp, "はい  元気？");
+        assert_eq!(turn.reply_zh, "好");
+    }
+
+    #[test]
+    fn recovers_complete_fields_from_truncated_json_and_decodes_escapes() {
+        let turn = build(
+            r#"{"reply_ja":"こんにちは\uFF01","reply_zh":"你好，\"朋友\"","next_question_ja":"元気？","words":[{"ja":"x","zh"#,
+            AppMode::Explain,
+            true,
+        );
+        assert_eq!(turn.reply_jp, "こんにちは！ 元気？");
+        assert_eq!(turn.reply_zh, "你好，\"朋友\"");
+        assert!(turn.correction.is_none());
+    }
+
+    #[test]
+    fn falls_back_for_unrecoverable_json_without_showing_its_source() {
+        for raw in [
+            r#"{"reply_ja": "#,
+            "```json\n{\"replyJp\":\n```",
+            "{}",
+            "[\"broken",
+            "前置说明：{\"reply_zh\":",
+        ] {
+            let turn = build(raw, AppMode::Chat, true);
+            assert_eq!(turn.reply_jp, FALLBACK_JP);
+            assert_eq!(turn.reply_zh, FALLBACK_ZH);
+        }
+    }
+
+    #[test]
+    fn preserves_plain_text_with_a_unicode_safe_limit_and_rejects_empty_model_content() {
+        assert_eq!(
+            build("こんにちは！", AppMode::Chat, true).reply_jp,
+            "こんにちは！"
+        );
+        assert_eq!(
+            build(&"🐈".repeat(201), AppMode::Chat, true).reply_jp,
+            "🐈".repeat(200)
+        );
+        assert!(matches!(
+            build_chat_turn(" \n", AppMode::Chat, true, String::new(), 0),
+            Err(CoreError::Llm(_))
+        ));
+    }
+
+    fn bilingual_reply(ja: &str, zh: &str, next_ja: &str, next_zh: &str) -> ChatTurnResponse {
+        let raw = json!({
+            "reply_ja": ja, "reply_zh": zh,
+            "next_question_ja": next_ja, "next_question_zh": next_zh,
+        });
+        build(&raw.to_string(), AppMode::Chat, true)
+    }
+
+    #[test]
+    fn japanese_duplicate_removes_both_follow_ups_even_with_spaces_or_punctuation() {
+        let turn = bilingual_reply(
+            "うん、解説モードね。映画は何の話だった？",
+            "嗯，讲解模式啊。",
+            "映画は何の話だった？",
+            "电影是什么故事？",
+        );
+        assert_eq!(turn.reply_jp, "うん、解説モードね。映画は何の話だった？");
+        assert_eq!(turn.reply_zh, "嗯，讲解模式啊。");
+        let turn = bilingual_reply(
+            "そうだね。週末は 何する？",
+            "是呢。周末做什么？",
+            "週末は何する",
+            "周末做什么",
+        );
+        assert_eq!(turn.reply_jp, "そうだね。週末は 何する？");
+        assert_eq!(turn.reply_zh, "是呢。周末做什么？");
+    }
+
+    #[test]
+    fn unique_follow_ups_are_joined_and_chinese_only_duplicate_does_not_drop_japanese() {
+        let turn = bilingual_reply(
+            "いいね、それで？",
+            "不错，然后呢？",
+            "週末は何する？",
+            "周末做什么？",
+        );
+        assert_eq!(turn.reply_jp, "いいね、それで？ 週末は何する？");
+        assert_eq!(turn.reply_zh, "不错，然后呢？ 周末做什么？");
+        let turn = bilingual_reply("はい。", "电影是什么故事？", "映画は？", "电影是什么故事？");
+        assert_eq!(turn.reply_jp, "はい。 映画は？");
+        assert_eq!(turn.reply_zh, "电影是什么故事？");
+    }
+
+    #[test]
+    fn turns_normalize_standalone_laughs_before_deduplication_and_speech() {
+        for (input, expected) in [
+            ("天才さんｗ で", "天才さん（笑） で"),
+            ("天才さんw で", "天才さん（笑） で"),
+            ("www すごい", "（笑） すごい"),
+            ("Webを開く", "Webを開く"),
+            ("https://www.example.com", "https://www.example.com"),
+            ("ｗ Ｗ W", "（笑） （笑） （笑）"),
+        ] {
+            assert_eq!(normalize_laugh(input), expected);
+        }
+        let turn = bilingual_reply("はいはいｗ", "", "で、何するｗ", "");
+        assert_eq!(turn.reply_jp, "はいはい（笑） で、何する（笑）");
+        assert_eq!(turn.speech_text, normalize_speech_text(&turn.reply_jp));
+        assert_eq!(turn.speech_text.matches("あはは").count(), 2);
+        let turn = bilingual_reply("で、何する（笑）", "", "で、何するｗ", "然后做什么？");
+        assert_eq!(turn.reply_jp, "で、何する（笑）");
+        assert_eq!(turn.reply_zh, "");
+    }
+
+    #[test]
+    fn yellow_card_is_only_for_explain_in_japanese_and_keeps_one_correction() {
+        let raw = r#"{"reply_ja":"うん。映画は何の話だった？","next_question_ja":"映画は何の話だった？","corrections":[{"wrong":"a","right":"b","why_zh":"c"},{"wrong":"x","right":"y","why_zh":"z"}],"explain_zh":"d","words":[{"ja":"e"}]}"#;
+        for (mode, is_japanese) in [
+            (AppMode::Explain, true),
+            (AppMode::Explain, false),
+            (AppMode::Chat, true),
+            (AppMode::Chat, false),
+        ] {
+            let turn = build(raw, mode, is_japanese);
+            assert_eq!(turn.reply_jp, "うん。映画は何の話だった？");
+            assert_eq!(
+                turn.correction.is_some(),
+                mode == AppMode::Explain && is_japanese
+            );
+            if let Some(card) = turn.correction {
+                assert_eq!(card.original, "a");
+                assert_eq!(card.corrected, "b");
+                assert_eq!(card.explanation_zh, "c\nd");
+                assert!(card.ruby.is_empty());
+            }
+        }
+        let turn = build(
+            r#"{"reply_ja":"はい","corrections":[{"wrong":"a"}],"explain_zh":"d"}"#,
+            AppMode::Explain,
+            true,
+        );
+        assert!(turn.correction.is_none());
+    }
+
+    #[test]
+    fn supports_v2_aliases_and_preserves_response_metadata() {
+        let turn = build(
+            r#"{"replyJp":"Nihoncoだよ","replyZh":"我是 Nihonco","nextQuestionJp":"元気？","nextQuestionZh":"你好吗？","correction":{"original":"原文","corrected":"訂正","explanationZh":"修正原因。"},"explainZh":"修正原因，举例。","echoJp":" こんにちは ","expression":" happy "}"#,
+            AppMode::Explain,
+            true,
+        );
+        assert_eq!(turn.turn_id, "turn-1");
+        assert_eq!(turn.created_at_ms, 1234);
+        assert_eq!(turn.reply_jp, "Nihoncoだよ 元気？");
+        assert_eq!(turn.reply_zh, "我是 Nihonco 你好吗？");
+        assert!(turn.speech_text.contains("にほんこ"));
+        assert_eq!(turn.echo_jp.as_deref(), Some("こんにちは"));
+        assert_eq!(turn.expression.as_deref(), Some("happy"));
+        assert_eq!(turn.correction.unwrap().explanation_zh, "修正原因，举例。");
+        assert!(turn.ruby.is_empty());
+        let turn = build(
+            r#"{"reply_ja":"はい","echo_jp":"  ","expression":null}"#,
+            AppMode::Chat,
+            true,
+        );
+        assert!(turn.echo_jp.is_none() && turn.expression.is_none());
+    }
+
+    #[test]
+    fn rejects_study_modes() {
+        for mode in [AppMode::Vocab, AppMode::Pattern] {
+            assert!(matches!(
+                build_chat_turn("はい", mode, true, String::new(), 0),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+    }
+}

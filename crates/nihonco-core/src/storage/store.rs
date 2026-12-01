@@ -556,7 +556,11 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn append_log(&self, entry: &LogEntry) -> CoreResult<()> {
-        let is_asr = entry.category.to_ascii_lowercase().contains("asr");
+        let cat = entry.category.to_ascii_lowercase();
+        let is_asr = cat == "asr"
+            || cat.starts_with("asr.")
+            || cat.starts_with("asr_")
+            || cat.starts_with("asr/");
         self.with_conn(|conn| {
             if is_asr {
                 conn.execute(

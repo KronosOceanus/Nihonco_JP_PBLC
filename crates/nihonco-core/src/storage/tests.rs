@@ -519,6 +519,45 @@ fn logs_roundtrip_and_route_asr_entries() {
 }
 
 #[test]
+fn append_log_routes_only_exact_asr_categories_and_prefixes() {
+    let dir = TempDir::new("storage-log-prefix");
+    let path = dir.join("nihonco.db");
+    let store = SqliteStudyStore::open(&path).expect("store opens");
+    for category in [
+        "ASR",
+        "asd",
+        "aSr.decode",
+        "AsR_retry",
+        "ASr/backend",
+        "not-asr",
+        "asrish",
+        "asr-error",
+    ] {
+        store
+            .append_log(&log_entry(category, category, 100))
+            .unwrap();
+    }
+
+    let conn = Connection::open(path).expect("raw connection");
+    let read_categories = |query| {
+        conn.prepare(query)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(
+        read_categories("SELECT category FROM asr_logs ORDER BY category"),
+        ["ASR", "ASr/backend", "AsR_retry", "aSr.decode"]
+    );
+    assert_eq!(
+        read_categories("SELECT category FROM conv_logs ORDER BY category"),
+        ["asd", "asr-error", "asrish", "not-asr"]
+    );
+}
+
+#[test]
 fn asr_log_foreign_key_is_enforced_and_cascades() {
     let dir = TempDir::new("storage-fk");
     let store = SqliteStudyStore::open(dir.join("nihonco.db")).expect("store opens");

@@ -1,3 +1,6 @@
 //! Japanese language rules: speech text normalization, reading helpers, example check, lang guard, lookup.
 //!
 //! Track A (M2) migrates V1 rules here (refer to `git show v1-baseline:agent/speech-text.js` etc.).
+
+pub mod lang_guard;
+pub mod speech_text;
