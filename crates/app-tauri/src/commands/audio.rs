@@ -4,6 +4,7 @@ use nihonco_core::dto::{
     AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
     SpeakerInfo, Token, TtsRequest, TtsSynthesisResponse,
 };
+use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
 use tauri::State;
@@ -12,9 +13,16 @@ use crate::AppState;
 
 #[tauri::command]
 #[specta::specta]
-pub async fn list_tts_speakers(state: State<'_, AppState>) -> Result<Vec<SpeakerInfo>, ApiError> {
+pub async fn list_tts_speakers(
+    state: State<'_, AppState>,
+    external_url: Option<String>,
+) -> Result<Vec<SpeakerInfo>, ApiError> {
     let core = state.core.clone();
-    audio_worker(move || core.list_tts_speakers()).await
+    audio_worker(move || match external_url {
+        Some(url) => crate::runtime::open_external_tts(&url)?.list_speakers(),
+        None => core.list_tts_speakers(),
+    })
+    .await
 }
 
 #[tauri::command]

@@ -160,6 +160,7 @@ export function PetPage() {
   const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
   const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
   const [healthError, setHealthError] = useState("");
+  const [showLlmSetup, setShowLlmSetup] = useState(false);
 
   const scheduleDialog = useCallback(() => {
     if (dialogFrame.current) return;
@@ -181,7 +182,7 @@ export function PetPage() {
     scheduleDialog();
   }, [scheduleDialog]);
 
-  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, scheduleDialog]);
+  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, showLlmSetup, scheduleDialog]);
 
   useEffect(() => {
     const container = host.current!;
@@ -210,14 +211,6 @@ export function PetPage() {
     runtime.player.onPlaying((playing) => {
       if (playing) runtime.avatar.setActive?.(true);
     });
-    void commands.getAppHealth().then((health) => {
-      if (!runtime.alive) return;
-      setAsrStatus((previous) => previous ?? { backend: health.asr });
-      setTtsStatus((previous) => previous ?? { engineId: health.ttsEngineId });
-    }).catch((failure) => {
-      if (runtime.alive) setHealthError(`读取语音引擎状态失败：${errorMessage(failure)}`);
-    });
-
     let stopConfigListener: (() => void) | undefined;
     let configRevision = 0;
     let avatarRevision = 0;
@@ -308,10 +301,22 @@ export function PetPage() {
 
     const loadConfig = async () => {
       const revision = ++configRevision;
+      void commands.getAppHealth().then((health) => {
+        if (!runtime.alive || revision !== configRevision) return;
+        setAsrStatus((previous) => previous &&
+          previous.backend.kind === health.asr.kind &&
+          previous.backend.deviceName === health.asr.deviceName &&
+          previous.backend.fallbackReason === health.asr.fallbackReason ? previous : { backend: health.asr });
+        setTtsStatus((previous) => previous?.engineId === health.ttsEngineId ? previous : { engineId: health.ttsEngineId });
+        setHealthError("");
+      }).catch((failure) => {
+        if (runtime.alive && revision === configRevision) setHealthError(`读取语音引擎状态失败：${errorMessage(failure)}`);
+      });
       try {
         const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
         runtime.config = config;
+        if (config.llm.apiKey.trim()) setShowLlmSetup(false);
         frameRates = rates;
         runtime.avatar.setFrameRates?.(rates);
         candidate?.setFrameRates(rates);
@@ -486,6 +491,10 @@ export function PetPage() {
   async function startRecording(): Promise<void> {
     const runtime = session.current;
     if (!runtime?.config || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    if (!runtime.config.llm.apiKey.trim()) {
+      setShowLlmSetup(true);
+      return;
+    }
     const unlock = runtime.player.unlock();
     const micStart = commands.startMicRecording();
     const turn: Turn = { stage: "starting", mode, requestedEnd: null, micStart };
@@ -753,6 +762,15 @@ export function PetPage() {
       <div className="pet-portrait">
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
         <div ref={dialog} className="pet-dialog" data-pet-control>
+          {showLlmSetup && (
+            <div className="grid justify-items-center gap-2 bg-[#fff9ef]">
+              <p role="status">填写 LLM API Key 后即可开始语音对话。</p>
+              <button type="button" onClick={() =>
+                void commands.openSettingsWindow("llm").catch((failure) => setError(errorMessage(failure)))}>
+                前往大模型设置
+              </button>
+            </div>
+          )}
           {(error || avatarError) && <p className="pet-error" role="alert">{error || avatarError}</p>}
           {transcript && <p className="pet-transcript">{transcript}</p>}
           {response?.echoJp && (
@@ -865,7 +883,7 @@ export function PetPage() {
         <button
           type="button"
           data-pet-control
-          onClick={() => void commands.openSettingsWindow().catch((failure) => setError(errorMessage(failure)))}
+          onClick={() => void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)))}
         >
           设置
         </button>
