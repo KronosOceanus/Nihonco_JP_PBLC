@@ -9,3 +9,116 @@ body,
   padding: 0;
   background: transparent;
 }
+
+.pet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 14px 20px 12px;
+  overflow: hidden;
+  color: #35263a;
+  font-family: system-ui, sans-serif;
+  user-select: none;
+}
+
+.pet-avatar {
+  flex: 1 1 0;
+  width: 100%;
+  min-height: 0;
+  cursor: grab;
+}
+
+.pet-avatar:active {
+  cursor: grabbing;
+}
+
+.pet-dialog {
+  display: grid;
+  width: 100%;
+  max-width: 390px;
+  gap: 6px;
+  text-align: center;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.pet-dialog p {
+  overflow-wrap: anywhere;
+  max-height: 4.8em;
+  overflow: auto;
+  padding: 7px 11px;
+  border: 1px solid #a68079;
+  border-radius: 14px;
+}
+
+.pet-transcript {
+  background: #f5e5d7;
+}
+
+.pet-reply {
+  background: #fff9ef;
+  font-weight: 600;
+}
+
+.pet-error {
+  color: #7d2936;
+  background: #fff1eb;
+}
+
+.pet-toolbar {
+  display: flex;
+  gap: 8px;
+}
+
+.pet button {
+  padding: 6px 14px;
+  border: 1px solid #8e6a72;
+  border-radius: 99px;
+  background: #fff9ef;
+  cursor: pointer;
+  font-size: 0.875rem;
+  touch-action: none;
+}
+
+.pet button:hover:not(:disabled) {
+  background: #f8e7d6;
+}
+
+.pet button:focus-visible {
+  outline: 2px solid #276a65;
+  outline-offset: 2px;
+}
+
+.pet button:disabled {
+  cursor: default;
+}
+
+.pet button.pet-record {
+  border-color: #244b4c;
+  color: #fff9ef;
+  background: #326e68;
+  min-width: 6.5em;
+}
+
+.pet button.pet-record:hover:not(:disabled) {
+  background: #254f4e;
+}
+
+.pet button.pet-record[data-recording="true"] {
+  border-color: #6b2e47;
+  background: #8a3e57;
+}
+
+.pet button.pet-resize {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  line-height: 1;
+  cursor: nwse-resize;
+}

@@ -1,19 +1,168 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import type { Application, Renderer } from "pixi.js";
+import type { Live2DModel } from "pixi-live2d-display/cubism4";
 import type { AvatarController } from "./controller";
 
-/**
- * Optional PixiJS + Live2D Cubism renderer (activated when user imports Cubism Core & model).
- * Track C (M1) implements Live2D model loading, idle breathing, and mouth parameter binding here.
- */
+interface Live2dOptions {
+  corePath: string;
+  modelPath: string;
+  scale?: number;
+  onError: (error: unknown) => void;
+}
+
+let loadedCore: { path: string; ready: Promise<void> } | undefined;
+
+function assetUrl(path: string): string {
+  const url = new URL(convertFileSrc(path.replaceAll("\\", "/")));
+  // Relative references in model3.json need real URL directory separators.
+  url.pathname = url.pathname.replace(/%2f/gi, "/");
+  return url.href;
+}
+
+function loadCore(path: string): Promise<void> {
+  if (loadedCore) {
+    if (loadedCore.path !== path) {
+      return Promise.reject(new Error("当前会话已加载另一个 Cubism Core"));
+    }
+    return loadedCore.ready;
+  }
+  const ready = new Promise<void>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = assetUrl(path);
+    script.onload = () => {
+      script.remove();
+      if ("Live2DCubismCore" in window) resolve();
+      else reject(new Error("指定的脚本未提供 Live2D Cubism Core"));
+    };
+    script.onerror = () => {
+      script.remove();
+      reject(new Error("无法读取本地 Cubism Core 脚本"));
+    };
+    document.head.append(script);
+  });
+  loadedCore = { path, ready };
+  return ready.catch((error) => {
+    loadedCore = undefined;
+    throw error;
+  });
+}
+
 export class Live2dAvatar implements AvatarController {
-  async mount(_container: HTMLElement): Promise<void> {
-    throw new Error("Live2D renderer not yet wired (Track C M1 task)");
+  private app: Application | null = null;
+  private renderer: Renderer | null = null;
+  private model: Live2DModel | null = null;
+  private observer: ResizeObserver | null = null;
+  private generation = 0;
+  private mouth = 0;
+  private pixel = new Uint8Array(4);
+
+  constructor(private readonly options: Live2dOptions) {}
+
+  async mount(container: HTMLElement): Promise<void> {
+    this.dispose();
+    const generation = this.generation;
+    await loadCore(this.options.corePath);
+    const [pixi, live2d] = await Promise.all([
+      import("pixi.js"),
+      import("pixi-live2d-display/cubism4"),
+    ]);
+    if (this.generation !== generation) return;
+
+    const model = await live2d.Live2DModel.from(
+      assetUrl(this.options.modelPath),
+      { autoInteract: false, autoUpdate: false },
+    );
+    if (this.generation !== generation) {
+      model.destroy({ children: true, texture: true, baseTexture: true });
+      return;
+    }
+    this.model = model;
+    try {
+      const internal = model.internalModel;
+      if (!(internal instanceof live2d.Cubism4InternalModel)) {
+        throw new Error("需要 Cubism 3 或 4 的 .model3.json 模型");
+      }
+      const app = new pixi.Application({
+        autoStart: false,
+        autoDensity: true,
+        backgroundAlpha: 0,
+        antialias: true,
+        preserveDrawingBuffer: true,
+        resolution: window.devicePixelRatio,
+      });
+      this.app = app;
+      if (!(app.renderer instanceof pixi.Renderer)) throw new Error("Live2D 需要 WebGL");
+      const renderer = app.renderer;
+      this.renderer = renderer;
+
+      internal.on("beforeModelUpdate", () => {
+        internal.coreModel.setParameterValueById("ParamMouthOpenY", this.mouth);
+      });
+      app.stage.addChild(model);
+      app.ticker.add(() => model.update(app.ticker.deltaMS));
+      app.view.style.pointerEvents = "none";
+      app.view.style.display = "block";
+      container.append(app.view);
+
+      const resize = () => {
+        const { width, height } = container.getBoundingClientRect();
+        if (width < 1 || height < 1) return;
+        renderer.resolution = window.devicePixelRatio;
+        renderer.resize(width, height);
+        const scale = Math.min(width / internal.width, height / internal.height) * (this.options.scale ?? 1);
+        model.scale.set(scale);
+        model.position.set((width - internal.width * scale) / 2, height - internal.height * scale);
+      };
+      this.observer = new ResizeObserver(resize);
+      this.observer.observe(container);
+      resize();
+      app.start();
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
-  setMouth(_rms: number): void {}
-  setExpression(_name: string): void {}
-  playMotion(_group: string, _index?: number): void {}
-  hitTest(_clientX: number, _clientY: number): boolean {
-    return false;
+  setMouth(rms: number): void {
+    this.mouth = Math.max(0, Math.min(1, rms * 6));
   }
-  dispose(): void {}
+
+  setExpression(name: string): void {
+    this.model?.expression(name).catch(this.options.onError);
+  }
+
+  playMotion(group: string, index?: number): void {
+    this.model?.motion(group, index).catch(this.options.onError);
+  }
+
+  hitTest(clientX: number, clientY: number): boolean {
+    const renderer = this.renderer;
+    if (!renderer) return false;
+    const rect = renderer.view.getBoundingClientRect();
+    if (clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) {
+      return false;
+    }
+    const gl = renderer.gl;
+    if (gl.isContextLost()) return false;
+    const x = Math.floor((clientX - rect.left) * gl.drawingBufferWidth / rect.width);
+    const y = Math.floor((clientY - rect.top) * gl.drawingBufferHeight / rect.height);
+    // WebGL's framebuffer origin is at the bottom left.
+    this.pixel.fill(0);
+    gl.readPixels(x, gl.drawingBufferHeight - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.pixel);
+    return this.pixel[3] > 0;
+  }
+
+  dispose(): void {
+    this.generation++;
+    this.observer?.disconnect();
+    this.observer = null;
+    if (this.model) {
+      this.model.parent?.removeChild(this.model);
+      this.model.destroy({ children: true, texture: true, baseTexture: true });
+    }
+    this.app?.destroy(true);
+    this.app = null;
+    this.renderer = null;
+    this.model = null;
+  }
 }
