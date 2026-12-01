@@ -1,12 +1,13 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Application, Rectangle, Renderer } from "pixi.js";
 import type { Live2DModel } from "pixi-live2d-display/cubism4";
-import type { AvatarController } from "./controller";
+import type { AvatarController, AvatarFrameRates } from "./controller";
 
 interface Live2dOptions {
   corePath: string;
   modelPath: string;
   scale?: number;
+  frameRates: AvatarFrameRates;
   onError: (error: unknown) => void;
 }
 
@@ -55,13 +56,16 @@ export class Live2dAvatar implements AvatarController {
   private generation = 0;
   private mouth = 0;
   private active = true;
+  private frameRates: AvatarFrameRates;
   private pixel = new Uint8Array(4);
   private lookTarget = { x: 0, y: 0 };
   private offsetY = 0;
   private baseY = 0;
   private headBounds: DOMRectReadOnly | null = null;
 
-  constructor(private readonly options: Live2dOptions) {}
+  constructor(private readonly options: Live2dOptions) {
+    this.frameRates = options.frameRates;
+  }
 
   async mount(container: HTMLElement): Promise<void> {
     this.dispose();
@@ -116,7 +120,7 @@ export class Live2dAvatar implements AvatarController {
         resolution: window.devicePixelRatio,
       });
       this.app = app;
-      app.ticker.maxFPS = this.active ? 60 : 30;
+      this.applyFrameRate();
       if (!(app.renderer instanceof pixi.Renderer)) throw new Error("Live2D 需要 WebGL");
       const renderer = app.renderer;
       this.renderer = renderer;
@@ -171,7 +175,20 @@ export class Live2dAvatar implements AvatarController {
   setActive(active: boolean): void {
     if (this.active === active) return;
     this.active = active;
-    if (this.app) this.app.ticker.maxFPS = active ? 60 : 30;
+    this.applyFrameRate();
+  }
+
+  setFrameRates(rates: AvatarFrameRates): void {
+    this.frameRates = rates;
+    this.applyFrameRate();
+  }
+
+  private applyFrameRate(): void {
+    const [active, idle] = this.frameRates;
+    const cap = this.active ? active : idle;
+    const ticker = this.app?.ticker;
+    // Pixi uses 0 to render on each WebView animation frame.
+    if (ticker && ticker.maxFPS !== cap) ticker.maxFPS = cap;
   }
 
   setLookTarget(clientX: number, clientY: number): void {

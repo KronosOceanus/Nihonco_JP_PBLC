@@ -1,3 +1,5 @@
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,12 +21,15 @@ use nihonco_core::{CoreError, CoreResult, CoreService};
 use tauri::{App, Manager};
 
 const WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
+const DEFAULT_AVATAR_FRAME_RATES: [u32; 2] = [60, 30];
 
 pub struct AppState {
     pub core: Arc<CoreService>,
     pub mic: Arc<NativeMicRecorder>,
     config_path: PathBuf,
     config_write: Mutex<()>,
+    avatar_frame_rates_path: PathBuf,
+    avatar_frame_rates: Mutex<[u32; 2]>,
     tts_idle_secs: Arc<AtomicU32>,
     tokenizer_ready: bool,
 }
@@ -33,6 +38,14 @@ impl AppState {
     pub fn new(app: &App) -> Result<Self, Box<dyn std::error::Error>> {
         let config_dir = app.path().app_config_dir()?;
         let config_path = config::config_path(&config_dir);
+        let avatar_frame_rates_path = config_dir.join("avatar-frame-rates.state");
+        let avatar_frame_rates = match load_avatar_frame_rates(&avatar_frame_rates_path) {
+            Ok(rates) => rates,
+            Err(error) => {
+                eprintln!("Warning: could not read Live2D frame rates: {error}");
+                DEFAULT_AVATAR_FRAME_RATES
+            }
+        };
         let cfg = config::load_or_recover(&config_path).map_err(|error| {
             CoreError::Config(format!("loading {}: {error}", config_path.display()))
         })?;
@@ -85,6 +98,8 @@ impl AppState {
             core: Arc::new(core),
             config_path,
             config_write: Mutex::new(()),
+            avatar_frame_rates_path,
+            avatar_frame_rates: Mutex::new(avatar_frame_rates),
             tts_idle_secs,
             tokenizer_ready,
         })
@@ -94,6 +109,28 @@ impl AppState {
         let mut health = self.core.health()?;
         health.tokenizer_ready = self.tokenizer_ready;
         Ok(health)
+    }
+
+    pub fn avatar_frame_rates(&self) -> CoreResult<[u32; 2]> {
+        Ok(*self.avatar_frame_rates.lock().map_err(config_lock_error)?)
+    }
+
+    pub fn save_avatar_frame_rates(&self, active: u32, idle: u32) -> CoreResult<[u32; 2]> {
+        let rates = [active, idle];
+        if !supported_avatar_frame_rates(rates) {
+            return Err(CoreError::InvalidInput("不支持的 Live2D 帧率".into()));
+        }
+        let mut current = self.avatar_frame_rates.lock().map_err(config_lock_error)?;
+        let path = &self.avatar_frame_rates_path;
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if let Err(error) =
+            fs::write(&temp, format!("{active} {idle}\n")).and_then(|()| fs::rename(&temp, path))
+        {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        *current = rates;
+        Ok(rates)
     }
 
     pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
@@ -159,6 +196,28 @@ impl AppState {
         self.mic.configure(config.mic.clone())?;
         Ok(config)
     }
+}
+
+fn supported_avatar_frame_rates(rates: [u32; 2]) -> bool {
+    rates
+        .into_iter()
+        .all(|rate| matches!(rate, 0 | 30 | 60 | 90 | 120 | 144 | 165 | 240))
+}
+
+fn load_avatar_frame_rates(path: &Path) -> io::Result<[u32; 2]> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(DEFAULT_AVATAR_FRAME_RATES)
+        }
+        Err(error) => return Err(error),
+    };
+    let parse = || {
+        let mut values = text.split_whitespace();
+        let rates = [values.next()?.parse().ok()?, values.next()?.parse().ok()?];
+        (values.next().is_none() && supported_avatar_frame_rates(rates)).then_some(rates)
+    };
+    parse().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Live2D frame rates"))
 }
 
 fn config_lock_error(error: impl std::fmt::Display) -> CoreError {

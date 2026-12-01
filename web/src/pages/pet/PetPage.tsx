@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent } from "react";
 import { AvatarAudioPlayer, splitSpeech } from "../../avatar/audio_player";
-import type { AvatarController } from "../../avatar/controller";
+import type { AvatarController, AvatarFrameRates } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
@@ -226,6 +226,8 @@ export function PetPage() {
     let startupStarted = false;
     let candidate: Live2dAvatar | undefined;
 
+    let frameRates: AvatarFrameRates = [60, 30];
+
     const loadAvatar = async (config: AppConfig_Serialize["avatar"], revision: number) => {
       candidate?.dispose();
       candidate = undefined;
@@ -246,6 +248,7 @@ export function PetPage() {
           corePath: cubismCorePath,
           modelPath: live2dModelPath,
           scale: scale ?? undefined,
+          frameRates,
           onError: (failure) => {
             if (runtime.alive) setAvatarError(errorMessage(failure));
           },
@@ -306,9 +309,12 @@ export function PetPage() {
     const loadConfig = async () => {
       const revision = ++configRevision;
       try {
-        const config = await commands.getConfig();
+        const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
         runtime.config = config;
+        frameRates = rates;
+        runtime.avatar.setFrameRates?.(rates);
+        candidate?.setFrameRates(rates);
         if (!modeSelected.current) setMode(config.mode === "explain" ? "explain" : "chat");
         if (avatarGesture.current?.button !== 2 && !runtime.offsetSaving) {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);

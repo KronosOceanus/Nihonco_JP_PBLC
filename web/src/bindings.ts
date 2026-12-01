@@ -10,6 +10,8 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 export const commands = {
 	getAppHealth: (options?: InvokeOptions) => __TAURI_INVOKE<AppHealth_Serialize>("get_app_health", undefined, options),
 	getConfig: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("get_config", undefined, options),
+	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
+	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
 	openSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", undefined, options),
 	setPetClickThrough: (ignore: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_click_through", { ignore }, options),

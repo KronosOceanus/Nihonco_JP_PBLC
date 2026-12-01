@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import type { AvatarFrameRates } from "../../avatar/controller";
 import {
   commands,
   type AppConfig_Serialize,
@@ -28,6 +29,7 @@ const micModes = {
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
 const jlptLevels = ["N5", "N4", "N3", "N2", "N1"];
+const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
 const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
 const primaryButton = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer";
 
@@ -45,6 +47,8 @@ export function SettingsPage() {
   const [corePath, setCorePath] = useState("");
   const [modelPath, setModelPath] = useState("");
   const [status, setStatus] = useState("");
+  const [frameRates, setFrameRates] = useState<AvatarFrameRates>();
+  const [frameRateStatus, setFrameRateStatus] = useState("");
   const [assetError, setAssetError] = useState("");
   const [saving, setSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
@@ -99,6 +103,12 @@ export function SettingsPage() {
       });
     }).catch((failure) => {
       if (active) setStatus(errorMessage(failure));
+    });
+
+    commands.getAvatarFrameRates().then((rates) => {
+      if (active) setFrameRates(rates);
+    }).catch((failure) => {
+      if (active) setFrameRateStatus(errorMessage(failure));
     });
 
     commands.listAssetManifest().then((result) => {
@@ -166,6 +176,21 @@ export function SettingsPage() {
         live2dModelPath: model || null,
       },
     }, "avatar", setStatus);
+  }
+
+  async function saveFrameRates(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!frameRates || saving) return;
+    setSaving(true);
+    setFrameRateStatus("");
+    try {
+      setFrameRates(await commands.saveAvatarFrameRates(...frameRates));
+      setFrameRateStatus("已保存并应用");
+    } catch (failure) {
+      setFrameRateStatus(errorMessage(failure));
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
@@ -345,6 +370,31 @@ export function SettingsPage() {
             应用形象
           </button>
           <p role="status" className="text-sm text-slate-700">{status}</p>
+        </form>
+        <form className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-sm" onSubmit={(event) => void saveFrameRates(event)}>
+          <fieldset disabled={!frameRates || saving} className="space-y-2">
+            <legend className="font-medium mb-2">Live2D 帧率</legend>
+            <div className="flex flex-wrap gap-3">
+              {(["活跃时帧率", "非活跃时帧率"] as const).map((label, index) => (
+                <label key={label} className="grid gap-1">
+                  {label}
+                  <select className={fieldStyle} value={frameRates?.[index] ?? ""} onChange={(event) => {
+                    if (!frameRates) return;
+                    const fps = Number(event.target.value);
+                    setFrameRates(index === 0 ? [fps, frameRates[1]] : [frameRates[0], fps]);
+                  }}>
+                    {!frameRates && <option value="">读取中…</option>}
+                    {live2dFpsOptions.map((fps) => (
+                      <option key={fps} value={fps}>{fps ? `${fps} FPS` : "跟随屏幕刷新率"}</option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+            <p className="text-slate-600">移动光标、拖动或播报时使用活跃帧率。两栏选择相同档位即可固定帧率。</p>
+          </fieldset>
+          <button type="submit" className={primaryButton} disabled={!frameRates || saving}>保存帧率</button>
+          <p role="status" className="text-slate-700">{frameRateStatus}</p>
         </form>
       </section>
 

@@ -16,6 +16,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         commands::app::get_app_health,
         commands::app::get_config,
+        commands::app::get_avatar_frame_rates,
+        commands::app::save_avatar_frame_rates,
         commands::app::update_config,
         commands::app::open_settings_window,
         commands::app::set_pet_click_through,
