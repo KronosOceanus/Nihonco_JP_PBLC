@@ -1,3 +1,696 @@
-//! Built-in `voicevox_core` 0.16 TTS engine with on-demand `.vvm` load and idle unload.
+//! Built-in `voicevox_core` 0.16.x TTS engine loaded dynamically via `libloading`.
 //!
-//! Track B (M1) implements `nihonco_core::traits::TtsEngine` here.
+//! Key V2 design guarantees:
+//! - Zero compile-time `.lib` dependency (workspace compiles cleanly before `.dev-runtime` is fetched).
+//! - Lazy on-demand `.vvm` loading: startup scans `.vvm` metadata without retaining ONNX weights in RAM.
+//! - Real idle unloading via `voicevox_synthesizer_unload_voice_model` to reclaim memory when idle.
+//! - Safe RAII memory management for every C-allocated JSON / WAV buffer and opaque handle.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use libloading::Library;
+use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
+use nihonco_core::traits::TtsEngine;
+use nihonco_core::{CoreError, CoreResult};
+use serde::Deserialize;
+
+use crate::wav;
+
+const VOICEVOX_RESULT_OK: i32 = 0;
+const VOICEVOX_ACCELERATION_MODE_CPU: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VoicevoxLoadOnnxruntimeOptions {
+    filename: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VoicevoxInitializeOptions {
+    acceleration_mode: i32,
+    cpu_num_threads: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VoicevoxSynthesisOptions {
+    enable_interrogative_upspeak: bool,
+}
+
+type FnGetVersion = unsafe extern "C" fn() -> *const c_char;
+type FnErrorMessage = unsafe extern "C" fn(i32) -> *const c_char;
+type FnOnnxLoadOnce =
+    unsafe extern "C" fn(VoicevoxLoadOnnxruntimeOptions, *mut *const c_void) -> i32;
+type FnOpenJtalkNew = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> i32;
+type FnOpenJtalkDelete = unsafe extern "C" fn(*mut c_void);
+type FnSynthNew = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    VoicevoxInitializeOptions,
+    *mut *mut c_void,
+) -> i32;
+type FnSynthDelete = unsafe extern "C" fn(*mut c_void);
+type FnModelOpen = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> i32;
+type FnModelId = unsafe extern "C" fn(*const c_void, *mut [u8; 16]);
+type FnModelMetasJson = unsafe extern "C" fn(*const c_void) -> *mut c_char;
+type FnModelDelete = unsafe extern "C" fn(*mut c_void);
+type FnLoadModel = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+type FnUnloadModel = unsafe extern "C" fn(*const c_void, *const [u8; 16]) -> i32;
+type FnIsLoadedModel = unsafe extern "C" fn(*const c_void, *const [u8; 16]) -> bool;
+type FnCreateAudioQuery =
+    unsafe extern "C" fn(*const c_void, *const c_char, u32, *mut *mut c_char) -> i32;
+type FnSynthesis = unsafe extern "C" fn(
+    *const c_void,
+    *const c_char,
+    u32,
+    VoicevoxSynthesisOptions,
+    *mut usize,
+    *mut *mut u8,
+) -> i32;
+type FnJsonFree = unsafe extern "C" fn(*mut c_char);
+type FnWavFree = unsafe extern "C" fn(*mut u8);
+
+struct VoicevoxSymbols {
+    get_version: FnGetVersion,
+    error_message: FnErrorMessage,
+    onnx_load_once: FnOnnxLoadOnce,
+    open_jtalk_new: FnOpenJtalkNew,
+    open_jtalk_delete: FnOpenJtalkDelete,
+    synth_new: FnSynthNew,
+    synth_delete: FnSynthDelete,
+    model_open: FnModelOpen,
+    model_id: FnModelId,
+    model_metas_json: FnModelMetasJson,
+    model_delete: FnModelDelete,
+    load_model: FnLoadModel,
+    unload_model: FnUnloadModel,
+    is_loaded_model: FnIsLoadedModel,
+    create_audio_query: FnCreateAudioQuery,
+    synthesis: FnSynthesis,
+    json_free: FnJsonFree,
+    wav_free: FnWavFree,
+}
+
+impl VoicevoxSymbols {
+    unsafe fn load(lib: &Library) -> CoreResult<Self> {
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {
+                *lib.get::<$ty>($name).map_err(|e| {
+                    CoreError::Tts(format!(
+                        "missing symbol '{}' in voicevox_core library: {e}",
+                        String::from_utf8_lossy($name)
+                    ))
+                })?
+            };
+        }
+
+        Ok(Self {
+            get_version: sym!(b"voicevox_get_version\0", FnGetVersion),
+            error_message: sym!(b"voicevox_error_result_to_message\0", FnErrorMessage),
+            onnx_load_once: sym!(b"voicevox_onnxruntime_load_once\0", FnOnnxLoadOnce),
+            open_jtalk_new: sym!(b"voicevox_open_jtalk_rc_new\0", FnOpenJtalkNew),
+            open_jtalk_delete: sym!(b"voicevox_open_jtalk_rc_delete\0", FnOpenJtalkDelete),
+            synth_new: sym!(b"voicevox_synthesizer_new\0", FnSynthNew),
+            synth_delete: sym!(b"voicevox_synthesizer_delete\0", FnSynthDelete),
+            model_open: sym!(b"voicevox_voice_model_file_open\0", FnModelOpen),
+            model_id: sym!(b"voicevox_voice_model_file_id\0", FnModelId),
+            model_metas_json: sym!(
+                b"voicevox_voice_model_file_create_metas_json\0",
+                FnModelMetasJson
+            ),
+            model_delete: sym!(b"voicevox_voice_model_file_delete\0", FnModelDelete),
+            load_model: sym!(b"voicevox_synthesizer_load_voice_model\0", FnLoadModel),
+            unload_model: sym!(b"voicevox_synthesizer_unload_voice_model\0", FnUnloadModel),
+            is_loaded_model: sym!(
+                b"voicevox_synthesizer_is_loaded_voice_model\0",
+                FnIsLoadedModel
+            ),
+            create_audio_query: sym!(
+                b"voicevox_synthesizer_create_audio_query\0",
+                FnCreateAudioQuery
+            ),
+            synthesis: sym!(b"voicevox_synthesizer_synthesis\0", FnSynthesis),
+            json_free: sym!(b"voicevox_json_free\0", FnJsonFree),
+            wav_free: sym!(b"voicevox_wav_free\0", FnWavFree),
+        })
+    }
+
+    fn check(&self, code: i32, context: &str) -> CoreResult<()> {
+        if code == VOICEVOX_RESULT_OK {
+            return Ok(());
+        }
+        let msg = unsafe {
+            let ptr = (self.error_message)(code);
+            if ptr.is_null() {
+                format!("code={code}")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        Err(CoreError::Tts(format!(
+            "voicevox_core {context} failed (code {code}): {msg}"
+        )))
+    }
+}
+
+/// Runtime paths required to initialize `VoicevoxCoreEngine`.
+#[derive(Debug, Clone)]
+pub struct VoicevoxConfig {
+    pub core_dll_path: PathBuf,
+    pub onnxruntime_dll_path: PathBuf,
+    pub open_jtalk_dict_dir: PathBuf,
+    pub vvm_dir: PathBuf,
+    pub cpu_num_threads: u16,
+    pub postprocess_wav: bool,
+}
+
+impl VoicevoxConfig {
+    /// Resolves standard layout under a `voicevox/` runtime directory (e.g. `.dev-runtime/voicevox`).
+    pub fn from_runtime_root(voicevox_root: impl AsRef<Path>) -> Self {
+        let root = voicevox_root.as_ref();
+        Self {
+            core_dll_path: root.join("lib").join("voicevox_core.dll"),
+            onnxruntime_dll_path: root.join("lib").join("voicevox_onnxruntime.dll"),
+            open_jtalk_dict_dir: root.join("dict").join("open_jtalk_dic_utf_8-1.11"),
+            vvm_dir: root.join("models").join("vvms"),
+            cpu_num_threads: 0,
+            postprocess_wav: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VvmCatalogEntry {
+    path: PathBuf,
+    model_id: [u8; 16],
+    speakers: Vec<SpeakerInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSpeakerMeta {
+    name: String,
+    speaker_uuid: String,
+    styles: Vec<RawStyleMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStyleMeta {
+    id: u32,
+    name: String,
+}
+
+struct SynthState {
+    synth: *mut c_void,
+    catalog: Vec<VvmCatalogEntry>,
+    style_to_catalog_idx: HashMap<u32, usize>,
+    loaded_model_ids: HashSet<[u8; 16]>,
+}
+
+// SAFETY: `VoicevoxSynthesizer` is documented thread-safe in voicevox_core 0.16,
+// and all mutations/calls here are further serialized behind a `Mutex`.
+unsafe impl Send for SynthState {}
+
+/// Built-in VOICEVOX Core 0.16 TTS engine implementing `nihonco_core::traits::TtsEngine`.
+pub struct VoicevoxCoreEngine {
+    version: String,
+    postprocess_wav: bool,
+    // Field order matters: `state` is dropped before `_lib` so `synth_delete` runs while DLL is loaded.
+    state: Mutex<SynthState>,
+    syms: VoicevoxSymbols,
+    _lib: Library,
+}
+
+// SAFETY: `syms` holds function pointers valid for the lifetime of `_lib`,
+// and `state` is protected by `Mutex`.
+unsafe impl Send for VoicevoxCoreEngine {}
+unsafe impl Sync for VoicevoxCoreEngine {}
+
+impl Drop for VoicevoxCoreEngine {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if !guard.synth.is_null() {
+                unsafe {
+                    (self.syms.synth_delete)(guard.synth);
+                }
+                guard.synth = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl VoicevoxCoreEngine {
+    /// Initializes `voicevox_core` 0.16 and indexes all `.vvm` files in `config.vvm_dir`
+    /// without eagerly loading ONNX weights into memory.
+    pub fn new(config: VoicevoxConfig) -> CoreResult<Self> {
+        ensure_exists(&config.core_dll_path, "voicevox_core.dll")?;
+        ensure_exists(&config.onnxruntime_dll_path, "voicevox_onnxruntime.dll")?;
+        if !config.open_jtalk_dict_dir.is_dir() {
+            return Err(CoreError::Tts(format!(
+                "Open JTalk dictionary directory not found: {}",
+                config.open_jtalk_dict_dir.display()
+            )));
+        }
+
+        let lib = unsafe { Library::new(&config.core_dll_path) }.map_err(|e| {
+            CoreError::Tts(format!(
+                "failed to load '{}': {e}",
+                config.core_dll_path.display()
+            ))
+        })?;
+        let syms = unsafe { VoicevoxSymbols::load(&lib)? };
+
+        let version = unsafe {
+            let ptr = (syms.get_version)();
+            if ptr.is_null() {
+                "unknown".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+
+        // 1. Load ONNX Runtime singleton.
+        let onnx_c = path_to_cstring(&config.onnxruntime_dll_path)?;
+        let mut ort_ptr: *const c_void = std::ptr::null();
+        let rc = unsafe {
+            (syms.onnx_load_once)(
+                VoicevoxLoadOnnxruntimeOptions {
+                    filename: onnx_c.as_ptr(),
+                },
+                &mut ort_ptr,
+            )
+        };
+        syms.check(rc, "onnxruntime_load_once")?;
+
+        // 2. Construct OpenJtalkRc (refcounted; shared with synthesizer, then local handle released).
+        let dict_c = path_to_cstring(&config.open_jtalk_dict_dir)?;
+        let mut ojt_ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (syms.open_jtalk_new)(dict_c.as_ptr(), &mut ojt_ptr) };
+        syms.check(rc, "open_jtalk_rc_new")?;
+
+        // 3. Construct VoicevoxSynthesizer.
+        let mut synth_ptr: *mut c_void = std::ptr::null_mut();
+        let init_opts = VoicevoxInitializeOptions {
+            acceleration_mode: VOICEVOX_ACCELERATION_MODE_CPU,
+            cpu_num_threads: config.cpu_num_threads,
+        };
+        let synth_rc = unsafe { (syms.synth_new)(ort_ptr, ojt_ptr, init_opts, &mut synth_ptr) };
+        unsafe {
+            (syms.open_jtalk_delete)(ojt_ptr);
+        }
+        syms.check(synth_rc, "synthesizer_new")?;
+
+        // 4. Scan available `.vvm` metadata lazily (immediately closing file handles).
+        let (catalog, style_to_catalog_idx) = scan_vvm_dir(&syms, &config.vvm_dir)?;
+
+        Ok(Self {
+            version,
+            postprocess_wav: config.postprocess_wav,
+            state: Mutex::new(SynthState {
+                synth: synth_ptr,
+                catalog,
+                style_to_catalog_idx,
+                loaded_model_ids: HashSet::new(),
+            }),
+            syms,
+            _lib: lib,
+        })
+    }
+
+    pub fn core_version(&self) -> &str {
+        &self.version
+    }
+
+    /// Number of `.vvm` voice models currently loaded in RAM.
+    pub fn loaded_model_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| g.loaded_model_ids.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns whether the `.vvm` owning `speaker_id` is currently loaded in the synthesizer.
+    pub fn is_speaker_model_loaded(&self, speaker_id: u32) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        let Some(&idx) = guard.style_to_catalog_idx.get(&speaker_id) else {
+            return false;
+        };
+        let model_id = guard.catalog[idx].model_id;
+        unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) }
+    }
+
+    /// Re-scans `vvm_dir` (e.g. after the user downloads a new `.vvm` in Settings).
+    pub fn refresh_vvm_dir(&self, vvm_dir: impl AsRef<Path>) -> CoreResult<usize> {
+        let (catalog, style_to_catalog_idx) = scan_vvm_dir(&self.syms, vvm_dir.as_ref())?;
+        let count = catalog.len();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
+        guard.catalog = catalog;
+        guard.style_to_catalog_idx = style_to_catalog_idx;
+        Ok(count)
+    }
+}
+
+impl TtsEngine for VoicevoxCoreEngine {
+    fn engine_id(&self) -> &str {
+        "voicevox-core-0.16"
+    }
+
+    fn list_speakers(&self) -> CoreResult<Vec<SpeakerInfo>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
+        let mut speakers = Vec::new();
+        for entry in &guard.catalog {
+            speakers.extend(entry.speakers.iter().cloned());
+        }
+        Ok(speakers)
+    }
+
+    fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>> {
+        let text = req.text.trim();
+        if text.is_empty() {
+            return Err(CoreError::InvalidInput("TTS text cannot be empty".into()));
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
+
+        let &catalog_idx = guard.style_to_catalog_idx.get(&req.speaker_id).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "speaker/style id {} not found in any installed .vvm model",
+                req.speaker_id
+            ))
+        })?;
+
+        let vvm_path = guard.catalog[catalog_idx].path.clone();
+        let model_id = guard.catalog[catalog_idx].model_id;
+
+        // Ensure target `.vvm` is loaded on demand.
+        let already_loaded = unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) };
+        if !already_loaded {
+            let vvm_c = path_to_cstring(&vvm_path)?;
+            let mut model_ptr: *mut c_void = std::ptr::null_mut();
+            let open_rc = unsafe { (self.syms.model_open)(vvm_c.as_ptr(), &mut model_ptr) };
+            self.syms.check(open_rc, "voice_model_file_open")?;
+
+            let load_rc = unsafe { (self.syms.load_model)(guard.synth, model_ptr) };
+            unsafe {
+                (self.syms.model_delete)(model_ptr);
+            }
+            self.syms.check(load_rc, "synthesizer_load_voice_model")?;
+            guard.loaded_model_ids.insert(model_id);
+        }
+
+        // 1. Create AudioQuery JSON.
+        let text_c = CString::new(text)
+            .map_err(|_| CoreError::InvalidInput("TTS text contains interior NUL byte".into()))?;
+        let mut query_ptr: *mut c_char = std::ptr::null_mut();
+        let q_rc = unsafe {
+            (self.syms.create_audio_query)(guard.synth, text_c.as_ptr(), req.speaker_id, &mut query_ptr)
+        };
+        self.syms.check(q_rc, "synthesizer_create_audio_query")?;
+
+        let query_str = unsafe {
+            let s = CStr::from_ptr(query_ptr).to_string_lossy().into_owned();
+            (self.syms.json_free)(query_ptr);
+            s
+        };
+
+        // 2. Patch optional prosody parameters into AudioQuery JSON.
+        let patched_query = patch_audio_query(&query_str, req)?;
+        let patched_c = CString::new(patched_query)
+            .map_err(|_| CoreError::Tts("patched AudioQuery contains NUL byte".into()))?;
+
+        // 3. Synthesize WAV bytes.
+        let mut wav_len: usize = 0;
+        let mut wav_ptr: *mut u8 = std::ptr::null_mut();
+        let synth_opts = VoicevoxSynthesisOptions {
+            enable_interrogative_upspeak: true,
+        };
+        let s_rc = unsafe {
+            (self.syms.synthesis)(
+                guard.synth,
+                patched_c.as_ptr(),
+                req.speaker_id,
+                synth_opts,
+                &mut wav_len,
+                &mut wav_ptr,
+            )
+        };
+        if s_rc != VOICEVOX_RESULT_OK {
+            if !wav_ptr.is_null() {
+                unsafe {
+                    (self.syms.wav_free)(wav_ptr);
+                }
+            }
+            self.syms.check(s_rc, "synthesizer_synthesis")?;
+        }
+
+        let raw_wav = unsafe {
+            let slice = std::slice::from_raw_parts(wav_ptr, wav_len);
+            let vec = slice.to_vec();
+            (self.syms.wav_free)(wav_ptr);
+            vec
+        };
+
+        drop(guard);
+
+        if self.postprocess_wav {
+            wav::postprocess_tts_wav(&raw_wav)
+        } else {
+            Ok(raw_wav)
+        }
+    }
+
+    fn unload_idle(&self) -> CoreResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
+
+        let ids: Vec<[u8; 16]> = guard.loaded_model_ids.iter().copied().collect();
+        for model_id in ids {
+            let is_loaded = unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) };
+            if is_loaded {
+                let rc = unsafe { (self.syms.unload_model)(guard.synth, &model_id) };
+                self.syms.check(rc, "synthesizer_unload_voice_model")?;
+            }
+            guard.loaded_model_ids.remove(&model_id);
+        }
+        Ok(())
+    }
+}
+
+fn scan_vvm_dir(
+    syms: &VoicevoxSymbols,
+    vvm_dir: &Path,
+) -> CoreResult<(Vec<VvmCatalogEntry>, HashMap<u32, usize>)> {
+    let mut catalog = Vec::new();
+    let mut style_map = HashMap::new();
+
+    if !vvm_dir.is_dir() {
+        return Ok((catalog, style_map));
+    }
+
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(vvm_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vvm"))
+        })
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let path_c = path_to_cstring(&path)?;
+        let mut model_ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (syms.model_open)(path_c.as_ptr(), &mut model_ptr) };
+        if rc != VOICEVOX_RESULT_OK {
+            tracing::warn!("skipping unreadable VVM {}: code={rc}", path.display());
+            continue;
+        }
+
+        let mut model_id = [0u8; 16];
+        let metas_str = unsafe {
+            (syms.model_id)(model_ptr, &mut model_id);
+            let metas_ptr = (syms.model_metas_json)(model_ptr);
+            let s = if metas_ptr.is_null() {
+                "[]".to_string()
+            } else {
+                let text = CStr::from_ptr(metas_ptr).to_string_lossy().into_owned();
+                (syms.json_free)(metas_ptr);
+                text
+            };
+            (syms.model_delete)(model_ptr);
+            s
+        };
+
+        let raw_speakers: Vec<RawSpeakerMeta> = serde_json::from_str(&metas_str).map_err(|e| {
+            CoreError::Tts(format!(
+                "failed to parse VVM metas JSON for '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        let speakers: Vec<SpeakerInfo> = raw_speakers
+            .into_iter()
+            .map(|sp| SpeakerInfo {
+                name: sp.name,
+                uuid: sp.speaker_uuid,
+                styles: sp
+                    .styles
+                    .into_iter()
+                    .map(|st| SpeakerStyle {
+                        id: st.id,
+                        name: st.name,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let idx = catalog.len();
+        for sp in &speakers {
+            for st in &sp.styles {
+                style_map.insert(st.id, idx);
+            }
+        }
+        catalog.push(VvmCatalogEntry {
+            path,
+            model_id,
+            speakers,
+        });
+    }
+
+    Ok((catalog, style_map))
+}
+
+fn patch_audio_query(query_json: &str, req: &TtsRequest) -> CoreResult<String> {
+    if req.speed_scale.is_none()
+        && req.pitch_scale.is_none()
+        && req.intonation_scale.is_none()
+        && req.volume_scale.is_none()
+    {
+        return Ok(query_json.to_string());
+    }
+
+    let mut val: serde_json::Value = serde_json::from_str(query_json)?;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(v) = req.speed_scale {
+            obj.insert("speedScale".into(), serde_json::json!(v));
+        }
+        if let Some(v) = req.pitch_scale {
+            obj.insert("pitchScale".into(), serde_json::json!(v));
+        }
+        if let Some(v) = req.intonation_scale {
+            obj.insert("intonationScale".into(), serde_json::json!(v));
+        }
+        if let Some(v) = req.volume_scale {
+            obj.insert("volumeScale".into(), serde_json::json!(v));
+        }
+    }
+    Ok(serde_json::to_string(&val)?)
+}
+
+fn ensure_exists(path: &Path, label: &str) -> CoreResult<()> {
+    if !path.is_file() {
+        return Err(CoreError::Tts(format!(
+            "{label} not found at '{}' (run scripts/fetch-runtime.ps1)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn path_to_cstring(path: &Path) -> CoreResult<CString> {
+    let s = path.to_str().ok_or_else(|| {
+        CoreError::Tts(format!("path is not valid UTF-8: {}", path.display()))
+    })?;
+    CString::new(s)
+        .map_err(|_| CoreError::Tts(format!("path contains interior NUL: {}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn dev_voicevox_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/voicevox")
+    }
+
+    #[test]
+    fn voicevox_core_15vvm_lazy_load_synthesize_and_unload() {
+        let root = dev_voicevox_root();
+        let vvm15 = root.join("models/vvms/15.vvm");
+        if !vvm15.is_file() {
+            eprintln!("skipping real voicevox test: {} not present", vvm15.display());
+            return;
+        }
+
+        let engine = VoicevoxCoreEngine::new(VoicevoxConfig::from_runtime_root(&root))
+            .expect("VoicevoxCoreEngine should initialize");
+        println!("voicevox_core version = {}", engine.core_version());
+
+        // Lazy invariant: speakers are cataloged, 0 models loaded in RAM initially.
+        let speakers = engine.list_speakers().expect("list_speakers should succeed");
+        println!("indexed speakers: {speakers:?}");
+        assert!(
+            speakers
+                .iter()
+                .any(|s| s.styles.iter().any(|st| st.id == 46)),
+            "expected 小夜/SAYO (style_id=46) in 15.vvm"
+        );
+        assert_eq!(engine.loaded_model_count(), 0);
+        assert!(!engine.is_speaker_model_loaded(46));
+
+        // 1st synthesis (cold load 15.vvm + infer)
+        let req = TtsRequest {
+            text: "こんにちは、今日も一緒に日本語を勉強しましょう。".to_string(),
+            speaker_id: 46,
+            speed_scale: Some(1.05),
+            pitch_scale: None,
+            intonation_scale: None,
+            volume_scale: None,
+        };
+        let t0 = Instant::now();
+        let wav1 = engine.synthesize(&req).expect("cold synthesize should succeed");
+        let cold_ms = t0.elapsed().as_millis();
+        assert_eq!(engine.loaded_model_count(), 1);
+        assert!(engine.is_speaker_model_loaded(46));
+
+        let decoded = wav::decode_wav(&wav1).expect("output should be valid WAV");
+        assert_eq!(decoded.sample_rate, 24_000);
+        assert!(decoded.samples.len() > 24_000, "expected >1s speech audio");
+
+        // 2nd synthesis (warm, model already loaded)
+        let t1 = Instant::now();
+        let wav2 = engine.synthesize(&req).expect("warm synthesize should succeed");
+        let warm_ms = t1.elapsed().as_millis();
+        assert!(!wav2.is_empty());
+
+        println!(
+            "VOICEVOX 15.vvm (小夜/SAYO) -> cold={}ms, warm={}ms, wav_bytes={}, audio_secs={:.2}s",
+            cold_ms,
+            warm_ms,
+            wav1.len(),
+            decoded.samples.len() as f64 / decoded.sample_rate as f64
+        );
+
+        // Idle unload must release model from synthesizer.
+        engine.unload_idle().expect("unload_idle should succeed");
+        assert_eq!(engine.loaded_model_count(), 0);
+        assert!(!engine.is_speaker_model_loaded(46));
+    }
+}
