@@ -38,6 +38,7 @@ const artwork = `
     <path fill="#54958a" d="M160 239c10 1 18-1 26-3l11 39-15-3-12 7z"/>
     <circle cx="157" cy="238" r="8" fill="#f7ca71" stroke-width="3"/>
   </g>
+  <rect data-head-bounds x="32" y="23" width="236" height="208" visibility="hidden"/>
 </svg>`;
 
 export class FallbackSpriteAvatar implements AvatarController {
@@ -82,6 +83,10 @@ export class FallbackSpriteAvatar implements AvatarController {
   setOffsetY(offsetY: number): void {
     this.offsetY = offsetY;
     if (this.svg) this.svg.style.transform = `translateY(${offsetY * 100}%)`;
+  }
+
+  getHeadBounds(): DOMRectReadOnly | null {
+    return this.svg?.querySelector("[data-head-bounds]")?.getBoundingClientRect() ?? null;
   }
 
   tap(): void {

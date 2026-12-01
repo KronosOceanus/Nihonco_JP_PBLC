@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import type { AvatarController } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
@@ -12,6 +12,7 @@ import {
   type MicStatusDto,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { positionPetDialog } from "./dialogLayout";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
 
@@ -90,13 +91,10 @@ function playGreetingIfReady(runtime: Session) {
   return runtime.player.playWavBase64(wav);
 }
 
-function setAvatarOffset(runtime: Session, offsetY: number) {
-  runtime.offsetY = Math.max(-0.30, Math.min(0.72, offsetY));
-  runtime.avatar.setOffsetY(runtime.offsetY);
-}
-
 export function PetPage() {
   const host = useRef<HTMLDivElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  const dialogFrame = useRef(0);
   const session = useRef<Session | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
   const avatarGesture = useRef<AvatarGesture | null>(null);
@@ -111,6 +109,27 @@ export function PetPage() {
   const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
   const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
   const [healthError, setHealthError] = useState("");
+
+  const scheduleDialog = useCallback(() => {
+    if (dialogFrame.current) return;
+    dialogFrame.current = requestAnimationFrame(() => {
+      dialogFrame.current = 0;
+      const panel = dialog.current;
+      const viewport = host.current;
+      if (!panel?.childElementCount || !viewport) return;
+      const bounds = viewport.getBoundingClientRect();
+      const head = session.current?.avatar.getHeadBounds() ?? bounds;
+      positionPetDialog(panel, bounds, head);
+    });
+  }, []);
+
+  const setAvatarOffset = useCallback((runtime: Session, offsetY: number) => {
+    runtime.offsetY = Math.max(-0.30, Math.min(0.72, offsetY));
+    runtime.avatar.setOffsetY(runtime.offsetY);
+    scheduleDialog();
+  }, [scheduleDialog]);
+
+  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, scheduleDialog]);
 
   useEffect(() => {
     const container = host.current!;
@@ -129,7 +148,9 @@ export function PetPage() {
       turn: null,
     };
     session.current = runtime;
-    void fallback.mount(container).catch(report);
+    void fallback.mount(container).then(scheduleDialog).catch(report);
+    const dialogObserver = new ResizeObserver(scheduleDialog);
+    dialogObserver.observe(container);
     runtime.player.onMouth((rms) => runtime.avatar.setMouth(rms));
     void commands.getAppHealth().then((health) => {
       if (!runtime.alive) return;
@@ -158,6 +179,7 @@ export function PetPage() {
           runtime.avatar = fallback;
           await fallback.mount(container);
           fallback.setOffsetY(runtime.offsetY);
+          scheduleDialog();
         }
         if (!runtime.alive || revision !== avatarRevision || mode !== "live2d") return;
         if (!cubismCorePath || !live2dModelPath) throw new Error("请在设置里填写 Live2D 本地文件路径");
@@ -182,6 +204,7 @@ export function PetPage() {
         fallback.dispose();
         runtime.avatar = avatar;
         candidate = undefined;
+        scheduleDialog();
       } catch (failure) {
         if (runtime.alive && revision === avatarRevision) {
           candidate?.dispose();
@@ -322,6 +345,9 @@ export function PetPage() {
       runtime.alive = false;
       session.current = null;
       clearTimeout(timer);
+      dialogObserver.disconnect();
+      cancelAnimationFrame(dialogFrame.current);
+      dialogFrame.current = 0;
       stopConfigListener?.();
       window.removeEventListener("pointerdown", unlockGreeting, true);
       window.removeEventListener("keydown", unlockGreeting, true);
@@ -334,7 +360,7 @@ export function PetPage() {
       }
       void runtime.player.dispose().catch(report);
     };
-  }, []);
+  }, [scheduleDialog, setAvatarOffset]);
 
   function setTurnStage(turn: Turn, next: Turn["stage"]) {
     turn.stage = next;
@@ -559,12 +585,14 @@ export function PetPage() {
       onLostPointerCapture={onAvatarEnd}
       onContextMenu={(event) => event.preventDefault()}
     >
-      <div className="pet-dialog" role="status">
-        {(error || avatarError) && <p className="pet-error" data-pet-control>{error || avatarError}</p>}
-        {transcript && <p className="pet-transcript" lang="ja" data-pet-control>{transcript}</p>}
-        {reply && <p className="pet-reply" lang="ja" data-pet-control>{reply}</p>}
+      <div className="pet-portrait">
+        <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
+        <div ref={dialog} className="pet-dialog" role="status" data-pet-control>
+          {(error || avatarError) && <p className="pet-error">{error || avatarError}</p>}
+          {transcript && <p className="pet-transcript" lang="ja">{transcript}</p>}
+          {reply && <p className="pet-reply" lang="ja">{reply}</p>}
+        </div>
       </div>
-      <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
       <div className="pet-engine-status" aria-label="语音引擎状态">
         {asrStatus && (
           <p title={asrStatus.backend.fallbackReason ?? undefined}>

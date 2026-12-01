@@ -7,6 +7,7 @@ export interface AvatarController {
   setMouth(rms: number): void;
   setLookTarget(clientX: number, clientY: number): void;
   setOffsetY(offsetY: number): void;
+  getHeadBounds(): DOMRectReadOnly | null;
   tap(): void;
   setExpression(name: string): void;
   playMotion(group: string, index?: number): void;

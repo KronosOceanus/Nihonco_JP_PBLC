@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import type { Application, Renderer } from "pixi.js";
+import type { Application, Rectangle, Renderer } from "pixi.js";
 import type { Live2DModel } from "pixi-live2d-display/cubism4";
 import type { AvatarController } from "./controller";
 
@@ -58,6 +58,7 @@ export class Live2dAvatar implements AvatarController {
   private lookTarget = { x: 0, y: 0 };
   private offsetY = 0;
   private baseY = 0;
+  private headBounds: DOMRectReadOnly | null = null;
 
   constructor(private readonly options: Live2dOptions) {}
 
@@ -85,6 +86,25 @@ export class Live2dAvatar implements AvatarController {
       if (!(internal instanceof live2d.Cubism4InternalModel)) {
         throw new Error("需要 Cubism 3 或 4 的 .model3.json 模型");
       }
+      // Use the neutral silhouette so empty canvas margins and idle animations do not move bubbles.
+      let silhouette: Rectangle | undefined;
+      const meshBounds = new pixi.Rectangle();
+      internal.getDrawableIDs().forEach((_, index) => {
+        if (internal.coreModel.getDrawableDynamicFlagIsVisible(index) &&
+            internal.coreModel.getDrawableOpacity(index) > 0) {
+          internal.getDrawableBounds(index, meshBounds);
+          if (silhouette) silhouette.enlarge(meshBounds);
+          else silhouette = meshBounds.clone();
+        }
+      });
+      const artwork = silhouette ?? new pixi.Rectangle(0, 0, internal.originalWidth, internal.originalHeight);
+      const layout = internal.localTransform;
+      this.headBounds = new DOMRect(
+        layout.tx + (artwork.x + artwork.width * 0.1) * layout.a,
+        layout.ty + artwork.y * layout.d,
+        artwork.width * 0.8 * layout.a,
+        artwork.height * 0.28 * layout.d,
+      );
       const app = new pixi.Application({
         autoStart: false,
         autoDensity: true,
@@ -161,6 +181,18 @@ export class Live2dAvatar implements AvatarController {
     }
   }
 
+  getHeadBounds(): DOMRectReadOnly | null {
+    const { model, renderer, headBounds } = this;
+    if (!model || !renderer || !headBounds) return null;
+    const canvas = renderer.view.getBoundingClientRect();
+    return new DOMRect(
+      canvas.left + model.x + headBounds.x * model.scale.x,
+      canvas.top + model.y + headBounds.y * model.scale.y,
+      headBounds.width * model.scale.x,
+      headBounds.height * model.scale.y,
+    );
+  }
+
   tap(): void {
     this.playMotion("TapBody");
   }
@@ -202,5 +234,6 @@ export class Live2dAvatar implements AvatarController {
     this.app = null;
     this.renderer = null;
     this.model = null;
+    this.headBounds = null;
   }
 }
