@@ -7,10 +7,13 @@
     "dev": "vite --port 1420 --strictPort",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --port 1420"
+    "preview": "vite preview --port 1420",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "2.9.0",
+    "@tauri-apps/plugin-opener": "2.7.3",
     "pixi-live2d-display": "0.4.0",
     "pixi.js": "6.5.10",
     "react": "^19.1.0",
@@ -19,6 +22,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.8",
+    "@tauri-apps/cli": "2.13.0",
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.2",

@@ -1,7 +1,9 @@
 //! `app-tauri` (Track C): Tauri v2 desktop shell, dual-window manager, tray, and thin IPC commands.
 
 pub mod commands;
+mod live2d;
 mod runtime;
+mod shortcuts;
 pub mod tray;
 pub mod window;
 
@@ -20,6 +22,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::get_avatar_frame_rates,
             commands::app::save_avatar_frame_rates,
             commands::app::update_config,
+            commands::app::get_shortcut_defaults,
+            commands::app::get_inactive_shortcuts,
             commands::app::open_settings_window,
             commands::app::set_pet_click_through,
             commands::app::hide_settings_window,
@@ -69,6 +73,11 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::assets::open_data_dir,
             commands::assets::clear_app_cache,
             commands::assets::export_data_backup,
+            commands::live2d::import_live2d_core,
+            commands::live2d::import_live2d_model,
+            commands::live2d::list_live2d_models,
+            commands::live2d::select_live2d_model,
+            commands::live2d::delete_live2d_model,
         ])
         .typ::<nihonco_core::dto::DownloadProgressEvent>()
 }
@@ -95,9 +104,22 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| shortcuts::handle(app, shortcut, event.state))
+                .build(),
+        )
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             app.manage(AppState::new(app)?);
+            app.manage(shortcuts::Shortcuts::default());
+            shortcuts::Shortcuts::init(app.handle())?;
             builder.mount_events(app);
             window::init_windows(app)?;
             tray::setup_tray(app)?;

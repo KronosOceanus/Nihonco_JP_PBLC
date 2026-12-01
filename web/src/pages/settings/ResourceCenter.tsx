@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { commands, type AssetManifestItem, type DownloadProgressEvent_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { PathField, fieldStyle } from "./PathPicker";
 
 const assetStatuses = {
   installed: "已安装",
@@ -10,7 +11,6 @@ const assetStatuses = {
   downloading: "下载中",
 } satisfies Record<AssetManifestItem["status"], string>;
 
-const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
 const actionStyle = fieldStyle + " cursor-pointer disabled:cursor-default disabled:opacity-40";
 
 function formatSize(bytes: number) {
@@ -120,12 +120,10 @@ function AssetRow({ item, progress, canDownload, onDownloadStart, onChange }: {
           disabled={operation !== null || !canDownload || (item.requiresTermsAccept && !termsAccepted)}
           onClick={() => void run("download")}>{downloadLabel}</button>
       )}
-      <form className="flex flex-wrap items-end gap-2" onSubmit={importFile}>
-        <label className="grid min-w-48 flex-1 gap-1">
-          本地文件路径
-          <input className={fieldStyle} spellCheck={false} value={sourcePath} disabled={operation !== null}
-            onChange={(event) => setSourcePath(event.target.value)} placeholder={"C:\\路径\\文件"} />
-        </label>
+      <form className="space-y-2" onSubmit={importFile}>
+        <PathField label="本地文件路径" value={sourcePath} disabled={operation !== null}
+          options={{ title: `选择 ${item.name} 的本地文件` }} onChange={setSourcePath}
+          onError={(message) => { setFailed(true); setMessage(message); }} />
         <button type="submit" className={actionStyle} disabled={operation !== null || !sourcePath.trim()}>
           {operation === "import" ? "正在导入…" : "导入本地文件"}
         </button>

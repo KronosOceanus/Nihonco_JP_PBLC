@@ -12,9 +12,12 @@ import {
   type TtsProviderMode,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { AvatarLibrary } from "./AvatarLibrary";
 import { DataTools, RecentLogs } from "./DataTools";
 import { MemorySettings } from "./MemorySettings";
+import { fieldStyle, primaryButton } from "./PathPicker";
 import { ResourceCenter } from "./ResourceCenter";
+import { ShortcutSettings } from "./ShortcutSettings";
 import { StudyProgress } from "./StudyProgress";
 
 const micModes = {
@@ -36,8 +39,6 @@ const micModes = {
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
-const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
-const primaryButton = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer";
 const sections = { general: "常规", progress: "学习进度", memory: "长期记忆", data: "导入与维护", logs: "日志" } as const;
 type Section = keyof typeof sections;
 
@@ -57,9 +58,6 @@ export function SettingsPage() {
   const healthRevision = useRef(0);
   const llmSection = useRef<HTMLElement>(null);
   const apiKeyInput = useRef<HTMLInputElement>(null);
-  const [mode, setMode] = useState<"sprite" | "live2d">("sprite");
-  const [corePath, setCorePath] = useState("");
-  const [modelPath, setModelPath] = useState("");
   const [status, setStatus] = useState("");
   const [frameRates, setFrameRates] = useState<AvatarFrameRates>();
   const [frameRateStatus, setFrameRateStatus] = useState("");
@@ -123,9 +121,6 @@ export function SettingsPage() {
     commands.getConfig().then((result) => {
       if (!active) return;
       setConfig(result);
-      setMode(result.avatar.mode);
-      setCorePath(result.avatar.cubismCorePath ?? "");
-      setModelPath(result.avatar.live2dModelPath ?? "");
       setMicMode(result.mic.mode);
       setReleaseSeconds(String(result.mic.releaseAfterSecs));
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
@@ -184,7 +179,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "avatar" | "voice" | "network",
+    scope: "voice" | "network",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -203,30 +198,6 @@ export function SettingsPage() {
       }
       setSaving(false);
     }
-  }
-
-  async function saveAvatar(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!config || saving) return;
-    const core = corePath.trim();
-    const model = modelPath.trim();
-    if (mode === "live2d") {
-      const absoluteWindowsPath = /^(?:[a-z]:[\\/]|\\\\)/i;
-      if (!absoluteWindowsPath.test(core) || !/\.js$/i.test(core) ||
-          !absoluteWindowsPath.test(model) || !/\.model3\.json$/i.test(model)) {
-        setStatus("请填写 Cubism Core .js 和模型 .model3.json 的完整 Windows 路径");
-        return;
-      }
-    }
-    await saveConfig({
-      ...config,
-      avatar: {
-        ...config.avatar,
-        mode,
-        cubismCorePath: core || null,
-        live2dModelPath: model || null,
-      },
-    }, "avatar", setStatus);
   }
 
   async function saveFrameRates(event: FormEvent<HTMLFormElement>) {
@@ -380,6 +351,7 @@ export function SettingsPage() {
             onClick={() => setSection(item)}>{sections[item]}</button>
         ))}
       </nav>
+      {status && <p role="alert" className="mb-4 text-sm text-red-800">{status}</p>}
 
       <div hidden={section !== "general"}>
       {healthError && <p role="status" className="mb-4 text-sm text-red-800">读取引擎状态失败 · {healthError}</p>}
@@ -454,53 +426,7 @@ export function SettingsPage() {
 
       <section id="avatar" className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
-        <form className="space-y-3" onSubmit={(event) => void saveAvatar(event)}>
-          <label className="flex items-center gap-3 text-sm">
-            渲染器
-            <select
-              className="rounded border border-slate-300 px-2 py-1"
-              value={mode}
-              onChange={(event) => setMode(event.target.value === "live2d" ? "live2d" : "sprite")}
-            >
-              <option value="sprite">内置立绘</option>
-              <option value="live2d">本地 Live2D</option>
-            </select>
-          </label>
-          {mode === "live2d" && (
-            <>
-              <label className="grid gap-1 text-sm">
-                官方 Cubism Core 脚本
-                <input
-                  className="rounded border border-slate-300 px-2 py-1"
-                  value={corePath}
-                  onChange={(event) => setCorePath(event.target.value)}
-                  placeholder="C:\\Live2D\\Core\\live2dcubismcore.min.js"
-                  spellCheck={false}
-                  required
-                />
-              </label>
-              <label className="grid gap-1 text-sm">
-                本地模型文件
-                <input
-                  className="rounded border border-slate-300 px-2 py-1"
-                  value={modelPath}
-                  onChange={(event) => setModelPath(event.target.value)}
-                  placeholder="C:\\Live2D\\Hiyori\\Hiyori.model3.json"
-                  spellCheck={false}
-                  required
-                />
-              </label>
-            </>
-          )}
-          <button
-            type="submit"
-            className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer"
-            disabled={!config || saving}
-          >
-            应用形象
-          </button>
-          <p role="status" className="text-sm text-slate-700">{status}</p>
-        </form>
+        <AvatarLibrary config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
         <form className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-sm" onSubmit={(event) => void saveFrameRates(event)}>
           <fieldset disabled={!frameRates || saving} className="space-y-2">
             <legend className="font-medium mb-2">Live2D 帧率</legend>
@@ -527,6 +453,8 @@ export function SettingsPage() {
           <p role="status" className="text-slate-700">{frameRateStatus}</p>
         </form>
       </section>
+
+      <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
 
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>

@@ -13,6 +13,8 @@ export const commands = {
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
+	getShortcutDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<ShortcutConfig>("get_shortcut_defaults", undefined, options),
+	getInactiveShortcuts: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("get_inactive_shortcuts", undefined, options),
 	openSettingsWindow: (section: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", { section }, options),
 	setPetClickThrough: (ignore: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_click_through", { ignore }, options),
 	hideSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_settings_window", undefined, options),
@@ -62,6 +64,11 @@ export const commands = {
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
 	clearAppCache: (options?: InvokeOptions) => __TAURI_INVOKE<CacheClearSummaryDto>("clear_app_cache", undefined, options),
 	exportDataBackup: (targetDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_data_backup", { targetDir }, options),
+	importLive2dCore: (sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("import_live2d_core", { sourcePath }, options),
+	importLive2dModel: (sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("import_live2d_model", { sourcePath }, options),
+	listLive2dModels: (options?: InvokeOptions) => __TAURI_INVOKE<Live2dModels>("list_live2d_models", undefined, options),
+	selectLive2dModel: (id: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("select_live2d_model", { id }, options),
+	deleteLive2dModel: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_live2d_model", { id }, options),
 };
 
 /* Types */
@@ -349,6 +356,14 @@ export type DownloadProgressEvent_Serialize = {
 	stage: string,
 	error: string | null,
 };
+
+export type Live2dModelDto = {
+	id: string,
+	name: string,
+	path: string,
+};
+
+export type Live2dModels = Live2dModelDto[];
 
 export type LlmConfig = {
 	baseUrl: string,

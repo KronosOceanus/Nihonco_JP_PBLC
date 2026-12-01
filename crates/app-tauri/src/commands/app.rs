@@ -1,8 +1,8 @@
-use nihonco_core::dto::{AppConfig, AppHealth};
+use nihonco_core::dto::{AppConfig, AppHealth, ShortcutConfig};
 use nihonco_core::{ApiError, CoreError};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::{window, AppState};
+use crate::{shortcuts::Shortcuts, window, AppState};
 
 #[tauri::command]
 #[specta::specta]
@@ -49,15 +49,35 @@ pub async fn update_config(
     scope: Option<String>,
 ) -> Result<AppConfig, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let config = app
-            .state::<AppState>()
-            .update_config(config, scope.as_deref())?;
-        app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
-            .map_err(window_error)?;
+        let config = match scope.as_deref() {
+            scope @ (None | Some("shortcuts")) => app
+                .state::<Shortcuts>()
+                .update_config(&app, config, scope)?,
+            scope => app.state::<AppState>().update_config(config, scope)?,
+        };
+        if scope.as_deref() != Some("shortcuts") {
+            app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+                .map_err(window_error)?;
+        }
         Ok(config)
     })
     .await
     .map_err(|error| CoreError::Config(format!("config worker failed: {error}")))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_shortcut_defaults() -> ShortcutConfig {
+    ShortcutConfig::default()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_inactive_shortcuts(
+    state: State<'_, AppState>,
+    shortcuts: State<'_, Shortcuts>,
+) -> Result<Vec<String>, ApiError> {
+    Ok(shortcuts.inactive(&state.core.get_config()?.shortcuts)?)
 }
 
 #[tauri::command]

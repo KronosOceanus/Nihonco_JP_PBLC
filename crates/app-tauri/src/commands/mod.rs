@@ -8,6 +8,7 @@ pub mod assets;
 pub mod audio;
 pub mod chat;
 pub(crate) mod dto;
+pub mod live2d;
 pub mod study;
 
 use nihonco_core::{ApiError, CoreError, CoreResult};
