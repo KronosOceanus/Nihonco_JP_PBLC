@@ -1,39 +1,53 @@
 use nihonco_core::dto::{
     AsrResult, AsrTranscribeRequest, RubySpan, SpeakerInfo, Token, TtsRequest, TtsSynthesisResponse,
 };
-use nihonco_core::ApiError;
+use nihonco_core::{ApiError, CoreError, CoreResult};
+use tauri::async_runtime::spawn_blocking;
 use tauri::State;
 
 use crate::AppState;
 
 #[tauri::command]
 #[specta::specta]
-pub fn list_tts_speakers(state: State<'_, AppState>) -> Result<Vec<SpeakerInfo>, ApiError> {
-    state.core.list_tts_speakers().map_err(ApiError::from)
+pub async fn list_tts_speakers(state: State<'_, AppState>) -> Result<Vec<SpeakerInfo>, ApiError> {
+    let core = state.core.clone();
+    audio_worker(move || core.list_tts_speakers()).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn synthesize_tts(
+pub async fn synthesize_tts(
     state: State<'_, AppState>,
     req: TtsRequest,
 ) -> Result<TtsSynthesisResponse, ApiError> {
-    state.core.synthesize_tts(&req).map_err(ApiError::from)
+    let core = state.core.clone();
+    audio_worker(move || core.synthesize_tts(&req)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn unload_idle_tts(state: State<'_, AppState>) -> Result<(), ApiError> {
-    state.core.unload_idle_tts().map_err(ApiError::from)
+pub async fn unload_idle_tts(state: State<'_, AppState>) -> Result<(), ApiError> {
+    let core = state.core.clone();
+    audio_worker(move || core.unload_idle_tts()).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn transcribe_asr(
+pub async fn transcribe_asr(
     state: State<'_, AppState>,
     req: AsrTranscribeRequest,
 ) -> Result<AsrResult, ApiError> {
-    state.core.transcribe_asr(&req).map_err(ApiError::from)
+    let core = state.core.clone();
+    audio_worker(move || core.transcribe_asr(&req)).await
+}
+
+async fn audio_worker<T: Send + 'static>(
+    work: impl FnOnce() -> CoreResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    spawn_blocking(work)
+        .await
+        .map_err(|error| CoreError::Audio(format!("native audio worker failed: {error}")))?
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
