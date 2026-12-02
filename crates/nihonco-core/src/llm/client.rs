@@ -8,6 +8,7 @@ use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::dto::{LlmConfig, LlmTestResult};
 use crate::error::{CoreError, CoreResult};
@@ -24,9 +25,9 @@ pub struct Message<'a> {
 }
 
 #[derive(Serialize)]
-struct CompletionRequest<'a> {
+struct CompletionRequest<'a, M> {
     model: &'a str,
-    messages: &'a [Message<'a>],
+    messages: &'a [M],
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     max_tokens: u32,
@@ -93,9 +94,13 @@ impl<'a> LlmClient<'a> {
         content(response)
     }
 
-    fn request(
+    pub fn complete_multimodal(&self, messages: &[Value]) -> CoreResult<String> {
+        content(self.request(messages, Some(self.config.temperature), 900)?)
+    }
+
+    fn request<M: Serialize>(
         &self,
-        messages: &[Message<'_>],
+        messages: &[M],
         temperature: Option<f32>,
         max_tokens: u32,
     ) -> CoreResult<CompletionResponse> {
