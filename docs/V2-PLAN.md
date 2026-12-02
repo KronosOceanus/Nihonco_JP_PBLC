@@ -245,8 +245,9 @@ pub trait Tokenizer: Send + Sync {
 
 ### M4：多声线情绪路由、云端 AI 语音与屏幕陪伴（一起看日语）
 - [x] **契约锁定 + Track B**：锁定 `TtsProviderMode::CloudAi`、`VoiceRouteRule`、`TtsResolveRequest`、`ScreenPeekConfig` / `ScreenPeekRequest` / `ScreenPeekResponse`；实现 `nihonco-audio::tts_cloud::CloudAiTtsEngine`（OpenAI 兼容 `/audio/speech` WAV 合成、情绪指令透传、错误脱敏与 WAV 归一化）及 `VoicevoxCoreEngine` 跨 `.vvm` 切换自动卸载旧模型保内存。
-- [ ] **Track A**：在 `assets/manifest.rs` 补齐 5 套精选 `.vvm` 声线包（`15.vvm` 小夜+青山龍星、`0.vvm` ずんだもん、`11.vvm` ナースロボ＿タイプＴ、`18.vvm` 中部つるぎ、`24.vvm` 暁記ミタマ）官方直链、精确字节数、真实 SHA-256 与角色条款；实现纯 Rust `voice_director`（`resolve_tts_request`：默认声线、情绪自动切多风格、场景/模式规则路由、语速/音高/抑扬微调与云端情绪指令生成）；实现多模态看屏引擎 `run_screen_peek`（OpenAI 兼容视觉请求、朋友吐槽 / 正经老师双风格 Prompt、1–2 个画面词卡提取、短期历史摘要注入与脱敏 `peek` 日志）。
-- [ ] **Track C**：Windows 原生内存截屏与窗口标题隐私黑名单守卫（自动跳过桌宠自身，默认截当前激活窗口可切主屏，内存缩放 ≤1024px JPEG 不落盘，自动窥屏变化检测与全屏/录音免打扰）；桌宠「👁 看一眼」按钮、画面关键词卡（点词朗读/查词）与自动定时窥屏；设置页三轨 TTS 自由切换（内置多角色/风格 + 语速/音高/抑扬滑块 + 语音路由规则 / 云端 AI 语音配置 / 外部 HTTP TTS）+ 屏幕陪伴设置面板 + 新版 NSIS 打包复验。
+- [x] **Track A**：在 `assets/manifest.rs` 补齐 5 套精选 `.vvm` 声线包（`15.vvm` 小夜+青山龍星、`0.vvm` ずんだもん、`11.vvm` ナースロボ＿タイプＴ、`18.vvm` 中部つるぎ、`24.vvm` 暁記ミタマ）官方直链、精确字节数、真实 SHA-256 与角色条款；实现纯 Rust `voice_director`（`resolve_tts_request`：默认声线、情绪自动切多风格、场景/模式规则路由、语速/音高/抑扬微调与云端情绪指令生成）；实现多模态看屏引擎 `run_screen_peek`（OpenAI 兼容视觉请求、朋友吐槽 / 正经老师双风格 Prompt、1–2 个画面词卡提取、短期历史摘要注入与脱敏 `peek` 日志），171 项纯 Rust 测试全绿、Clippy 零警告。
+- [x] **Track C**：Windows 原生 Win32 内存截屏与像素采集前后双重窗口标题隐私黑名单守卫（自动跳过桌宠自身与锁屏/安全桌面，默认截当前激活窗口可切主屏且扫描主屏相交外部窗口，纯内存缩放 ≤1024px JPEG 不落盘，64-bit 指纹静止去重）；桌宠「👁 看屏」按钮、画面关键词卡（点词朗读/查词）与默认关闭的定时看屏；设置页三轨 TTS 自由切换（多 VVM 热重载 + 角色/风格 + 语速/音高/抑扬滑块 + 路由规则 / 云端 AI 语音配置与试听 / 外部 HTTP TTS）+ 屏幕陪伴设置面板（21 项离线单测 + 2 项真机用例通过）。
+- [x] **M4 集成与发布**：全仓 207 项测试 100% 跑绿（`nihonco-core` 171 + `nihonco-audio` 15 + `app-tauri` 21），`--no-default-features`、Clippy 与前端构建全部 0 错 0 警告；新版 NSIS 安装包 `Nihonco_2.0.0-alpha.0_x64-setup.exe` 实测 **38.27 MiB**（40,130,858 字节，SHA-256 `1F50B517D1D64637BD50E67184B807268DDA75A71BF6D50CB7A35515546C34E7`），零新增重型依赖、白名单资源零越界；本地打标 `v2-m4-done` / `v2.0.0-rc.2`。
 
 ---
 
