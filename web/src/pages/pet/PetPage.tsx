@@ -1054,7 +1054,8 @@ export function PetPage() {
   const recordLabel = peeking ? "录音" : !transcribing ? stageLabels[stage] :
     asrElapsedMs === undefined ? "转写中…" : `${(asrElapsedMs / 1000).toFixed(2)}s · 思考中…`;
   const response = reply?.response;
-  const correction = !chatOnly && reply?.mode === "explain" ? response?.correction : undefined;
+  const correction = !chatOnly && (reply?.mode === "explain" || config?.companionMode === "studyOnly")
+    ? response?.correction : undefined;
   const modeLocked = clearing || sceneBusy || study.submitting || (stage !== "idle" && stage !== "playing");
   const canStartTurn = ready && !modeLocked;
   const canRecordStudy = !!(study.word || study.pattern) && !study.feedback && !study.submitting;
