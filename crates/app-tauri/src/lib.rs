@@ -3,6 +3,7 @@
 pub mod commands;
 mod live2d;
 mod runtime;
+mod screen_peek;
 mod shortcuts;
 pub mod tray;
 pub mod window;
@@ -35,6 +36,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::zoom_pet_window,
             commands::app::show_pet_context_menu,
             commands::audio::list_tts_speakers,
+            commands::audio::preview_cloud_tts,
+            commands::audio::resolve_tts_request,
             commands::audio::preload_tts,
             commands::audio::synthesize_tts,
             commands::audio::unload_idle_tts,
@@ -46,6 +49,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::audio::tokenize_jp,
             commands::audio::furigana_jp,
             commands::chat::run_chat_turn,
+            screen_peek::capture_and_peek_screen,
             commands::chat::lookup_word,
             commands::chat::enrich_word,
             commands::chat::list_scenes,

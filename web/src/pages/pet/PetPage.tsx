@@ -14,6 +14,7 @@ import {
   type LookupResult_Serialize,
   type MicStatusDto,
   type ScenePresetDto,
+  type ScreenPeekResponse,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { positionPetDialog, positionPetLookup } from "./dialogLayout";
@@ -22,10 +23,11 @@ import { DailyStudyCard, useDailyStudy } from "./DailyStudy";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
 type ChatMode = Extract<AppMode, "chat" | "explain">;
+type SpeechMode = AppMode | "screenPeek";
 
 interface Turn {
   stage: Exclude<Stage, "idle">;
-  mode: AppMode;
+  mode: SpeechMode;
   requestedEnd: "submit" | "cancel" | null;
   micStart?: Promise<MicStatusDto>;
 }
@@ -104,11 +106,6 @@ function greetingText(): string {
   return options[Math.floor(Math.random() * options.length)];
 }
 
-function ttsRequest(config: AppConfig_Serialize["tts"], text: string) {
-  const { speakerId, speedScale, pitchScale, intonationScale, volumeScale } = config;
-  return { text, speakerId, speedScale, pitchScale, intonationScale, volumeScale };
-}
-
 function hitAvatar(runtime: Session, viewport: HTMLElement, x: number, y: number, immediate = false) {
   const previous = runtime.avatarHit;
   const width = viewport.clientWidth;
@@ -145,6 +142,7 @@ export function PetPage() {
   const dialogFrame = useRef(0);
   const session = useRef<Session | null>(null);
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
+  const autoPeek = useRef<() => void>(() => undefined);
   const shortcutTurn = useRef<Turn | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
   const avatarGesture = useRef<AvatarGesture | null>(null);
@@ -162,6 +160,9 @@ export function PetPage() {
   const [furigana, setFurigana] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [reply, setReply] = useState<{ mode: ChatMode; response: ChatTurnResponse_Serialize }>();
+  const [screenReply, setScreenReply] = useState<ScreenPeekResponse>();
+  const [peeking, setPeeking] = useState(false);
+  const [autoPeekInterval, setAutoPeekInterval] = useState<number>();
   const [lookup, setLookup] = useState<{
     query: string;
     result?: LookupResult_Serialize;
@@ -177,6 +178,12 @@ export function PetPage() {
   const [sceneBusy, setSceneBusy] = useState(false);
   const studyMode = mode === "vocab" || mode === "pattern" ? mode : null;
   const study = useDailyStudy(studyMode);
+
+  useEffect(() => {
+    if (autoPeekInterval === undefined) return;
+    const timer = window.setInterval(() => autoPeek.current(), autoPeekInterval * 60_000);
+    return () => window.clearInterval(timer);
+  }, [autoPeekInterval]);
 
   useEffect(() => {
     let active = true;
@@ -309,7 +316,8 @@ export function PetPage() {
         }
       }
       if (!runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
-      const speech = await commands.synthesizeTts(ttsRequest(tts, greetingText()));
+      const request = await commands.resolveTtsRequest({ text: greetingText(), mode: "chat", sceneId: null, expression: null });
+      const speech = await commands.synthesizeTts(request);
       await avatarReady;
       if (!runtime.alive || !runtime.config?.tts.startupGreeting) return;
       runtime.greetingWav = speech.wavBase64;
@@ -345,6 +353,7 @@ export function PetPage() {
         const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
         runtime.config = config;
+        setAutoPeekInterval(config.screenPeek.autoEnabled ? config.screenPeek.autoIntervalMins : undefined);
         if (config.llm.apiKey.trim()) setShowLlmSetup(false);
         frameRates = rates;
         runtime.avatar.setFrameRates?.(rates);
@@ -530,6 +539,7 @@ export function PetPage() {
     if (turn.mode === "chat" || turn.mode === "explain") {
       setTranscript(text);
       setReply(undefined);
+      setScreenReply(undefined);
       closeLookup();
     }
     setStage(turn.stage);
@@ -637,14 +647,55 @@ export function PetPage() {
     wakeAvatar(runtime);
     runtime.avatar.setExpression(response.expression ?? "neutral");
     runtime.avatar.playMotion("greet");
-    await playSpeech(runtime, turn, response.speechText);
+    await playSpeech(runtime, turn, response.speechText, response.expression);
   }
 
-  async function speakStudy(text: string) {
+  async function peekScreen(auto: boolean) {
     const runtime = session.current;
-    if (!runtime?.config || !studyMode || !canStartTurn) return;
+    if (!runtime?.config || runtime.turn || runtime.clearing || sceneBusy || runtime.player.playing ||
+        study.submitting || (auto && studyMode)) return;
+    const turn: Turn = { stage: "processing", mode: "screenPeek", requestedEnd: null };
+    runtime.turn = turn;
+    setStage(turn.stage);
+    const audioReady = auto ? undefined : runtime.player.tryStartupUnlock().catch(() => false);
+    try {
+      if (!auto) {
+        setError("");
+        setPeeking(true);
+      }
+      if (!isCurrent(runtime, turn)) return;
+      const response = await commands.captureAndPeekScreen(null, auto);
+      if (!isCurrent(runtime, turn) || !response) return;
+      setPeeking(false);
+      setTranscript("");
+      setReply(undefined);
+      setScreenReply(response);
+      closeLookup();
+      wakeAvatar(runtime);
+      runtime.avatar.setExpression(response.expression ?? "neutral");
+      runtime.avatar.playMotion("greet");
+      if (runtime.player.unlocked || await (audioReady ?? runtime.player.tryStartupUnlock())) {
+        if (isCurrent(runtime, turn)) await playSpeech(runtime, turn, response.speechText, response.expression);
+      }
+    } catch (failure) {
+      if (!auto && isCurrent(runtime, turn)) setError(errorMessage(failure));
+    } finally {
+      if (isCurrent(runtime, turn)) {
+        setPeeking(false);
+        endTurn(runtime);
+      }
+    }
+  }
+
+  useLayoutEffect(() => {
+    autoPeek.current = () => void peekScreen(true);
+  });
+
+  async function speakWord(text: string, speechMode: SpeechMode) {
+    const runtime = session.current;
+    if (!runtime?.config || !canStartTurn || (speechMode === "screenPeek" && runtime.turn)) return;
     const unlock = runtime.player.unlock();
-    const turn: Turn = { stage: "playing", mode: studyMode, requestedEnd: null };
+    const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null };
     beginTurn(runtime, turn);
     runtime.avatar.setExpression("neutral");
     await completeTurn(runtime, turn, async () => {
@@ -653,14 +704,15 @@ export function PetPage() {
     });
   }
 
-  async function playSpeech(runtime: Session, turn: Turn, text: string) {
+  async function playSpeech(runtime: Session, turn: Turn, text: string, expression: string | null = null) {
     const sentences = splitSpeech(text);
-    const tts = runtime.config?.tts;
-    if (!tts || !sentences.length) return;
+    if (!sentences.length) return;
+    const sceneId = activeScene;
 
     setTurnStage(turn, "playing");
     await runtime.player.playSequence(sentences, async (sentence, index) => {
-      const speech = await commands.synthesizeTts(ttsRequest(tts, sentence));
+      const request = await commands.resolveTtsRequest({ text: sentence, mode: turn.mode, sceneId, expression });
+      const speech = await commands.synthesizeTts(request);
       if (index === 0 && isCurrent(runtime, turn)) {
         setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
       }
@@ -695,6 +747,7 @@ export function PetPage() {
       if (runtime.alive) {
         setTranscript("");
         setReply(undefined);
+        setScreenReply(undefined);
         closeLookup();
       }
     } catch (failure) {
@@ -891,7 +944,29 @@ export function PetPage() {
             </div>
           )}
           {(error || avatarError) && <p className="pet-error" role="alert">{error || avatarError}</p>}
-          {studyMode && <DailyStudyCard study={study} blocked={!canStartTurn} speak={(text) => void speakStudy(text)} />}
+          {peeking && <p className="pet-peeking" role="status">正在看屏幕…</p>}
+          {screenReply && (
+            <div className="pet-reply" aria-live="polite">
+              <p><JapaneseText text={screenReply.replyJp} ruby={screenReply.ruby} showFurigana={furigana} onLookup={lookupWord} /></p>
+              <p className="pet-translation">{screenReply.replyZh}</p>
+              {screenReply.vocabPicks.length > 0 && (
+                <ul className="pet-screen-words" aria-label="画面词卡">
+                  {screenReply.vocabPicks.slice(0, 2).map((word, index) => (
+                    <li key={`${word.jp}-${index}`}>
+                      <button type="button" className="pet-screen-word" onClick={() => void lookupWord(word.jp)} aria-label={`查词 ${word.jp}`}>
+                        <span lang="ja"><strong>{word.jp}</strong> {word.reading}</span>
+                        <span>{word.zh}</span>
+                        {word.noteZh && <small>{word.noteZh}</small>}
+                      </button>
+                      <button type="button" disabled={stage !== "idle"} aria-label={`朗读 ${word.jp}`}
+                        onClick={() => void speakWord(word.jp, "screenPeek")}>朗读</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {studyMode && <DailyStudyCard study={study} blocked={!canStartTurn} speak={(text) => void speakWord(text, studyMode)} />}
           {!studyMode && transcript && <p className="pet-transcript">{transcript}</p>}
           {!studyMode && response?.echoJp && (
             <div className="pet-echo">
@@ -976,6 +1051,7 @@ export function PetPage() {
               modeSelected.current = true;
               closeLookup();
               setError("");
+              setScreenReply(undefined);
               const runtime = session.current;
               if (runtime?.turn?.stage === "playing") {
                 runtime.player.stop();
@@ -1035,8 +1111,10 @@ export function PetPage() {
             else void startRecording();
           }}
         >
-          {studyMode && stage === "processing" ? "转写中…" : stageLabels[stage]}
+          {peeking ? "录音" : studyMode && stage === "processing" ? "转写中…" : stageLabels[stage]}
         </button>
+        <button type="button" aria-label="看一眼" title="看一眼屏幕" disabled={!canStartTurn || stage !== "idle"}
+          onClick={() => void peekScreen(false)}><span aria-hidden="true">👁</span> 看屏</button>
         <button
           type="button"
           data-pet-control

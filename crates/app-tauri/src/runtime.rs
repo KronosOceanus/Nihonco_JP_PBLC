@@ -38,6 +38,7 @@ pub struct AppState {
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
     pub mic: Arc<NativeMicRecorder>,
+    pub(crate) screen_peek: crate::screen_peek::ScreenPeekState,
     database_writes: RwLock<()>,
     config_path: PathBuf,
     config_write: Mutex<()>,
@@ -63,7 +64,7 @@ impl AppState {
                 DEFAULT_AVATAR_FRAME_RATES
             }
         };
-        let cfg = config::load_or_recover(&config_path).map_err(|error| {
+        let mut cfg = config::load_or_recover(&config_path).map_err(|error| {
             CoreError::Config(format!("loading {}: {error}", config_path.display()))
         })?;
         let db_path = config_dir.join("nihonco.db");
@@ -74,8 +75,20 @@ impl AppState {
         let root = runtime_root(app)?;
         let user_data = app.path().app_data_dir()?;
         let tts_idle_secs = Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs));
-        let tts = match open_tts(&root, &user_data, &cfg.tts, &cfg.llm, tts_idle_secs.clone()) {
-            Ok(engine) => engine,
+        let previous_speaker = cfg.tts.speaker_id;
+        let tts = match open_tts(
+            &root,
+            &user_data,
+            &mut cfg.tts,
+            &cfg.llm,
+            tts_idle_secs.clone(),
+        ) {
+            Ok(engine) => {
+                if cfg.tts.speaker_id != previous_speaker {
+                    config::save(&config_path, &cfg)?;
+                }
+                engine
+            }
             Err(error) => {
                 warn_mock("TTS", &error);
                 Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
@@ -112,6 +125,7 @@ impl AppState {
 
         Ok(Self {
             mic,
+            screen_peek: Default::default(),
             core: Arc::new(core),
             store,
             database_writes: RwLock::new(()),
@@ -335,7 +349,7 @@ impl AppState {
 
     pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<()> {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
-        let cfg = self.core.get_config()?;
+        let mut cfg = self.core.get_config()?;
         match kind {
             AssetKind::WhisperModel => self.core.set_asr_engine(Arc::new(open_whisper(
                 &self.runtime_root,
@@ -346,14 +360,32 @@ impl AppState {
                 let engine = open_voicevox(
                     &self.runtime_root,
                     &self.user_data,
-                    &cfg.tts.vvm_file,
                     self.tts_idle_secs.clone(),
                 )?;
-                ensure_speaker(&engine.list_speakers()?, cfg.tts.speaker_id)?;
+                let speaker = available_speaker(&engine.list_speakers()?, cfg.tts.speaker_id)?;
+                if speaker != cfg.tts.speaker_id {
+                    cfg.tts.speaker_id = speaker;
+                    config::save(&self.config_path, &cfg)?;
+                    self.core.update_config(cfg)?;
+                }
                 self.core.set_tts_engine(engine)
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn list_builtin_tts_speakers(&self) -> CoreResult<Vec<SpeakerInfo>> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let cfg = self.core.get_config()?;
+        if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+            return self.core.list_tts_speakers();
+        }
+        open_voicevox(
+            &self.runtime_root,
+            &self.user_data,
+            self.tts_idle_secs.clone(),
+        )?
+        .list_speakers()
     }
 
     pub fn avatar_frame_rates(&self) -> CoreResult<[u32; 2]> {
@@ -401,12 +433,25 @@ impl AppState {
                 current.tts.preload_on_startup = next.tts.preload_on_startup;
                 current.tts.startup_greeting = next.tts.startup_greeting;
                 current.tts.speed_scale = next.tts.speed_scale;
+                current.tts.pitch_scale = next.tts.pitch_scale;
+                current.tts.intonation_scale = next.tts.intonation_scale;
+                current.tts.volume_scale = next.tts.volume_scale;
+                current.tts.auto_emotion_style = next.tts.auto_emotion_style;
+                current.tts.voice_rules = next.tts.voice_rules;
+                current.tts.cloud_base_url = next.tts.cloud_base_url;
+                current.tts.cloud_api_key = next.tts.cloud_api_key;
+                current.tts.cloud_model = next.tts.cloud_model;
+                current.tts.cloud_voice = next.tts.cloud_voice;
                 current.asr.language = next.asr.language;
                 current.mic = next.mic;
                 Ok(())
             }
             Some("llm") => {
                 current.llm = next.llm;
+                Ok(())
+            }
+            Some("screenPeek") => {
+                current.screen_peek = next.screen_peek;
                 Ok(())
             }
             Some("network") => {
@@ -457,7 +502,10 @@ impl AppState {
         next.avatar.offset_y = next.avatar.offset_y.clamp(-0.30, 0.72);
         config::normalize(&mut next);
         config::validate(&next)?;
-        let tts = self.prepare_tts_update(&current.tts, &mut next.tts, &next.llm)?;
+        if !(5..=120).contains(&next.screen_peek.auto_interval_mins) {
+            return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
+        }
+        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
         if let Some(engine) = tts {
@@ -481,10 +529,11 @@ impl AppState {
 
     fn prepare_tts_update(
         &self,
-        current: &TtsConfig,
+        previous: &AppConfig,
         next: &mut TtsConfig,
         llm: &LlmConfig,
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
+        let current = &previous.tts;
         let switching_mode = current.mode != next.mode;
         let engine: Arc<dyn TtsEngine> = match next.mode {
             TtsProviderMode::ExternalHttp
@@ -499,7 +548,11 @@ impl AppState {
                     || current.cloud_base_url != next.cloud_base_url
                     || current.cloud_api_key != next.cloud_api_key
                     || current.cloud_model != next.cloud_model
-                    || current.cloud_voice != next.cloud_voice =>
+                    || current.cloud_voice != next.cloud_voice
+                    || (uses_llm_setting(&next.cloud_base_url)
+                        && previous.llm.base_url != llm.base_url)
+                    || (uses_llm_setting(&next.cloud_api_key)
+                        && previous.llm.api_key != llm.api_key) =>
             {
                 Arc::new(open_cloud_tts(next, llm)?)
             }
@@ -509,7 +562,6 @@ impl AppState {
                 match open_voicevox(
                     &self.runtime_root,
                     &self.user_data,
-                    &next.vvm_file,
                     self.tts_idle_secs.clone(),
                 ) {
                     Ok(engine) => engine,
@@ -520,27 +572,24 @@ impl AppState {
                     Err(error) => return Err(error),
                 }
             }
+            TtsProviderMode::VoicevoxBuiltin if current.speaker_id != next.speaker_id => {
+                next.speaker_id =
+                    available_speaker(&self.core.list_tts_speakers()?, next.speaker_id)?;
+                return Ok(None);
+            }
             _ => return Ok(None),
         };
-        let speakers = engine.list_speakers()?;
-        let preferred = if switching_mode && next.mode == TtsProviderMode::VoicevoxBuiltin {
-            TtsConfig::default().speaker_id
-        } else {
-            next.speaker_id
-        };
-        let mut styles = speakers.iter().flat_map(|speaker| &speaker.styles);
-        next.speaker_id = if engine.engine_id() == "mock-tts" {
-            preferred
-        } else if styles.clone().any(|style| style.id == preferred) {
-            preferred
-        } else {
-            styles
-                .next()
-                .ok_or_else(|| CoreError::Tts("TTS 服务没有可用说话人".into()))?
-                .id
+        next.speaker_id = match (next.mode, engine.engine_id()) {
+            (TtsProviderMode::VoicevoxBuiltin, "mock-tts") => TtsConfig::default().speaker_id,
+            (TtsProviderMode::CloudAi, _) => 0,
+            _ => available_speaker(&engine.list_speakers()?, next.speaker_id)?,
         };
         Ok(Some(engine))
     }
+}
+
+fn uses_llm_setting(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(|value| value.trim().is_empty())
 }
 
 type AssetOperations = HashMap<String, Option<Arc<AtomicBool>>>;
@@ -800,53 +849,59 @@ pub fn open_cloud_tts(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<CloudAiTts
 fn open_tts(
     root: &Path,
     user_data: &Path,
-    tts: &TtsConfig,
+    tts: &mut TtsConfig,
     llm: &LlmConfig,
     idle_secs: Arc<AtomicU32>,
 ) -> CoreResult<Arc<dyn TtsEngine>> {
-    match tts.mode {
-        TtsProviderMode::ExternalHttp => Ok(Arc::new(open_external_tts(
+    let engine: Arc<dyn TtsEngine> = match tts.mode {
+        TtsProviderMode::ExternalHttp => Arc::new(open_external_tts(
             tts.external_url.as_deref().unwrap_or_default(),
-        )?)),
-        TtsProviderMode::CloudAi => Ok(Arc::new(open_cloud_tts(tts, llm)?)),
-        TtsProviderMode::VoicevoxBuiltin => {
-            let engine = open_voicevox(root, user_data, &tts.vvm_file, idle_secs)?;
-            ensure_speaker(&engine.list_speakers()?, tts.speaker_id)?;
-            Ok(engine)
-        }
+        )?),
+        TtsProviderMode::CloudAi => Arc::new(open_cloud_tts(tts, llm)?),
+        TtsProviderMode::VoicevoxBuiltin => open_voicevox(root, user_data, idle_secs)?,
+    };
+    if tts.mode == TtsProviderMode::VoicevoxBuiltin {
+        tts.speaker_id = available_speaker(&engine.list_speakers()?, tts.speaker_id)?;
     }
+    Ok(engine)
 }
 
-fn ensure_speaker(speakers: &[SpeakerInfo], id: u32) -> CoreResult<()> {
-    if speakers
-        .iter()
-        .flat_map(|speaker| &speaker.styles)
-        .any(|style| style.id == id)
-    {
-        Ok(())
-    } else {
-        Err(CoreError::Tts(format!("VOICEVOX 没有说话人风格 {id}")))
+fn available_speaker(speakers: &[SpeakerInfo], preferred: u32) -> CoreResult<u32> {
+    let mut styles = speakers.iter().flat_map(|speaker| &speaker.styles);
+    styles
+        .clone()
+        .find(|style| style.id == preferred)
+        .or_else(|| styles.next())
+        .map(|style| style.id)
+        .ok_or_else(|| CoreError::Tts("TTS 服务没有可用说话人风格".into()))
+}
+
+fn select_vvm_dir(bundled: PathBuf, user: PathBuf) -> io::Result<PathBuf> {
+    let entries = match fs::read_dir(&user) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(bundled),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vvm"))
+            && path.is_file()
+        {
+            return Ok(user);
+        }
     }
+    Ok(bundled)
 }
 
 fn open_voicevox(
     root: &Path,
     user_data: &Path,
-    vvm_file: &str,
     idle_secs: Arc<AtomicU32>,
 ) -> CoreResult<Arc<IdleVoicevox>> {
     let mut config = VoicevoxConfig::from_runtime_root(root.join("voicevox"));
-    let user_vvms = user_vvm_dir(user_data);
-    if user_vvms.join(vvm_file).is_file() {
-        config.vvm_dir = user_vvms;
-    }
-    let model = config.vvm_dir.join(vvm_file);
-    if !model.is_file() {
-        return Err(CoreError::Tts(format!(
-            "VVM file not found: {}",
-            model.display()
-        )));
-    }
+    config.vvm_dir = select_vvm_dir(config.vvm_dir, user_vvm_dir(user_data))?;
     let engine = VoicevoxCoreEngine::new(config)?;
 
     let tts = Arc::new(IdleVoicevox {
