@@ -1,4 +1,7 @@
-use nihonco_core::dto::{ChatTurnRequest, ChatTurnResponse, LlmTestResult, LookupResult};
+use nihonco_core::dto::{
+    ChatTurnRequest, ChatTurnResponse, ListModelsRequest, ListModelsResponse, LlmTestResult,
+    LookupResult,
+};
 use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, State};
@@ -82,6 +85,16 @@ pub(crate) fn select_scene(
 pub async fn test_llm_connection(state: State<'_, AppState>) -> Result<LlmTestResult, ApiError> {
     let core = state.core.clone();
     chat_worker(move || core.test_llm_connection()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_provider_models(
+    state: State<'_, AppState>,
+    req: ListModelsRequest,
+) -> Result<ListModelsResponse, ApiError> {
+    let core = state.core.clone();
+    chat_worker(move || core.list_provider_models(&req)).await
 }
 
 #[tauri::command]

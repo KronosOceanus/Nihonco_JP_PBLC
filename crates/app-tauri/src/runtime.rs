@@ -462,6 +462,14 @@ impl AppState {
                 current.shortcuts = next.shortcuts;
                 Ok(())
             }
+            Some("companionMode") => {
+                current.companion_mode = next.companion_mode;
+                Ok(())
+            }
+            Some("petUi") => {
+                current.pet_ui = next.pet_ui;
+                Ok(())
+            }
             Some(scope) => Err(CoreError::InvalidInput(format!(
                 "unknown config scope: {scope}"
             ))),

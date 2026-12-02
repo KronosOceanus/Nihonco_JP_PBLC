@@ -16,7 +16,7 @@
 //! unavailable. Local import support must handle these user-supplied files.
 
 use super::AssetDefinition;
-use crate::dto::{AssetKind, AssetManifestItem, AssetStatus};
+use crate::dto::{AssetKind, AssetManifestItem, AssetStatus, VoicePersonaInfo};
 
 /// Return the built-in catalog in download-source preference order.
 ///
@@ -157,6 +157,76 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
                 local_path: Some("nihonco-cuda-pack.zip".into()),
             },
             sources: Vec::new(),
+        },
+    ]
+}
+
+/// Curated Chinese voice persona metadata for built-in official VOICEVOX `.vvm` packs.
+pub fn builtin_voice_personas() -> Vec<VoicePersonaInfo> {
+    vec![
+        VoicePersonaInfo {
+            speaker_name: "小夜/SAYO".into(),
+            persona_zh: "温和轻柔少女音".into(),
+            description_zh: "语调轻柔温和、亲切耐听，适合日常陪伴与轻松聊天".into(),
+            asset_id: "voicevox-15-sayo".into(),
+            vvm_file: "15.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "青山龍星".into(),
+            persona_zh: "靠谱男低音".into(),
+            description_zh: "沉稳清朗的男性声线，支持多种情绪风格，聊天与讲解都很稳".into(),
+            asset_id: "voicevox-15-sayo".into(),
+            vvm_file: "15.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "ずんだもん".into(),
+            persona_zh: "清脆少女音".into(),
+            description_zh: "元气清脆的高辨识度声线，情绪风格切换生动活泼".into(),
+            asset_id: "voicevox-0-zundamon".into(),
+            vvm_file: "0.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "ナースロボ＿タイプＴ".into(),
+            persona_zh: "无口少女音".into(),
+            description_zh: "冷静轻声的无口系少女音，带有柔和耳语感".into(),
+            asset_id: "voicevox-11-nurserobo".into(),
+            vvm_file: "11.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "中部つるぎ".into(),
+            persona_zh: "女骑士音".into(),
+            description_zh: "凛然帅气的女骑士声线，吐字清晰有力".into(),
+            asset_id: "voicevox-18-tsurugi".into(),
+            vvm_file: "18.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "暁記ミタマ".into(),
+            persona_zh: "安静女仆音".into(),
+            description_zh: "轻盈安静的神秘女仆声线，柔和治愈".into(),
+            asset_id: "voicevox-24-mitama".into(),
+            vvm_file: "24.vvm".into(),
+            featured: true,
+        },
+        VoicePersonaInfo {
+            speaker_name: "四国めたん".into(),
+            persona_zh: "同声库附赠 · 优雅少女音".into(),
+            description_zh: "随 0.vvm 附赠的清晰大方女声，情绪风格多样".into(),
+            asset_id: "voicevox-0-zundamon".into(),
+            vvm_file: "0.vvm".into(),
+            featured: false,
+        },
+        VoicePersonaInfo {
+            speaker_name: "夜語トバリ".into(),
+            persona_zh: "同声库附赠 · 沉静御姐音".into(),
+            description_zh: "随 24.vvm 附赠的柔和成熟女声".into(),
+            asset_id: "voicevox-24-mitama".into(),
+            vvm_file: "24.vvm".into(),
+            featured: false,
         },
     ]
 }

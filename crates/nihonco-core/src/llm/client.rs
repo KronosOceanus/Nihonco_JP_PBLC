@@ -1,5 +1,7 @@
-//! Synchronous OpenAI-compatible chat client. Call from a blocking worker in UI shells.
+//! Synchronous OpenAI-compatible chat & model discovery client.
+//! Call from a blocking worker in UI shells.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,12 +12,18 @@ use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dto::{LlmConfig, LlmTestResult};
+use crate::dto::{
+    ListModelsRequest, ListModelsResponse, LlmConfig, LlmTestResult, ProviderModelItem,
+    ProviderModelKind, ReasoningEffort,
+};
 use crate::error::{CoreError, CoreResult};
 
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const PROBE_MAX_TOKENS: u32 = 32;
+const DEFAULT_MODELS_TIMEOUT_SECS: u32 = 15;
 pub(crate) const MISSING_KEY: &str = "API Key 未配置，请在设置中填写 LLM API Key。";
 
 #[derive(Serialize)]
@@ -32,6 +40,8 @@ struct CompletionRequest<'a, M> {
     temperature: Option<f32>,
     max_tokens: u32,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +57,26 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct ResponseMessage {
-    content: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default, alias = "reasoning")]
+    reasoning_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelsListPayload {
+    #[serde(default)]
+    data: Option<Vec<RawModelItem>>,
+    #[serde(default)]
+    models: Option<Vec<RawModelItem>>,
+}
+
+#[derive(Deserialize)]
+struct RawModelItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    owned_by: Option<String>,
 }
 
 pub struct LlmClient<'a> {
@@ -58,6 +87,11 @@ pub struct LlmClient<'a> {
 
 impl<'a> LlmClient<'a> {
     pub fn new(config: &'a LlmConfig) -> CoreResult<Self> {
+        let base = canonical_base_url(&config.base_url)?;
+        Self::with_base(config, &base)
+    }
+
+    fn with_base(config: &'a LlmConfig, base: &Url) -> CoreResult<Self> {
         if config.api_key.trim().is_empty() {
             return Err(CoreError::Config(MISSING_KEY.into()));
         }
@@ -67,21 +101,8 @@ impl<'a> LlmClient<'a> {
         if config.timeout_secs == 0 || !config.temperature.is_finite() {
             return Err(CoreError::Config("LLM 超时或 temperature 配置无效".into()));
         }
-        let endpoint = chat_endpoint(&config.base_url)?;
-        let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-        // A loopback service is local by definition; never send its API key to an OS proxy.
-        if endpoint.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }) {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|_| CoreError::Llm("无法创建 HTTP 客户端".into()))?;
+        let endpoint = endpoint_for(base, "/chat/completions");
+        let client = build_http_client(&endpoint)?;
         Ok(Self {
             config,
             client,
@@ -90,12 +111,20 @@ impl<'a> LlmClient<'a> {
     }
 
     pub fn complete(&self, messages: &[Message<'_>]) -> CoreResult<String> {
-        let response = self.request(messages, Some(self.config.temperature), 700)?;
+        let max_tokens = match self.config.reasoning_effort {
+            ReasoningEffort::Medium | ReasoningEffort::High => 2048,
+            _ => 1400,
+        };
+        let response = self.request(messages, Some(self.config.temperature), max_tokens)?;
         content(response)
     }
 
     pub fn complete_multimodal(&self, messages: &[Value]) -> CoreResult<String> {
-        content(self.request(messages, Some(self.config.temperature), 900)?)
+        let max_tokens = match self.config.reasoning_effort {
+            ReasoningEffort::Medium | ReasoningEffort::High => 2200,
+            _ => 1600,
+        };
+        content(self.request(messages, Some(self.config.temperature), max_tokens)?)
     }
 
     fn request<M: Serialize>(
@@ -112,6 +141,7 @@ impl<'a> LlmClient<'a> {
             temperature,
             max_tokens,
             stream: false,
+            reasoning_effort: self.config.reasoning_effort.as_api_value(),
         })?;
         let timeout = Duration::from_secs(u64::from(self.config.timeout_secs));
         let started = Instant::now();
@@ -160,7 +190,7 @@ impl<'a> LlmClient<'a> {
             if attempt >= MAX_ATTEMPTS
                 || !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
             {
-                return Err(http_error(status));
+                return Err(http_error(status, self.config.reasoning_effort));
             }
             let delay = response
                 .headers()
@@ -171,7 +201,7 @@ impl<'a> LlmClient<'a> {
                 .unwrap_or_else(|| Duration::from_millis(100 << (attempt - 1)));
             // Respect a long Retry-After instead of retrying sooner than the server allows.
             if delay > MAX_RETRY_DELAY || delay >= timeout.saturating_sub(started.elapsed()) {
-                return Err(http_error(status));
+                return Err(http_error(status, self.config.reasoning_effort));
             }
             drop(response);
             thread::sleep(delay);
@@ -182,80 +212,423 @@ impl<'a> LlmClient<'a> {
 
 pub fn test_connection(config: &LlmConfig) -> LlmTestResult {
     let started = Instant::now();
-    let result = LlmClient::new(config).and_then(|client| {
-        let response = client.request(
-            &[Message {
-                role: "user",
-                content: "hi",
-            }],
-            None,
-            1,
-        )?;
-        let model = response
-            .model
-            .clone()
-            .filter(|value| !value.trim().is_empty());
-        content(response)?;
-        Ok(model.unwrap_or_else(|| config.model.clone()))
-    });
+    let result = (|| -> CoreResult<(String, Option<String>)> {
+        let input_trimmed = config.base_url.trim().trim_end_matches('/');
+        let base = canonical_base_url(&config.base_url)?;
+        let candidates = candidate_base_urls(&base);
+        let mut last_error: Option<CoreError> = None;
+
+        for (index, candidate) in candidates.iter().enumerate() {
+            let client = LlmClient::with_base(config, candidate)?;
+            match client.request(
+                &[Message {
+                    role: "user",
+                    content: "hi",
+                }],
+                None,
+                PROBE_MAX_TOKENS,
+            ) {
+                Ok(response) => {
+                    let model = response
+                        .model
+                        .clone()
+                        .filter(|value| !value.trim().is_empty());
+                    probe_ok(&response)?;
+                    let resolved = format_base_url(candidate);
+                    let resolved_base_url = (resolved != input_trimmed).then_some(resolved);
+                    return Ok((
+                        model.unwrap_or_else(|| config.model.clone()),
+                        resolved_base_url,
+                    ));
+                }
+                Err(err) => {
+                    let can_retry_next = index + 1 < candidates.len() && is_path_mismatch(&err);
+                    last_error = Some(err);
+                    if !can_retry_next {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CoreError::Llm("无法连接 LLM 服务".into())))
+    })();
+
     let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     match result {
-        Ok(model) => LlmTestResult {
+        Ok((model, resolved_base_url)) => LlmTestResult {
             ok: true,
             latency_ms,
             model,
             message: "LLM 连接成功".into(),
+            resolved_base_url,
         },
         Err(err) => LlmTestResult {
             ok: false,
             latency_ms,
             model: config.model.clone(),
             message: err.to_string(),
+            resolved_base_url: None,
         },
     }
 }
 
-fn chat_endpoint(base: &str) -> CoreResult<Url> {
+/// Queries an OpenAI-compatible `/models` endpoint with adaptive `/v1` URL normalization.
+pub fn list_provider_models(req: &ListModelsRequest) -> CoreResult<ListModelsResponse> {
+    let started = Instant::now();
+    let input_trimmed = req.base_url.trim().trim_end_matches('/');
+    let base = canonical_base_url(&req.base_url)?;
+    let api_key = req.api_key.trim();
+    if api_key.is_empty() && !is_loopback(&base) {
+        return Err(CoreError::Config(MISSING_KEY.into()));
+    }
+    let timeout = Duration::from_secs(u64::from(
+        req.timeout_secs
+            .unwrap_or(DEFAULT_MODELS_TIMEOUT_SECS)
+            .clamp(1, 120),
+    ));
+    let candidates = candidate_base_urls(&base);
+    let mut last_error: Option<CoreError> = None;
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(timeout_error());
+        }
+        let endpoint = endpoint_for(candidate, "/models");
+        let client = build_http_client(&endpoint)?;
+        match fetch_models_once(&client, &endpoint, api_key, remaining) {
+            Ok(raw_items) => {
+                let models = rank_and_dedup_models(raw_items, req.kind);
+                let resolved_base_url = format_base_url(candidate);
+                let url_normalized = resolved_base_url != input_trimmed;
+                let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                return Ok(ListModelsResponse {
+                    models,
+                    resolved_base_url,
+                    url_normalized,
+                    latency_ms,
+                });
+            }
+            Err(err) => {
+                let can_retry_next = index + 1 < candidates.len() && is_path_mismatch(&err);
+                last_error = Some(err);
+                if !can_retry_next {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| CoreError::Llm("无法获取可用模型列表".into())))
+}
+
+fn fetch_models_once(
+    client: &Client,
+    endpoint: &Url,
+    api_key: &str,
+    timeout: Duration,
+) -> CoreResult<Vec<RawModelItem>> {
+    let mut request = client.get(endpoint.clone()).timeout(timeout);
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let response = request.send().map_err(|err| {
+        if err.is_timeout() {
+            timeout_error()
+        } else {
+            CoreError::Llm("无法连接模型列表接口，请检查接口地址和网络".into())
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(http_error(status, ReasoningEffort::Auto));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_MODELS_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CoreError::Llm("无法读取模型列表响应".into()))?;
+    if bytes.len() as u64 > MAX_MODELS_RESPONSE_BYTES {
+        return Err(CoreError::Llm("模型列表响应过大".into()));
+    }
+    parse_models_payload(&bytes)
+}
+
+fn parse_models_payload(bytes: &[u8]) -> CoreResult<Vec<RawModelItem>> {
+    if let Ok(payload) = serde_json::from_slice::<ModelsListPayload>(bytes) {
+        if let Some(items) = payload.data.or(payload.models) {
+            return Ok(items);
+        }
+    }
+    if let Ok(items) = serde_json::from_slice::<Vec<RawModelItem>>(bytes) {
+        return Ok(items);
+    }
+    Err(CoreError::Llm("服务返回的不是有效的 /models JSON 列表".into()))
+}
+
+fn rank_and_dedup_models(
+    raw_items: Vec<RawModelItem>,
+    kind: ProviderModelKind,
+) -> Vec<ProviderModelItem> {
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for item in raw_items {
+        let id = item.id.trim().to_owned();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let owned_by = item
+            .owned_by
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let recommended = is_recommended_model(&id, kind);
+        models.push(ProviderModelItem {
+            id,
+            owned_by,
+            recommended,
+        });
+    }
+    models.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+    });
+    models
+}
+
+fn is_recommended_model(id: &str, kind: ProviderModelKind) -> bool {
+    let lower = id.to_ascii_lowercase();
+    let is_tts = lower.contains("tts")
+        || lower.contains("speech")
+        || lower.contains("cosyvoice")
+        || lower.contains("kokoro")
+        || lower.contains("fish-speech")
+        || lower.contains("audio-preview");
+    let is_non_chat = is_tts
+        || lower.contains("embedding")
+        || lower.contains("embed-")
+        || lower.contains("rerank")
+        || lower.contains("whisper")
+        || lower.contains("transcribe")
+        || lower.contains("moderation")
+        || lower.contains("dall-e")
+        || lower.contains("imagen")
+        || lower.contains("flux")
+        || lower.contains("bge-");
+    let is_vision = !is_non_chat
+        && (lower.contains("vision")
+            || lower.contains("-vl")
+            || lower.contains("_vl")
+            || lower.contains("vl-")
+            || lower.contains("qvq")
+            || lower.contains("pixtral")
+            || lower.contains("llava")
+            || lower.contains("internvl")
+            || lower.contains("minicpm-v")
+            || lower.contains("glm-4v")
+            || lower.contains("glm-4.5v")
+            || lower.contains("glm-4.6v")
+            || lower.contains("gpt-4o")
+            || lower.contains("gpt-4.1")
+            || lower.contains("gpt-5")
+            || lower.contains("gemini")
+            || lower.contains("claude-3")
+            || lower.contains("claude-4")
+            || lower.contains("claude-sonnet")
+            || lower.contains("claude-opus")
+            || lower.contains("claude-haiku")
+            || lower.contains("omni"));
+
+    match kind {
+        ProviderModelKind::Chat => !is_non_chat,
+        ProviderModelKind::Vision => is_vision,
+        ProviderModelKind::Tts => is_tts,
+    }
+}
+
+fn build_http_client(endpoint: &Url) -> CoreResult<Client> {
+    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    // A loopback service is local by definition; never send its API key to an OS proxy.
+    if is_loopback(endpoint) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| CoreError::Llm("无法创建 HTTP 客户端".into()))
+}
+
+fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// Validates and normalizes an OpenAI-compatible base URL, stripping accidental endpoint suffixes
+/// such as `/chat/completions`, `/audio/speech`, or `/models`.
+pub(crate) fn canonical_base_url(raw: &str) -> CoreResult<Url> {
     let invalid = || {
         CoreError::Config(
             "LLM baseUrl 必须是有效的 HTTP(S) 地址，且不能含用户名、密码或片段".into(),
         )
     };
-    let mut endpoint = Url::parse(base.trim()).map_err(|_| invalid())?;
-    if !matches!(endpoint.scheme(), "http" | "https")
-        || endpoint.host_str().is_none()
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.fragment().is_some()
+    let mut url = Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
     {
         return Err(invalid());
     }
-    let path = endpoint.path().trim_end_matches('/');
-    let path = if path.ends_with("/chat/completions") {
-        path.to_owned()
+
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    for suffix in ["/chat/completions", "/audio/speech", "/models"] {
+        if path.len() >= suffix.len()
+            && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            path.truncate(path.len() - suffix.len());
+            path = path.trim_end_matches('/').to_owned();
+            break;
+        }
+    }
+    url.set_path(&path);
+    Ok(url)
+}
+
+fn format_base_url(url: &Url) -> String {
+    let raw = url.as_str();
+    if url.query().is_none() {
+        raw.trim_end_matches('/').to_owned()
     } else {
-        format!("{path}/chat/completions")
-    };
-    endpoint.set_path(&path);
-    Ok(endpoint)
+        raw.to_owned()
+    }
+}
+
+fn has_version_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let mut chars = seg.chars();
+        matches!(chars.next(), Some('v' | 'V'))
+            && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+    })
+}
+
+fn with_v1_suffix(base: &Url) -> Option<Url> {
+    let path = base.path().trim_end_matches('/');
+    if has_version_segment(path) {
+        return None;
+    }
+    let mut next = base.clone();
+    next.set_path(&format!("{path}/v1"));
+    Some(next)
+}
+
+fn candidate_base_urls(base: &Url) -> Vec<Url> {
+    let path = base.path().trim_end_matches('/');
+    if path.is_empty() {
+        // Bare domain (e.g. https://api.deepseek.com or http://127.0.0.1:11434):
+        // try `/v1` first, then fall back to root if the gateway serves without `/v1`.
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(with_v1) = with_v1_suffix(base) {
+            candidates.push(with_v1);
+        }
+        candidates.push(base.clone());
+        candidates
+    } else if let Some(with_v1) = with_v1_suffix(base) {
+        // Non-versioned subpath (e.g. https://proxy.example/openai):
+        // try as given first, then `/v1`.
+        vec![base.clone(), with_v1]
+    } else {
+        // Already versioned (e.g. `/v1`, `/v3`, `/v4`, `/v1beta/openai`).
+        vec![base.clone()]
+    }
+}
+
+fn endpoint_for(base: &Url, suffix: &str) -> Url {
+    let mut endpoint = base.clone();
+    let path = endpoint.path().trim_end_matches('/');
+    endpoint.set_path(&format!("{path}{suffix}"));
+    endpoint
+}
+
+fn is_path_mismatch(err: &CoreError) -> bool {
+    let msg = err.to_string();
+    msg.contains("HTTP 404")
+        || msg.contains("HTTP 405")
+        || msg.contains("不是有效的")
+}
+
+fn extract_content_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.clone()),
+        Value::Array(parts) => {
+            let mut combined = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                } else if let Some(text) = part.as_str() {
+                    combined.push_str(text);
+                }
+            }
+            (!combined.trim().is_empty()).then_some(combined)
+        }
+        _ => None,
+    }
+}
+
+fn extract_reasoning_text(message: &ResponseMessage) -> Option<&str> {
+    message
+        .reasoning_content
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn probe_ok(response: &CompletionResponse) -> CoreResult<()> {
+    let first = response
+        .choices
+        .first()
+        .ok_or_else(|| CoreError::Llm("LLM 响应缺少 choices[0]".into()))?;
+    if extract_content_text(first.message.content.as_ref()).is_some()
+        || extract_reasoning_text(&first.message).is_some()
+    {
+        return Ok(());
+    }
+    Err(CoreError::Llm(
+        "LLM 响应缺少 choices[0].message.content".into(),
+    ))
 }
 
 fn content(response: CompletionResponse) -> CoreResult<String> {
-    response
+    let first = response
         .choices
         .into_iter()
         .next()
-        .and_then(|choice| choice.message.content)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| CoreError::Llm("LLM 响应缺少 choices[0].message.content".into()))
+        .ok_or_else(|| CoreError::Llm("LLM 响应缺少 choices[0].message.content".into()))?;
+    if let Some(text) = extract_content_text(first.message.content.as_ref()) {
+        return Ok(text);
+    }
+    if extract_reasoning_text(&first.message).is_some() {
+        return Err(CoreError::Llm(
+            "模型思考过程消耗了全部输出额度，未返回最终回复。建议在设置中调低「思考强度」或换用非思考模型。".into(),
+        ));
+    }
+    Err(CoreError::Llm(
+        "LLM 响应缺少 choices[0].message.content".into(),
+    ))
 }
 
 fn timeout_error() -> CoreError {
     CoreError::Llm("LLM 请求超时".into())
 }
 
-fn http_error(status: StatusCode) -> CoreError {
+fn http_error(status: StatusCode, reasoning_effort: ReasoningEffort) -> CoreError {
     let hint = match status {
+        StatusCode::BAD_REQUEST if reasoning_effort != ReasoningEffort::Auto => {
+            "，该模型或接口可能不支持自定义思考强度，请将「思考强度」切回「自动」后重试"
+        }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "，请检查 API Key 和模型权限",
         StatusCode::NOT_FOUND => "，请检查 baseUrl 和模型名称",
         StatusCode::TOO_MANY_REQUESTS => "，服务限流，请稍后再试",

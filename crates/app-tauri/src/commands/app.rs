@@ -99,6 +99,13 @@ pub fn set_pet_click_through(app: AppHandle, ignore: bool) -> Result<(), ApiErro
 
 #[tauri::command]
 #[specta::specta]
+pub fn set_pet_hover_ptt_active(_app: AppHandle, _active: bool) -> Result<(), ApiError> {
+    // M4.5 contract stub: Track C wires dynamic hover push-to-talk shortcut registration here.
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn hide_settings_window(app: AppHandle) -> Result<(), ApiError> {
     window::hide_settings(&app).map_err(window_error)
 }

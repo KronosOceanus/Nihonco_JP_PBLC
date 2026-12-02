@@ -15,6 +15,20 @@ pub enum AppMode {
     Pattern,
 }
 
+/// High-level companion interaction stance that couples pet menu emphasis and LLM prompt rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum CompanionMode {
+    /// Balanced chat + study experience (default).
+    #[default]
+    Balanced,
+    /// Pure companion chat: natural conversation without unsolicited grammar lecturing or cards.
+    ChatOnly,
+    /// Pure Japanese study: proactive coaching and correction feedback.
+    StudyOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +51,8 @@ pub struct AppHealth {
 pub struct AppConfig {
     pub schema_version: u32,
     pub mode: AppMode,
+    #[serde(default)]
+    pub companion_mode: CompanionMode,
     pub llm: LlmConfig,
     pub tts: TtsConfig,
     pub asr: AsrConfig,
@@ -44,6 +60,8 @@ pub struct AppConfig {
     pub mic: MicConfig,
     pub avatar: AvatarConfig,
     pub window: WindowConfig,
+    #[serde(default)]
+    pub pet_ui: PetUiConfig,
     pub shortcuts: ShortcutConfig,
     pub network: NetworkConfig,
     #[serde(default)]
@@ -55,15 +73,43 @@ impl Default for AppConfig {
         Self {
             schema_version: 1,
             mode: AppMode::Chat,
+            companion_mode: CompanionMode::default(),
             llm: LlmConfig::default(),
             tts: TtsConfig::default(),
             asr: AsrConfig::default(),
             mic: MicConfig::default(),
             avatar: AvatarConfig::default(),
             window: WindowConfig::default(),
+            pet_ui: PetUiConfig::default(),
             shortcuts: ShortcutConfig::default(),
             network: NetworkConfig::default(),
             screen_peek: ScreenPeekConfig::default(),
+        }
+    }
+}
+
+/// Optional OpenAI-compatible reasoning effort level.
+/// `Auto` omits `reasoning_effort` from request JSON for universal provider compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::None => Some("none"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
         }
     }
 }
@@ -77,6 +123,8 @@ pub struct LlmConfig {
     pub model: String,
     pub temperature: f32,
     pub timeout_secs: u32,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl Default for LlmConfig {
@@ -87,6 +135,7 @@ impl Default for LlmConfig {
             model: "gpt-4o-mini".to_string(),
             temperature: 0.7,
             timeout_secs: 30,
+            reasoning_effort: ReasoningEffort::Auto,
         }
     }
 }
@@ -334,6 +383,115 @@ impl Default for WindowConfig {
     }
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_bubble_opacity() -> f32 {
+    0.94
+}
+
+fn default_bubble_font_size_px() -> u32 {
+    14
+}
+
+fn default_hover_push_to_talk_key() -> String {
+    "F2".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleFontSizeMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct PetMenuConfig {
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default = "default_true")]
+    pub show_mode_toggle: bool,
+    #[serde(default = "default_true")]
+    pub show_scene_button: bool,
+    #[serde(default = "default_true")]
+    pub show_vocab_button: bool,
+    #[serde(default = "default_true")]
+    pub show_pattern_button: bool,
+    #[serde(default = "default_true")]
+    pub show_screen_peek_button: bool,
+    #[serde(default = "default_true")]
+    pub show_text_input_button: bool,
+    #[serde(default = "default_true")]
+    pub show_settings_button: bool,
+}
+
+impl Default for PetMenuConfig {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            show_mode_toggle: true,
+            show_scene_button: true,
+            show_vocab_button: true,
+            show_pattern_button: true,
+            show_screen_peek_button: true,
+            show_text_input_button: true,
+            show_settings_button: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct BubbleConfig {
+    /// Vertical offset in logical pixels relative to the default head-anchored position.
+    #[serde(default)]
+    pub offset_y: f32,
+    /// Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8).
+    #[serde(default = "default_one_f32")]
+    pub scale: f32,
+    /// Bubble surface opacity (range 0.35..=1.0).
+    #[serde(default = "default_bubble_opacity")]
+    pub opacity: f32,
+    /// Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`).
+    #[serde(default)]
+    pub font_size_mode: BubbleFontSizeMode,
+    /// Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28).
+    #[serde(default = "default_bubble_font_size_px")]
+    pub font_size_px: u32,
+    /// Allow left-drag text selection & copy inside the speech bubble.
+    #[serde(default = "default_true")]
+    pub allow_text_select: bool,
+}
+
+impl Default for BubbleConfig {
+    fn default() -> Self {
+        Self {
+            offset_y: 0.0,
+            scale: default_one_f32(),
+            opacity: default_bubble_opacity(),
+            font_size_mode: BubbleFontSizeMode::Auto,
+            font_size_px: default_bubble_font_size_px(),
+            allow_text_select: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct PetUiConfig {
+    #[serde(default)]
+    pub menu: PetMenuConfig,
+    #[serde(default)]
+    pub bubble: BubbleConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -341,6 +499,10 @@ pub struct ShortcutConfig {
     pub push_to_talk: String,
     pub toggle_pet: String,
     pub open_settings: String,
+    #[serde(default)]
+    pub hover_push_to_talk_enabled: bool,
+    #[serde(default = "default_hover_push_to_talk_key")]
+    pub hover_push_to_talk_key: String,
 }
 
 impl Default for ShortcutConfig {
@@ -349,6 +511,8 @@ impl Default for ShortcutConfig {
             push_to_talk: "Alt+Space".to_string(),
             toggle_pet: "Alt+Shift+P".to_string(),
             open_settings: "Alt+,".to_string(),
+            hover_push_to_talk_enabled: false,
+            hover_push_to_talk_key: default_hover_push_to_talk_key(),
         }
     }
 }
@@ -436,6 +600,8 @@ pub struct ScreenPeekConfig {
     pub vision_api_key: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
+    #[serde(default)]
+    pub vision_reasoning_effort: ReasoningEffort,
     #[serde(default = "default_blocked_window_keywords")]
     pub blocked_window_keywords: Vec<String>,
 }
@@ -451,6 +617,7 @@ impl Default for ScreenPeekConfig {
             vision_base_url: None,
             vision_api_key: None,
             vision_model: None,
+            vision_reasoning_effort: ReasoningEffort::Auto,
             blocked_window_keywords: default_blocked_window_keywords(),
         }
     }
@@ -475,6 +642,19 @@ pub struct SpeakerInfo {
     pub name: String,
     pub uuid: String,
     pub styles: Vec<SpeakerStyle>,
+}
+
+/// Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePersonaInfo {
+    pub speaker_name: String,
+    pub persona_zh: String,
+    pub description_zh: String,
+    pub asset_id: String,
+    pub vvm_file: String,
+    pub featured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -907,6 +1087,49 @@ pub struct V1ImportSummary {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderModelKind {
+    #[default]
+    Chat,
+    Vision,
+    Tts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ListModelsRequest {
+    pub base_url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub kind: ProviderModelKind,
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelItem {
+    pub id: String,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ListModelsResponse {
+    pub models: Vec<ProviderModelItem>,
+    pub resolved_base_url: String,
+    pub url_normalized: bool,
+    pub latency_ms: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -915,6 +1138,8 @@ pub struct LlmTestResult {
     pub latency_ms: u32,
     pub model: String,
     pub message: String,
+    #[serde(default)]
+    pub resolved_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::CoreService;
 use crate::dto::{
-    AppConfig, AppMode, ChatTurnRequest, LlmConfig, MemoryEpisode, RubySpan, ScreenPeekRequest,
+    AppConfig, AppMode, ChatTurnRequest, CompanionMode, ListModelsRequest, LlmConfig,
+    MemoryEpisode, ProviderModelKind, ReasoningEffort, RubySpan, ScreenPeekRequest,
     ScreenPeekStyle, Token,
 };
 use crate::error::CoreResult;
@@ -21,7 +22,7 @@ use crate::storage::SqliteStudyStore;
 use crate::test_support::TempDir;
 use crate::traits::{StudyStore, Tokenizer};
 
-use super::client::{LlmClient, Message, test_connection};
+use super::client::{LlmClient, Message, list_provider_models, test_connection};
 
 struct Reply {
     status: u16,
@@ -138,7 +139,8 @@ fn probe_posts_to_custom_base_and_reports_model() {
     );
     assert_eq!(body["model"], "request-model");
     assert_eq!(body["stream"], false);
-    assert_eq!(body["max_tokens"], 1);
+    assert_eq!(body["max_tokens"], 32);
+    assert!(body.get("reasoning_effort").is_none());
     assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
 }
 
@@ -735,4 +737,209 @@ fn service_returns_success_if_conv_log_write_fails() {
     assert_eq!(turn.reply_jp, "元気だよ。");
     assert!(store.list_recent_logs(10).unwrap().is_empty());
     server.join().unwrap();
+}
+
+fn mock_http_raw(replies: Vec<Reply>) -> (String, thread::JoinHandle<Vec<(String, String)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut requests = Vec::new();
+        for reply in replies {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "client never connected");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let size = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; size];
+            if size > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            requests.push((headers, String::from_utf8_lossy(&body).into_owned()));
+            thread::sleep(reply.delay);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                reply.status,
+                reply.body.len(),
+                reply.headers,
+                reply.body
+            );
+        }
+        requests
+    });
+    (origin, server)
+}
+
+#[test]
+fn probe_succeeds_for_reasoning_model_and_auto_appends_v1() {
+    let (origin, server) = mock_http_raw(vec![Reply::new(
+        200,
+        json!({
+            "model": "deepseek-v4.1-flash-1017",
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "The user said hi."
+                }
+            }]
+        })
+        .to_string(),
+    )]);
+    let mut cfg = config(origin.clone());
+    cfg.reasoning_effort = ReasoningEffort::Low;
+    let result = test_connection(&cfg);
+    let requests = server.join().unwrap();
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.model, "deepseek-v4.1-flash-1017");
+    assert_eq!(result.resolved_base_url, Some(format!("{origin}/v1")));
+    let (headers, raw_body) = &requests[0];
+    assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    let body: Value = serde_json::from_str(raw_body).unwrap();
+    assert_eq!(body["reasoning_effort"], "low");
+}
+
+#[test]
+fn reasoning_effort_http_400_returns_actionable_hint() {
+    let (base, server) = mock_http(vec![Reply::new(400, r#"{"error":"unsupported parameter"}"#)]);
+    let mut cfg = config(base);
+    cfg.reasoning_effort = ReasoningEffort::High;
+    let result = test_connection(&cfg);
+    server.join().unwrap();
+    assert!(!result.ok);
+    assert!(
+        result.message.contains("思考强度"),
+        "expected reasoning_effort hint, got: {}",
+        result.message
+    );
+}
+
+#[test]
+fn list_provider_models_normalizes_url_and_prioritizes_by_kind() {
+    let payload = json!({
+        "data": [
+            {"id": "text-embedding-3-small", "owned_by": "openai"},
+            {"id": "gpt-4o-mini-tts", "owned_by": "openai"},
+            {"id": "qwen2.5-vl-72b", "owned_by": "qwen"},
+            {"id": "deepseek-chat", "owned_by": "deepseek"}
+        ]
+    })
+    .to_string();
+
+    let (origin, server) = mock_http_raw(vec![
+        Reply::new(200, payload.clone()),
+        Reply::new(200, payload),
+    ]);
+
+    let vision = list_provider_models(&ListModelsRequest {
+        base_url: format!("{origin}/chat/completions"),
+        api_key: String::new(),
+        kind: ProviderModelKind::Vision,
+        timeout_secs: Some(5),
+    })
+    .unwrap();
+    assert_eq!(vision.resolved_base_url, format!("{origin}/v1"));
+    assert!(vision.url_normalized);
+    assert_eq!(vision.models[0].id, "qwen2.5-vl-72b");
+    assert!(vision.models[0].recommended);
+
+    let tts = list_provider_models(&ListModelsRequest {
+        base_url: format!("{origin}/api/v4/audio/speech"),
+        api_key: "sk-test".into(),
+        kind: ProviderModelKind::Tts,
+        timeout_secs: Some(5),
+    })
+    .unwrap();
+    assert_eq!(tts.resolved_base_url, format!("{origin}/api/v4"));
+    assert_eq!(tts.models[0].id, "gpt-4o-mini-tts");
+    assert!(tts.models[0].recommended);
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].0.starts_with("GET /v1/models HTTP/1.1\r\n"));
+    assert!(requests[1].0.starts_with("GET /api/v4/models HTTP/1.1\r\n"));
+}
+
+#[test]
+fn companion_mode_couples_prompt_and_correction_cards() {
+    let with_card = json!({
+        "reply_ja": "そうなんだ、いいね！",
+        "reply_zh": "这样啊，不错！",
+        "corrections": [{"wrong": "学校を行く", "right": "学校に行く", "why_zh": "方向用助词に"}],
+        "explain_zh": "表示目的地用に。"
+    })
+    .to_string();
+
+    let (base, server) = mock_http(vec![
+        Reply::completion(&with_card),
+        Reply::completion(&with_card),
+    ]);
+    let store = Arc::new(crate::service::InMemoryStudyStore::default());
+    let service = CoreService::new(
+        AppConfig {
+            companion_mode: CompanionMode::ChatOnly,
+            llm: config(base),
+            ..Default::default()
+        },
+        Arc::new(MockTtsEngine),
+        Arc::new(MockAsrEngine),
+        Arc::new(MarkingTokenizer),
+        store,
+    );
+
+    // ChatOnly suppresses correction card even if Explain mode was passed.
+    let chat_only_turn = service
+        .run_chat_turn(&ChatTurnRequest {
+            mode: AppMode::Explain,
+            user_text: "学校を行く。".into(),
+            audio_duration_ms: None,
+        })
+        .unwrap();
+    assert!(chat_only_turn.correction.is_none());
+
+    // StudyOnly enables correction card even when Chat mode was passed.
+    let mut cfg = service.get_config().unwrap();
+    cfg.companion_mode = CompanionMode::StudyOnly;
+    service.update_config(cfg).unwrap();
+    let study_only_turn = service
+        .run_chat_turn(&ChatTurnRequest {
+            mode: AppMode::Chat,
+            user_text: "学校を行く。".into(),
+            audio_duration_ms: None,
+        })
+        .unwrap();
+    assert!(study_only_turn.correction.is_some());
+
+    let requests = server.join().unwrap();
+    let sys_chat = requests[0].1["messages"][0]["content"].as_str().unwrap();
+    assert!(sys_chat.contains("当前陪伴模式：纯聊天"));
+    let sys_study = requests[1].1["messages"][0]["content"].as_str().unwrap();
+    assert!(sys_study.contains("当前陪伴模式：纯学习"));
 }

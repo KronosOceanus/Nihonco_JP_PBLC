@@ -13,10 +13,11 @@ export const commands = {
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
-	getShortcutDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<ShortcutConfig>("get_shortcut_defaults", undefined, options),
+	getShortcutDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<ShortcutConfig_Serialize>("get_shortcut_defaults", undefined, options),
 	getInactiveShortcuts: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("get_inactive_shortcuts", undefined, options),
 	openSettingsWindow: (section: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", { section }, options),
 	setPetClickThrough: (ignore: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_click_through", { ignore }, options),
+	setPetHoverPttActive: (active: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_hover_ptt_active", { active }, options),
 	hideSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_settings_window", undefined, options),
 	getPetCursorPosition: (options?: InvokeOptions) => __TAURI_INVOKE<[(number | null), (number | null)]>("get_pet_cursor_position", undefined, options),
 	startPetDrag: (options?: InvokeOptions) => __TAURI_INVOKE<null>("start_pet_drag", undefined, options),
@@ -26,6 +27,7 @@ export const commands = {
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
+	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo[]>("list_voice_personas", undefined, options),
 	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
@@ -45,7 +47,8 @@ export const commands = {
 	listScenes: (options?: InvokeOptions) => __TAURI_INVOKE<ScenePresets>("list_scenes", undefined, options),
 	getActiveScene: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_active_scene", undefined, options),
 	setActiveScene: (sceneId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("set_active_scene", { sceneId }, options),
-	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult>("test_llm_connection", undefined, options),
+	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult_Serialize>("test_llm_connection", undefined, options),
+	listProviderModels: (req: ListModelsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListModelsResponse_Serialize>("list_provider_models", { req }, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
 	getVocabDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", undefined, options),
 	submitVocabAnswer: (req: VocabAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
@@ -86,13 +89,15 @@ export type AppConfig = AppConfig_Serialize | AppConfig_Deserialize;
 export type AppConfig_Deserialize = {
 	schemaVersion: number,
 	mode: AppMode,
-	llm: LlmConfig,
+	companionMode?: CompanionMode,
+	llm: LlmConfig_Deserialize,
 	tts: TtsConfig_Deserialize,
 	asr: AsrConfig,
 	mic?: MicConfig,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
-	shortcuts: ShortcutConfig,
+	petUi?: PetUiConfig_Deserialize,
+	shortcuts: ShortcutConfig_Deserialize,
 	network: NetworkConfig_Deserialize,
 	screenPeek?: ScreenPeekConfig_Deserialize,
 };
@@ -100,13 +105,15 @@ export type AppConfig_Deserialize = {
 export type AppConfig_Serialize = {
 	schemaVersion: number,
 	mode: AppMode,
-	llm: LlmConfig,
+	companionMode: CompanionMode,
+	llm: LlmConfig_Serialize,
 	tts: TtsConfig_Serialize,
 	asr: AsrConfig,
 	mic: MicConfig,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
-	shortcuts: ShortcutConfig,
+	petUi: PetUiConfig_Serialize,
+	shortcuts: ShortcutConfig_Serialize,
 	network: NetworkConfig_Serialize,
 	screenPeek: ScreenPeekConfig_Serialize,
 };
@@ -280,6 +287,40 @@ export type AvatarConfig_Serialize = {
 
 export type AvatarMode = "sprite" | "live2d";
 
+export type BubbleConfig = BubbleConfig_Serialize | BubbleConfig_Deserialize;
+
+export type BubbleConfig_Deserialize = {
+	/**  Vertical offset in logical pixels relative to the default head-anchored position. */
+	offsetY?: number | null,
+	/**  Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8). */
+	scale?: number | null,
+	/**  Bubble surface opacity (range 0.35..=1.0). */
+	opacity?: number | null,
+	/**  Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`). */
+	fontSizeMode?: BubbleFontSizeMode,
+	/**  Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28). */
+	fontSizePx?: number,
+	/**  Allow left-drag text selection & copy inside the speech bubble. */
+	allowTextSelect?: boolean,
+};
+
+export type BubbleConfig_Serialize = {
+	/**  Vertical offset in logical pixels relative to the default head-anchored position. */
+	offsetY: number | null,
+	/**  Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8). */
+	scale: number | null,
+	/**  Bubble surface opacity (range 0.35..=1.0). */
+	opacity: number | null,
+	/**  Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`). */
+	fontSizeMode: BubbleFontSizeMode,
+	/**  Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28). */
+	fontSizePx: number,
+	/**  Allow left-drag text selection & copy inside the speech bubble. */
+	allowTextSelect: boolean,
+};
+
+export type BubbleFontSizeMode = "auto" | "manual";
+
 export type CacheClearSummaryDto = {
 	enrichEntries: number | null,
 	partialFiles: number | null,
@@ -326,6 +367,15 @@ export type ChatTurnResponse_Serialize = {
 	createdAtMs: number | null,
 };
 
+/**  High-level companion interaction stance that couples pet menu emphasis and LLM prompt rules. */
+export type CompanionMode = 
+/**  Balanced chat + study experience (default). */
+"balanced" | 
+/**  Pure companion chat: natural conversation without unsolicited grammar lecturing or cards. */
+"chatOnly" | 
+/**  Pure Japanese study: proactive coaching and correction feedback. */
+"studyOnly";
+
 export type CorrectionCard = CorrectionCard_Serialize | CorrectionCard_Deserialize;
 
 export type CorrectionCard_Deserialize = {
@@ -362,6 +412,38 @@ export type DownloadProgressEvent_Serialize = {
 	error: string | null,
 };
 
+export type ListModelsRequest = ListModelsRequest_Serialize | ListModelsRequest_Deserialize;
+
+export type ListModelsRequest_Deserialize = {
+	baseUrl: string,
+	apiKey: string,
+	kind?: ProviderModelKind,
+	timeoutSecs?: number | null,
+};
+
+export type ListModelsRequest_Serialize = {
+	baseUrl: string,
+	apiKey: string,
+	kind: ProviderModelKind,
+	timeoutSecs: number | null,
+};
+
+export type ListModelsResponse = ListModelsResponse_Serialize | ListModelsResponse_Deserialize;
+
+export type ListModelsResponse_Deserialize = {
+	models: ProviderModelItem_Deserialize[],
+	resolvedBaseUrl: string,
+	urlNormalized: boolean,
+	latencyMs: number,
+};
+
+export type ListModelsResponse_Serialize = {
+	models: ProviderModelItem_Serialize[],
+	resolvedBaseUrl: string,
+	urlNormalized: boolean,
+	latencyMs: number,
+};
+
 export type Live2dModelDto = {
 	id: string,
 	name: string,
@@ -370,19 +452,42 @@ export type Live2dModelDto = {
 
 export type Live2dModels = Live2dModelDto[];
 
-export type LlmConfig = {
+export type LlmConfig = LlmConfig_Serialize | LlmConfig_Deserialize;
+
+export type LlmConfig_Deserialize = {
 	baseUrl: string,
 	apiKey: string,
 	model: string,
 	temperature: number | null,
 	timeoutSecs: number,
+	reasoningEffort?: ReasoningEffort,
 };
 
-export type LlmTestResult = {
+export type LlmConfig_Serialize = {
+	baseUrl: string,
+	apiKey: string,
+	model: string,
+	temperature: number | null,
+	timeoutSecs: number,
+	reasoningEffort: ReasoningEffort,
+};
+
+export type LlmTestResult = LlmTestResult_Serialize | LlmTestResult_Deserialize;
+
+export type LlmTestResult_Deserialize = {
 	ok: boolean,
 	latencyMs: number,
 	model: string,
 	message: string,
+	resolvedBaseUrl?: string | null,
+};
+
+export type LlmTestResult_Serialize = {
+	ok: boolean,
+	latencyMs: number,
+	model: string,
+	message: string,
+	resolvedBaseUrl: string | null,
 };
 
 export type LogEntry = {
@@ -560,6 +665,64 @@ export type PatternEntry = {
 	streak: number,
 };
 
+export type PetMenuConfig = PetMenuConfig_Serialize | PetMenuConfig_Deserialize;
+
+export type PetMenuConfig_Deserialize = {
+	collapsed?: boolean,
+	showModeToggle?: boolean,
+	showSceneButton?: boolean,
+	showVocabButton?: boolean,
+	showPatternButton?: boolean,
+	showScreenPeekButton?: boolean,
+	showTextInputButton?: boolean,
+	showSettingsButton?: boolean,
+};
+
+export type PetMenuConfig_Serialize = {
+	collapsed: boolean,
+	showModeToggle: boolean,
+	showSceneButton: boolean,
+	showVocabButton: boolean,
+	showPatternButton: boolean,
+	showScreenPeekButton: boolean,
+	showTextInputButton: boolean,
+	showSettingsButton: boolean,
+};
+
+export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
+
+export type PetUiConfig_Deserialize = {
+	menu?: PetMenuConfig_Deserialize,
+	bubble?: BubbleConfig_Deserialize,
+};
+
+export type PetUiConfig_Serialize = {
+	menu: PetMenuConfig_Serialize,
+	bubble: BubbleConfig_Serialize,
+};
+
+export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;
+
+export type ProviderModelItem_Deserialize = {
+	id: string,
+	ownedBy?: string | null,
+	recommended?: boolean,
+};
+
+export type ProviderModelItem_Serialize = {
+	id: string,
+	ownedBy: string | null,
+	recommended: boolean,
+};
+
+export type ProviderModelKind = "chat" | "vision" | "tts";
+
+/**
+ *  Optional OpenAI-compatible reasoning effort level.
+ *  `Auto` omits `reasoning_effort` from request JSON for universal provider compatibility.
+ */
+export type ReasoningEffort = "auto" | "none" | "low" | "medium" | "high";
+
 export type RubySpan = RubySpan_Serialize | RubySpan_Deserialize;
 
 export type RubySpan_Deserialize = {
@@ -594,6 +757,7 @@ export type ScreenPeekConfig_Deserialize = {
 	visionBaseUrl?: string | null,
 	visionApiKey?: string | null,
 	visionModel?: string | null,
+	visionReasoningEffort?: ReasoningEffort,
 	blockedWindowKeywords?: string[],
 };
 
@@ -606,6 +770,7 @@ export type ScreenPeekConfig_Serialize = {
 	visionBaseUrl: string | null,
 	visionApiKey: string | null,
 	visionModel: string | null,
+	visionReasoningEffort: ReasoningEffort,
 	blockedWindowKeywords: string[],
 };
 
@@ -651,10 +816,22 @@ export type ScreenVocabPick_Serialize = {
 	noteZh: string | null,
 };
 
-export type ShortcutConfig = {
+export type ShortcutConfig = ShortcutConfig_Serialize | ShortcutConfig_Deserialize;
+
+export type ShortcutConfig_Deserialize = {
 	pushToTalk: string,
 	togglePet: string,
 	openSettings: string,
+	hoverPushToTalkEnabled?: boolean,
+	hoverPushToTalkKey?: string,
+};
+
+export type ShortcutConfig_Serialize = {
+	pushToTalk: string,
+	togglePet: string,
+	openSettings: string,
+	hoverPushToTalkEnabled: boolean,
+	hoverPushToTalkKey: string,
 };
 
 export type SpeakerInfo = {
@@ -815,6 +992,16 @@ export type VocabDailyBatch_Serialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Serialize[],
+};
+
+/**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
+export type VoicePersonaInfo = {
+	speakerName: string,
+	personaZh: string,
+	descriptionZh: string,
+	assetId: string,
+	vvmFile: string,
+	featured: boolean,
 };
 
 /**

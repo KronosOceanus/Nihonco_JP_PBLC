@@ -68,7 +68,7 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
       <h2 className="mb-3 font-semibold">全局快捷键</h2>
       <form className="space-y-3 text-sm" onSubmit={(event) => void save(event)}>
         <fieldset className="grid gap-3 sm:grid-cols-3" disabled={!draft || busy}>
-          {(Object.keys(fields) as (keyof ShortcutConfig)[]).map((key) => (
+          {(Object.keys(fields) as (keyof typeof fields)[]).map((key) => (
             <label key={key} className="grid gap-1">
               {fields[key]}
               <input className={fieldStyle} value={draft?.[key] ?? ""} spellCheck={false}

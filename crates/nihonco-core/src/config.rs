@@ -40,6 +40,14 @@ pub const AVATAR_SCALE_RANGE: (f32, f32) = (0.25, 4.0);
 pub const AVATAR_OFFSET_Y_RANGE: (f32, f32) = (-0.5, 0.9);
 /// Allowed timed microphone keep-alive release delay in seconds.
 pub const MIC_RELEASE_AFTER_SECS_RANGE: (u32, u32) = (5, 3600);
+/// Allowed pet speech bubble vertical offset range in logical pixels.
+pub const BUBBLE_OFFSET_Y_RANGE: (f32, f32) = (-240.0, 320.0);
+/// Allowed pet speech bubble independent scale range.
+pub const BUBBLE_SCALE_RANGE: (f32, f32) = (0.7, 1.8);
+/// Allowed pet speech bubble opacity range.
+pub const BUBBLE_OPACITY_RANGE: (f32, f32) = (0.35, 1.0);
+/// Allowed pet speech bubble manual font size range in pixels.
+pub const BUBBLE_FONT_SIZE_PX_RANGE: (u32, u32) = (11, 28);
 
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
 const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
@@ -179,6 +187,7 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut cfg.shortcuts.push_to_talk);
     trim_in_place(&mut cfg.shortcuts.toggle_pet);
     trim_in_place(&mut cfg.shortcuts.open_settings);
+    trim_in_place(&mut cfg.shortcuts.hover_push_to_talk_key);
 
     normalize_optional_string(&mut cfg.network.github_proxy_prefix);
     normalize_optional_string(&mut cfg.network.http_proxy);
@@ -329,9 +338,34 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     validate_range_u32("window.petWidth", cfg.window.pet_width, WINDOW_SIZE_RANGE)?;
     validate_range_u32("window.petHeight", cfg.window.pet_height, WINDOW_SIZE_RANGE)?;
 
+    validate_range_f32(
+        "petUi.bubble.offsetY",
+        cfg.pet_ui.bubble.offset_y,
+        BUBBLE_OFFSET_Y_RANGE,
+    )?;
+    validate_range_f32(
+        "petUi.bubble.scale",
+        cfg.pet_ui.bubble.scale,
+        BUBBLE_SCALE_RANGE,
+    )?;
+    validate_range_f32(
+        "petUi.bubble.opacity",
+        cfg.pet_ui.bubble.opacity,
+        BUBBLE_OPACITY_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.bubble.fontSizePx",
+        cfg.pet_ui.bubble.font_size_px,
+        BUBBLE_FONT_SIZE_PX_RANGE,
+    )?;
+
     validate_shortcut("shortcuts.pushToTalk", &cfg.shortcuts.push_to_talk)?;
     validate_shortcut("shortcuts.togglePet", &cfg.shortcuts.toggle_pet)?;
     validate_shortcut("shortcuts.openSettings", &cfg.shortcuts.open_settings)?;
+    validate_shortcut(
+        "shortcuts.hoverPushToTalkKey",
+        &cfg.shortcuts.hover_push_to_talk_key,
+    )?;
 
     if let Some(prefix) = cfg.network.github_proxy_prefix.as_deref() {
         validate_http_url("network.githubProxyPrefix", prefix)?;
@@ -1114,5 +1148,33 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.llm.api_key, "sk-spaces");
         assert_eq!(loaded.asr.hotwords, vec!["灏忓"]);
+    }
+
+    #[test]
+    fn m45_fields_default_on_legacy_json_and_validate_ranges() {
+        let cfg = from_json_str(r#"{"schemaVersion":1}"#).unwrap();
+        assert_eq!(cfg.companion_mode, crate::dto::CompanionMode::Balanced);
+        assert_eq!(cfg.llm.reasoning_effort, crate::dto::ReasoningEffort::Auto);
+        assert_eq!(
+            cfg.screen_peek.vision_reasoning_effort,
+            crate::dto::ReasoningEffort::Auto
+        );
+        assert!(!cfg.pet_ui.menu.collapsed);
+        assert!(cfg.pet_ui.menu.show_vocab_button);
+        assert!(cfg.pet_ui.bubble.allow_text_select);
+        assert_eq!(cfg.shortcuts.hover_push_to_talk_key, "F2");
+        assert!(!cfg.shortcuts.hover_push_to_talk_enabled);
+
+        let mut bad = cfg.clone();
+        bad.pet_ui.bubble.opacity = 0.1;
+        assert!(validate(&bad).is_err());
+
+        let mut bad_scale = cfg.clone();
+        bad_scale.pet_ui.bubble.scale = 5.0;
+        assert!(validate(&bad_scale).is_err());
+
+        let mut bad_font = cfg;
+        bad_font.pet_ui.bubble.font_size_px = 60;
+        assert!(validate(&bad_font).is_err());
     }
 }

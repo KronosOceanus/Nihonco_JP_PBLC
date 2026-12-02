@@ -11,11 +11,11 @@ use crate::data::StaticData;
 use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
     AsrSegment, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest, ChatTurnResponse,
-    LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
-    PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
-    ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsResolveRequest,
-    TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest, VocabAnswerResult,
-    VocabDailyBatch, WordProgress,
+    CompanionMode, ListModelsRequest, ListModelsResponse, LlmTestResult, LogEntry, LookupResult,
+    MemoryEpisode, MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
+    PatternEntry, RubySpan, ScreenPeekRequest, ScreenPeekResponse, SpeakerInfo, SpeakerStyle,
+    Token, TtsRequest, TtsResolveRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary,
+    VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VoicePersonaInfo, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -686,13 +686,22 @@ impl CoreService {
             let history = self.history.read().unwrap_or_else(|err| err.into_inner());
             (history.generation, history.turns.clone(), history.scene)
         };
+        let effective_mode = match cfg.companion_mode {
+            CompanionMode::Balanced => req.mode,
+            CompanionMode::ChatOnly => AppMode::Chat,
+            CompanionMode::StudyOnly => AppMode::Explain,
+        };
         let profile = self.store.get_memory_profile().ok();
         let mut system = prompt::system_prompt_with_scene(
-            req.mode,
+            effective_mode,
             profile.as_ref().and_then(|p| p.jlpt_target.as_deref()),
             user_text,
             scene,
         )?;
+        if let Some(patch) = prompt::companion_mode_patch(cfg.companion_mode) {
+            system.push_str("\n\n");
+            system.push_str(patch);
+        }
         let episodes = self
             .store
             .list_memory_episodes(MEMORY_EPISODE_LIMIT)
@@ -703,7 +712,7 @@ impl CoreService {
             content: &system,
         }];
         if is_japanese_input {
-            for &(user, assistant) in prompt::few_shot(req.mode) {
+            for &(user, assistant) in prompt::few_shot(effective_mode) {
                 messages.extend([
                     Message {
                         role: "user",
@@ -746,7 +755,7 @@ impl CoreService {
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let mut response = turn::build_chat_turn(
             &raw,
-            req.mode,
+            effective_mode,
             is_japanese_input,
             format!("turn-{created_at_ms}-{seq}"),
             created_at_ms,
@@ -841,6 +850,7 @@ impl CoreService {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(&cfg.llm.model)
             .to_owned();
+        vision.reasoning_effort = cfg.screen_peek.vision_reasoning_effort;
         let client = LlmClient::new(&vision)?;
         let generation = self
             .history
@@ -1091,6 +1101,14 @@ impl CoreService {
 
     pub fn test_llm_connection(&self) -> CoreResult<LlmTestResult> {
         Ok(client::test_connection(&self.get_config()?.llm))
+    }
+
+    pub fn list_provider_models(&self, req: &ListModelsRequest) -> CoreResult<ListModelsResponse> {
+        client::list_provider_models(req)
+    }
+
+    pub fn list_voice_personas(&self) -> Vec<VoicePersonaInfo> {
+        assets::builtin_voice_personas()
     }
 
     pub fn import_v1_data(&self, req: &V1ImportRequest) -> CoreResult<V1ImportSummary> {

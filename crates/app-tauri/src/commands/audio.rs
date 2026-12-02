@@ -3,6 +3,7 @@ use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
     AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
     SpeakerInfo, Token, TtsConfig, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
+    VoicePersonaInfo,
 };
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -27,6 +28,12 @@ pub async fn list_tts_speakers(
         }
     })
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn list_voice_personas(state: State<'_, AppState>) -> Vec<VoicePersonaInfo> {
+    state.core.list_voice_personas()
 }
 
 #[tauri::command]

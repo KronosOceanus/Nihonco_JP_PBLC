@@ -2,7 +2,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::dto::AppMode;
+use crate::dto::{AppMode, CompanionMode};
 use crate::error::{CoreError, CoreResult};
 
 use super::scenes::ScenePreset;
@@ -160,6 +160,25 @@ pub fn no_card_patch() -> &'static str {
     "【本轮不出黄卡】正常聊天即可：不要纠错、不要讲解、不要列单词。\n\
      corrections 用空数组，explain_zh 用空字符串。\n\
      reply_ja 用自然的日语回应，reply_zh 是它的中文翻译。"
+}
+
+/// Companion-mode guidance injected into the conversation system prompt so the model knows
+/// whether the user wants pure companionship, focused language coaching, or balanced chat.
+pub fn companion_mode_patch(mode: CompanionMode) -> Option<&'static str> {
+    match mode {
+        CompanionMode::Balanced => None,
+        CompanionMode::ChatOnly => Some(
+            "【当前陪伴模式：纯聊天】\n\
+             - 用户当前只想轻松聊天和陪伴，不是在上日语课。\n\
+             - 保持自然、有温度的日常对话；不要主动说教、不要纠错、不要语法讲解、不要列单词。\n\
+             - corrections 必须为空数组 []，explain_zh 必须为空字符串。",
+        ),
+        CompanionMode::StudyOnly => Some(
+            "【当前陪伴模式：纯学习（日语教练）】\n\
+             - 用户当前处于专注学日语状态，希望你作为耐心、实用的日语学习伙伴帮助提升表达。\n\
+             - 回复保持自然简短的同时，只要用户的日语有明显语法、助词、活用或中式直译问题，就用黄卡（corrections + explain_zh）简洁点出更地道的说法；没有问题则留空，不要硬凑纠错。",
+        ),
+    }
 }
 
 /// V1 behavior examples as `(user, assistant JSON)` pairs, in dialogue order.

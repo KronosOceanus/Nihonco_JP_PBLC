@@ -5,7 +5,7 @@
 //! published checksums support local import only until the catalog is configured.
 
 mod manifest;
-pub use manifest::builtin_asset_definitions;
+pub use manifest::{builtin_asset_definitions, builtin_voice_personas};
 
 use crate::dto::{AssetManifestItem, AssetStatus, DownloadProgressEvent};
 use crate::error::{CoreError, CoreResult};
