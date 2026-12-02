@@ -1,9 +1,12 @@
 import { useState, type FormEvent } from "react";
-import type { AppConfig_Serialize, ScreenPeekConfig_Serialize } from "../../bindings";
+import type { AppConfig_Serialize, LlmConfig_Serialize, ScreenPeekConfig_Serialize } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
-export function ScreenPeekSettings({ initial, saving, save }: {
+import { DetectModels, ProviderModelField, ReasoningEffortField, useProviderModels } from "./ProviderModels";
+
+export function ScreenPeekSettings({ initial, llm, saving, save }: {
   initial: ScreenPeekConfig_Serialize;
+  llm: LlmConfig_Serialize;
   saving: boolean;
   save: (draft: ScreenPeekConfig_Serialize, report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
 }) {
@@ -13,6 +16,10 @@ export function ScreenPeekSettings({ initial, saving, save }: {
   const [showKey, setShowKey] = useState(false);
   const [status, setStatus] = useState("");
   const patch = (next: Partial<ScreenPeekConfig_Serialize>) => setDraft((previous) => ({ ...previous, ...next }));
+
+  const models = useProviderModels("vision", draft.visionBaseUrl?.trim() || llm.baseUrl,
+    draft.visionApiKey?.trim() || llm.apiKey, llm.timeoutSecs,
+    (visionBaseUrl) => patch({ visionBaseUrl }));
 
   function addKeyword() {
     const value = keyword.trim();
@@ -74,15 +81,15 @@ export function ScreenPeekSettings({ initial, saving, save }: {
           </label>
           <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">独立视觉模型</legend>
-            <p className="text-slate-600 sm:col-span-2">留空的字段复用主 LLM 设置。</p>
+            <p className="text-slate-600 sm:col-span-2">视觉模型能看懂截图，并根据画面和你聊天。地址、密钥或模型留空时会沿用主对话设置。</p>
             <label className="grid gap-1">
-              视觉模型 Base URL
+              视觉服务地址（Base URL）
               <input className={fieldStyle} type="url" pattern="https?://.+" spellCheck={false}
                 value={draft.visionBaseUrl ?? ""} onChange={(event) => patch({ visionBaseUrl: event.target.value })} />
             </label>
             <div className="flex items-end gap-2">
               <label className="grid min-w-0 flex-1 gap-1">
-                视觉模型 API Key
+                视觉服务密钥（API Key）
                 <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off"
                   value={draft.visionApiKey ?? ""} onChange={(event) => patch({ visionApiKey: event.target.value })} />
               </label>
@@ -90,11 +97,11 @@ export function ScreenPeekSettings({ initial, saving, save }: {
                 {showKey ? "隐藏" : "显示"}密钥
               </button>
             </div>
-            <label className="grid gap-1">
-              视觉模型 Model
-              <input className={fieldStyle} spellCheck={false} value={draft.visionModel ?? ""}
-                onChange={(event) => patch({ visionModel: event.target.value })} />
-            </label>
+            <DetectModels state={models} />
+            <ProviderModelField label="视觉模型" value={draft.visionModel ?? ""} state={models}
+              onChange={(visionModel) => patch({ visionModel })} />
+            <ReasoningEffortField value={draft.visionReasoningEffort}
+              onChange={(visionReasoningEffort) => patch({ visionReasoningEffort })} />
           </fieldset>
           <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3">
             <legend className="px-1 font-medium">隐私黑名单</legend>

@@ -77,6 +77,21 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
           ))}
         </fieldset>
         <p className="text-slate-600">用 + 连接按键，例如 Alt+Shift+P。留空可停用。按住说话，松开后转写。</p>
+        <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2" disabled={!draft || busy}>
+          <legend className="px-1 font-medium">悬停桌宠按住说话</legend>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={draft?.hoverPushToTalkEnabled ?? false}
+              onChange={(event) => draft && setDraft({ ...draft, hoverPushToTalkEnabled: event.target.checked })} />
+            启用悬停录音快捷键
+          </label>
+          <label className="grid gap-1">
+            悬停录音按键
+            <input className={fieldStyle} value={draft?.hoverPushToTalkKey ?? ""} placeholder="F2" spellCheck={false}
+              disabled={!draft?.hoverPushToTalkEnabled}
+              onChange={(event) => draft && setDraft({ ...draft, hoverPushToTalkKey: event.target.value })} />
+          </label>
+          <p className="text-slate-600 sm:col-span-2">鼠标停在桌宠身上时按住即可说话。移开后自动停用快捷键，已开始的录音在松键时提交。支持 F2、反引号或 V 等单键。</p>
+        </fieldset>
         {inactive.length > 0 && <p role="alert" className="text-red-800">启动时未能注册：{inactive.join("、")}。请更换组合后保存。</p>}
         <div className="flex flex-wrap gap-2">
           <button type="submit" className={primaryButton} disabled={!draft || busy}>保存快捷键</button>

@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent } from "react";
 import { AvatarAudioPlayer, splitSpeech } from "../../avatar/audio_player";
 import type { AvatarController, AvatarFrameRates } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
@@ -8,16 +8,15 @@ import {
   commands,
   type AppConfig_Serialize,
   type AppMode,
-  type AsrBackendInfo_Serialize,
-  type AsrBackendKind,
   type ChatTurnResponse_Serialize,
   type LookupResult_Serialize,
   type MicStatusDto,
+  type PetUiConfig_Serialize,
   type ScenePresetDto,
   type ScreenPeekResponse,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { positionPetDialog, positionPetLookup } from "./dialogLayout";
+import { clamp, positionPetDialog, positionPetLookup } from "./dialogLayout";
 import { JapaneseText } from "./JapaneseText";
 import { DailyStudyCard, useDailyStudy } from "./DailyStudy";
 
@@ -51,6 +50,8 @@ interface Session {
   config: AppConfig_Serialize | null;
   offsetY: number;
   offsetSaving: boolean;
+  bubbleDraft: { offsetY?: number; scale?: number };
+  uiWrites: Promise<void>;
   lastActivity: number;
   avatarHit?: AvatarHit;
   clearing: boolean;
@@ -84,20 +85,45 @@ const greetings = [
   ["こんにちは〜", "こんにちは！ 今日もよろしくね。"],
   ["こんばんは！今日もお疲れさま〜", "こんばんは〜。お疲れさまです！"],
 ] as const;
-const backendLabels: Record<AsrBackendKind, string> = {
-  vulkan: "Vulkan",
-  cuda: "CUDA",
-  cpu: "CPU",
-  mock: "Mock",
-};
+type VoiceResource = "whisperModel" | "voicevoxVvm";
+
+class MissingVoiceModel extends Error {
+  constructor(readonly kind: VoiceResource) {
+    super(kind === "whisperModel" ? "请先安装本地语音识别模型。" : "请先安装本地配音模型。");
+  }
+}
+
+// A fallback can also indicate a runtime failure. Confirm installation before offering a download.
+async function reportUnavailableVoice(kind: VoiceResource): Promise<never> {
+  const models = (await commands.listAssetManifest()).filter((item) => item.kind === kind);
+  if (models.length && models.every((item) => item.status === "notInstalled")) throw new MissingVoiceModel(kind);
+  throw new Error(kind === "whisperModel" ? "语音识别暂时不可用，请检查语音设置。" : "本地配音暂时不可用，请检查语音设置。");
+}
+
+async function synthesizeSpeech(runtime: Session, request: Parameters<typeof commands.synthesizeTts>[0]) {
+  const speech = await commands.synthesizeTts(request);
+  if (runtime.config?.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts") {
+    await reportUnavailableVoice("voicevoxVvm");
+  }
+  return speech.wavBase64;
+}
+
 const stageLabels: Record<Stage, string> = {
   idle: "录音",
   starting: "连接麦克风…",
   recording: "结束录音",
-  processing: "生成回复…",
+  processing: "思考中…",
   playing: "打断并录音",
 };
-const modeLabels = { chat: "会話", explain: "解説", vocab: "単語", pattern: "例文" } satisfies Record<AppMode, string>;
+
+function writePetUi(runtime: Session, update: (ui: PetUiConfig_Serialize) => PetUiConfig_Serialize) {
+  const write = runtime.uiWrites.then(async () => {
+    const latest = await commands.getConfig();
+    return commands.updateConfig({ ...latest, petUi: update(latest.petUi) }, "petUi");
+  });
+  runtime.uiWrites = write.then(() => undefined, () => undefined);
+  return write;
+}
 
 function greetingText(): string {
   const hour = new Date().getHours();
@@ -139,6 +165,9 @@ export function PetPage() {
   const host = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const lookupPanel = useRef<HTMLElement>(null);
+  const bubbleGesture = useRef<{ pointerId: number; x: number; y: number; offset: number; dragged: boolean } | null>(null);
+  const selecting = useRef(false);
+  const hoverWrites = useRef(Promise.resolve());
   const dialogFrame = useRef(0);
   const session = useRef<Session | null>(null);
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
@@ -155,7 +184,7 @@ export function PetPage() {
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
-  const [mode, setMode] = useState<AppMode>("chat");
+  const [selectedMode, setMode] = useState<AppMode>("chat");
   const [input, setInput] = useState("");
   const [furigana, setFurigana] = useState(true);
   const [clearing, setClearing] = useState(false);
@@ -169,15 +198,31 @@ export function PetPage() {
     error?: string;
     enriching?: boolean;
   }>();
-  const [asrStatus, setAsrStatus] = useState<{ backend: AsrBackendInfo_Serialize; elapsedMs?: number }>();
-  const [ttsStatus, setTtsStatus] = useState<{ engineId: string; elapsedMs?: number }>();
-  const [healthError, setHealthError] = useState("");
+  const [config, setConfig] = useState<AppConfig_Serialize>();
+  const [asrElapsedMs, setAsrElapsedMs] = useState<number>();
+  const [resourceHint, setResourceHint] = useState<MissingVoiceModel>();
+  const [textOpen, setTextOpen] = useState(false);
+  const menu = config?.petUi.menu;
+  const expanded = !!menu && !menu.collapsed;
+  const chatOnly = config?.companionMode === "chatOnly";
+  const mode = chatOnly ? "chat" : selectedMode;
   const [showLlmSetup, setShowLlmSetup] = useState(false);
   const [scenes, setScenes] = useState<ScenePresetDto[]>([]);
   const [activeScene, setActiveScene] = useState<string | null>(null);
   const [sceneBusy, setSceneBusy] = useState(false);
   const studyMode = mode === "vocab" || mode === "pattern" ? mode : null;
   const study = useDailyStudy(studyMode);
+
+  useEffect(() => {
+    if (!resourceHint || !config) return;
+    let active = true;
+    void commands.getAppHealth().then((health) => {
+      const restored = resourceHint.kind === "whisperModel" ? health.asr.kind !== "mock" :
+        config.tts.mode !== "voicevoxBuiltin" || health.ttsEngineId !== "mock-tts";
+      if (active && restored) setResourceHint(undefined);
+    }).catch(console.error);
+    return () => { active = false; };
+  }, [resourceHint, config]);
 
   useEffect(() => {
     if (autoPeekInterval === undefined) return;
@@ -203,11 +248,17 @@ export function PetPage() {
     dialogFrame.current = requestAnimationFrame(() => {
       dialogFrame.current = 0;
       const panel = dialog.current;
-      const viewport = host.current;
+      const viewport = host.current?.parentElement;
       if (!panel?.childElementCount || !viewport) return;
       const bounds = viewport.getBoundingClientRect();
-      const head = session.current?.avatar.getHeadBounds() ?? bounds;
-      positionPetDialog(panel, bounds, head);
+      const runtime = session.current;
+      const bubble = runtime?.config?.petUi.bubble;
+      const head = runtime?.avatar.getHeadBounds() ?? bounds;
+      const scale = clamp(runtime?.bubbleDraft.scale ?? bubble?.scale ?? 1, 0.7, 1.8);
+      const size = bubble?.fontSizeMode === "manual" ? bubble.fontSizePx : 14 * scale;
+      panel.style.fontSize = `${size}px`;
+      panel.style.setProperty("--bubble-scale", String(scale));
+      positionPetDialog(panel, bounds, head, runtime?.bubbleDraft.offsetY ?? bubble?.offsetY ?? 0, scale);
       if (lookupPanel.current) positionPetLookup(lookupPanel.current, bounds, panel.getBoundingClientRect());
     });
   }, []);
@@ -218,7 +269,19 @@ export function PetPage() {
     scheduleDialog();
   }, [scheduleDialog]);
 
-  useLayoutEffect(scheduleDialog, [error, avatarError, transcript, reply, lookup, furigana, showLlmSetup, mode, scheduleDialog]);
+  const saveBubble = useCallback((runtime: Session, key: "offsetY" | "scale", value: number) => {
+    const previous = runtime.config;
+    void writePetUi(runtime, (ui) => ({ ...ui, bubble: { ...ui.bubble, [key]: value } })).then((saved) => {
+      if (previous && runtime.config === previous) runtime.config = saved;
+    }).catch((failure) => {
+      if (runtime.alive) setError(errorMessage(failure));
+    }).finally(() => {
+      if (runtime.bubbleDraft[key] === value) delete runtime.bubbleDraft[key];
+      if (runtime.alive) scheduleDialog();
+    });
+  }, [scheduleDialog]);
+
+  useLayoutEffect(scheduleDialog, [config, screenReply, resourceHint, error, avatarError, transcript, reply, lookup, furigana, showLlmSetup, mode, scheduleDialog]);
 
   useEffect(() => {
     const container = host.current!;
@@ -234,6 +297,8 @@ export function PetPage() {
       config: null,
       offsetY: 0,
       offsetSaving: false,
+      bubbleDraft: {},
+      uiWrites: Promise.resolve(),
       lastActivity: performance.now(),
       clearing: false,
       turn: null,
@@ -247,7 +312,7 @@ export function PetPage() {
     runtime.player.onPlaying((playing) => {
       if (playing) runtime.avatar.setActive?.(true);
     });
-    let stopConfigListener: (() => void) | undefined;
+    const listeners: Promise<() => void>[] = [];
     let configRevision = 0;
     let avatarRevision = 0;
     let avatarKey = "";
@@ -311,16 +376,15 @@ export function PetPage() {
         try {
           await commands.preloadTts(tts.speakerId);
         } catch (failure) {
-          if (runtime.alive) setHealthError(`预加载语音模型失败：${errorMessage(failure)}`);
-          else console.error(failure);
+          console.error(failure);
         }
       }
       if (!runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
       const request = await commands.resolveTtsRequest({ text: greetingText(), mode: "chat", sceneId: null, expression: null });
-      const speech = await commands.synthesizeTts(request);
+      const wav = await synthesizeSpeech(runtime, request);
       await avatarReady;
       if (!runtime.alive || !runtime.config?.tts.startupGreeting) return;
-      runtime.greetingWav = speech.wavBase64;
+      runtime.greetingWav = wav;
       if (!runtime.turn && await runtime.player.tryStartupUnlock()) await playGreetingIfReady(runtime);
     };
 
@@ -338,21 +402,11 @@ export function PetPage() {
 
     const loadConfig = async () => {
       const revision = ++configRevision;
-      void commands.getAppHealth().then((health) => {
-        if (!runtime.alive || revision !== configRevision) return;
-        setAsrStatus((previous) => previous &&
-          previous.backend.kind === health.asr.kind &&
-          previous.backend.deviceName === health.asr.deviceName &&
-          previous.backend.fallbackReason === health.asr.fallbackReason ? previous : { backend: health.asr });
-        setTtsStatus((previous) => previous?.engineId === health.ttsEngineId ? previous : { engineId: health.ttsEngineId });
-        setHealthError("");
-      }).catch((failure) => {
-        if (runtime.alive && revision === configRevision) setHealthError(`读取语音引擎状态失败：${errorMessage(failure)}`);
-      });
       try {
         const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
         runtime.config = config;
+        setConfig(config);
         setAutoPeekInterval(config.screenPeek.autoEnabled ? config.screenPeek.autoIntervalMins : undefined);
         if (config.llm.apiKey.trim()) setShowLlmSetup(false);
         frameRates = rates;
@@ -372,29 +426,47 @@ export function PetPage() {
         setReady(true);
         if (!startupStarted) {
           startupStarted = true;
-          void prepareStartupVoice(config.tts).catch(report);
+          void prepareStartupVoice(config.tts).catch((failure) => {
+            if (runtime.alive) reportVoiceFailure(failure);
+          });
         }
       } catch (failure) {
         report(failure);
       }
     };
-    void listen("pet-config-updated", () => void loadConfig()).then((unlisten) => {
-      if (!runtime.alive) {
-        unlisten();
-        return;
-      }
-      stopConfigListener = unlisten;
+    for (const event of ["pet-config-updated", "pet-ui-config-updated"]) {
+      listeners.push(listen(event, () => { if (runtime.alive) void loadConfig(); }));
+    }
+    void Promise.allSettled(listeners).then((results) => {
+      if (!runtime.alive) return;
+      for (const result of results) if (result.status === "rejected") report(result.reason);
       void loadConfig();
-    }).catch((failure) => {
-      report(failure);
-      if (runtime.alive) void loadConfig();
     });
     window.addEventListener("pointerdown", onInteraction, true);
     window.addEventListener("keydown", onInteraction, true);
 
     let zoomPending = 0;
     let zoomSending = false;
+    let bubbleZoomTimer = 0;
     const onWheel = async (event: WheelEvent) => {
+      if (event.deltaY && dialog.current?.contains(event.target as Node)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const bubble = runtime.config?.petUi.bubble;
+        if (!bubble) return;
+        const current = runtime.bubbleDraft.scale ?? bubble.scale ?? 1;
+        const unit = event.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 0.0015 : 0.08;
+        const scale = clamp(current * Math.exp(clamp(-event.deltaY * unit, -0.25, 0.25)), 0.7, 1.8);
+        if (scale === current) return;
+        runtime.bubbleDraft.scale = scale;
+        scheduleDialog();
+        clearTimeout(bubbleZoomTimer);
+        bubbleZoomTimer = window.setTimeout(() => {
+          bubbleZoomTimer = 0;
+          saveBubble(runtime, "scale", scale);
+        }, 180);
+        return;
+      }
       if (avatarGesture.current || nativeDrag.current || menuOpen.current || !event.deltaY ||
           (event.target as Element).closest("[data-pet-control]") ||
           !hitAvatar(runtime, container, event.clientX, event.clientY)) return;
@@ -422,10 +494,30 @@ export function PetPage() {
     let timer = 0;
     let ignoring: boolean | undefined;
     let cursor: { x: number; y: number } | undefined;
+    let hovering = false;
+    const setHover = (inside: boolean, force = false) => {
+      if (hovering === inside && !force) return;
+      hovering = inside;
+      // Keep a hide/unmount reset behind any registration already in flight.
+      hoverWrites.current = hoverWrites.current.then(() => commands.setPetHoverPttActive(inside)).then(() => {}, report);
+    };
+    const clearSelectionLock = () => { selecting.current = false; };
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearSelectionLock();
+        setHover(false, true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pointerup", clearSelectionLock, true);
+    window.addEventListener("pointercancel", clearSelectionLock, true);
+    window.addEventListener("blur", clearSelectionLock);
+    let pollFailed = false;
     const pickCursorTarget = async () => {
       try {
         if (nativeDrag.current) {
           ignoring = undefined;
+          setHover(false);
         } else {
           const [physicalX, physicalY] = await commands.getPetCursorPosition();
           if (!runtime.alive) return;
@@ -437,9 +529,11 @@ export function PetPage() {
             wakeAvatar(runtime);
           }
           runtime.avatar.setLookTarget(x, y);
-          const locked = !!avatarGesture.current || !!recordGesture.current || menuOpen.current;
-          const interactive = locked || !!document.elementFromPoint(x, y)?.closest("[data-pet-control]") ||
-            hitAvatar(runtime, container, x, y);
+          const control = document.elementFromPoint(x, y)?.closest("[data-pet-control]");
+          const onAvatar = !control && x >= 0 && y >= 0 && hitAvatar(runtime, container, x, y);
+          setHover(!document.hidden && !menuOpen.current && onAvatar);
+          const locked = avatarGesture.current || bubbleGesture.current || selecting.current || recordGesture.current || menuOpen.current;
+          const interactive = locked || control || onAvatar;
           const ignore = (runtime.config?.window.clickThrough ?? true) && !interactive;
           if (!nativeDrag.current && ignore !== ignoring) {
             await commands.setPetClickThrough(ignore);
@@ -449,10 +543,13 @@ export function PetPage() {
         runtime.avatar.setActive?.(runtime.player.playing || nativeDrag.current ||
           !!avatarGesture.current || !!recordGesture.current || menuOpen.current ||
           performance.now() - runtime.lastActivity < IDLE_AFTER_MS);
+        pollFailed = false;
         if (runtime.alive) timer = window.setTimeout(pickCursorTarget, 16);
       } catch (failure) {
         if (!runtime.alive) return;
         report(failure);
+        setHover(false, !pollFailed);
+        pollFailed = true;
         // Restore access to controls if polling fails.
         await commands.setPetClickThrough(false).catch(report);
         ignoring = false;
@@ -468,7 +565,18 @@ export function PetPage() {
       dialogObserver.disconnect();
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
-      stopConfigListener?.();
+      for (const listener of listeners) void listener.then((stop) => stop(), () => {});
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pointerup", clearSelectionLock, true);
+      window.removeEventListener("pointercancel", clearSelectionLock, true);
+      window.removeEventListener("blur", clearSelectionLock);
+      clearSelectionLock();
+      bubbleGesture.current = null;
+      setHover(false, true);
+      if (bubbleZoomTimer && runtime.bubbleDraft.scale !== undefined) {
+        clearTimeout(bubbleZoomTimer);
+        saveBubble(runtime, "scale", runtime.bubbleDraft.scale);
+      }
       window.removeEventListener("pointerdown", onInteraction, true);
       window.removeEventListener("keydown", onInteraction, true);
       container.parentElement?.removeEventListener("wheel", onWheel);
@@ -480,7 +588,7 @@ export function PetPage() {
       }
       void runtime.player.dispose().catch(report);
     };
-  }, [scheduleDialog, setAvatarOffset]);
+  }, [scheduleDialog, setAvatarOffset, saveBubble]);
 
   function setTurnStage(turn: Turn, next: Turn["stage"]) {
     turn.stage = next;
@@ -497,6 +605,7 @@ export function PetPage() {
   }
 
   async function lookupWord(query: string) {
+    if (window.getSelection()?.toString().trim()) return;
     const revision = ++lookupRevision.current;
     setLookup({ query });
     try {
@@ -533,6 +642,8 @@ export function PetPage() {
 
   function beginTurn(runtime: Session, turn: Turn, text = "") {
     runtime.turn = turn;
+    setAsrElapsedMs(undefined);
+    setResourceHint(undefined);
     runtime.player.stop();
     wakeAvatar(runtime);
     setError("");
@@ -543,6 +654,11 @@ export function PetPage() {
       closeLookup();
     }
     setStage(turn.stage);
+  }
+
+  function reportVoiceFailure(failure: unknown) {
+    if (failure instanceof MissingVoiceModel) setResourceHint(failure);
+    else setError(errorMessage(failure));
   }
 
   function endTurn(runtime: Session) {
@@ -557,12 +673,16 @@ export function PetPage() {
     const runtime = session.current;
     if (!runtime?.config || runtime.clearing || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) return;
     if (studyMode && !canRecordStudy) return;
+    const voiceReady = commands.getAppHealth().then((health) => {
+      if (health.asr.kind === "mock") return reportUnavailableVoice("whisperModel");
+    });
     if (!studyMode && !runtime.config.llm.apiKey.trim()) {
       setShowLlmSetup(true);
+      void voiceReady.catch((failure) => { if (runtime.alive) reportVoiceFailure(failure); });
       return;
     }
     const unlock = runtime.player.unlock();
-    const micStart = commands.startMicRecording();
+    const micStart = voiceReady.then(() => commands.startMicRecording());
     const turn: Turn = { stage: "starting", mode, requestedEnd: null, micStart };
     beginTurn(runtime, turn);
     runtime.avatar.setExpression("listening");
@@ -576,7 +696,7 @@ export function PetPage() {
         if (isCurrent(runtime, turn)) return commands.cancelMicRecording();
       }, () => undefined).catch(console.error);
       if (!isCurrent(runtime, turn)) return;
-      setError(errorMessage(failure));
+      reportVoiceFailure(failure);
       runtime.avatar.setExpression("neutral");
       endTurn(runtime);
     }
@@ -605,12 +725,13 @@ export function PetPage() {
       });
       if (!isCurrent(runtime, turn)) return;
       const { asr } = recording;
-      setAsrStatus({ backend: asr.backend, elapsedMs: asr.elapsedMs });
+      if (asr.backend.kind === "mock") await reportUnavailableVoice("whisperModel");
       if (!asr.text.trim()) throw new Error("没有识别到内容，请再试一次");
       if (turn.mode === "vocab" || turn.mode === "pattern") {
         study.setAnswer(asr.text.trim());
         runtime.avatar.setExpression("neutral");
       } else {
+        setAsrElapsedMs(asr.elapsedMs);
         setTranscript(asr.text);
         await respond(runtime, turn, asr.text, recording.durationMs);
       }
@@ -639,7 +760,7 @@ export function PetPage() {
   }
 
   async function respond(runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) {
-    const { mode: chatMode } = turn;
+    const chatMode = runtime.config?.companionMode === "chatOnly" ? "chat" : turn.mode;
     if (chatMode !== "chat" && chatMode !== "explain") return;
     const response = await commands.runChatTurn({ mode: chatMode, userText, audioDurationMs });
     if (!isCurrent(runtime, turn)) return;
@@ -678,7 +799,7 @@ export function PetPage() {
         if (isCurrent(runtime, turn)) await playSpeech(runtime, turn, response.speechText, response.expression);
       }
     } catch (failure) {
-      if (!auto && isCurrent(runtime, turn)) setError(errorMessage(failure));
+      if (!auto && isCurrent(runtime, turn)) reportVoiceFailure(failure);
     } finally {
       if (isCurrent(runtime, turn)) {
         setPeeking(false);
@@ -710,13 +831,9 @@ export function PetPage() {
     const sceneId = activeScene;
 
     setTurnStage(turn, "playing");
-    await runtime.player.playSequence(sentences, async (sentence, index) => {
+    await runtime.player.playSequence(sentences, async (sentence) => {
       const request = await commands.resolveTtsRequest({ text: sentence, mode: turn.mode, sceneId, expression });
-      const speech = await commands.synthesizeTts(request);
-      if (index === 0 && isCurrent(runtime, turn)) {
-        setTtsStatus({ engineId: speech.engineId, elapsedMs: speech.elapsedMs });
-      }
-      return speech.wavBase64;
+      return synthesizeSpeech(runtime, request);
     });
   }
 
@@ -725,7 +842,7 @@ export function PetPage() {
       await work();
     } catch (failure) {
       if (!isCurrent(runtime, turn)) return;
-      setError(errorMessage(failure));
+      reportVoiceFailure(failure);
       runtime.avatar.setExpression("neutral");
     } finally {
       if (isCurrent(runtime, turn)) endTurn(runtime);
@@ -865,6 +982,48 @@ export function PetPage() {
     }
   }
 
+  function onBubbleDown(event: PointerEvent<HTMLDivElement>) {
+    if (event.button === 0) {
+      selecting.current = !!config?.petUi.bubble.allowTextSelect;
+      return;
+    }
+    const runtime = session.current;
+    if (event.button !== 2 || !runtime?.config || bubbleGesture.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    bubbleGesture.current = {
+      pointerId: event.pointerId, x: event.clientX, y: event.clientY, dragged: false,
+      offset: runtime.bubbleDraft.offsetY ?? runtime.config.petUi.bubble.offsetY ?? 0,
+    };
+  }
+
+  function onBubbleMove(event: PointerEvent<HTMLDivElement>) {
+    const gesture = bubbleGesture.current;
+    const runtime = session.current;
+    if (!runtime || gesture?.pointerId !== event.pointerId) return;
+    const dy = event.clientY - gesture.y;
+    if (!gesture.dragged && Math.hypot(event.clientX - gesture.x, dy) <= DRAG_DISTANCE) return;
+    gesture.dragged = true;
+    runtime.bubbleDraft.offsetY = clamp(gesture.offset + dy, -240, 320);
+    scheduleDialog();
+  }
+
+  function onBubbleEnd(event: PointerEvent<HTMLDivElement>) {
+    const gesture = bubbleGesture.current;
+    const runtime = session.current;
+    if (!runtime || gesture?.pointerId !== event.pointerId) return;
+    if (event.type === "pointerup") onBubbleMove(event);
+    bubbleGesture.current = null;
+    if (event.type !== "pointerup") {
+      if (gesture.dragged) delete runtime.bubbleDraft.offsetY;
+      scheduleDialog();
+    } else if (!gesture.dragged) {
+      void showAvatarMenu();
+    } else if (runtime.bubbleDraft.offsetY !== undefined) {
+      saveBubble(runtime, "offsetY", runtime.bubbleDraft.offsetY);
+    }
+  }
+
   async function showAvatarMenu() {
     if (menuOpen.current) return;
     menuOpen.current = true;
@@ -877,8 +1036,25 @@ export function PetPage() {
     }
   }
 
+  function chooseMode(next: AppMode) {
+    modeSelected.current = true;
+    closeLookup();
+    setError("");
+    setScreenReply(undefined);
+    const runtime = session.current;
+    if (runtime?.turn?.stage === "playing") {
+      runtime.player.stop();
+      runtime.avatar.setExpression("neutral");
+      endTurn(runtime);
+    }
+    setMode(next);
+  }
+
+  const transcribing = stage === "processing" && !!session.current?.turn?.micStart;
+  const recordLabel = peeking ? "录音" : !transcribing ? stageLabels[stage] :
+    asrElapsedMs === undefined ? "转写中…" : `${(asrElapsedMs / 1000).toFixed(2)}s · 思考中…`;
   const response = reply?.response;
-  const correction = reply?.mode === "explain" ? response?.correction : undefined;
+  const correction = !chatOnly && reply?.mode === "explain" ? response?.correction : undefined;
   const modeLocked = clearing || sceneBusy || study.submitting || (stage !== "idle" && stage !== "playing");
   const canStartTurn = ready && !modeLocked;
   const canRecordStudy = !!(study.word || study.pattern) && !study.feedback && !study.submitting;
@@ -919,6 +1095,15 @@ export function PetPage() {
   return (
     <main
       className="pet"
+      onMouseDownCapture={(event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        const runtime = session.current;
+        if (runtime?.config) void writePetUi(runtime, (ui) => ({
+          ...ui, menu: { ...ui.menu, collapsed: !ui.menu.collapsed },
+        })).catch((failure) => setError(errorMessage(failure)));
+      }}
+      onAuxClickCapture={(event) => { if (event.button === 1) event.preventDefault(); }}
       onPointerDown={onAvatarDown}
       onPointerMove={onAvatarMove}
       onPointerUp={onAvatarEnd}
@@ -933,10 +1118,20 @@ export function PetPage() {
     >
       <div className="pet-portrait">
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键拖窗，右键上下移动立绘，滚轮缩放" />
-        <div ref={dialog} className="pet-dialog" data-pet-control>
+        <div ref={dialog} className="pet-dialog" data-pet-control
+          style={{ userSelect: config?.petUi.bubble.allowTextSelect ? "text" : "none",
+            "--bubble-opacity": clamp(config?.petUi.bubble.opacity ?? 0.94, 0.35, 1),
+          } as CSSProperties}
+          onPointerDown={onBubbleDown} onPointerMove={onBubbleMove} onPointerUp={onBubbleEnd}
+          onPointerCancel={onBubbleEnd} onLostPointerCapture={onBubbleEnd}>
+          {resourceHint && <div role="status">
+            <p>{resourceHint.message}</p>
+            <button type="button" onClick={() => void commands.openSettingsWindow("resources")
+              .catch((failure) => setError(errorMessage(failure)))}>打开资源中心</button>
+          </div>}
           {!studyMode && showLlmSetup && (
-            <div className="grid justify-items-center gap-2 bg-[#fff9ef]">
-              <p role="status">填写 LLM API Key 后即可开始语音对话。</p>
+            <div className="grid justify-items-center gap-2">
+              <p role="status">请先在设置中填写大模型服务密钥，即可开始对话。</p>
               <button type="button" onClick={() =>
                 void commands.openSettingsWindow("llm").catch((failure) => setError(errorMessage(failure)))}>
                 前往大模型设置
@@ -1028,64 +1223,13 @@ export function PetPage() {
           </aside>
         )}
       </div>
-      <div className="pet-engine-status" aria-label="语音引擎状态">
-        {asrStatus && (
-          <p title={asrStatus.backend.fallbackReason ?? undefined}>
-            ASR · {backendLabels[asrStatus.backend.kind]} / {asrStatus.backend.deviceName}
-            {asrStatus.elapsedMs !== undefined && ` · ${asrStatus.elapsedMs} ms`}
-          </p>
-        )}
-        {ttsStatus && (
-          <p>
-            TTS · {ttsStatus.engineId}
-            {ttsStatus.elapsedMs !== undefined && ` · ${ttsStatus.elapsedMs} ms`}
-          </p>
-        )}
-        {healthError && <p role="status">{healthError}</p>}
-      </div>
-      <div className="pet-chat-options" data-pet-control>
-        <div className="pet-chat-modes" role="group" aria-label="学习与对话模式">
-          {(Object.keys(modeLabels) as AppMode[]).map((option) => (
-            <button key={option} type="button" lang="ja" aria-pressed={mode === option} disabled={modeLocked} onClick={() => {
-              if (option === mode) return;
-              modeSelected.current = true;
-              closeLookup();
-              setError("");
-              setScreenReply(undefined);
-              const runtime = session.current;
-              if (runtime?.turn?.stage === "playing") {
-                runtime.player.stop();
-                runtime.avatar.setExpression("neutral");
-                endTurn(runtime);
-              }
-              setMode(option);
-            }}>
-              {modeLabels[option]}
-            </button>
-          ))}
-        </div>
-        <label className="pet-furigana">
-          <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
-        </label>
-        {!studyMode && (
-          <div className="pet-conversation-actions">
-            {mode === "chat" && (
-              <select className="pet-scene" aria-label="对话场景"
-                title={scene ? `${scene.titleJa} · ${scene.descriptionZh}` : "对话场景"}
-                value={activeScene ?? ""} disabled={!canStartTurn || !scenes.length}
-                onChange={(event) => void changeScene(event.target.value)}>
-                <option value="">自由对话</option>
-                {scenes.map((preset) => <option key={preset.id} value={preset.id}>{preset.titleZh}</option>)}
-              </select>
-            )}
-            <button type="button" disabled={!canStartTurn} aria-label="清空上下文" title="清空上下文"
-              onClick={() => void clearHistory()}>清空</button>
-          </div>
-        )}
-      </div>
-      <div className="pet-toolbar" data-pet-control>
-        <form className="pet-chat-input" onSubmit={(event) => void submitText(event)}>
-          <input aria-label={studyMode ? "练习答案" : "对话输入"}
+      {expanded && menu.showTextInputButton && textOpen && (
+        <form className="pet-chat-input" data-pet-control onSubmit={(event) => void submitText(event)}>
+          <label className="pet-furigana">
+            <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
+          </label>
+          {!studyMode && <button type="button" disabled={!canStartTurn} onClick={() => void clearHistory()}>清空上下文</button>}
+          <input autoFocus aria-label={studyMode ? "练习答案" : "对话输入"}
             placeholder={studyMode === "vocab" ? "中文释义" : studyMode === "pattern" ? "用这个句型造句" : "日语或中文"}
             value={answer} disabled={!!studyMode && !canRecordStudy}
             onChange={(event) => studyMode ? study.setAnswer(event.target.value) : setInput(event.target.value)} />
@@ -1093,13 +1237,15 @@ export function PetPage() {
           {studyMode === "vocab" && <button type="button" disabled={!canStartTurn || !canRecordStudy}
             onClick={() => void study.submit("skip")}>跳过</button>}
         </form>
+      )}
+      <div className="pet-toolbar" aria-label="桌宠菜单" data-study={config?.companionMode === "studyOnly"}>
         <button
           type="button"
           className="pet-record"
           data-pet-control
           data-recording={stage === "starting" || stage === "recording"}
           disabled={!ready || clearing || sceneBusy || stage === "processing" || (!!studyMode && !canRecordStudy)}
-          aria-label={stageLabels[stage]}
+          aria-label={recordLabel}
           title={studyMode ? "录音转写后填入答案" : "点击开始或结束录音，按住录音时松开即可提交"}
           onPointerDown={onRecordDown}
           onPointerUp={onRecordEnd}
@@ -1111,17 +1257,34 @@ export function PetPage() {
             else void startRecording();
           }}
         >
-          {peeking ? "录音" : studyMode && stage === "processing" ? "转写中…" : stageLabels[stage]}
+          {recordLabel}
         </button>
-        <button type="button" aria-label="看一眼" title="看一眼屏幕" disabled={!canStartTurn || stage !== "idle"}
-          onClick={() => void peekScreen(false)}><span aria-hidden="true">👁</span> 看屏</button>
-        <button
-          type="button"
-          data-pet-control
-          onClick={() => void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)))}
-        >
-          设置
-        </button>
+        {expanded && <>
+          {!chatOnly && menu.showModeToggle && <button type="button" data-pet-control
+            disabled={modeLocked} aria-label="聊天与讲解切换" aria-pressed={mode === "explain"}
+            onClick={() => chooseMode(mode === "chat" ? "explain" : "chat")}>
+            {mode === "explain" ? "讲解" : "聊天"}
+          </button>}
+          {menu.showSceneButton && <select className="pet-scene" data-pet-control aria-label="对话场景"
+            title={scene ? `${scene.titleJa} · ${scene.descriptionZh}` : "对话场景"}
+            value={activeScene ?? ""} disabled={!canStartTurn || !scenes.length}
+            onChange={(event) => void changeScene(event.target.value)}>
+            <option value="">自由对话</option>
+            {scenes.map((preset) => <option key={preset.id} value={preset.id}>{preset.titleZh}</option>)}
+          </select>}
+          {!chatOnly && menu.showVocabButton && <button type="button" className="pet-learning" data-pet-control
+            disabled={modeLocked} aria-pressed={mode === "vocab"}
+            onClick={() => chooseMode(mode === "vocab" ? "chat" : "vocab")}>单词</button>}
+          {!chatOnly && menu.showPatternButton && <button type="button" className="pet-learning" data-pet-control
+            disabled={modeLocked} aria-pressed={mode === "pattern"}
+            onClick={() => chooseMode(mode === "pattern" ? "chat" : "pattern")}>句型</button>}
+          {menu.showScreenPeekButton && <button type="button" data-pet-control title="看一眼屏幕"
+            disabled={!canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>}
+          {menu.showTextInputButton && <button type="button" data-pet-control aria-expanded={textOpen}
+            onClick={() => setTextOpen(!textOpen)}>文字输入</button>}
+          {menu.showSettingsButton && <button type="button" data-pet-control onClick={() =>
+            void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)))}>设置</button>}
+        </>}
       </div>
     </main>
   );

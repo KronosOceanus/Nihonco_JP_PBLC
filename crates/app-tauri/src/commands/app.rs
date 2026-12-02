@@ -55,7 +55,9 @@ pub async fn update_config(
                 .update_config(&app, config, scope)?,
             scope => app.state::<AppState>().update_config(config, scope)?,
         };
-        if scope.as_deref() != Some("shortcuts") {
+        if matches!(scope.as_deref(), None | Some("companionMode" | "petUi")) {
+            window::notify_pet_ui_config(&app).map_err(window_error)?;
+        } else if scope.as_deref() != Some("shortcuts") {
             app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
                 .map_err(window_error)?;
         }
@@ -99,9 +101,12 @@ pub fn set_pet_click_through(app: AppHandle, ignore: bool) -> Result<(), ApiErro
 
 #[tauri::command]
 #[specta::specta]
-pub fn set_pet_hover_ptt_active(_app: AppHandle, _active: bool) -> Result<(), ApiError> {
-    // M4.5 contract stub: Track C wires dynamic hover push-to-talk shortcut registration here.
-    Ok(())
+pub async fn set_pet_hover_ptt_active(app: AppHandle, active: bool) -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Shortcuts>().set_hover(&app, active).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("hover shortcut worker failed: {error}")))?
 }
 
 #[tauri::command]

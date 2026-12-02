@@ -53,10 +53,9 @@ impl Live2dLibrary {
                     && path
                         .file_name()
                         .is_some_and(|name| name.eq_ignore_ascii_case(CORE_JS))
+                    && found.replace(index).is_some()
                 {
-                    if found.replace(index).is_some() {
-                        return Err(invalid("ZIP 中含有多个 Cubism Core 脚本"));
-                    }
+                    return Err(invalid("ZIP 中含有多个 Cubism Core 脚本"));
                 }
             }
             let index = found.ok_or_else(|| invalid("ZIP 中找不到 live2dcubismcore.min.js"))?;

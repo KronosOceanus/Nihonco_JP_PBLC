@@ -22,7 +22,7 @@ input, textarea, [contenteditable="true"] {
   align-items: center;
   width: 100%;
   height: 100%;
-  padding: 14px 20px 12px;
+  padding: 4px clamp(4px, 2vw, 12px) 8px;
   overflow: hidden;
   color: #35263a;
   font-family: system-ui, sans-serif;
@@ -36,8 +36,8 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-avatar {
-  width: 100%;
-  height: 100%;
+  position: absolute;
+  inset: clamp(60px, 23%, 160px) 0 0;
   overflow: hidden;
   cursor: grab;
   touch-action: none;
@@ -56,7 +56,8 @@ input, textarea, [contenteditable="true"] {
   width: max-content;
   max-width: 100%;
   overflow: auto;
-  gap: 6px;
+  gap: calc(6px * var(--bubble-scale, 1));
+  scrollbar-width: thin;
   text-align: center;
   font-size: 0.875rem;
   line-height: 1.4;
@@ -70,29 +71,32 @@ input, textarea, [contenteditable="true"] {
   border-radius: 14px;
 }
 
+.pet-dialog > * {
+  padding: calc(7px * var(--bubble-scale, 1)) calc(11px * var(--bubble-scale, 1));
+  background: color-mix(in srgb, var(--bubble-color, #fff9ef) calc(100% * var(--bubble-opacity, 0.94)), transparent);
+}
+
 .pet-dialog:empty {
   display: none;
 }
 
 .pet-transcript {
-  background: #f5e5d7;
+  --bubble-color: #f5e5d7;
 }
 
 .pet-reply {
-  background: #fff9ef;
   font-weight: 600;
-  font-size: 0.95rem;
 }
 
 .pet-translation {
   margin-top: 4px;
   color: #65535c;
-  font-size: 0.82rem;
+  font-size: 0.94em;
   font-weight: 400;
 }
 
 .pet-peeking {
-  background: #e9f4ee;
+  --bubble-color: #e9f4ee;
 }
 
 .pet-screen-words {
@@ -100,7 +104,7 @@ input, textarea, [contenteditable="true"] {
   gap: 5px;
   margin-top: 7px;
   text-align: left;
-  font-size: 0.8rem;
+  font-size: 0.94em;
   font-weight: 400;
 }
 
@@ -124,16 +128,16 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-echo {
-  background: #e9f4ee;
+  --bubble-color: #e9f4ee;
 }
 
 .pet-correction {
   border-color: #ad873d;
-  background: #fff0bd;
+  --bubble-color: #fff0bd;
 }
 
 .pet-card-label {
-  font-size: 0.75rem;
+  font-size: 0.88em;
   font-weight: 650;
 }
 
@@ -197,15 +201,10 @@ input, textarea, [contenteditable="true"] {
 
 .pet-error {
   color: #7d2936;
-  background: #fff1eb;
+  --bubble-color: #fff1eb;
 }
 
-.pet-study {
-  background: #fff9ef;
-}
-
-.pet-study-actions,
-.pet-conversation-actions {
+.pet-study-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -224,42 +223,23 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-toolbar,
-.pet-chat-options,
 .pet-chat-input {
   display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-}
-
-.pet-toolbar {
-  justify-content: center;
-  flex-wrap: wrap;
-  width: 100%;
-}
-
-.pet-chat-options {
-  margin-bottom: 6px;
-  justify-content: center;
-  flex-wrap: wrap;
-  max-width: 100%;
   gap: 4px;
-}
-
-@media (max-width: 370px) {
-  .pet-chat-options {
-    min-height: 60px;
-    align-content: end;
-  }
-}
-
-.pet-chat-modes {
-  display: flex;
-  gap: 3px;
+  max-width: 100%;
 }
 
 .pet-chat-input {
-  flex: 1 0 9rem;
-  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.pet-toolbar[data-study="true"] .pet-learning {
+  order: -1;
+  font-weight: 700;
+  border-color: #326e68;
 }
 
 .pet-chat-input input,
@@ -272,7 +252,6 @@ input, textarea, [contenteditable="true"] {
   padding: 5px 9px;
 }
 
-.pet .pet-chat-options button,
 .pet .pet-study-actions button,
 .pet .pet-scene,
 .pet .pet-furigana {
@@ -285,8 +264,9 @@ input, textarea, [contenteditable="true"] {
   cursor: pointer;
 }
 
-.pet-chat-input input {
-  width: 100%;
+.pet-chat-input input:not([type="checkbox"]) {
+  flex: 1 1 8em;
+  width: 8em;
   min-width: 0;
 }
 
@@ -295,25 +275,6 @@ input, textarea, [contenteditable="true"] {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
-}
-
-.pet-engine-status {
-  max-width: 100%;
-  margin-bottom: 6px;
-  text-align: center;
-  font-size: 0.75rem;
-  line-height: 1.35;
-  pointer-events: none;
-}
-
-.pet-engine-status p {
-  width: fit-content;
-  max-width: 100%;
-  margin: 2px auto;
-  padding: 2px 7px;
-  border-radius: 7px;
-  background: #fff9ef;
-  overflow-wrap: anywhere;
 }
 
 .pet button {
@@ -331,13 +292,14 @@ input, textarea, [contenteditable="true"] {
   background: #f8e7d6;
 }
 
-.pet .pet-chat-modes button[aria-pressed="true"] {
+.pet .pet-toolbar button[aria-pressed="true"] {
   color: #fff9ef;
   border-color: #244b4c;
   background: #326e68;
 }
 
-.pet button:focus-visible {
+.pet button:focus-visible,
+.pet-word:focus-visible {
   outline: 2px solid #276a65;
   outline-offset: 2px;
 }
@@ -347,8 +309,8 @@ input, textarea, [contenteditable="true"] {
   opacity: 0.65;
 }
 
-.pet button.pet-word {
-  display: inline-block;
+.pet-word {
+  cursor: pointer;
   vertical-align: baseline;
   padding: 0 1px;
   border: 0;
@@ -358,6 +320,14 @@ input, textarea, [contenteditable="true"] {
   text-decoration: underline dotted #a68079;
   text-underline-offset: 2px;
   white-space: normal;
+}
+
+.pet-word:hover {
+  background: #f8e7d6;
+}
+
+.pet .pet-dialog button {
+  font-size: 0.92em;
 }
 
 .pet button.pet-lookup-close {

@@ -301,6 +301,93 @@ fn capture_with(
     }))
 }
 
+fn capture_pixels(scope: ScreenCaptureScope, window: Handle, rect: Rect) -> CoreResult<Frame> {
+    let (width, height) = rect.dimensions();
+    let error = || CoreError::InvalidInput("Windows 无法获取当前画面".into());
+    if !(1..=16_384).contains(&width)
+        || !(1..=16_384).contains(&height)
+        || width as u64 * height as u64 > 64 * 1024 * 1024
+    {
+        return Err(error());
+    }
+    let info = BitmapInfoHeader {
+        size: size_of::<BitmapInfoHeader>() as u32,
+        width,
+        height: -height,
+        planes: 1,
+        bits_per_pixel: 32,
+        compression: 0,
+        image_size: 0,
+        x_pixels_per_meter: 0,
+        y_pixels_per_meter: 0,
+        colors_used: 0,
+        colors_important: 0,
+    };
+    // A top-down BI_RGB DIB exposes BGRA bytes directly. Every DC/object is released
+    // here on the acquiring thread, after the selected bitmap has been restored.
+    unsafe {
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return Err(error());
+        }
+        let memory = CreateCompatibleDC(screen);
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(screen, &info, 0, &mut bits, null_mut(), 0);
+        let frame = if memory.is_null() || bitmap.is_null() || bits.is_null() {
+            Err(error())
+        } else {
+            let old = SelectObject(memory, bitmap);
+            if old.is_null() {
+                Err(error())
+            } else {
+                let ok = match scope {
+                    ScreenCaptureScope::ActiveWindow => {
+                        IsHungAppWindow(window) == 0
+                            && PrintWindow(window, memory, PW_RENDERFULLCONTENT) != 0
+                    }
+                    ScreenCaptureScope::PrimaryScreen => {
+                        BitBlt(
+                            memory,
+                            0,
+                            0,
+                            width,
+                            height,
+                            screen,
+                            rect.left,
+                            rect.top,
+                            SRCCOPY | CAPTUREBLT,
+                        ) != 0
+                    }
+                };
+                GdiFlush();
+                let result = if ok {
+                    let pixels = std::slice::from_raw_parts(
+                        bits.cast::<u8>(),
+                        width as usize * height as usize * 4,
+                    );
+                    Ok(Frame {
+                        width: width as usize,
+                        height: height as usize,
+                        bgra: pixels.to_vec(),
+                    })
+                } else {
+                    Err(error())
+                };
+                SelectObject(memory, old);
+                result
+            }
+        };
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !memory.is_null() {
+            DeleteDC(memory);
+        }
+        ReleaseDC(null_mut(), screen);
+        frame
+    }
+}
+
 #[cfg(test)]
 mod native_tests {
     use std::os::windows::process::CommandExt;
@@ -421,7 +508,7 @@ mod native_tests {
         assert_eq!(frame.title, "M4 external capture fixture");
         assert!(frame.frame.width > 200 && frame.frame.height > 100);
         let pixels = &frame.frame.bgra;
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[0] != pixels[0]));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[0] != pixels[0]));
         for title in ["M4 密码 fixture", "M4 nIhOnCo fixture"] {
             assert_ne!(unsafe { SetWindowTextW(external, wide(title).as_ptr()) }, 0);
             assert!(matches!(
@@ -431,92 +518,5 @@ mod native_tests {
                 Ok(Err(Skip::Privacy))
             ));
         }
-    }
-}
-
-fn capture_pixels(scope: ScreenCaptureScope, window: Handle, rect: Rect) -> CoreResult<Frame> {
-    let (width, height) = rect.dimensions();
-    let error = || CoreError::InvalidInput("Windows 无法获取当前画面".into());
-    if !(1..=16_384).contains(&width)
-        || !(1..=16_384).contains(&height)
-        || width as u64 * height as u64 > 64 * 1024 * 1024
-    {
-        return Err(error());
-    }
-    let info = BitmapInfoHeader {
-        size: size_of::<BitmapInfoHeader>() as u32,
-        width,
-        height: -height,
-        planes: 1,
-        bits_per_pixel: 32,
-        compression: 0,
-        image_size: 0,
-        x_pixels_per_meter: 0,
-        y_pixels_per_meter: 0,
-        colors_used: 0,
-        colors_important: 0,
-    };
-    // A top-down BI_RGB DIB exposes BGRA bytes directly. Every DC/object is released
-    // here on the acquiring thread, after the selected bitmap has been restored.
-    unsafe {
-        let screen = GetDC(null_mut());
-        if screen.is_null() {
-            return Err(error());
-        }
-        let memory = CreateCompatibleDC(screen);
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(screen, &info, 0, &mut bits, null_mut(), 0);
-        let frame = if memory.is_null() || bitmap.is_null() || bits.is_null() {
-            Err(error())
-        } else {
-            let old = SelectObject(memory, bitmap);
-            if old.is_null() {
-                Err(error())
-            } else {
-                let ok = match scope {
-                    ScreenCaptureScope::ActiveWindow => {
-                        IsHungAppWindow(window) == 0
-                            && PrintWindow(window, memory, PW_RENDERFULLCONTENT) != 0
-                    }
-                    ScreenCaptureScope::PrimaryScreen => {
-                        BitBlt(
-                            memory,
-                            0,
-                            0,
-                            width,
-                            height,
-                            screen,
-                            rect.left,
-                            rect.top,
-                            SRCCOPY | CAPTUREBLT,
-                        ) != 0
-                    }
-                };
-                GdiFlush();
-                let result = if ok {
-                    let pixels = std::slice::from_raw_parts(
-                        bits.cast::<u8>(),
-                        width as usize * height as usize * 4,
-                    );
-                    Ok(Frame {
-                        width: width as usize,
-                        height: height as usize,
-                        bgra: pixels.to_vec(),
-                    })
-                } else {
-                    Err(error())
-                };
-                SelectObject(memory, old);
-                result
-            }
-        };
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
-        }
-        if !memory.is_null() {
-            DeleteDC(memory);
-        }
-        ReleaseDC(null_mut(), screen);
-        frame
     }
 }

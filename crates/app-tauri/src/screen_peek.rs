@@ -169,7 +169,7 @@ impl Frame {
                 for row in top..bottom {
                     let start = (row * self.width + left) * 4;
                     let end = start + (right - left) * 4;
-                    for pixel in self.bgra[start..end].chunks_exact(4) {
+                    for pixel in self.bgra[start..end].as_chunks::<4>().0 {
                         channels[0] += pixel[0] as usize;
                         channels[1] += pixel[1] as usize;
                         channels[2] += pixel[2] as usize;
@@ -191,14 +191,14 @@ impl Frame {
         let thumbnail = self.scaled(9, 8);
         let mut edges = 0u64;
         let mut channels = [0u32; 3];
-        for row in thumbnail.bgra.chunks_exact(9 * 4) {
+        for row in thumbnail.bgra.as_chunks::<{ 9 * 4 }>().0 {
             let luma = |p: &[u8]| 29 * p[0] as u32 + 150 * p[1] as u32 + 77 * p[2] as u32;
             for x in 0..8 {
                 let offset = x * 4;
                 edges =
                     (edges << 1) | u64::from(luma(&row[offset..]) > luma(&row[offset + 4..]) + 256);
             }
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 channels[0] += pixel[0] as u32;
                 channels[1] += pixel[1] as u32;
                 channels[2] += pixel[2] as u32;
