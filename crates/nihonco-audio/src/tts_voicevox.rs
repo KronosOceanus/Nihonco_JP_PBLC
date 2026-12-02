@@ -368,6 +368,20 @@ impl VoicevoxCoreEngine {
 
         let already_loaded = unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) };
         if !already_loaded {
+            // Keep at most one active .vvm in RAM when switching across multiple voice packs.
+            let stale: Vec<[u8; 16]> = guard
+                .loaded_model_ids
+                .iter()
+                .copied()
+                .filter(|id| id != &model_id)
+                .collect();
+            for old_id in stale {
+                let rc = unsafe { (self.syms.unload_model)(guard.synth, &old_id) };
+                if rc == 0 {
+                    guard.loaded_model_ids.remove(&old_id);
+                }
+            }
+
             let vvm_c = path_to_cstring(&vvm_path)?;
             let mut model_ptr: *mut c_void = std::ptr::null_mut();
             let open_rc = unsafe { (self.syms.model_open)(vvm_c.as_ptr(), &mut model_ptr) };
@@ -685,6 +699,8 @@ mod tests {
             pitch_scale: None,
             intonation_scale: None,
             volume_scale: None,
+            emotion_hint: None,
+            voice_override: None,
         };
         let t0 = Instant::now();
         let wav1 = engine.synthesize(&req).expect("cold synthesize should succeed");

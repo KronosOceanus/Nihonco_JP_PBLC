@@ -376,6 +376,8 @@ mod tests {
                 pitch_scale: Some(0.05),
                 intonation_scale: None,
                 volume_scale: Some(0.9),
+                emotion_hint: None,
+                voice_override: None,
             })
             .expect("synthesize");
         let decoded = wav::decode_wav(&wav_out).expect("valid postprocessed wav");
@@ -397,6 +399,8 @@ mod tests {
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
+                emotion_hint: None,
+                voice_override: None,
             })
             .expect_err("unknown speaker should trigger 500");
         assert!(err.to_string().contains("500"));

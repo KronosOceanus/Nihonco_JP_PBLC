@@ -243,6 +243,11 @@ pub trait Tokenizer: Send + Sync {
 - [x] **Track C**：単語/例文卡片 UI、词本/记忆管理页、**场景预设切换**、**点词一键补例句入口**、**设置页运维小工具（一键打开数据目录 / 清理缓存 / 导出备份）**、**Live2D ZIP / 文件夹一键导入与多模型切换（告别手输路径，防 Zip Slip）**、全局快捷键（热重绑与冲突回滚）、全页原生文件选择框、系统托盘、日志查看，完成桌面壳与交互验证（16 项单测全绿）。
 - [x] **集成与发布**：Track A/B/C 全仓 182 项测试 100% 跑绿（`nihonco-core` 154 + `nihonco-audio` 12 + `app-tauri` 16）；NSIS 安装包 `Nihonco_2.0.0-alpha.0_x64-setup.exe` 实测 **38.11 MiB**（37 份白名单开源资源、0 受限模型/专有文件）；冷启动 **3.227 秒**；待机主进程内存 **147.81 MiB**（含 WebView2 合计 664.51 MiB）；本地打标 `v2-m3-done` / `v2.0.0-rc.1`。
 
+### M4：多声线情绪路由、云端 AI 语音与屏幕陪伴（一起看日语）
+- [x] **契约锁定 + Track B**：锁定 `TtsProviderMode::CloudAi`、`VoiceRouteRule`、`TtsResolveRequest`、`ScreenPeekConfig` / `ScreenPeekRequest` / `ScreenPeekResponse`；实现 `nihonco-audio::tts_cloud::CloudAiTtsEngine`（OpenAI 兼容 `/audio/speech` WAV 合成、情绪指令透传、错误脱敏与 WAV 归一化）及 `VoicevoxCoreEngine` 跨 `.vvm` 切换自动卸载旧模型保内存。
+- [ ] **Track A**：在 `assets/manifest.rs` 补齐 5 套精选 `.vvm` 声线包（`15.vvm` 小夜+青山龍星、`0.vvm` ずんだもん、`11.vvm` ナースロボ＿タイプＴ、`18.vvm` 中部つるぎ、`24.vvm` 暁記ミタマ）官方直链、精确字节数、真实 SHA-256 与角色条款；实现纯 Rust `voice_director`（`resolve_tts_request`：默认声线、情绪自动切多风格、场景/模式规则路由、语速/音高/抑扬微调与云端情绪指令生成）；实现多模态看屏引擎 `run_screen_peek`（OpenAI 兼容视觉请求、朋友吐槽 / 正经老师双风格 Prompt、1–2 个画面词卡提取、短期历史摘要注入与脱敏 `peek` 日志）。
+- [ ] **Track C**：Windows 原生内存截屏与窗口标题隐私黑名单守卫（自动跳过桌宠自身，默认截当前激活窗口可切主屏，内存缩放 ≤1024px JPEG 不落盘，自动窥屏变化检测与全屏/录音免打扰）；桌宠「👁 看一眼」按钮、画面关键词卡（点词朗读/查词）与自动定时窥屏；设置页三轨 TTS 自由切换（内置多角色/风格 + 语速/音高/抑扬滑块 + 语音路由规则 / 云端 AI 语音配置 / 外部 HTTP TTS）+ 屏幕陪伴设置面板 + 新版 NSIS 打包复验。
+
 ---
 
 ## 8. 附：V1 核心领域参考对照表（供协作者查阅）

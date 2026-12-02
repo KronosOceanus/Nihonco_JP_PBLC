@@ -9,14 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_audio::tokenizer::LinderaTokenizer;
+use nihonco_audio::tts_cloud::{CloudAiTtsConfig, CloudAiTtsEngine};
 use nihonco_audio::tts_http::{ExternalHttpTtsConfig, ExternalHttpTtsEngine};
 use nihonco_audio::tts_voicevox::{VoicevoxConfig, VoicevoxCoreEngine};
 use nihonco_core::assets::{self, AssetDefinition};
 use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrOptions, AsrResult, AssetKind,
-    AssetManifestItem, AssetStatus, AvatarConfig, SpeakerInfo, TtsConfig, TtsProviderMode,
-    TtsRequest,
+    AssetManifestItem, AssetStatus, AvatarConfig, LlmConfig, SpeakerInfo, TtsConfig,
+    TtsProviderMode, TtsRequest,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -73,7 +74,7 @@ impl AppState {
         let root = runtime_root(app)?;
         let user_data = app.path().app_data_dir()?;
         let tts_idle_secs = Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs));
-        let tts = match open_tts(&root, &user_data, &cfg.tts, tts_idle_secs.clone()) {
+        let tts = match open_tts(&root, &user_data, &cfg.tts, &cfg.llm, tts_idle_secs.clone()) {
             Ok(engine) => engine,
             Err(error) => {
                 warn_mock("TTS", &error);
@@ -456,7 +457,7 @@ impl AppState {
         next.avatar.offset_y = next.avatar.offset_y.clamp(-0.30, 0.72);
         config::normalize(&mut next);
         config::validate(&next)?;
-        let tts = self.prepare_tts_update(&current.tts, &mut next.tts)?;
+        let tts = self.prepare_tts_update(&current.tts, &mut next.tts, &next.llm)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
         if let Some(engine) = tts {
@@ -482,6 +483,7 @@ impl AppState {
         &self,
         current: &TtsConfig,
         next: &mut TtsConfig,
+        llm: &LlmConfig,
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
         let switching_mode = current.mode != next.mode;
         let engine: Arc<dyn TtsEngine> = match next.mode {
@@ -491,6 +493,15 @@ impl AppState {
                 Arc::new(open_external_tts(
                     next.external_url.as_deref().unwrap_or_default(),
                 )?)
+            }
+            TtsProviderMode::CloudAi
+                if switching_mode
+                    || current.cloud_base_url != next.cloud_base_url
+                    || current.cloud_api_key != next.cloud_api_key
+                    || current.cloud_model != next.cloud_model
+                    || current.cloud_voice != next.cloud_voice =>
+            {
+                Arc::new(open_cloud_tts(next, llm)?)
             }
             TtsProviderMode::VoicevoxBuiltin
                 if switching_mode || current.vvm_file != next.vvm_file =>
@@ -765,16 +776,39 @@ pub fn open_external_tts(url: &str) -> CoreResult<ExternalHttpTtsEngine> {
     ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(url))
 }
 
+pub fn open_cloud_tts(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<CloudAiTtsEngine> {
+    let base_url = tts
+        .cloud_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&llm.base_url);
+    let api_key = tts
+        .cloud_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&llm.api_key);
+    CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+        base_url,
+        api_key,
+        tts.cloud_model.clone(),
+        tts.cloud_voice.clone(),
+    ))
+}
+
 fn open_tts(
     root: &Path,
     user_data: &Path,
     tts: &TtsConfig,
+    llm: &LlmConfig,
     idle_secs: Arc<AtomicU32>,
 ) -> CoreResult<Arc<dyn TtsEngine>> {
     match tts.mode {
         TtsProviderMode::ExternalHttp => Ok(Arc::new(open_external_tts(
             tts.external_url.as_deref().unwrap_or_default(),
         )?)),
+        TtsProviderMode::CloudAi => Ok(Arc::new(open_cloud_tts(tts, llm)?)),
         TtsProviderMode::VoicevoxBuiltin => {
             let engine = open_voicevox(root, user_data, &tts.vvm_file, idle_secs)?;
             ensure_speaker(&engine.list_speakers()?, tts.speaker_id)?;

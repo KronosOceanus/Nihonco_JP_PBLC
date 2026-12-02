@@ -59,6 +59,8 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
+        emotion_hint: None,
+        voice_override: None,
     };
     let short_req = TtsRequest {
         text: "こんにちは！".to_string(),
@@ -67,6 +69,8 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
+        emotion_hint: None,
+        voice_override: None,
     };
 
     let t0 = Instant::now();

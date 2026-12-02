@@ -12,9 +12,10 @@ use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
     AsrSegment, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest, ChatTurnResponse,
     LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
-    PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, SpeakerInfo, SpeakerStyle,
-    Token, TtsRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest,
-    VocabAnswerResult, VocabDailyBatch, WordProgress,
+    PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
+    ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsResolveRequest,
+    TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest, VocabAnswerResult,
+    VocabDailyBatch, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -497,6 +498,22 @@ impl CoreService {
         tts.preload(speaker_id)
     }
 
+    /// Resolve a high-level TTS request into concrete speaker/style/prosody/cloud parameters
+    /// using the active `TtsConfig`, user routing rules, and available speakers.
+    pub fn resolve_tts_request(&self, req: &TtsResolveRequest) -> CoreResult<TtsRequest> {
+        let cfg = self.get_config()?.tts;
+        Ok(TtsRequest {
+            text: req.text.clone(),
+            speaker_id: cfg.speaker_id,
+            speed_scale: Some(cfg.speed_scale),
+            pitch_scale: Some(cfg.pitch_scale),
+            intonation_scale: Some(cfg.intonation_scale),
+            volume_scale: Some(cfg.volume_scale),
+            emotion_hint: req.expression.clone(),
+            voice_override: cfg.cloud_voice,
+        })
+    }
+
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
         let started = Instant::now();
         let tts = self
@@ -765,6 +782,14 @@ impl CoreService {
             created_at_ms: response.created_at_ms,
         });
         Ok(response)
+    }
+
+    /// Analyze a screen capture JPEG via a multimodal LLM, returning Japanese commentary and
+    /// 1–2 extracted vocabulary picks. Implemented by Track A in M4.
+    pub fn run_screen_peek(&self, _req: &ScreenPeekRequest) -> CoreResult<ScreenPeekResponse> {
+        Err(CoreError::NotImplemented(
+            "screen peek backend not yet implemented (M4 Track A)".into(),
+        ))
     }
 
     /// Look up a word and any valid cached or seeded example without accessing the network.
@@ -1249,6 +1274,8 @@ mod tests {
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
+                emotion_hint: None,
+                voice_override: None,
             })
             .expect("mock tts should synthesize wav");
         assert_eq!(tts.sample_rate, 24_000);

@@ -46,6 +46,8 @@ pub struct AppConfig {
     pub window: WindowConfig,
     pub shortcuts: ShortcutConfig,
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub screen_peek: ScreenPeekConfig,
 }
 
 impl Default for AppConfig {
@@ -61,6 +63,7 @@ impl Default for AppConfig {
             window: WindowConfig::default(),
             shortcuts: ShortcutConfig::default(),
             network: NetworkConfig::default(),
+            screen_peek: ScreenPeekConfig::default(),
         }
     }
 }
@@ -95,10 +98,37 @@ pub enum TtsProviderMode {
     #[default]
     VoicevoxBuiltin,
     ExternalHttp,
+    CloudAi,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional user-defined rule that selects a voice/style/prosody override for a given
+/// mode, conversation scene, or LLM expression/emotion tag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceRouteRule {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub scene_id: Option<String>,
+    #[serde(default)]
+    pub emotion: Option<String>,
+    #[serde(default)]
+    pub speaker_id: Option<u32>,
+    #[serde(default)]
+    pub cloud_voice: Option<String>,
+    #[serde(default)]
+    pub emotion_hint: Option<String>,
+    #[serde(default)]
+    pub speed_scale: Option<f32>,
+    #[serde(default)]
+    pub pitch_scale: Option<f32>,
+    #[serde(default)]
+    pub intonation_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +148,18 @@ pub struct TtsConfig {
     #[serde(default = "default_true")]
     pub startup_greeting: bool,
     pub external_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_emotion_style: bool,
+    #[serde(default)]
+    pub voice_rules: Vec<VoiceRouteRule>,
+    #[serde(default)]
+    pub cloud_base_url: Option<String>,
+    #[serde(default)]
+    pub cloud_api_key: Option<String>,
+    #[serde(default)]
+    pub cloud_model: Option<String>,
+    #[serde(default)]
+    pub cloud_voice: Option<String>,
 }
 
 impl Default for TtsConfig {
@@ -135,6 +177,12 @@ impl Default for TtsConfig {
             preload_on_startup: true,
             startup_greeting: true,
             external_url: None,
+            auto_emotion_style: true,
+            voice_rules: Vec::new(),
+            cloud_base_url: None,
+            cloud_api_key: None,
+            cloud_model: None,
+            cloud_voice: None,
         }
     }
 }
@@ -324,6 +372,90 @@ impl Default for NetworkConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenCaptureScope {
+    #[default]
+    ActiveWindow,
+    PrimaryScreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenPeekStyle {
+    #[default]
+    PlayfulFriend,
+    StudyTutor,
+}
+
+fn default_peek_interval() -> u32 {
+    15
+}
+
+fn default_blocked_window_keywords() -> Vec<String> {
+    [
+        "1Password",
+        "Bitwarden",
+        "KeePass",
+        "Keychain",
+        "Password",
+        "密码",
+        "支付宝",
+        "网银",
+        "银行",
+        "InPrivate",
+        "Incognito",
+        "无痕",
+        "隐私",
+        "Nihonco",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPeekConfig {
+    #[serde(default)]
+    pub auto_enabled: bool,
+    #[serde(default = "default_peek_interval")]
+    pub auto_interval_mins: u32,
+    #[serde(default)]
+    pub capture_scope: ScreenCaptureScope,
+    #[serde(default)]
+    pub style: ScreenPeekStyle,
+    #[serde(default = "default_true")]
+    pub send_window_title: bool,
+    #[serde(default)]
+    pub vision_base_url: Option<String>,
+    #[serde(default)]
+    pub vision_api_key: Option<String>,
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    #[serde(default = "default_blocked_window_keywords")]
+    pub blocked_window_keywords: Vec<String>,
+}
+
+impl Default for ScreenPeekConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: false,
+            auto_interval_mins: default_peek_interval(),
+            capture_scope: ScreenCaptureScope::ActiveWindow,
+            style: ScreenPeekStyle::PlayfulFriend,
+            send_window_title: true,
+            vision_base_url: None,
+            vision_api_key: None,
+            vision_model: None,
+            blocked_window_keywords: default_blocked_window_keywords(),
+        }
+    }
+}
+
 // ============================================================================
 // Audio / TTS / ASR / Tokenizer DTOs
 // ============================================================================
@@ -355,6 +487,23 @@ pub struct TtsRequest {
     pub pitch_scale: Option<f32>,
     pub intonation_scale: Option<f32>,
     pub volume_scale: Option<f32>,
+    #[serde(default)]
+    pub emotion_hint: Option<String>,
+    #[serde(default)]
+    pub voice_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct TtsResolveRequest {
+    pub text: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub scene_id: Option<String>,
+    #[serde(default)]
+    pub expression: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +662,42 @@ pub struct LookupResult {
     pub gloss_zh: Vec<String>,
     pub examples: Vec<LookupExample>,
     pub in_wordbook: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPeekRequest {
+    pub image_base64_jpeg: String,
+    #[serde(default)]
+    pub window_title: Option<String>,
+    #[serde(default)]
+    pub user_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenVocabPick {
+    pub jp: String,
+    pub reading: String,
+    pub zh: String,
+    pub note_zh: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPeekResponse {
+    pub turn_id: String,
+    pub reply_jp: String,
+    pub reply_zh: String,
+    pub speech_text: String,
+    pub ruby: Vec<RubySpan>,
+    pub vocab_picks: Vec<ScreenVocabPick>,
+    pub expression: Option<String>,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub created_at_ms: i64,
 }
 
 // ============================================================================

@@ -12,6 +12,7 @@
 pub mod asr_whisper;
 pub mod mic;
 pub mod tokenizer;
+pub mod tts_cloud;
 pub mod tts_http;
 pub mod tts_voicevox;
 pub mod wav;

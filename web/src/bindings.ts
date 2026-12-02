@@ -91,6 +91,7 @@ export type AppConfig_Deserialize = {
 	window: WindowConfig_Deserialize,
 	shortcuts: ShortcutConfig,
 	network: NetworkConfig_Deserialize,
+	screenPeek?: ScreenPeekConfig_Deserialize,
 };
 
 export type AppConfig_Serialize = {
@@ -104,6 +105,7 @@ export type AppConfig_Serialize = {
 	window: WindowConfig_Serialize,
 	shortcuts: ShortcutConfig,
 	network: NetworkConfig_Serialize,
+	screenPeek: ScreenPeekConfig_Serialize,
 };
 
 export type AppHealth = AppHealth_Serialize | AppHealth_Deserialize;
@@ -576,6 +578,36 @@ export type ScenePresetDto = {
 
 export type ScenePresets = ScenePresetDto[];
 
+export type ScreenCaptureScope = "activeWindow" | "primaryScreen";
+
+export type ScreenPeekConfig = ScreenPeekConfig_Serialize | ScreenPeekConfig_Deserialize;
+
+export type ScreenPeekConfig_Deserialize = {
+	autoEnabled?: boolean,
+	autoIntervalMins?: number,
+	captureScope?: ScreenCaptureScope,
+	style?: ScreenPeekStyle,
+	sendWindowTitle?: boolean,
+	visionBaseUrl?: string | null,
+	visionApiKey?: string | null,
+	visionModel?: string | null,
+	blockedWindowKeywords?: string[],
+};
+
+export type ScreenPeekConfig_Serialize = {
+	autoEnabled: boolean,
+	autoIntervalMins: number,
+	captureScope: ScreenCaptureScope,
+	style: ScreenPeekStyle,
+	sendWindowTitle: boolean,
+	visionBaseUrl: string | null,
+	visionApiKey: string | null,
+	visionModel: string | null,
+	blockedWindowKeywords: string[],
+};
+
+export type ScreenPeekStyle = "playfulFriend" | "studyTutor";
+
 export type ShortcutConfig = {
 	pushToTalk: string,
 	togglePet: string,
@@ -614,6 +646,12 @@ export type TtsConfig_Deserialize = {
 	preloadOnStartup?: boolean,
 	startupGreeting?: boolean,
 	externalUrl?: string | null,
+	autoEmotionStyle?: boolean,
+	voiceRules?: VoiceRouteRule_Deserialize[],
+	cloudBaseUrl?: string | null,
+	cloudApiKey?: string | null,
+	cloudModel?: string | null,
+	cloudVoice?: string | null,
 };
 
 export type TtsConfig_Serialize = {
@@ -628,9 +666,15 @@ export type TtsConfig_Serialize = {
 	preloadOnStartup: boolean,
 	startupGreeting: boolean,
 	externalUrl: string | null,
+	autoEmotionStyle: boolean,
+	voiceRules: VoiceRouteRule_Serialize[],
+	cloudBaseUrl: string | null,
+	cloudApiKey: string | null,
+	cloudModel: string | null,
+	cloudVoice: string | null,
 };
 
-export type TtsProviderMode = "voicevoxBuiltin" | "externalHttp";
+export type TtsProviderMode = "voicevoxBuiltin" | "externalHttp" | "cloudAi";
 
 export type TtsRequest = TtsRequest_Serialize | TtsRequest_Deserialize;
 
@@ -641,6 +685,8 @@ export type TtsRequest_Deserialize = {
 	pitchScale?: number | null,
 	intonationScale?: number | null,
 	volumeScale?: number | null,
+	emotionHint?: string | null,
+	voiceOverride?: string | null,
 };
 
 export type TtsRequest_Serialize = {
@@ -650,6 +696,8 @@ export type TtsRequest_Serialize = {
 	pitchScale: number | null,
 	intonationScale: number | null,
 	volumeScale: number | null,
+	emotionHint: string | null,
+	voiceOverride: string | null,
 };
 
 export type TtsSynthesisResponse = {
@@ -708,6 +756,44 @@ export type VocabDailyBatch_Serialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Serialize[],
+};
+
+/**
+ *  Optional user-defined rule that selects a voice/style/prosody override for a given
+ *  mode, conversation scene, or LLM expression/emotion tag.
+ */
+export type VoiceRouteRule = VoiceRouteRule_Serialize | VoiceRouteRule_Deserialize;
+
+/**
+ *  Optional user-defined rule that selects a voice/style/prosody override for a given
+ *  mode, conversation scene, or LLM expression/emotion tag.
+ */
+export type VoiceRouteRule_Deserialize = {
+	mode?: string | null,
+	sceneId?: string | null,
+	emotion?: string | null,
+	speakerId?: number | null,
+	cloudVoice?: string | null,
+	emotionHint?: string | null,
+	speedScale?: number | null,
+	pitchScale?: number | null,
+	intonationScale?: number | null,
+};
+
+/**
+ *  Optional user-defined rule that selects a voice/style/prosody override for a given
+ *  mode, conversation scene, or LLM expression/emotion tag.
+ */
+export type VoiceRouteRule_Serialize = {
+	mode: string | null,
+	sceneId: string | null,
+	emotion: string | null,
+	speakerId: number | null,
+	cloudVoice: string | null,
+	emotionHint: string | null,
+	speedScale: number | null,
+	pitchScale: number | null,
+	intonationScale: number | null,
 };
 
 export type WindowConfig = WindowConfig_Serialize | WindowConfig_Deserialize;
