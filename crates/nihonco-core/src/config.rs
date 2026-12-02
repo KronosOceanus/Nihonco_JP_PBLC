@@ -48,6 +48,10 @@ const MAX_HOTWORDS: usize = 128;
 const MAX_HOTWORD_CHARS: usize = 64;
 const MAX_SHORTCUT_PARTS: usize = 5;
 const MAX_SHORTCUT_PART_CHARS: usize = 32;
+const MAX_VOICE_RULES: usize = 32;
+const MAX_SCREEN_BLOCKED_KEYWORDS: usize = 64;
+const MAX_SCREEN_BLOCKED_KEYWORD_CHARS: usize = 64;
+const SCREEN_PEEK_INTERVAL_RANGE: (u32, u32) = (5, 120);
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -152,6 +156,17 @@ pub fn normalize(cfg: &mut AppConfig) {
 
     trim_in_place(&mut cfg.tts.vvm_file);
     normalize_optional_string(&mut cfg.tts.external_url);
+    normalize_optional_string(&mut cfg.tts.cloud_base_url);
+    normalize_optional_string(&mut cfg.tts.cloud_api_key);
+    normalize_optional_string(&mut cfg.tts.cloud_model);
+    normalize_optional_string(&mut cfg.tts.cloud_voice);
+    for rule in &mut cfg.tts.voice_rules {
+        normalize_optional_string(&mut rule.mode);
+        normalize_optional_string(&mut rule.scene_id);
+        normalize_optional_string(&mut rule.emotion);
+        normalize_optional_string(&mut rule.cloud_voice);
+        normalize_optional_string(&mut rule.emotion_hint);
+    }
 
     trim_in_place(&mut cfg.asr.model_id);
     trim_in_place(&mut cfg.asr.language);
@@ -167,6 +182,16 @@ pub fn normalize(cfg: &mut AppConfig) {
 
     normalize_optional_string(&mut cfg.network.github_proxy_prefix);
     normalize_optional_string(&mut cfg.network.http_proxy);
+
+    normalize_optional_string(&mut cfg.screen_peek.vision_base_url);
+    normalize_optional_string(&mut cfg.screen_peek.vision_api_key);
+    normalize_optional_string(&mut cfg.screen_peek.vision_model);
+    cfg.screen_peek.blocked_window_keywords = normalize_list(
+        cfg.screen_peek
+            .blocked_window_keywords
+            .iter()
+            .map(String::as_str),
+    );
 }
 
 /// Full semantic validation of a configuration value.
@@ -214,6 +239,43 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     }
     if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
         validate_non_empty("tts.vvmFile", &cfg.tts.vvm_file)?;
+    }
+    if let Some(url) = cfg.tts.cloud_base_url.as_deref() {
+        validate_http_url("tts.cloudBaseUrl", url)?;
+    }
+    if cfg.tts.voice_rules.len() > MAX_VOICE_RULES {
+        return Err(CoreError::Config(format!(
+            "tts.voiceRules must contain at most {MAX_VOICE_RULES} entries"
+        )));
+    }
+    for (index, rule) in cfg.tts.voice_rules.iter().enumerate() {
+        let prefix = format!("tts.voiceRules[{index}]");
+        for (field, value) in [
+            ("mode", rule.mode.as_deref()),
+            ("sceneId", rule.scene_id.as_deref()),
+            ("emotion", rule.emotion.as_deref()),
+            ("cloudVoice", rule.cloud_voice.as_deref()),
+            ("emotionHint", rule.emotion_hint.as_deref()),
+        ] {
+            if let Some(value) = value {
+                validate_non_empty(&format!("{prefix}.{field}"), value)?;
+            }
+        }
+        validate_optional_range_f32(
+            &format!("{prefix}.speedScale"),
+            rule.speed_scale,
+            TTS_SPEED_SCALE_RANGE,
+        )?;
+        validate_optional_range_f32(
+            &format!("{prefix}.pitchScale"),
+            rule.pitch_scale,
+            TTS_PITCH_SCALE_RANGE,
+        )?;
+        validate_optional_range_f32(
+            &format!("{prefix}.intonationScale"),
+            rule.intonation_scale,
+            TTS_INTONATION_SCALE_RANGE,
+        )?;
     }
     if let Some(url) = cfg.tts.external_url.as_deref() {
         validate_http_url("tts.externalUrl", url)?;
@@ -276,6 +338,28 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     }
     if let Some(proxy) = cfg.network.http_proxy.as_deref() {
         validate_http_url("network.httpProxy", proxy)?;
+    }
+
+    validate_range_u32(
+        "screenPeek.autoIntervalMins",
+        cfg.screen_peek.auto_interval_mins,
+        SCREEN_PEEK_INTERVAL_RANGE,
+    )?;
+    if let Some(url) = cfg.screen_peek.vision_base_url.as_deref() {
+        validate_http_url("screenPeek.visionBaseUrl", url)?;
+    }
+    if cfg.screen_peek.blocked_window_keywords.len() > MAX_SCREEN_BLOCKED_KEYWORDS {
+        return Err(CoreError::Config(format!(
+            "screenPeek.blockedWindowKeywords must contain at most {MAX_SCREEN_BLOCKED_KEYWORDS} entries"
+        )));
+    }
+    for keyword in &cfg.screen_peek.blocked_window_keywords {
+        validate_non_empty("screenPeek.blockedWindowKeywords[]", keyword)?;
+        if keyword.chars().count() > MAX_SCREEN_BLOCKED_KEYWORD_CHARS {
+            return Err(CoreError::Config(format!(
+                "screenPeek.blockedWindowKeywords entries must be at most {MAX_SCREEN_BLOCKED_KEYWORD_CHARS} characters"
+            )));
+        }
     }
 
     Ok(())
@@ -359,6 +443,17 @@ fn validate_range_u32(field: &str, value: u32, (min, max): (u32, u32)) -> CoreRe
         return Err(CoreError::Config(format!(
             "{field} must be within {min}..={max}, got {value}"
         )));
+    }
+    Ok(())
+}
+
+fn validate_optional_range_f32(
+    field: &str,
+    value: Option<f32>,
+    range: (f32, f32),
+) -> CoreResult<()> {
+    if let Some(value) = value {
+        validate_range_f32(field, value, range)?;
     }
     Ok(())
 }
@@ -567,6 +662,142 @@ mod tests {
         assert_eq!(cfg.tts.speed_scale, 1.5);
         assert_eq!(cfg.tts.speaker_id, defaults.tts.speaker_id);
         assert_eq!(cfg.tts.mode, defaults.tts.mode);
+    }
+
+    #[test]
+    fn old_config_gets_voice_and_screen_defaults() {
+        let dir = TempDir::new("config-m4-legacy");
+        let path = config_path(dir.path());
+        fs::write(&path, r#"{"tts":{"speakerId":3,"speedScale":1.25}}"#).unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.tts.speaker_id, 3);
+        assert_eq!(cfg.tts.speed_scale, 1.25);
+        assert!(cfg.tts.auto_emotion_style);
+        assert!(cfg.tts.voice_rules.is_empty());
+        assert!(cfg.tts.cloud_base_url.is_none() && cfg.tts.cloud_model.is_none());
+        assert!(cfg.tts.cloud_api_key.is_none() && cfg.tts.cloud_voice.is_none());
+        assert_eq!(
+            serde_json::to_value(cfg.screen_peek).unwrap(),
+            serde_json::to_value(AppConfig::default().screen_peek).unwrap()
+        );
+    }
+
+    #[test]
+    fn normalizes_voice_routes_and_vision_settings() {
+        let cfg = from_json_str(r#"{
+            "tts": {
+                "cloudBaseUrl":" https://speech.example/v1 ", "cloudModel":" model ",
+                "cloudApiKey":"   ", "cloudVoice":" nova ",
+                "voiceRules":[{"mode":" screenPeek ","emotion":" ","emotionHint":" Say it softly. "}]
+            },
+            "screenPeek": {
+                "visionBaseUrl":" http://localhost:8080/v1 ", "visionModel":" vision ",
+                "visionApiKey":" ", "blockedWindowKeywords":[" Password ","Password"," ","銀行"]
+            }
+        }"#).unwrap();
+        assert_eq!(
+            cfg.tts.cloud_base_url.as_deref(),
+            Some("https://speech.example/v1")
+        );
+        assert_eq!(cfg.tts.cloud_model.as_deref(), Some("model"));
+        assert_eq!(cfg.tts.cloud_api_key, None);
+        assert_eq!(cfg.tts.cloud_voice.as_deref(), Some("nova"));
+        let rule = &cfg.tts.voice_rules[0];
+        assert_eq!(rule.mode.as_deref(), Some("screenPeek"));
+        assert_eq!(rule.emotion, None);
+        assert_eq!(rule.emotion_hint.as_deref(), Some("Say it softly."));
+        assert_eq!(
+            cfg.screen_peek.vision_base_url.as_deref(),
+            Some("http://localhost:8080/v1")
+        );
+        assert_eq!(cfg.screen_peek.vision_model.as_deref(), Some("vision"));
+        assert_eq!(cfg.screen_peek.vision_api_key, None);
+        assert_eq!(
+            cfg.screen_peek.blocked_window_keywords,
+            ["Password", "銀行"]
+        );
+    }
+
+    #[test]
+    fn validates_screen_interval_keyword_limits_and_provider_urls() {
+        use serde_json::json;
+        for interval in [4, 5, 120, 121] {
+            assert_eq!(
+                from_json_value(json!({"screenPeek":{"autoIntervalMins":interval}})).is_ok(),
+                (5..=120).contains(&interval)
+            );
+        }
+        let keywords: Vec<_> = (0..64).map(|i| format!("keyword-{i}")).collect();
+        let cases = [
+            (
+                json!({"tts":{"cloudBaseUrl":"ftp://secret.example"}}),
+                "tts.cloudBaseUrl",
+            ),
+            (
+                json!({"screenPeek":{"visionBaseUrl":"https://secret@"}}),
+                "screenPeek.visionBaseUrl",
+            ),
+            (
+                json!({"screenPeek":{"blockedWindowKeywords":["画".repeat(65)]}}),
+                "screenPeek.blockedWindowKeywords",
+            ),
+            (
+                json!({"screenPeek":{"blockedWindowKeywords":keywords.iter().chain([&String::from("extra")]).collect::<Vec<_>>()}}),
+                "screenPeek.blockedWindowKeywords",
+            ),
+        ];
+        for (value, field) in cases {
+            let error = from_json_value(value).unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+            assert!(!error.contains("secret"));
+        }
+        from_json_value(json!({"screenPeek":{"blockedWindowKeywords":keywords}})).unwrap();
+        from_json_value(json!({"screenPeek":{"blockedWindowKeywords":["画".repeat(64)]}})).unwrap();
+    }
+
+    #[test]
+    fn validates_voice_rule_count_and_finite_prosody() {
+        use crate::dto::VoiceRouteRule;
+        let mut cfg = AppConfig::default();
+        let boundaries = VoiceRouteRule {
+            speed_scale: Some(2.0),
+            pitch_scale: Some(-0.15),
+            intonation_scale: Some(0.0),
+            ..Default::default()
+        };
+        cfg.tts.voice_rules = vec![boundaries.clone(); 32];
+        validate(&cfg).unwrap();
+        cfg.tts.voice_rules.push(boundaries);
+        assert!(validate(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("tts.voiceRules"));
+        for (rule, field) in [
+            (
+                VoiceRouteRule {
+                    speed_scale: Some(f32::NAN),
+                    ..Default::default()
+                },
+                "speedScale",
+            ),
+            (
+                VoiceRouteRule {
+                    pitch_scale: Some(f32::INFINITY),
+                    ..Default::default()
+                },
+                "pitchScale",
+            ),
+            (
+                VoiceRouteRule {
+                    intonation_scale: Some(2.01),
+                    ..Default::default()
+                },
+                "intonationScale",
+            ),
+        ] {
+            cfg.tts.voice_rules = vec![rule];
+            assert!(validate(&cfg).unwrap_err().to_string().contains(field));
+        }
     }
 
     #[test]

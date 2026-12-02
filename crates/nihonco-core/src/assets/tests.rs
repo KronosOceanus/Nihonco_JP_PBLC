@@ -1,5 +1,6 @@
 use super::{
-    download_asset, import_local_asset, scan_definitions, AssetDefinition, DownloadOptions,
+    builtin_asset_definitions, download_asset, import_local_asset, scan_definitions,
+    AssetDefinition, DownloadOptions,
 };
 use crate::dto::{AssetKind, AssetManifestItem, AssetStatus};
 use crate::test_support::TempDir;
@@ -17,6 +18,94 @@ const TAMPERED: &[u8] = b"Hello world";
 const LOCAL_NAME: &str = "local-model";
 const PART_NAME: &str = "local-model.part";
 const MOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
+    let definitions = builtin_asset_definitions();
+    assert_eq!(definitions.len(), 8);
+    let mut ids = std::collections::HashSet::new();
+    let mut filenames = std::collections::HashSet::new();
+    for definition in &definitions {
+        assert!(ids.insert(&definition.manifest.id));
+        assert!(filenames.insert(definition.manifest.local_path.as_deref().unwrap()));
+    }
+    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic", "cuda-plugin"] {
+        assert!(ids.contains(&id.to_string()));
+    }
+
+    let expected = [
+        (
+            "voicevox-15-sayo",
+            "15.vvm",
+            "0.16.0",
+            65_647_574,
+            "1caa2a42417f6b9bbb1a3c8ec1370724d7e153862b4d12f8c317c4e37cea786f",
+            "https://316soramegu.wixsite.com/sayo-official/guideline",
+            "小夜/SAYO",
+        ),
+        (
+            "voicevox-0-zundamon",
+            "0.vvm",
+            "0.16.4",
+            58_214_379,
+            "917e592cae92a02fb7668bd9e168df4e39c8ab2f5302c2be71906c70ec4e2df2",
+            "https://zunko.jp/con_ongen_kiyaku.html",
+            "ずんだもん",
+        ),
+        (
+            "voicevox-11-nurserobo",
+            "11.vvm",
+            "0.16.4",
+            60_231_796,
+            "46c209914812c13b1717331701d76491708448f90c7f8e87b5b286e5ca91341e",
+            "https://www.krnr.top/rules",
+            "ナースロボ＿タイプＴ",
+        ),
+        (
+            "voicevox-18-tsurugi",
+            "18.vvm",
+            "0.16.4",
+            61_399_262,
+            "fbd69ebf1775e5e44e39db8580584601822686d0abd0383dee01dd3a0a5ffc9d",
+            "https://zunko.jp/con_ongen_kiyaku.html",
+            "中部つるぎ",
+        ),
+        (
+            "voicevox-24-mitama",
+            "24.vvm",
+            "0.16.4",
+            59_024_323,
+            "7a80eac3f27d33e45ac1c23534f9e5c5967a29f4d5ec28b898fc453871f1c341",
+            "https://yogataritobari.studio.site/#rules",
+            "暁記ミタマ",
+        ),
+    ];
+    let vvms: Vec<_> = definitions
+        .iter()
+        .filter(|definition| definition.manifest.kind == AssetKind::VoicevoxVvm)
+        .collect();
+    assert_eq!(vvms.len(), expected.len());
+    for (id, filename, version, size, sha256, terms, character) in expected {
+        let definition = vvms.iter().find(|item| item.manifest.id == id).unwrap();
+        let manifest = &definition.manifest;
+        assert_eq!(manifest.local_path.as_deref(), Some(filename));
+        assert_eq!(manifest.version, version);
+        assert_eq!(manifest.size_bytes, size);
+        assert_eq!(manifest.sha256, sha256);
+        assert_eq!(hex::decode(&manifest.sha256).unwrap().len(), 32);
+        assert_eq!(manifest.terms_url.as_deref(), Some(terms));
+        assert!(manifest.requires_terms_accept);
+        assert_eq!(manifest.status, AssetStatus::NotInstalled);
+        assert!(manifest.name.contains(filename));
+        assert!(manifest.name.contains(character));
+        assert_eq!(
+            definition.sources,
+            vec![format!(
+                "https://github.com/VOICEVOX/voicevox_vvm/releases/download/{version}/{filename}"
+            )]
+        );
+    }
+}
 
 struct Reply {
     status: &'static str,

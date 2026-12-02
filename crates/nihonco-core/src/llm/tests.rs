@@ -7,17 +7,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use base64::Engine as _;
+use serde_json::{Value, json};
 
-use crate::dto::{AppConfig, AppMode, ChatTurnRequest, LlmConfig, MemoryEpisode, RubySpan, Token};
+use crate::CoreService;
+use crate::dto::{
+    AppConfig, AppMode, ChatTurnRequest, LlmConfig, MemoryEpisode, RubySpan, ScreenPeekRequest,
+    ScreenPeekStyle, Token,
+};
 use crate::error::CoreResult;
 use crate::service::{MockAsrEngine, MockTtsEngine};
 use crate::storage::SqliteStudyStore;
 use crate::test_support::TempDir;
 use crate::traits::{StudyStore, Tokenizer};
-use crate::CoreService;
 
-use super::client::{test_connection, LlmClient, Message};
+use super::client::{LlmClient, Message, test_connection};
 
 struct Reply {
     status: u16,
@@ -94,7 +98,14 @@ fn mock_http(replies: Vec<Reply>) -> (String, thread::JoinHandle<Vec<(String, Va
                 .unwrap();
             requests.push(read_request(&mut stream));
             thread::sleep(reply.delay);
-            let _ = write!(stream, "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}", reply.status, reply.body.len(), reply.headers, reply.body);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                reply.status,
+                reply.body.len(),
+                reply.headers,
+                reply.body
+            );
         }
         requests
     });
@@ -120,9 +131,11 @@ fn probe_posts_to_custom_base_and_reports_model() {
     assert_eq!(result.model, "mock-model-v2");
     let (headers, body) = &requests[0];
     assert!(headers.starts_with("POST /gateway/v1/chat/completions HTTP/1.1\r\n"));
-    assert!(headers
-        .to_ascii_lowercase()
-        .contains("authorization: bearer mock-key\r\n"));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer mock-key\r\n")
+    );
     assert_eq!(body["model"], "request-model");
     assert_eq!(body["stream"], false);
     assert_eq!(body["max_tokens"], 1);
@@ -311,24 +324,30 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
     assert!(service.test_llm_connection().unwrap().ok);
     let requests = server.join().unwrap();
     let chat_messages = requests[0].1["messages"].as_array().unwrap();
-    assert!(chat_messages[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("会話のスタンス"));
+    assert!(
+        chat_messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("会話のスタンス")
+    );
     assert_eq!(
         chat_messages.last().unwrap(),
         &json!({"role":"user","content":"猫が好きです"})
     );
     assert_eq!(requests[0].1["temperature"], 0.5);
-    assert!(requests[1].1["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("解説モード"));
-    assert!(requests[2].1["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| message["content"].as_str().unwrap().contains("是中文原文")));
+    assert!(
+        requests[1].1["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("解説モード")
+    );
+    assert!(
+        requests[2].1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"].as_str().unwrap().contains("是中文原文"))
+    );
 }
 
 #[test]
@@ -484,12 +503,207 @@ fn service_sends_only_recent_turns_and_read_only_memory_and_persists_conv_logs()
     let reopened = SqliteStudyStore::open(path).unwrap();
     let logs = reopened.list_recent_logs(20).unwrap();
     assert_eq!(logs.len(), 13);
-    assert!(logs
-        .iter()
-        .all(|log| log.category == "conv" && ids.contains(&log.id)));
-    assert!(logs
-        .iter()
-        .all(|log| !log.message.contains("入力") && !log.message.contains("mock-key")));
+    assert!(
+        logs.iter()
+            .all(|log| log.category == "conv" && ids.contains(&log.id))
+    );
+    assert!(
+        logs.iter()
+            .all(|log| !log.message.contains("入力") && !log.message.contains("mock-key"))
+    );
+}
+
+#[test]
+fn screen_peek_posts_multimodal_payload_and_adds_only_text_to_history() {
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]);
+    let model_reply = r#"```json
+{"reply_ja":"AIの画面がきれいですね。","reply_zh":"AI 的画面很清晰。","expression":"happy",
+"vocab_picks":[null,{"jp":" ","reading":"がめん","zh":"画面"},
+{"jp":"画面","reading":"がめん","zh":"画面","note_zh":"显示内容"},
+{"jp":"表示","reading":"ひょうじ","zh":"显示"},{"jp":"文字","reading":"もじ","zh":"文字"}]}
+```"#;
+    let (base, server) = mock_http(vec![
+        Reply::new(503, "provider-private-error"),
+        Reply::completion(model_reply),
+        Reply::completion(r#"{"reply_ja":"そうですね。","reply_zh":"是啊。"}"#),
+    ]);
+    let dir = TempDir::new("screen-peek");
+    let path = dir.join("nihonco.db");
+    let mut cfg = AppConfig {
+        llm: config(base.clone()),
+        ..Default::default()
+    };
+    cfg.screen_peek.style = ScreenPeekStyle::StudyTutor;
+    cfg.screen_peek.vision_base_url = Some(base.replace("/gateway/", "/vision/"));
+    cfg.screen_peek.vision_model = Some("vision-override".into());
+    cfg.screen_peek.vision_api_key = Some("  ".into());
+    let service = CoreService::new(
+        cfg,
+        Arc::new(MockTtsEngine),
+        Arc::new(MockAsrEngine),
+        Arc::new(MarkingTokenizer),
+        Arc::new(SqliteStudyStore::open(&path).unwrap()),
+    );
+    let response = service
+        .run_screen_peek(&ScreenPeekRequest {
+            image_base64_jpeg: jpeg.clone(),
+            window_title: Some("Editor — private-title".into()),
+            user_hint: Some("请解释内容".into()),
+        })
+        .unwrap();
+    assert_eq!(response.reply_jp, "AIの画面がきれいですね。");
+    assert_eq!(response.speech_text, "エーアイの画面がきれいですね。");
+    assert_eq!(response.ruby[0].text, response.reply_jp);
+    assert_eq!(response.ruby[0].reading.as_deref(), Some("ふりがな"));
+    assert_eq!(response.vocab_picks.len(), 2);
+    assert_eq!(response.vocab_picks[0].jp, "画面");
+    assert_eq!(response.vocab_picks[1].jp, "表示");
+    assert_eq!(response.expression.as_deref(), Some("happy"));
+    service
+        .run_chat_turn(&ChatTurnRequest {
+            mode: AppMode::Chat,
+            user_text: "その画面のこと、もっと教えて。".into(),
+            audio_duration_ms: None,
+        })
+        .unwrap();
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0].1, requests[1].1);
+    let (headers, body) = &requests[1];
+    assert!(headers.starts_with("POST /vision/v1/chat/completions "));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer mock-key\r\n")
+    );
+    assert_eq!(body["model"], "vision-override");
+    let prompt = body["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("温和的日语老师") && prompt.contains(r#""vocab_picks""#));
+    let user_content = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(user_content[0]["type"], "text");
+    let text = user_content[0]["text"].as_str().unwrap();
+    assert!(text.contains("private-title") && text.contains("请解释内容"));
+    assert_eq!(
+        user_content[1],
+        json!({
+            "type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{jpeg}"), "detail": "low"}
+        })
+    );
+
+    let (headers, chat) = &requests[2];
+    assert!(headers.starts_with("POST /gateway/v1/chat/completions "));
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[messages.len() - 3]["content"],
+        "（画面を見て一言コメントして）"
+    );
+    let summary: Value =
+        serde_json::from_str(messages[messages.len() - 2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        summary,
+        json!({"reply_ja": response.reply_jp, "reply_zh": response.reply_zh})
+    );
+    for private in [
+        "private-title",
+        "请解释内容",
+        &jpeg,
+        "data:image",
+        "mock-key",
+        "provider-private-error",
+    ] {
+        assert!(!chat.to_string().contains(private));
+    }
+
+    let logs = SqliteStudyStore::open(path)
+        .unwrap()
+        .list_recent_logs(10)
+        .unwrap();
+    assert_eq!(logs.len(), 2);
+    let entry = logs.iter().find(|log| log.category == "peek").unwrap();
+    assert_eq!(entry.id, response.turn_id);
+    assert_eq!(
+        serde_json::from_str::<Value>(&entry.message).unwrap(),
+        json!({
+            "style": "studyTutor", "hasWindowTitle": true, "vocabPickCount": 2
+        })
+    );
+}
+
+#[test]
+fn screen_peek_respects_hidden_titles_and_falls_back_to_chat_endpoint() {
+    let (base, server) = mock_http(vec![Reply::completion(
+        r#"{"reply_ja":"楽しそうだね。","reply_zh":"看起来挺有意思。","vocab_picks":[]}"#,
+    )]);
+    let mut cfg = AppConfig {
+        llm: config(base),
+        ..Default::default()
+    };
+    cfg.screen_peek.send_window_title = false;
+    cfg.screen_peek.vision_api_key = Some("vision-key".into());
+    cfg.screen_peek.vision_model = Some(" ".into());
+    let service = CoreService::with_mocks();
+    service.update_config(cfg).unwrap();
+    service
+        .run_screen_peek(&ScreenPeekRequest {
+            image_base64_jpeg: "/9j/2Q==".into(),
+            window_title: Some("private-title".into()),
+            user_hint: None,
+        })
+        .unwrap();
+    let requests = server.join().unwrap();
+    let (headers, body) = &requests[0];
+    assert!(headers.starts_with("POST /gateway/v1/chat/completions "));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer vision-key\r\n")
+    );
+    assert_eq!(body["model"], "request-model");
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("调侃")
+    );
+    assert!(!body.to_string().contains("private-title"));
+    let logs = service.list_recent_logs(1).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&logs[0].message).unwrap(),
+        json!({
+            "style": "playfulFriend", "hasWindowTitle": false, "vocabPickCount": 0
+        })
+    );
+}
+
+#[test]
+fn screen_peek_validates_image_before_network_request() {
+    let service = CoreService::with_mocks();
+    for image in [
+        "",
+        "not-base64",
+        base64::engine::general_purpose::STANDARD
+            .encode([1, 2, 3])
+            .as_str(),
+    ] {
+        let error = service
+            .run_screen_peek(&ScreenPeekRequest {
+                image_base64_jpeg: image.into(),
+                window_title: None,
+                user_hint: None,
+            })
+            .unwrap_err();
+        assert!(matches!(error, crate::CoreError::InvalidInput(_)));
+    }
+    let too_large =
+        base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * 1024 * 1024 + 1]);
+    let error = service
+        .run_screen_peek(&ScreenPeekRequest {
+            image_base64_jpeg: too_large,
+            window_title: None,
+            user_hint: None,
+        })
+        .unwrap_err();
+    assert!(matches!(error, crate::CoreError::InvalidInput(_)));
 }
 
 #[test]

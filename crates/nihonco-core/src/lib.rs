@@ -15,6 +15,7 @@ pub mod service;
 pub mod storage;
 pub mod study;
 pub mod traits;
+pub mod voice_director;
 
 #[cfg(test)]
 mod test_support;

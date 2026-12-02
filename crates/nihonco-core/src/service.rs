@@ -33,6 +33,7 @@ use crate::llm::{
 use crate::study::pattern_daily::PatternDaily;
 use crate::study::vocab_daily::VocabDaily;
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
+use crate::voice_director;
 
 static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const CHAT_HISTORY_LIMIT: usize = 10;
@@ -363,15 +364,27 @@ impl ChatHistory {
             return;
         }
         self.recent_memory_users.push(&response.turn_id, user);
+        self.push_turn(user, &response.reply_jp, &response.reply_zh);
+    }
+
+    fn record_peek(&mut self, generation: u64, response: &ScreenPeekResponse) {
+        if self.generation == generation {
+            self.push_turn(
+                "（画面を見て一言コメントして）",
+                &response.reply_jp,
+                &response.reply_zh,
+            );
+        }
+    }
+
+    fn push_turn(&mut self, user: &str, reply_jp: &str, reply_zh: &str) {
         if self.turns.len() == CHAT_HISTORY_LIMIT {
             self.turns.pop_front();
         }
         self.turns.push_back(HistoryTurn {
             user: user.to_owned(),
             // Preserve the JSON shape used by the system prompt and the few-shot examples.
-            assistant:
-                serde_json::json!({"reply_ja": response.reply_jp, "reply_zh": response.reply_zh})
-                    .to_string(),
+            assistant: serde_json::json!({"reply_ja": reply_jp, "reply_zh": reply_zh}).to_string(),
         });
     }
 }
@@ -502,16 +515,15 @@ impl CoreService {
     /// using the active `TtsConfig`, user routing rules, and available speakers.
     pub fn resolve_tts_request(&self, req: &TtsResolveRequest) -> CoreResult<TtsRequest> {
         let cfg = self.get_config()?.tts;
-        Ok(TtsRequest {
-            text: req.text.clone(),
-            speaker_id: cfg.speaker_id,
-            speed_scale: Some(cfg.speed_scale),
-            pitch_scale: Some(cfg.pitch_scale),
-            intonation_scale: Some(cfg.intonation_scale),
-            volume_scale: Some(cfg.volume_scale),
-            emotion_hint: req.expression.clone(),
-            voice_override: cfg.cloud_voice,
-        })
+        let rule = voice_director::best_rule(&cfg, req);
+        let speakers = if voice_director::auto_emotion(&cfg, req, rule).is_some() {
+            self.list_tts_speakers()?
+        } else {
+            Vec::new()
+        };
+        Ok(voice_director::resolve_tts_request(
+            &cfg, req, rule, &speakers,
+        ))
     }
 
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
@@ -786,10 +798,96 @@ impl CoreService {
 
     /// Analyze a screen capture JPEG via a multimodal LLM, returning Japanese commentary and
     /// 1–2 extracted vocabulary picks. Implemented by Track A in M4.
-    pub fn run_screen_peek(&self, _req: &ScreenPeekRequest) -> CoreResult<ScreenPeekResponse> {
-        Err(CoreError::NotImplemented(
-            "screen peek backend not yet implemented (M4 Track A)".into(),
-        ))
+    pub fn run_screen_peek(&self, req: &ScreenPeekRequest) -> CoreResult<ScreenPeekResponse> {
+        const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+        let encoded = req.image_base64_jpeg.trim();
+        if encoded.is_empty() {
+            return Err(CoreError::InvalidInput("屏幕截图不能为空".into()));
+        }
+        if encoded.len() > 4 * MAX_IMAGE_BYTES.div_ceil(3) {
+            return Err(CoreError::InvalidInput("屏幕截图必须不超过 2 MiB".into()));
+        }
+        let image = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| CoreError::InvalidInput("屏幕截图不是有效的 Base64 数据".into()))?;
+        if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
+            return Err(CoreError::InvalidInput(
+                "屏幕截图必须为非空且不超过 2 MiB".into(),
+            ));
+        }
+        if !image.starts_with(&[0xff, 0xd8, 0xff]) {
+            return Err(CoreError::InvalidInput("屏幕截图必须是 JPEG 图像".into()));
+        }
+        let cfg = self.get_config()?;
+        let mut vision = cfg.llm.clone();
+        vision.base_url = cfg
+            .screen_peek
+            .vision_base_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&cfg.llm.base_url)
+            .to_owned();
+        vision.api_key = cfg
+            .screen_peek
+            .vision_api_key
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&cfg.llm.api_key)
+            .to_owned();
+        vision.model = cfg
+            .screen_peek
+            .vision_model
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&cfg.llm.model)
+            .to_owned();
+        let client = LlmClient::new(&vision)?;
+        let generation = self
+            .history
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .generation;
+        let title = req
+            .window_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| cfg.screen_peek.send_window_title && !title.is_empty());
+        let output = crate::llm::screen_peek::generate(
+            &client,
+            cfg.screen_peek.style,
+            title,
+            req.user_hint.as_deref(),
+            encoded,
+        )?;
+        let created_at_ms = now_ms();
+        let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let response = ScreenPeekResponse {
+            turn_id: format!("peek-{created_at_ms}-{seq}"),
+            speech_text: normalize_speech_text(&output.reply_jp),
+            ruby: self.furigana(&output.reply_jp)?,
+            reply_jp: output.reply_jp,
+            reply_zh: output.reply_zh,
+            vocab_picks: output.vocab_picks,
+            expression: output.expression,
+            created_at_ms,
+        };
+        self.history
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .record_peek(generation, &response);
+        let _ = self.store.append_log(&LogEntry {
+            id: response.turn_id.clone(),
+            level: "info".into(),
+            category: "peek".into(),
+            message: serde_json::json!({
+                "style": cfg.screen_peek.style,
+                "hasWindowTitle": title.is_some(),
+                "vocabPickCount": response.vocab_picks.len(),
+            })
+            .to_string(),
+            created_at_ms,
+        });
+        Ok(response)
     }
 
     /// Look up a word and any valid cached or seeded example without accessing the network.
