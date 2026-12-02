@@ -249,6 +249,12 @@ pub trait Tokenizer: Send + Sync {
 - [x] **Track C**：Windows 原生 Win32 内存截屏与像素采集前后双重窗口标题隐私黑名单守卫（自动跳过桌宠自身与锁屏/安全桌面，默认截当前激活窗口可切主屏且扫描主屏相交外部窗口，纯内存缩放 ≤1024px JPEG 不落盘，64-bit 指纹静止去重）；桌宠「👁 看屏」按钮、画面关键词卡（点词朗读/查词）与默认关闭的定时看屏；设置页三轨 TTS 自由切换（多 VVM 热重载 + 角色/风格 + 语速/音高/抑扬滑块 + 路由规则 / 云端 AI 语音配置与试听 / 外部 HTTP TTS）+ 屏幕陪伴设置面板（21 项离线单测 + 2 项真机用例通过）。
 - [x] **M4 集成与发布**：全仓 207 项测试 100% 跑绿（`nihonco-core` 171 + `nihonco-audio` 15 + `app-tauri` 21），`--no-default-features`、Clippy 与前端构建全部 0 错 0 警告；新版 NSIS 安装包 `Nihonco_2.0.0-alpha.0_x64-setup.exe` 实测 **38.27 MiB**（40,130,858 字节，SHA-256 `1F50B517D1D64637BD50E67184B807268DDA75A71BF6D50CB7A35515546C34E7`），零新增重型依赖、白名单资源零越界；本地打标 `v2-m4-done` / `v2.0.0-rc.2`。
 
+### M4.5：思考模型修复、可用模型检测与全面交互精修（人类 M4 试玩反馈闭环）
+- [x] **核心层与契约锁定（`v2-m4.5-locked`）**：修复思考模型（如 `deepseek-v4.1-flash-1017`）在 `test_connection` 下因 `max_tokens: 1` 及 `reasoning_content` 误报 `缺少 choices[0].message.content` 的问题；新增 `ReasoningEffort`（默认 `auto` 省略字段保兼容、HTTP 400 中文提示、思考档提升 `max_tokens`）；新增 OpenAI 兼容 `/models` 模型检测与自适应 `/v1` 补齐（`list_provider_models`，按 `Chat / Vision / Tts` 智能优先排序）；新增 `CompanionMode`（默认混合 / 纯聊天 / 纯学习）提示词与纠错黄卡联动；暴露内置声线人设目录 `list_voice_personas()` 及 `petUi` / `hoverPushToTalk` 持久化配置校验（`nihonco-core` 176 项纯 Rust 测试全绿）。
+- [x] **桌面壳与全部设置页（Part A）**：主对话 LLM / 云端 AI TTS / 视觉窥屏三处接入「检测可用模型」+ 自动补齐 `/v1` 回填 + 推荐排序下拉与可手填输入 + 思考强度选择；语音设置升级为「角色人设 + 仅当前角色风格 + 缺包一键下载并同步资源中心进度」二级联动；全页补充英文术语通俗中文简介（ASR/TTS/LLM/WASAPI/Live2D/Cubism Core），资源中心保留 5 套 `.vvm` 角色简介并将 Lindera/CUDA 收纳进默认折叠维护区；麦克风保活改为默认折叠摘要；新增桌宠右键菜单「陪伴模式三档 / 收起展开底部菜单 / 重置对话框位置与大小」；实现基于非透明像素命中状态机的「悬停桌宠按住说话」动态快捷键（含离窗保录与切换防抢占保护，`app-tauri` 26 项单测全绿）。
+- [x] **桌宠舞台交互精修（Part B）**：移除 `Mock` 等引擎名药丸，按需中文引导资源中心；识别耗时迁至录音键显示（如 `0.32s · 思考中…`）；鼠标中键折叠/展开底部菜单，响应 7 项 DIY 显隐与 3 档陪伴模式；单透明窗内居中气泡支持右键上下拖动（含头顶透明缓冲不裁切）、滚轮独立缩放、背景不透明度与自适应/手动字号设置，以及可开关的左键跨词划选复制（不误触点词查词）；光标轮询仅在命中立绘非透明像素时激活悬停录音快捷键。
+- [x] **M4.5 集成与发布**：全仓 217 项测试 100% 跑绿（`nihonco-core` 176 + `nihonco-audio` 15 + `app-tauri` 26），`--no-default-features`、全仓 Clippy 与前端 `typecheck` / `vite build` 全部 0 错 0 警告；新版 NSIS 安装包 `Nihonco_2.0.0-alpha.0_x64-setup.exe` 实测 **38.38 MiB**（40,245,911 字节，SHA-256 `BCCD041C15976335CFB2AF05C305A5EF0E27F342C62A8185E26DF666C807BBBA`），受限资源检查 `0` 越界；本地打标 `v2-m4.5-done` / `v2.0.0-rc.3`。
+
 ---
 
 ## 8. 附：V1 核心领域参考对照表（供协作者查阅）
