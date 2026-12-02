@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from "react";
 import type { AppConfig_Serialize, LlmConfig_Serialize, ScreenPeekConfig_Serialize } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
-
 import { DetectModels, ProviderModelField, ReasoningEffortField, useProviderModels } from "./ProviderModels";
 
 export function ScreenPeekSettings({ initial, llm, saving, save }: {
@@ -11,14 +10,17 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
   save: (draft: ScreenPeekConfig_Serialize, report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
 }) {
   const [draft, setDraft] = useState(initial);
+  const [reuseLlm, setReuseLlm] = useState(() => !(
+    initial.visionBaseUrl?.trim() || initial.visionApiKey?.trim() || initial.visionModel?.trim() || initial.visionReasoningEffort !== "auto"
+  ));
   const [interval, setIntervalValue] = useState(String(initial.autoIntervalMins));
   const [keyword, setKeyword] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [status, setStatus] = useState("");
   const patch = (next: Partial<ScreenPeekConfig_Serialize>) => setDraft((previous) => ({ ...previous, ...next }));
 
-  const models = useProviderModels("vision", draft.visionBaseUrl?.trim() || llm.baseUrl,
-    draft.visionApiKey?.trim() || llm.apiKey, llm.timeoutSecs,
+  const models = useProviderModels("vision", reuseLlm ? "" : draft.visionBaseUrl?.trim() || llm.baseUrl,
+    reuseLlm ? "" : draft.visionApiKey?.trim() || llm.apiKey, llm.timeoutSecs,
     (visionBaseUrl) => patch({ visionBaseUrl }));
 
   function addKeyword() {
@@ -33,9 +35,10 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
     const saved = await save({
       ...draft,
       autoIntervalMins: Number(interval),
-      visionBaseUrl: draft.visionBaseUrl?.trim() || null,
-      visionApiKey: draft.visionApiKey?.trim() || null,
-      visionModel: draft.visionModel?.trim() || null,
+      visionBaseUrl: reuseLlm ? null : draft.visionBaseUrl?.trim() || null,
+      visionApiKey: reuseLlm ? null : draft.visionApiKey?.trim() || null,
+      visionModel: reuseLlm ? null : draft.visionModel?.trim() || null,
+      visionReasoningEffort: reuseLlm ? "auto" : draft.visionReasoningEffort,
     }, setStatus);
     if (saved) {
       setDraft(saved.screenPeek);
@@ -80,28 +83,38 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
             向视觉模型附带窗口标题
           </label>
           <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
-            <legend className="px-1 font-medium">独立视觉模型</legend>
-            <p className="text-slate-600 sm:col-span-2">视觉模型能看懂截图，并根据画面和你聊天。地址、密钥或模型留空时会沿用主对话设置。</p>
-            <label className="grid gap-1">
-              视觉服务地址（Base URL）
-              <input className={fieldStyle} type="url" pattern="https?://.+" spellCheck={false}
-                value={draft.visionBaseUrl ?? ""} onChange={(event) => patch({ visionBaseUrl: event.target.value })} />
-            </label>
-            <div className="flex items-end gap-2">
-              <label className="grid min-w-0 flex-1 gap-1">
-                视觉服务密钥（API Key）
-                <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off"
-                  value={draft.visionApiKey ?? ""} onChange={(event) => patch({ visionApiKey: event.target.value })} />
+            <legend className="px-1 font-medium">视觉模型</legend>
+            <div className="space-y-1 rounded-lg border border-teal-200 bg-teal-50 p-3 text-teal-950 sm:col-span-2">
+              <label className="flex items-center gap-2 font-semibold">
+                <input type="checkbox" className="accent-teal-800" checked={reuseLlm}
+                  onChange={(event) => setReuseLlm(event.target.checked)} />
+                复用主对话模型与密钥（推荐）
               </label>
-              <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
-                {showKey ? "隐藏" : "显示"}密钥
-              </button>
+              <p className="pl-5">如果主对话模型支持看图，此处完全无需填写。</p>
             </div>
-            <DetectModels state={models} />
-            <ProviderModelField label="视觉模型" value={draft.visionModel ?? ""} state={models}
-              onChange={(visionModel) => patch({ visionModel })} />
-            <ReasoningEffortField value={draft.visionReasoningEffort}
-              onChange={(visionReasoningEffort) => patch({ visionReasoningEffort })} />
+            {!reuseLlm && <>
+              <p className="text-slate-600 sm:col-span-2">地址、密钥或模型留空时会沿用对应的主对话设置。</p>
+              <label className="grid gap-1">
+                视觉服务地址（Base URL）
+                <input className={fieldStyle} type="url" pattern="https?://.+" spellCheck={false}
+                  value={draft.visionBaseUrl ?? ""} onChange={(event) => patch({ visionBaseUrl: event.target.value })} />
+              </label>
+              <div className="flex items-end gap-2">
+                <label className="grid min-w-0 flex-1 gap-1">
+                  视觉服务密钥（API Key）
+                  <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off"
+                    value={draft.visionApiKey ?? ""} onChange={(event) => patch({ visionApiKey: event.target.value })} />
+                </label>
+                <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
+                  {showKey ? "隐藏" : "显示"}密钥
+                </button>
+              </div>
+              <DetectModels state={models} />
+              <ProviderModelField label="视觉模型" value={draft.visionModel ?? ""} state={models}
+                onChange={(visionModel) => patch({ visionModel })} />
+              <ReasoningEffortField value={draft.visionReasoningEffort}
+                onChange={(visionReasoningEffort) => patch({ visionReasoningEffort })} />
+            </>}
           </fieldset>
           <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3">
             <legend className="px-1 font-medium">隐私黑名单</legend>

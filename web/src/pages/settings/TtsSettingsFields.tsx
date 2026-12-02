@@ -1,6 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
@@ -15,16 +14,25 @@ const routingProsody = [
 const prosody = [...routingProsody, { key: "volumeScale", label: "音量", min: 0, max: 2 }] as const;
 
 const cloudVoices = ["coral", "nova", "shimmer", "sage", "alloy", "ballad", "verse", "ash", "echo", "onyx", "fable"];
+const qwenVoices = [
+  { id: "longanlingxin", label: "龙安灵心女声" },
+  { id: "longanlufeng", label: "龙安鲁风男声" },
+];
 
 const emptyRule: VoiceRouteRule_Serialize = {
   mode: null, sceneId: null, emotion: null, speakerId: null, cloudVoice: null, emotionHint: null,
   speedScale: null, pitchScale: null, intonationScale: null,
 };
 
-function VoiceOptions({ speakers }: { speakers: SpeakerInfo[] }) {
+function VoiceOptions({ speakers, styleLabel }: {
+  speakers: SpeakerInfo[];
+  styleLabel?: (speakerName: string, styleName: string) => string;
+}) {
   return speakers.map((speaker, index) => (
     <optgroup key={`${speaker.uuid}-${index}`} label={speaker.name}>
-      {speaker.styles.map((style) => <option key={style.id} value={style.id}>{style.name}</option>)}
+      {speaker.styles.map((style) => <option key={style.id} value={style.id}>
+        {styleLabel?.(speaker.name, style.name) ?? style.name}
+      </option>)}
     </optgroup>
   ));
 }
@@ -44,12 +52,15 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
   const [showKey, setShowKey] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [previewStatus, setPreviewStatus] = useState("");
-  const player = useRef<AvatarAudioPlayer>(null);
+  const player = useRef<HTMLAudioElement>(null);
+  const previewRevision = useRef(0);
   const builtin = tts.mode === "voicevoxBuiltin";
   const external = tts.mode === "externalHttp";
   const cloud = tts.mode === "cloudAi";
   const externalUrl = tts.externalUrl?.trim() ?? "";
-  const models = useProviderModels("tts", tts.cloudBaseUrl?.trim() || llm.baseUrl,
+  const cloudBaseUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl;
+  const showQwenVoices = /aliyuncs\.com/i.test(cloudBaseUrl) || /qwen/i.test(tts.cloudModel ?? "");
+  const models = useProviderModels("tts", cloudBaseUrl,
     tts.cloudApiKey?.trim() || llm.apiKey, llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
 
   const refreshSpeakers = useCallback(async (url: string | null, builtin: boolean) => {
@@ -88,14 +99,14 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
     return () => {
       active = false;
       revision.current++;
-      void player.current?.dispose();
+      previewRevision.current++;
+      player.current?.pause();
       player.current = null;
     };
   }, []);
 
   function changeMode(mode: TtsProviderMode) {
     clearSpeakers();
-    player.current?.stop();
     setPreviewStatus("");
     setSelectedName("");
     onChange({ mode });
@@ -109,22 +120,37 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
   }
 
   async function preview() {
-    if (tts.speedScale === null || tts.speedScale < 0.5 || tts.speedScale > 2) {
-      setPreviewStatus("请输入 0.5–2.0 之间的语速倍率");
+    const invalid = prosody.find(({ key, min, max }) => {
+      if (cloud && key !== "speedScale") return false;
+      const value = tts[key];
+      return value === null || !Number.isFinite(value) || value < min || value > max;
+    });
+    if (invalid) {
+      setPreviewStatus(`请输入 ${invalid.min}–${invalid.max} 之间的${invalid.label}倍率`);
       return;
     }
-    const audio = player.current ??= new AvatarAudioPlayer();
+    const request = ++previewRevision.current;
     setPreviewing(true);
     setPreviewStatus("正在生成试听…");
-    try {
-      await audio.unlock();
-      const wav = await commands.previewCloudTts(tts);
-      await audio.playWavBase64(wav);
-      setPreviewStatus("试听完成");
-    } catch (failure) {
-      setPreviewStatus(errorMessage(failure));
-    } finally {
+    function finish(status: string) {
+      if (request !== previewRevision.current) return;
+      previewRevision.current++;
+      player.current?.pause();
+      player.current = null;
+      setPreviewStatus(status);
       setPreviewing(false);
+    }
+    try {
+      const wav = await commands.previewTts(tts, null);
+      if (request !== previewRevision.current) return;
+      const audio = new Audio(`data:audio/wav;base64,${wav}`);
+      player.current = audio;
+      audio.onended = () => finish("试听完成");
+      audio.onerror = () => finish("无法播放试听音频");
+      await audio.play();
+      if (request === previewRevision.current) setPreviewStatus("正在播放试听…");
+    } catch (failure) {
+      finish(errorMessage(failure));
     }
   }
 
@@ -135,23 +161,33 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
   const styles = speakers.flatMap((speaker) => speaker.styles);
   const hasSpeaker = styles.some(({ id }) => id === tts.speakerId);
   const personas = resources.personas;
+  const personasByName = new Map(personas.map((persona) => [persona.speakerName.normalize("NFKC"), persona]));
   const selected = selectedName || speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId))?.name
     || personas[0]?.speakerName || "";
-  const selectedPersona = personas.find(({ speakerName }) => speakerName.normalize("NFKC") === selected.normalize("NFKC"));
+  const selectedPersona = personasByName.get(selected.normalize("NFKC"));
   const character = speakers.find(({ name }) => name.normalize("NFKC") === selected.normalize("NFKC"));
   const pack = resources.assets.find(({ id }) => id === selectedPersona?.assetId);
   const defaultStyle = character?.styles.find(({ name }) => name === "ノーマル") ?? character?.styles[0];
-  const nextStyle = builtin && !character?.styles.some(({ id }) => id === tts.speakerId) ? defaultStyle?.id
+  const hasSelectedStyle = character?.styles.some(({ id }) => id === tts.speakerId);
+  const nextStyle = builtin && !hasSelectedStyle ? defaultStyle?.id
     : external && !hasSpeaker ? styles[0]?.id : undefined;
   useEffect(() => {
     if (nextStyle !== undefined) onChange({ speakerId: nextStyle });
   }, [nextStyle, onChange]);
 
+  function styleLabel(speakerName: string, styleName: string) {
+    return personasByName.get(speakerName.normalize("NFKC"))?.styleNamesZh
+      ?.find(({ styleJp }) => styleJp === styleName)?.styleZh ?? styleName;
+  }
+
+  const installedPacks = new Set(resources.assets.filter(({ status }) => status === "installed").map(({ id }) => id));
   const characters = [
     ...[...personas].sort((a, b) => Number(b.featured) - Number(a.featured))
-      .map(({ speakerName, personaZh }) => ({ name: speakerName, label: `${speakerName} · ${personaZh}` })),
-    ...speakers.filter(({ name }) => !personas.some(({ speakerName }) => speakerName.normalize("NFKC") === name.normalize("NFKC")))
-      .map(({ name }) => ({ name, label: `${name} · 同声库附赠` })),
+      .map(({ speakerName, personaZh, assetId }) => ({
+        name: speakerName, label: `${speakerName} · ${personaZh}（${installedPacks.has(assetId) ? "已下载" : "未下载"}）`,
+      })),
+    ...speakers.filter(({ name }) => !personasByName.has(name.normalize("NFKC")))
+      .map(({ name }) => ({ name, label: `${name}（已下载）` })),
   ];
 
   return (
@@ -194,10 +230,10 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
             <label className="grid gap-1">
               默认对话风格
               <select className={fieldStyle} disabled={!character?.styles.length}
-                value={character?.styles.some(({ id }) => id === tts.speakerId) ? tts.speakerId : defaultStyle?.id ?? ""}
+                value={hasSelectedStyle ? tts.speakerId : defaultStyle?.id ?? ""}
                 onChange={(event) => onChange({ speakerId: Number(event.target.value) })}>
                 {!character?.styles.length && <option value="">{loading ? "正在读取…" : "暂无可用风格"}</option>}
-                {character?.styles.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                {character?.styles.map(({ id, name }) => <option key={id} value={id}>{styleLabel(character.name, name)}</option>)}
               </select>
             </label>
             {pack && resources.downloads[pack.id]?.message && (
@@ -206,8 +242,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
               </p>
             )}
           </div>}
-          <button type="button" className={`${fieldStyle} justify-self-start`} disabled={loading}
-            onClick={() => { void refreshSpeakers(null, true); void resources.scan(); }}>刷新声线</button>
           {speakerStatus && <p role="status" className="text-red-800 sm:col-span-2">{speakerStatus}</p>}
         </div>
       )}
@@ -221,8 +255,8 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
               <VoiceOptions speakers={speakers} />
             </select>
           </label>
-          <button type="button" className={fieldStyle} disabled={loading || (external && !externalUrl)}
-            onClick={() => void refreshSpeakers(external ? externalUrl : null, builtin)}>
+          <button type="button" className={fieldStyle} disabled={loading || !externalUrl}
+            onClick={() => void refreshSpeakers(externalUrl, false)}>
             {loading ? "正在读取…" : "刷新声线"}
           </button>
           {speakerStatus && <p role="status" className="w-full text-red-800">{speakerStatus}</p>}
@@ -254,10 +288,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
               value={tts.cloudVoice ?? ""} onChange={(event) => onChange({ cloudVoice: event.target.value })} />
           </label>
           <datalist id="cloud-tts-voices">{cloudVoices.map((voice) => <option key={voice} value={voice} />)}</datalist>
-          <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-            <button type="button" className={fieldStyle} disabled={previewing} onClick={() => void preview()}>试听一句</button>
-            <span role="status">{previewStatus}</span>
-          </div>
+          {showQwenVoices && <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+            <span className="text-slate-600">阿里云百炼常用音色</span>
+            {qwenVoices.map(({ id, label }) => <button key={id} type="button" className={fieldStyle} title={id}
+              onClick={() => onChange({ cloudVoice: id })}>{label}</button>)}
+          </div>}
         </div>
       )}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -268,6 +303,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
               onChange={(event) => onChange({ [key]: event.target.value === "" ? null : event.target.valueAsNumber })} />
           </label>
         ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={`${fieldStyle} disabled:opacity-40`}
+          disabled={previewing || (builtin && !hasSelectedStyle)} onClick={() => void preview()}>试听当前声线</button>
+        <span role="status">{previewStatus}</span>
       </div>
       {builtin && (
         <>
@@ -307,7 +347,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
                   <select className={fieldStyle} value={rule.speakerId ?? ""} onChange={(event) => changeRule(index, { speakerId: event.target.value ? Number(event.target.value) : null })}>
                     <option value="">沿用默认</option>
                     {rule.speakerId !== null && !styles.some(({ id }) => id === rule.speakerId) && <option value={rule.speakerId}>风格 ID {rule.speakerId}</option>}
-                    <VoiceOptions speakers={speakers} />
+                    <VoiceOptions speakers={speakers} styleLabel={styleLabel} />
                   </select>
                 </label>
                 {routingProsody.map(({ key, label, min, max, defaultValue }) => (

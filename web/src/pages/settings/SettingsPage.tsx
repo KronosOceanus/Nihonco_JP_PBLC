@@ -5,6 +5,7 @@ import {
   commands,
   type AppConfig_Serialize,
   type AppHealth_Serialize,
+  type AsrConfig_Serialize,
   type LlmConfig,
   type ReasoningEffort,
   type MicKeepAliveMode,
@@ -44,6 +45,10 @@ const micModes = {
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
+const asrEngines = {
+  vulkan: "本地 Whisper · Vulkan", cuda: "本地 Whisper · CUDA", cpu: "本地 Whisper · CPU",
+  cloud: "云端 AI", mock: "未就绪",
+} satisfies Record<AppHealth_Serialize["asr"]["kind"], string>;
 const sections = { general: "常规", progress: "学习进度", memory: "长期记忆", data: "导入与维护", logs: "日志" } as const;
 type Section = keyof typeof sections;
 
@@ -74,7 +79,8 @@ export function SettingsPage() {
   const [micMode, setMicMode] = useState<MicKeepAliveMode>("alwaysOn");
   const [releaseSeconds, setReleaseSeconds] = useState("");
   const [autoDowngrade, setAutoDowngrade] = useState(true);
-  const [asrLanguage, setAsrLanguage] = useState("ja");
+  const [asrDraft, setAsrDraft] = useState<AsrConfig_Serialize>();
+  const [reuseAsrLlm, setReuseAsrLlm] = useState(true);
   const [ttsDraft, setTtsDraft] = useState<TtsConfig_Serialize>();
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
@@ -84,9 +90,14 @@ export function SettingsPage() {
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
   const [section, setSection] = useState<Section>("general");
   const [importRevision, setImportRevision] = useState(0);
+  const [hideRevision, setHideRevision] = useState(0);
 
   const chatModels = useProviderModels("chat", llmDraft.baseUrl, llmDraft.apiKey, Number(llmDraft.timeoutSecs),
     (baseUrl) => setLlmDraft((draft) => ({ ...draft, baseUrl })));
+  const patchAsr = (patch: Partial<AsrConfig_Serialize>) => setAsrDraft((previous) => previous && { ...previous, ...patch });
+  const asrModels = useProviderModels("asr", reuseAsrLlm ? config?.llm.baseUrl ?? "" : asrDraft?.cloudBaseUrl ?? "",
+    reuseAsrLlm ? config?.llm.apiKey ?? "" : asrDraft?.cloudApiKey ?? "", config?.llm.timeoutSecs ?? 30,
+    reuseAsrLlm ? undefined : (cloudBaseUrl) => patchAsr({ cloudBaseUrl }));
 
   const refreshHealth = useCallback(async () => {
     const revision = ++healthRevision.current;
@@ -125,7 +136,8 @@ export function SettingsPage() {
       setMicMode(result.mic.mode);
       setReleaseSeconds(String(result.mic.releaseAfterSecs));
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
-      setAsrLanguage(result.asr.language);
+      setAsrDraft(result.asr);
+      setReuseAsrLlm(!(result.asr.cloudBaseUrl?.trim() || result.asr.cloudApiKey?.trim()));
       setTtsDraft(result.tts);
       setHttpProxy(result.network.httpProxy ?? "");
       setGithubProxyPrefix(result.network.githubProxyPrefix ?? "");
@@ -161,6 +173,10 @@ export function SettingsPage() {
         if (active) setConfig((current) => current && ({ ...current, petUi: latest.petUi, companionMode: latest.companionMode }));
       }).catch((failure) => { if (active) setStatus(errorMessage(failure)); });
     });
+    const asrListener = listen("asr-engine-updated", () => {
+      if (active) void refreshHealth();
+    });
+    void asrListener.catch((failure) => { if (active) setHealthError(errorMessage(failure)); });
     void uiListener.catch((failure) => { if (active) setStatus(errorMessage(failure)); });
     void sectionListener.catch((failure) => {
       if (active) setStatus(errorMessage(failure));
@@ -177,6 +193,7 @@ export function SettingsPage() {
       healthRevision.current++;
       void uiListener.then((unlisten) => unlisten(), () => undefined);
       void sectionListener.then((unlisten) => unlisten(), () => undefined);
+      void asrListener.then((unlisten) => unlisten(), () => undefined);
       clearInterval(timer);
       window.removeEventListener("focus", refreshMicStatus);
     };
@@ -222,15 +239,21 @@ export function SettingsPage() {
 
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!config || !ttsDraft || saving) return;
+    if (!config || !ttsDraft || !asrDraft || saving) return;
     const seconds = micMode === "timed" ? Number(releaseSeconds) : config.mic.releaseAfterSecs;
     if (!Number.isInteger(seconds) || seconds < 5 || seconds > 3600) {
       setVoiceStatus("请输入 5–3600 之间的整数秒数");
       return;
     }
+    const cloudBaseUrl = reuseAsrLlm ? null : asrDraft.cloudBaseUrl?.trim() || null;
+    const cloudApiKey = reuseAsrLlm ? null : asrDraft.cloudApiKey?.trim() || null;
+    if (asrDraft.providerMode === "cloudAi" && !reuseAsrLlm && (!cloudBaseUrl || !cloudApiKey)) {
+      setVoiceStatus("请填写独立的云端语音识别服务地址和密钥");
+      return;
+    }
     const saved = await saveConfig({
       ...config,
-      asr: { ...config.asr, language: asrLanguage },
+      asr: { ...asrDraft, cloudBaseUrl, cloudApiKey, cloudModel: asrDraft.cloudModel?.trim() || null },
       tts: {
         ...ttsDraft,
         externalUrl: ttsDraft.mode === "externalHttp" ? ttsDraft.externalUrl?.trim() || null : config.tts.externalUrl,
@@ -241,7 +264,10 @@ export function SettingsPage() {
       },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
-    if (saved) setTtsDraft(saved.tts);
+    if (saved) {
+      setTtsDraft(saved.tts);
+      setAsrDraft(saved.asr);
+    }
   }
 
   const patchTts = useCallback((patch: Partial<TtsConfig_Serialize>) => {
@@ -322,7 +348,10 @@ export function SettingsPage() {
         <button
           type="button"
           className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white cursor-pointer"
-          onClick={() => void commands.hideSettingsWindow().catch((failure) => setStatus(errorMessage(failure)))}
+          onClick={() => {
+            setHideRevision((revision) => revision + 1);
+            void commands.hideSettingsWindow().catch((failure) => setStatus(errorMessage(failure)));
+          }}
         >
           隐藏设置
         </button>
@@ -439,26 +468,65 @@ export function SettingsPage() {
         </form>
       </section>
 
-      {config && <PetUiSettings config={config} busy={saving} save={saveConfig} />}
+      {config && <PetUiSettings config={config} busy={saving} hideRevision={hideRevision} save={saveConfig} />}
       <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
 
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>
-        <p className="mb-3 text-sm text-slate-600">本地语音识别模型 Whisper 把你的录音变成文字，语音合成则把桌宠的回复读出来。</p>
+        <p className="mb-3 text-sm text-slate-600">语音识别把录音变成文字，语音合成把桌宠的回复读出来。</p>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
           <fieldset disabled={!config || saving} className="grid gap-3">
             {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources} onChange={patchTts} />}
           </fieldset>
-          <fieldset disabled={!config || saving} className="flex flex-wrap gap-4">
+          {asrDraft && <fieldset disabled={saving} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+            <legend className="px-1 font-medium">语音识别（ASR）</legend>
             <label className="grid gap-1">
-              本地语音识别（ASR）语言
-              <select className={fieldStyle} value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}>
-                {asrLanguage !== "ja" && asrLanguage !== "zh" && <option value={asrLanguage}>{asrLanguage}</option>}
+              识别方式
+              <select className={fieldStyle} value={asrDraft.providerMode}
+                onChange={(event) => patchAsr({ providerMode: event.target.value as AsrConfig_Serialize["providerMode"] })}>
+                <option value="localWhisper">本地 Whisper</option>
+                <option value="cloudAi">云端 AI</option>
+              </select>
+            </label>
+            <label className="grid gap-1">
+              识别语言
+              <select className={fieldStyle} value={asrDraft.language} onChange={(event) => patchAsr({ language: event.target.value })}>
+                {asrDraft.language !== "ja" && asrDraft.language !== "zh" && <option value={asrDraft.language}>{asrDraft.language}</option>}
                 <option value="ja">日语</option>
                 <option value="zh">中文</option>
               </select>
             </label>
-          </fieldset>
+            <p role="status" className="text-slate-600 sm:col-span-2">
+              当前引擎 · {health ? asrEngines[health.asr.kind] : healthError ? "读取失败" : "读取中…"}
+              {health?.asr.fallbackReason && ` · ${health.asr.fallbackReason}`}
+            </p>
+            {asrDraft.providerMode === "cloudAi" && <>
+              <label className="flex items-center gap-2 sm:col-span-2">
+                <input type="checkbox" checked={reuseAsrLlm} onChange={(event) => setReuseAsrLlm(event.target.checked)} />
+                复用主对话接口与密钥
+              </label>
+              {!reuseAsrLlm && <>
+                <label className="grid gap-1">
+                  云端识别服务地址（Base URL）
+                  <input className={fieldStyle} type="url" pattern="https?://.+" required spellCheck={false}
+                    value={asrDraft.cloudBaseUrl ?? ""} onChange={(event) => patchAsr({ cloudBaseUrl: event.target.value })} />
+                </label>
+                <label className="grid gap-1">
+                  云端识别服务密钥（API Key）
+                  <input className={fieldStyle} type="password" autoComplete="off" required
+                    value={asrDraft.cloudApiKey ?? ""} onChange={(event) => patchAsr({ cloudApiKey: event.target.value })} />
+                </label>
+              </>}
+              <DetectModels state={asrModels} />
+              <div className="sm:col-span-2">
+                <ProviderModelField label="云端识别模型" placeholder="gpt-4o-mini-transcribe / whisper-large-v3-turbo / FunAudioLLM/SenseVoiceSmall"
+                  value={asrDraft.cloudModel ?? ""} state={asrModels} onChange={(cloudModel) => patchAsr({ cloudModel })} />
+              </div>
+              <p className="text-slate-600 sm:col-span-2">
+                走标准 OpenAI <code>/audio/transcriptions</code> 协议，推荐 Groq / 硅基流动 / OpenAI。阿里云百炼 Token Plan 暂不开放此接口，建议用本地 Whisper 或单独填写兼容接口。
+              </p>
+            </>}
+          </fieldset>}
           <fieldset className="space-y-2" disabled={!config || saving}>
             <legend className="font-medium mb-1">启动语音</legend>
             <label className="flex items-center gap-2">
@@ -560,7 +628,7 @@ export function SettingsPage() {
           <p role="status" className="text-slate-700">{networkStatus}</p>
         </form>
       </section>
-      <ResourceCenter resources={resources} refreshHealth={refreshHealth} />
+      <ResourceCenter resources={resources} />
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
       <div hidden={section !== "memory"}><MemorySettings active={section === "memory"} importRevision={importRevision} /></div>

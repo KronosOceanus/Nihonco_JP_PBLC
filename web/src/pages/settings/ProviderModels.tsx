@@ -1,9 +1,9 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { commands, type ProviderModelItem_Serialize, type ProviderModelKind, type ReasoningEffort } from "../../bindings";
 import { fieldStyle } from "./PathPicker";
 
 export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiKey: string,
-  timeoutSecs: number, onNormalize: (url: string) => void) {
+  timeoutSecs: number, onNormalize?: (url: string) => void) {
   const endpoint = useRef("");
   const identity = JSON.stringify([baseUrl.trim(), apiKey.trim()]);
   endpoint.current = identity;
@@ -18,13 +18,13 @@ export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiK
         timeoutSecs: Number.isFinite(timeoutSecs) && timeoutSecs > 0 ? timeoutSecs : 30,
       });
       if (endpoint.current !== identity) return;
-      const resolved = response.urlNormalized ? response.resolvedBaseUrl : baseUrl.trim();
-      if (response.urlNormalized) onNormalize(resolved);
+      const resolved = response.resolvedBaseUrl;
+      if (response.urlNormalized) onNormalize?.(resolved);
       setResult({
-        identity: JSON.stringify([resolved, apiKey.trim()]),
+        identity: response.urlNormalized && onNormalize ? JSON.stringify([resolved, apiKey.trim()]) : identity,
         models: [...response.models].sort((a, b) => Number(b.recommended) - Number(a.recommended)),
         status: [
-          response.urlNormalized ? `已自动补齐为 ${resolved}` : "",
+          response.urlNormalized ? `${onNormalize ? "已自动补齐为" : "已通过以下地址检测"} ${resolved}` : "",
           response.models.length ? `找到 ${response.models.length} 个模型` : "服务未返回模型，可以手动填写",
         ].filter(Boolean).join(" · "),
       });
@@ -58,14 +58,87 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
   placeholder?: string;
 }) {
   const id = useId();
-  return <label className="grid gap-1">
-    {label}
-    <input className={fieldStyle} list={id} spellCheck={false} required={required}
-      placeholder={placeholder} value={value} onChange={(event) => onChange(event.target.value)} />
-    <datalist id={id}>{state.result?.models.map((model) => (
-      <option key={model.id} value={model.id} label={model.recommended ? "推荐" : undefined} />
-    ))}</datalist>
-  </label>;
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [highlight, setHighlight] = useState(-1);
+  const models = state.result?.models.filter(({ id }) => id.toLowerCase().includes(query)) ?? [];
+  const optionId = (index: number) => `${id}-model-${index}`;
+
+  function openList() {
+    setQuery("");
+    setHighlight(-1);
+    setOpen(true);
+  }
+
+  function choose(model: ProviderModelItem_Serialize) {
+    onChange(model.id);
+    setOpen(false);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    } else if (event.key === "Enter" && open && models[highlight]) {
+      event.preventDefault();
+      choose(models[highlight]);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!open) {
+        openList();
+        return;
+      }
+      if (!models.length) return;
+      const next = event.key === "ArrowDown" ? (highlight + 1) % models.length
+        : highlight <= 0 ? models.length - 1 : highlight - 1;
+      setHighlight(next);
+      list.current?.children[next]?.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  return <div className="grid min-w-0 gap-1" onBlur={(event) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+  }}>
+    <label htmlFor={id}>{label}</label>
+    <div className="relative flex items-stretch">
+      <input ref={input} id={id} className={`${fieldStyle} w-full rounded-r-none`} role="combobox"
+        aria-expanded={open} aria-controls={open ? `${id}-models` : undefined} aria-autocomplete="list"
+        aria-activedescendant={open && models[highlight] ? optionId(highlight) : undefined}
+        autoComplete="off" spellCheck={false} required={required} placeholder={placeholder} value={value}
+        onClick={openList} onKeyDown={onKeyDown} onChange={(event) => {
+          onChange(event.target.value);
+          setQuery(event.target.value.trim().toLowerCase());
+          setHighlight(-1);
+          setOpen(true);
+        }} />
+      <button type="button" tabIndex={-1} className={`${fieldStyle} rounded-l-none border-l-0 bg-white`}
+        aria-label={`展开${label}列表`} aria-expanded={open} aria-controls={open ? `${id}-models` : undefined}
+        onClick={() => { input.current?.focus(); openList(); }}>▾</button>
+      {open && <div className="absolute inset-x-0 top-full z-20 mt-1 max-h-56 overflow-auto rounded-md border border-slate-300 bg-white shadow-lg">
+        <ul ref={list} id={`${id}-models`} role="listbox" aria-label={label}>
+          {models.map((model, index) => {
+            const selected = model.id === value;
+            return <li id={optionId(index)} key={model.id} role="option" aria-selected={selected}
+              className={`flex cursor-pointer items-center gap-2 px-2 py-1.5 hover:bg-teal-100 ${
+                index === highlight ? "bg-teal-100" : selected ? "bg-teal-50 font-medium text-teal-900" : ""
+              }`}
+              onMouseDown={(event) => event.preventDefault()} onClick={() => choose(model)}>
+              <span className="min-w-0 flex-1 break-all">{model.id}</span>
+              {model.recommended && <span className="shrink-0 rounded bg-teal-100 px-1 text-xs text-teal-900">推荐</span>}
+              {selected && <span aria-hidden="true">✓</span>}
+            </li>;
+          })}
+        </ul>
+        {!models.length && <p className="px-2 py-1.5 text-slate-600" role="status">
+          {query ? "没有匹配的模型，可继续手动填写" : "暂无检测结果，可手动填写模型"}
+        </p>}
+      </div>}
+    </div>
+  </div>;
 }
 
 export function ReasoningEffortField({ value, onChange }: {
