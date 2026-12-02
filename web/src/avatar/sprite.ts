@@ -1,4 +1,4 @@
-import type { AvatarController } from "./controller";
+import type { AvatarController, AvatarReactionKind, AvatarZone } from "./controller";
 
 // Original, project-owned vector art. The face layers share a single painted silhouette.
 const artwork = `
@@ -89,11 +89,32 @@ export class FallbackSpriteAvatar implements AvatarController {
     return this.svg?.querySelector("[data-head-bounds]")?.getBoundingClientRect() ?? null;
   }
 
-  tap(): void {
+  hitZone(clientX: number, clientY: number): AvatarZone {
+    if (!this.hitTest(clientX, clientY)) return "unknown";
+    const head = this.getHeadBounds();
+    if (head && clientX >= head.left && clientX <= head.right && clientY >= head.top && clientY <= head.bottom) {
+      return clientY <= head.top + head.height * 0.55 ? "head" : "face";
+    }
+    return "body";
+  }
+
+  react(kind: AvatarReactionKind): void {
     clearTimeout(this.tapTimer);
-    this.showEyes("happy");
-    this.playMotion("greet");
-    this.tapTimer = window.setTimeout(() => this.showEyes(this.expression), 550);
+    this.showEyes(kind === "pokeAnnoyed" ? "listening" : "happy");
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      this.sway?.cancel();
+      const keyframes = kind === "headpat"
+        ? [{ transform: "rotate(0deg) scale(1)" }, { transform: "rotate(-4deg) scale(1.02, 0.98)" }, { transform: "rotate(4deg) scale(1.02, 0.98)" }, { transform: "rotate(0deg) scale(1)" }]
+        : kind === "pokeAnnoyed"
+          ? [{ transform: "translateX(0)" }, { transform: "translateX(-4px) rotate(-2deg)" }, { transform: "translateX(4px) rotate(2deg)" }, { transform: "translateX(0)" }]
+          : [{ transform: "rotate(0deg)" }, { transform: "rotate(-3deg) translateY(-3px)" }, { transform: "rotate(0deg)" }];
+      this.sway = this.svg?.firstElementChild?.animate(keyframes, { duration: kind === "headpat" ? 640 : 340 });
+    }
+    this.tapTimer = window.setTimeout(() => this.showEyes(this.expression), kind === "headpat" ? 1200 : 750);
+  }
+
+  tap(): void {
+    this.react("tapBody");
   }
 
   private showEyes(expression: string): void {

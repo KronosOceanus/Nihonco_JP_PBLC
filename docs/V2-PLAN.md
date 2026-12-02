@@ -255,6 +255,11 @@ pub trait Tokenizer: Send + Sync {
 - [x] **桌宠舞台交互精修（Part B）**：移除 `Mock` 等引擎名药丸，按需中文引导资源中心；识别耗时迁至录音键显示（如 `0.32s · 思考中…`）；鼠标中键折叠/展开底部菜单，响应 7 项 DIY 显隐与 3 档陪伴模式；单透明窗内居中气泡支持右键上下拖动（含头顶透明缓冲不裁切）、滚轮独立缩放、背景不透明度与自适应/手动字号设置，以及可开关的左键跨词划选复制（不误触点词查词）；光标轮询仅在命中立绘非透明像素时激活悬停录音快捷键。
 - [x] **M4.5 集成与发布**：全仓 217 项测试 100% 跑绿（`nihonco-core` 176 + `nihonco-audio` 15 + `app-tauri` 26），`--no-default-features`、全仓 Clippy 与前端 `typecheck` / `vite build` 全部 0 错 0 警告；新版 NSIS 安装包 `Nihonco_2.0.0-alpha.0_x64-setup.exe` 实测 **38.38 MiB**（40,245,911 字节，SHA-256 `BCCD041C15976335CFB2AF05C305A5EF0E27F342C62A8185E26DF666C807BBBA`），受限资源检查 `0` 越界；本地打标 `v2-m4.5-done` / `v2.0.0-rc.3`。
 
+### M4.6：独立强锚定气泡窗、Live2D 点击摸头互动、百炼云端语音适配与云端 AI ASR（16 项真机体验闭环）
+- [x] **Wave 1（核心契约与 Rust 底座，`v2-m4.6-locked`）**：新增独立透明无边框 `bubble` 窗与 Rust 强锚定引擎（随桌宠拖拽 160 Hz 同步跟手、松手自动水平回正居中于桌宠中轴、尺寸限幅 `200×90` 至当前显示器工作区面积 **1/8**，绝不单独乱跑）；Live2D 默认帧率升级为 `60 / 60`；默认窥屏黑名单移除 `Nihonco`；`tts_cloud.rs` 自动适配阿里云百炼 `SpeechSynthesizer`（含情绪指令与 `longanlingxin`/`longanlufeng`）并安全透传服务端真实报错；新增 `asr_cloud.rs`（OpenAI 兼容 `POST /audio/transcriptions`）与全模式 `preview_tts`；补齐常开麦冷启动预热状态 `MicStatusDto.warmingUp` + `mic-warmup-ready`、Whisper `asr-engine-updated`、V1 旧模型探测与目录快捷打开 `open_models_dir`；升级 10 角色精简人设与全套中文风格翻译表。
+- [x] **Wave 2 & Wave 3（设置页与独立气泡窗前端）**：全 4 处模型选择升级为自研无障碍 Combobox（替换 `<datalist>`）；视觉模型默认勾选「复用主对话」折叠并高亮提示；语音设置同步共享 `.vvm` 已下载态、展示中文风格名、移除内置模式刷新键、三模式统一试听并支持云端 AI ASR 切换；资源中心顶部统一目录栏/一键打开/复制、V1 Whisper 一键复用、语音包默认折叠、删除所有本地路径长条输入框；独立 `#/bubble` 页面彻底消除横向滚动条，支持普通滚轮竖向滚动、`Ctrl+滚轮` 缩放与半透明百分比角标、四边/四角自由拖边缩放与自动水平回正居中、右键仅上下拖动、左键跨词划选复制与点词查词、智能字号联动及设置页未保存实时预览。
+- [x] **Wave 4（桌宠舞台、Live2D 点击/摸头互动与 Release 绿色版验证）**：`PetPage.tsx` 全面接入独立气泡窗，底部菜单改两排（「语音输入」靠下居中、「语法纠错」开关、中键 350ms 防微动连点、常开麦冷启动期间显示「预热中…」并拦截快捷键、录音超时防卡死）；`live2d.ts` 与 `sprite.ts` 实现部位点击（`HitAreas` + 轮廓兜底）、动作/表情自动发现与物理歪头兜底、头部轻抚「摸头杀」、连戳傲娇彩蛋及本地 0 延迟日语短反应 + VOICEVOX 情绪联动；全仓 **223/223 测试通过**、Clippy 0 警告、`typecheck` / `vite build` 0 错误，Release 绿色版 `C:\nihonco\target\release\Nihonco.exe`（26.58 MiB，受限资产 `0` 越界）已就绪；本地打标 `v2-m4.6-done` / `v2.0.0-rc.4`。
+
 ---
 
 ## 8. 附：V1 核心领域参考对照表（供协作者查阅）

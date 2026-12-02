@@ -1,7 +1,14 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Application, Rectangle, Renderer } from "pixi.js";
 import type { Live2DModel } from "pixi-live2d-display/cubism4";
-import type { AvatarController, AvatarFrameRates } from "./controller";
+import type { AvatarController, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
+
+interface TouchImpulse {
+  kind: AvatarReactionKind;
+  startedAt: number;
+  durationMs: number;
+  sign: number;
+}
 
 interface Live2dOptions {
   corePath: string;
@@ -62,6 +69,11 @@ export class Live2dAvatar implements AvatarController {
   private offsetY = 0;
   private baseY = 0;
   private headBounds: DOMRectReadOnly | null = null;
+  private motionGroups: string[] = [];
+  private expressionNames: string[] = [];
+  private impulse: TouchImpulse | null = null;
+  private expressionRevertTimer = 0;
+  private tiltSign = 1;
 
   constructor(private readonly options: Live2dOptions) {
     this.frameRates = options.frameRates;
@@ -91,6 +103,15 @@ export class Live2dAvatar implements AvatarController {
       if (!(internal instanceof live2d.Cubism4InternalModel)) {
         throw new Error("需要 Cubism 3 或 4 的 .model3.json 模型");
       }
+      // Discover real motion groups & expressions declared by this model3.json.
+      const defs = internal.motionManager.definitions as Record<string, unknown[] | undefined> | undefined;
+      this.motionGroups = defs
+        ? Object.entries(defs).filter(([, list]) => Array.isArray(list) && list.length > 0).map(([name]) => name)
+        : [];
+      const exprDefs = (internal.motionManager.expressionManager?.definitions ?? []) as Array<{ Name?: string; name?: string }>;
+      this.expressionNames = exprDefs
+        .map((item) => item?.Name ?? item?.name ?? "")
+        .filter((name) => name.length > 0);
       // Use the neutral silhouette so empty canvas margins and idle animations do not move bubbles.
       let silhouette: Rectangle | undefined;
       const meshBounds = new pixi.Rectangle();
@@ -133,11 +154,55 @@ export class Live2dAvatar implements AvatarController {
         gazeX += (this.lookTarget.x - gazeX) * blend;
         gazeY += (this.lookTarget.y - gazeY) * blend;
         const core = internal.coreModel;
-        core.addParameterValueById("ParamAngleX", gazeX * 30);
-        core.addParameterValueById("ParamAngleY", gazeY * 30);
+        let addAngleX = gazeX * 30;
+        let addAngleY = gazeY * 30;
+        let addAngleZ = 0;
+        let addBodyX = gazeX * 10;
+        let addBodyZ = 0;
+        if (this.impulse) {
+          const elapsed = performance.now() - this.impulse.startedAt;
+          if (elapsed >= this.impulse.durationMs) {
+            this.impulse = null;
+          } else {
+            const t = elapsed / this.impulse.durationMs;
+            const env = Math.sin(Math.PI * t);
+            const s = this.impulse.sign;
+            if (this.impulse.kind === "headpat") {
+              const sway = Math.sin(t * Math.PI * 3);
+              addAngleZ += sway * 11 * env;
+              addAngleY += 6 * env;
+              addBodyZ += sway * 3 * env;
+              core.addParameterValueById("ParamEyeLSmile", 0.85 * env);
+              core.addParameterValueById("ParamEyeRSmile", 0.85 * env);
+              core.addParameterValueById("ParamCheek", 0.7 * env);
+            } else if (this.impulse.kind === "tapHead") {
+              addAngleZ += s * 13 * env;
+              addAngleY += -7 * Math.sin(t * Math.PI * 2) * env;
+              core.addParameterValueById("ParamEyeLSmile", 0.65 * env);
+              core.addParameterValueById("ParamEyeRSmile", 0.65 * env);
+            } else if (this.impulse.kind === "tapFace") {
+              addAngleZ += s * 10 * env;
+              addAngleX += s * 8 * env;
+              core.addParameterValueById("ParamCheek", 0.85 * env);
+            } else if (this.impulse.kind === "pokeAnnoyed") {
+              const shake = Math.sin(t * Math.PI * 4);
+              addAngleX += shake * 18 * env;
+              addAngleZ += shake * 6 * env;
+              addBodyX += shake * 5 * env;
+            } else {
+              addAngleZ += s * 8 * env;
+              addBodyX += s * 7 * env;
+              addBodyZ += s * 4 * env;
+            }
+          }
+        }
+        core.addParameterValueById("ParamAngleX", addAngleX);
+        core.addParameterValueById("ParamAngleY", addAngleY);
+        core.addParameterValueById("ParamAngleZ", addAngleZ);
         core.addParameterValueById("ParamEyeBallX", gazeX);
         core.addParameterValueById("ParamEyeBallY", gazeY);
-        core.addParameterValueById("ParamBodyAngleX", gazeX * 10);
+        core.addParameterValueById("ParamBodyAngleX", addBodyX);
+        core.addParameterValueById("ParamBodyAngleZ", addBodyZ);
       };
       internal.on("beforeModelUpdate", () => {
         internal.coreModel.setParameterValueById("ParamMouthOpenY", this.mouth);
@@ -219,16 +284,115 @@ export class Live2dAvatar implements AvatarController {
     );
   }
 
+  hitZone(clientX: number, clientY: number): AvatarZone {
+    if (!this.hitTest(clientX, clientY)) return "unknown";
+    const { model, renderer } = this;
+    if (model && renderer) {
+      const rect = renderer.view.getBoundingClientRect();
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      try {
+        const areas = model.hitTest(localX, localY);
+        for (const area of areas) {
+          const lower = area.toLowerCase();
+          if (lower.includes("head") || lower.includes("hair") || lower.includes("ear")) return "head";
+          if (lower.includes("face") || lower.includes("cheek") || lower.includes("eye") || lower.includes("mouth")) return "face";
+          if (lower.includes("body") || lower.includes("chest") || lower.includes("arm") || lower.includes("hand") || lower.includes("skirt")) return "body";
+        }
+      } catch {
+        // Model may not define HitAreas; fall through to silhouette headBounds fallback.
+      }
+    }
+    const head = this.getHeadBounds();
+    if (head && clientX >= head.left && clientX <= head.right && clientY >= head.top && clientY <= head.bottom) {
+      return clientY <= head.top + head.height * 0.55 ? "head" : "face";
+    }
+    return "body";
+  }
+
+  react(kind: AvatarReactionKind): void {
+    this.tiltSign = -this.tiltSign;
+    this.impulse = {
+      kind,
+      startedAt: performance.now(),
+      durationMs: kind === "headpat" ? 1150 : kind === "pokeAnnoyed" ? 680 : 580,
+      sign: this.tiltSign,
+    };
+    const motionPatterns: Record<AvatarReactionKind, string[]> = {
+      headpat: ["head", "flick_head", "happy", "tap"],
+      tapHead: ["head", "flick_head", "tap_head", "tap"],
+      tapFace: ["face", "cheek", "shy", "tap"],
+      tapBody: ["tap_body", "tapbody", "body", "tap"],
+      pokeAnnoyed: ["shake", "angry", "flick", "tap"],
+    };
+    const matchedMotion = this.findMotionGroup(motionPatterns[kind]);
+    if (matchedMotion) this.playMotion(matchedMotion);
+
+    const exprPatterns: Record<AvatarReactionKind, string[]> = {
+      headpat: ["happy", "smile", "joy", "shy", "blush"],
+      tapHead: ["happy", "smile", "joy"],
+      tapFace: ["shy", "blush", "surprise", "happy"],
+      tapBody: ["surprise", "happy", "smile"],
+      pokeAnnoyed: ["angry", "pout", "sad", "annoy"],
+    };
+    const matchedExpr = this.findExpression(exprPatterns[kind]);
+    if (matchedExpr) {
+      clearTimeout(this.expressionRevertTimer);
+      this.model?.expression(matchedExpr).catch(() => undefined);
+      this.expressionRevertTimer = window.setTimeout(() => {
+        const neutral = this.findExpression(["neutral", "normal", "default"]);
+        if (neutral) this.model?.expression(neutral).catch(() => undefined);
+      }, 1800);
+    }
+  }
+
+  private findMotionGroup(patterns: string[]): string | undefined {
+    for (const pattern of patterns) {
+      const found = this.motionGroups.find((group) => group.toLowerCase().includes(pattern));
+      if (found) return found;
+    }
+    return this.motionGroups.find((group) => !group.toLowerCase().includes("idle"));
+  }
+
+  private findExpression(patterns: string[]): string | undefined {
+    for (const pattern of patterns) {
+      const found = this.expressionNames.find((name) => name.toLowerCase().includes(pattern));
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   tap(): void {
-    this.playMotion("TapBody");
+    this.react("tapBody");
   }
 
   setExpression(name: string): void {
-    this.model?.expression(name).catch(this.options.onError);
+    if (!this.model || !this.expressionNames.length) return;
+    const lower = name.trim().toLowerCase();
+    const aliasMap: Record<string, string[]> = {
+      happy: ["happy", "smile", "joy", "glad"],
+      shy: ["shy", "blush", "embarrass"],
+      annoyed: ["angry", "pout", "annoy"],
+      sad: ["sad", "cry", "sorrow"],
+      surprised: ["surprise", "shock"],
+      listening: ["listen", "think", "curious", "neutral", "normal"],
+      neutral: ["neutral", "normal", "default"],
+    };
+    const resolved = this.expressionNames.find((item) => item.toLowerCase() === lower)
+      ?? this.findExpression(aliasMap[lower] ?? [lower]);
+    if (resolved) {
+      this.model.expression(resolved).catch(() => undefined);
+    }
   }
 
   playMotion(group: string, index?: number): void {
-    this.model?.motion(group, index).catch(this.options.onError);
+    if (!this.model || !this.motionGroups.length) return;
+    const lower = group.trim().toLowerCase();
+    const resolved = this.motionGroups.find((item) => item.toLowerCase() === lower)
+      ?? this.motionGroups.find((item) => item.toLowerCase().includes(lower));
+    if (resolved) {
+      this.model.motion(resolved, index).catch(() => undefined);
+    }
   }
 
   hitTest(clientX: number, clientY: number): boolean {
@@ -250,6 +414,10 @@ export class Live2dAvatar implements AvatarController {
 
   dispose(): void {
     this.generation++;
+    clearTimeout(this.expressionRevertTimer);
+    this.impulse = null;
+    this.motionGroups = [];
+    this.expressionNames = [];
     this.observer?.disconnect();
     this.observer = null;
     if (this.model) {

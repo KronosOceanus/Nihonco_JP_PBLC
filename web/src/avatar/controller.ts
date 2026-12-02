@@ -1,4 +1,6 @@
 export type AvatarFrameRates = readonly [active: number, idle: number];
+export type AvatarZone = "head" | "face" | "body" | "unknown";
+export type AvatarReactionKind = "tapHead" | "tapFace" | "tapBody" | "headpat" | "pokeAnnoyed";
 
 /**
  * Pure TypeScript avatar controller interface, strictly isolated from React's render tree.
@@ -12,6 +14,8 @@ export interface AvatarController {
   setLookTarget(clientX: number, clientY: number): void;
   setOffsetY(offsetY: number): void;
   getHeadBounds(): DOMRectReadOnly | null;
+  hitZone?(clientX: number, clientY: number): AvatarZone;
+  react?(kind: AvatarReactionKind): void;
   tap(): void;
   setExpression(name: string): void;
   playMotion(group: string, index?: number): void;

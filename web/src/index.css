@@ -222,7 +222,16 @@ input, textarea, [contenteditable="true"] {
   color: #7d2936;
 }
 
-.pet-toolbar,
+.pet-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.pet-toolbar-aux,
+.pet-toolbar-main,
 .pet-chat-input {
   display: flex;
   justify-content: center;
@@ -230,6 +239,10 @@ input, textarea, [contenteditable="true"] {
   align-items: center;
   gap: 4px;
   max-width: 100%;
+}
+
+.pet-toolbar-main {
+  gap: 6px;
 }
 
 .pet-chat-input {
