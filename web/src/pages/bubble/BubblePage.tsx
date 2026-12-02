@@ -4,8 +4,9 @@ import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type Loo
 import { errorMessage } from "../../errors";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
-  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_SPEAK_EVENT,
-  type BubbleContentPayload, type BubblePreviewPayload,
+  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_INTERACTION_EVENT,
+  BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_SPEAK_EVENT,
+  type BubbleContentPayload, type BubbleInteractionPayload, type BubblePreviewPayload,
 } from "./bubbleProtocol";
 
 const defaultWidth = 360;
@@ -70,20 +71,25 @@ function dragGeometry(base: BubbleGeometryDto, edge: ResizeEdge, dx: number, dy:
 }
 
 function bindBubbleMotion(element: HTMLElement, callbacks: {
+  getCurrentFontSizePx: () => number;
   onResize: (fontSizePx: number) => boolean;
   onZoom: (percent: number) => void;
+  onInteraction: (active: boolean) => void;
   onSave: (bubble: BubbleConfig_Serialize) => void;
   onError: (error: unknown) => void;
 }) {
-  type GeometryRequest = { target: Geometry; resize: boolean };
+  type FontAnchor = { fontSizePx: number; ratio: number };
+  type GeometryRequest = { target: Geometry; anchor: FontAnchor };
   let mounted = true;
   let geometry: BubbleGeometryDto | undefined;
   let pending: GeometryRequest | undefined;
   let inFlight: GeometryRequest | undefined;
-  let gesture: { pointerId: number; x: number; y: number; start: BubbleGeometryDto; edge?: ResizeEdge } | undefined;
+  let gesture: { pointerId: number; x: number; y: number; start: BubbleGeometryDto; edge: ResizeEdge; anchor: FontAnchor } | undefined;
+  let nativeDragging = false;
   let running = false;
-  let frame = 0;
-  let wheelTimer = 0;
+  let frame: number | undefined;
+  let wheelAnchor: FontAnchor | undefined;
+  let wheelTimer: number | undefined;
   let refreshRequested = false;
   let saveRequested = false;
   let sizeChanged = false;
@@ -95,14 +101,19 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
     schedule();
   }
 
+  function canRefreshGeometry() {
+    return !saveRequested && !pending && !inFlight && !sizeChanged && !offsetChanged &&
+      !nativeDragging && !gesture && !wheelAnchor;
+  }
+
   function schedule() {
-    if (!mounted || running || frame) return;
-    if (!pending && !saveRequested && !(refreshRequested && !gesture && !wheelTimer)) return;
+    if (!mounted || running || nativeDragging || frame !== undefined) return;
+    if (!pending && !saveRequested && !(refreshRequested && canRefreshGeometry())) return;
     // Throttle updates and retain the newest target while native IPC is busy.
-    frame = window.setTimeout(() => {
-      frame = 0;
-      void flush();
-    }, 16);
+    frame = window.requestAnimationFrame(() => {
+      frame = undefined;
+      if (!nativeDragging && !running) void flush();
+    });
   }
 
   async function flush() {
@@ -112,18 +123,17 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
     running = true;
     try {
       if (request && geometry) {
-        const { width, height, offsetY, scale } = request.target;
+        const { target: { width, height, offsetY, scale }, anchor } = request;
         const before = geometry;
         const applied = await commands.setBubbleGeometry(width, height, offsetY ?? 0, scale ?? 1, true);
+        if (!mounted) return;
         geometry = applied;
-        if (request.resize && mounted) {
-          const ratio = sizeRatio(applied);
-          callbacks.onZoom(Math.round(100 * ratio));
-          if (applied.width !== before.width || applied.height !== before.height) {
-            sizeChanged = true;
-            const fontSize = clamp(Math.round(defaultFontSize * ratio), 11, 28);
-            autoFontSize = callbacks.onResize(fontSize) ? fontSize : undefined;
-          }
+        const ratio = sizeRatio(applied);
+        callbacks.onZoom(Math.round(100 * ratio));
+        if (applied.width !== before.width || applied.height !== before.height) {
+          sizeChanged = true;
+          const fontSize = clamp(Math.round(anchor.fontSizePx * (ratio / anchor.ratio)), 11, 28);
+          autoFontSize = callbacks.onResize(fontSize) ? fontSize : undefined;
         }
         if (applied.offsetY !== before.offsetY) offsetChanged = true;
       } else if (saveRequested) {
@@ -148,15 +158,12 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
         offsetChanged = false;
         autoFontSize = undefined;
         callbacks.onSave(saved.petUi.bubble);
-      } else if (refreshRequested && !gesture && !wheelTimer) {
+      } else if (refreshRequested && canRefreshGeometry()) {
         refreshRequested = false;
         const refreshed = await commands.getBubbleGeometry();
-        if (sizeChanged && (refreshed.width !== geometry?.width || refreshed.height !== geometry?.height)) {
-          sizeChanged = false;
-          autoFontSize = undefined;
-        }
-        if (offsetChanged && refreshed.offsetY !== geometry?.offsetY) offsetChanged = false;
-        geometry = refreshed;
+        // A resize may start while the geometry read is in flight.
+        if (canRefreshGeometry()) geometry = refreshed;
+        else refreshRequested = true;
       }
     } catch (error) {
       callbacks.onError(error);
@@ -173,9 +180,13 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
     return latest ? { ...geometry, ...latest.target } : geometry;
   }
 
-  function queue(target: Geometry, resize: boolean) {
-    pending = { target, resize: resize || !!pending?.resize };
+  function queue(target: Geometry, anchor: FontAnchor) {
+    pending = { target, anchor };
     schedule();
+  }
+
+  function fontAnchor(start: Geometry): FontAnchor {
+    return { fontSizePx: callbacks.getCurrentFontSizePx(), ratio: sizeRatio(start) };
   }
 
   function requestSave() {
@@ -183,47 +194,77 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
     schedule();
   }
 
+  async function dragNative() {
+    nativeDragging = true;
+    callbacks.onInteraction(true);
+    try {
+      const moved = await commands.beginBubbleDrag();
+      if (!mounted) return;
+      geometry = moved;
+      offsetChanged = true;
+      saveRequested = true;
+    } catch (error) {
+      callbacks.onError(error);
+    } finally {
+      nativeDragging = false;
+      if (mounted) {
+        callbacks.onInteraction(false);
+        // The drag can end as the window hides and animation frames pause.
+        if (saveRequested) void flush();
+        else schedule();
+      }
+    }
+  }
+
   function onWheel(event: WheelEvent) {
     if (!event.ctrlKey) return;
     event.preventDefault();
     const base = targetGeometry();
-    if (!base || !event.deltaY || gesture) return;
-    queue(wheelGeometry(base, event.deltaY < 0), true);
+    if (!base || !event.deltaY || gesture || nativeDragging) return;
+    if (!wheelAnchor) {
+      if (pending || inFlight) return;
+      wheelAnchor = fontAnchor(base);
+      callbacks.onInteraction(true);
+    }
     saveRequested = false;
+    queue(wheelGeometry(base, event.deltaY < 0), wheelAnchor);
     window.clearTimeout(wheelTimer);
     wheelTimer = window.setTimeout(() => {
-      wheelTimer = 0;
+      wheelTimer = undefined;
+      wheelAnchor = undefined;
+      callbacks.onInteraction(false);
       requestSave();
     }, 300);
   }
 
   function onPointerDown(event: PointerEvent) {
-    const base = targetGeometry();
     const target = event.target;
-    if (!base || gesture || !(target instanceof Element)) return;
+    if (!(target instanceof Element) || gesture || wheelAnchor || nativeDragging) return;
+    if (event.button === 2 && !target.closest("button, a, [role=button]")) {
+      if (running || pending || saveRequested) return;
+      event.preventDefault();
+      void dragNative();
+      return;
+    }
     const edge = target.closest<HTMLElement>("[data-resize-edge]")?.dataset.resizeEdge as ResizeEdge | undefined;
-    const resize = event.button === 0 && edge;
-    const move = event.button === 2 && !target.closest("button, a, [role=button]");
-    if (!resize && !move) return;
+    if (event.button !== 0 || !edge || !geometry || pending || inFlight) return;
     event.preventDefault();
     element.setPointerCapture(event.pointerId);
-    window.clearTimeout(wheelTimer);
-    wheelTimer = 0;
     saveRequested = false;
-    gesture = { pointerId: event.pointerId, x: event.screenX, y: event.screenY, start: base, edge: resize || undefined };
+    gesture = { pointerId: event.pointerId, x: event.screenX, y: event.screenY, start: geometry, edge, anchor: fontAnchor(geometry) };
+    callbacks.onInteraction(true);
   }
 
   function onPointerMove(event: PointerEvent) {
     if (gesture?.pointerId !== event.pointerId) return;
-    const { start, edge } = gesture;
+    const { start, edge, anchor } = gesture;
     const dx = event.screenX - gesture.x;
     const dy = event.screenY - gesture.y;
     // Screen coordinates stay stable as the window moves under pointer capture.
-    const next = edge ? dragGeometry(start, edge, dx, dy)
-      : { ...start, offsetY: clamp((start.offsetY ?? 0) + dy, -360, 360) };
+    const next = dragGeometry(start, edge, dx, dy);
     const previous = targetGeometry();
-    if (previous && (next.width !== previous.width || next.height !== previous.height || next.offsetY !== previous.offsetY)) {
-      queue(next, !!edge);
+    if (previous && (next.width !== previous.width || next.height !== previous.height)) {
+      queue(next, anchor);
     }
   }
 
@@ -232,6 +273,7 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
     if (event.type === "pointerup") onPointerMove(event);
     gesture = undefined;
     if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
+    callbacks.onInteraction(false);
     requestSave();
   }
 
@@ -244,7 +286,7 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
 
   return { refresh, dispose() {
     mounted = false;
-    window.clearTimeout(frame);
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
     window.clearTimeout(wheelTimer);
     element.removeEventListener("wheel", onWheel);
     element.removeEventListener("pointerdown", onPointerDown);
@@ -306,6 +348,7 @@ export function BubblePage() {
   const scroll = useRef<HTMLDivElement>(null);
   const lookupCard = useRef<HTMLElement>(null);
   const closeWindow = useRef<() => void>(() => undefined);
+  const updateLookupInteraction = useRef<(open: boolean) => void>(() => undefined);
   const lookupRevision = useRef(0);
   const press = useRef<{ pointerId: number; x: number; y: number; moved: boolean }>(null);
   const [content, setContent] = useState(emptyContent);
@@ -316,6 +359,8 @@ export function BubblePage() {
   const [error, setError] = useState("");
   const appearance = preview ?? savedAppearance;
   const renderedContent = preview && content.kind === "empty" ? previewContent : content;
+  const compact = !lookup && !error && (renderedContent.kind === "touch" ||
+    (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
 
   useEffect(() => {
     const element = panel.current;
@@ -328,26 +373,84 @@ export function BubblePage() {
     let showingSample = false;
     let closing = false;
     let visibility = Promise.resolve();
+    let hovered = false;
+    let selected = false;
+    let lookupOpen = false;
+    let moving = false;
+    let interactionActive = false;
+    let interactionQueue = Promise.resolve();
 
     const report = (error: unknown) => { if (mounted) setError(errorMessage(error)); };
+
+    function emitInteraction(active: boolean, force = false) {
+      if (!force && active === interactionActive) return;
+      interactionActive = active;
+      const payload: BubbleInteractionPayload = { active };
+      interactionQueue = interactionQueue.then(() => emitTo("pet", BUBBLE_INTERACTION_EVENT, payload)).catch(report);
+    }
+
+    function syncInteraction() {
+      emitInteraction(!closing && !document.hidden && (current.kind !== "empty" || showingSample) &&
+        (hovered || selected || lookupOpen || moving));
+    }
+
+    function onPointerEnter() {
+      hovered = true;
+      syncInteraction();
+    }
+
+    function onPointerLeave() {
+      hovered = false;
+      syncInteraction();
+    }
+
+    function onSelectionChange() {
+      selected = !!window.getSelection()?.toString().trim();
+      syncInteraction();
+    }
+
+    const onVisibilityChange = () => {
+      hovered = !document.hidden && element.matches(":hover");
+      onSelectionChange();
+    };
+
+    updateLookupInteraction.current = (open) => {
+      lookupOpen = open;
+      syncInteraction();
+    };
+    element.addEventListener("pointerenter", onPointerEnter);
+    element.addEventListener("pointerleave", onPointerLeave);
+    document.addEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     const applySaved = (appearance: Appearance) => {
       if (!mounted) return;
       saved = appearance;
       setSavedAppearance(saved);
     };
     const motion = bindBubbleMotion(element, {
+      getCurrentFontSizePx: () => (draft ?? saved).fontSizePx,
       onResize(fontSizePx) {
-        if ((draft ?? saved).fontSizeMode !== "auto") return false;
-        if (draft) {
-          draft = { ...draft, fontSizePx };
-          setPreview(draft);
-        } else {
-          setSavedAppearance({ ...saved, fontSizePx });
+        const appearance = draft ?? saved;
+        if (appearance.fontSizeMode !== "auto") return false;
+        if (fontSizePx !== appearance.fontSizePx) {
+          if (draft) {
+            draft = { ...draft, fontSizePx };
+            setPreview(draft);
+          } else {
+            configRevision++;
+            applySaved({ ...saved, fontSizePx });
+          }
+          void emitTo("settings", BUBBLE_FONT_SIZE_SYNCED_EVENT, { fontSizePx }).catch(report);
         }
         // Resizing during a settings preview never persists its unsaved font mode.
         return saved.fontSizeMode === "auto";
       },
       onZoom: (percent) => setZoomBadge((previous) => ({ percent, revision: (previous?.revision ?? 0) + 1 })),
+      onInteraction: (active) => {
+        moving = active;
+        syncInteraction();
+      },
       onSave: (bubble) => { configRevision++; applySaved(bubble); },
       onError: report,
     });
@@ -373,8 +476,10 @@ export function BubblePage() {
         if (!showingSample || !draft || current.kind !== "empty") return;
         try {
           await commands.setBubbleVisible(true);
+          if (mounted) onVisibilityChange();
         } catch (error) {
           showingSample = false;
+          syncInteraction();
           report(error);
         }
       });
@@ -391,6 +496,11 @@ export function BubblePage() {
       setContent(next);
       if (next.kind !== "empty") showingSample = false;
       else showSample();
+      if (next.kind === "empty" && !showingSample) {
+        hovered = false;
+        selected = false;
+      }
+      syncInteraction();
     }
 
     closeWindow.current = () => {
@@ -398,6 +508,9 @@ export function BubblePage() {
       closing = true;
       const dismissed = current;
       showingSample = false;
+      hovered = false;
+      selected = false;
+      emitInteraction(false, true);
       queueVisibility(async () => {
         try {
           await commands.setBubbleVisible(false);
@@ -405,6 +518,7 @@ export function BubblePage() {
           await emitTo("pet", BUBBLE_CLOSED_EVENT);
         } finally {
           closing = false;
+          if (mounted) syncInteraction();
         }
       });
     };
@@ -424,6 +538,7 @@ export function BubblePage() {
             if (!draft && current.kind === "empty") await commands.setBubbleVisible(false);
           });
         }
+        syncInteraction();
       }),
       listen("pet-config-updated", () => {
         if (!mounted) return;
@@ -437,15 +552,23 @@ export function BubblePage() {
     return () => {
       mounted = false;
       lookupRevision.current++;
+      updateLookupInteraction.current = () => undefined;
       motion.dispose();
+      element.removeEventListener("pointerenter", onPointerEnter);
+      element.removeEventListener("pointerleave", onPointerLeave);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      emitInteraction(false);
       for (const subscription of subscriptions) void subscription.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
 
   const lookupQuery = lookup?.query;
+  const lookupOpen = !!lookup;
   useEffect(() => {
+    updateLookupInteraction.current(lookupOpen);
     if (lookupQuery) lookupCard.current?.scrollIntoView({ block: "nearest" });
-  }, [lookupQuery]);
+  }, [lookupOpen, lookupQuery]);
 
   async function lookupWord(query: string) {
     const revision = ++lookupRevision.current;
@@ -492,6 +615,7 @@ export function BubblePage() {
   }
 
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
+    data-compact={compact ? "true" : "false"}
     style={{ "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity, fontSize: appearance.fontSizePx } as CSSProperties}
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>

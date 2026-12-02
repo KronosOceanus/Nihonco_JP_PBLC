@@ -435,6 +435,21 @@ body.bubble-route #root {
   gap: 6px;
 }
 
+.bubble-window[data-compact="true"] .bubble-scroll {
+  display: flex;
+  flex-direction: column;
+  scrollbar-gutter: stable both-edges;
+}
+
+.bubble-window[data-compact="true"] .bubble-message {
+  margin: auto;
+  text-align: center;
+}
+
+.bubble-window[data-compact="true"] .bubble-badge {
+  justify-self: center;
+}
+
 .bubble-window p {
   white-space: pre-wrap;
 }

@@ -5,6 +5,10 @@ export const BUBBLE_PREVIEW_EVENT = "bubble-preview";
 export const BUBBLE_READY_EVENT = "bubble-ready";
 export const BUBBLE_CLOSED_EVENT = "bubble-closed";
 export const BUBBLE_SPEAK_EVENT = "bubble-speak";
+export const BUBBLE_INTERACTION_EVENT = "bubble-interaction";
+export const BUBBLE_FONT_SIZE_SYNCED_EVENT = "bubble-font-size-synced";
+
+export type BubbleInteractionPayload = { active: boolean };
 
 export type BubbleContentPayload = {
   kind: "empty" | "status" | "chat" | "screenPeek" | "touch";
