@@ -1,0 +1,537 @@
+import { emitTo, listen } from "@tauri-apps/api/event";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type LookupResult_Serialize } from "../../bindings";
+import { errorMessage } from "../../errors";
+import { JapaneseText } from "../pet/JapaneseText";
+import {
+  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_SPEAK_EVENT,
+  type BubbleContentPayload, type BubblePreviewPayload,
+} from "./bubbleProtocol";
+
+const defaultWidth = 360;
+const defaultHeight = 220;
+const defaultFontSize = 14;
+const minWidth = 200;
+const minHeight = 90;
+const resizeEdges = ["n", "e", "s", "w", "ne", "se", "sw", "nw"] as const;
+type ResizeEdge = typeof resizeEdges[number];
+type Geometry = Pick<BubbleGeometryDto, "width" | "height" | "offsetY" | "scale">;
+type Preview = Extract<BubblePreviewPayload, { active: true }>;
+type Appearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
+
+const defaultAppearance: Appearance = { opacity: 0.94, fontSizePx: defaultFontSize, fontSizeMode: "auto", allowTextSelect: true };
+const emptyContent: BubbleContentPayload = { kind: "empty" };
+const previewContent: BubbleContentPayload = {
+  kind: "chat",
+  replyJp: "今日も一緒に日本語を楽しもう！",
+  replyZh: "今天也一起享受日语学习吧！",
+  ruby: [
+    { text: "今日", reading: "きょう" }, { text: "も", reading: null }, { text: "一緒", reading: "いっしょ" },
+    { text: "に", reading: null }, { text: "日本語", reading: "にほんご" }, { text: "を", reading: null },
+    { text: "楽", reading: "たの" }, { text: "しもう！", reading: null },
+  ],
+};
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function sizeRatio({ width, height }: Geometry) {
+  return Math.sqrt((width * height) / (defaultWidth * defaultHeight));
+}
+
+function sizedGeometry(base: Geometry, width: number, height: number): Geometry {
+  const next = { ...base, width, height };
+  return { ...next, scale: clamp(sizeRatio(next), 0.55, 2.2) };
+}
+
+function wheelGeometry(base: BubbleGeometryDto, grow: boolean): Geometry {
+  const { width, height, maxWidth, maxHeight, maxArea } = base;
+  const smallest = Math.max(minWidth / width, minHeight / height);
+  const largest = Math.min(maxWidth / width, maxHeight / height, Math.sqrt(maxArea / (width * height)));
+  const factor = clamp(grow ? 1.15 : 1 / 1.15, smallest, largest);
+  if (factor === 1) return base;
+  const round = factor === largest ? Math.floor : Math.round;
+  return sizedGeometry(base, round(width * factor), round(height * factor));
+}
+
+function dragGeometry(base: BubbleGeometryDto, edge: ResizeEdge, dx: number, dy: number): Geometry {
+  // Horizontal edges move symmetrically around the pet's center line.
+  const horizontal = edge.includes("e") ? 1 : edge.includes("w") ? -1 : 0;
+  const vertical = edge.includes("s") ? 1 : edge.includes("n") ? -1 : 0;
+  const maxWidth = vertical ? base.maxWidth : Math.min(base.maxWidth, Math.floor(base.maxArea / base.height));
+  const maxHeight = horizontal ? base.maxHeight : Math.min(base.maxHeight, Math.floor(base.maxArea / base.width));
+  const width = clamp(Math.round(base.width + 2 * horizontal * dx), minWidth, maxWidth);
+  const height = clamp(Math.round(base.height + vertical * dy), minHeight, maxHeight);
+  const factor = Math.min(1, Math.sqrt(base.maxArea / (width * height)));
+  const fitHeight = Math.max(minHeight, Math.floor(height * factor));
+  const fitWidth = clamp(Math.floor(width * factor), minWidth, Math.floor(base.maxArea / fitHeight));
+  return sizedGeometry(base, fitWidth, fitHeight);
+}
+
+function bindBubbleMotion(element: HTMLElement, callbacks: {
+  onResize: (fontSizePx: number) => boolean;
+  onZoom: (percent: number) => void;
+  onSave: (bubble: BubbleConfig_Serialize) => void;
+  onError: (error: unknown) => void;
+}) {
+  type GeometryRequest = { target: Geometry; resize: boolean };
+  let mounted = true;
+  let geometry: BubbleGeometryDto | undefined;
+  let pending: GeometryRequest | undefined;
+  let inFlight: GeometryRequest | undefined;
+  let gesture: { pointerId: number; x: number; y: number; start: BubbleGeometryDto; edge?: ResizeEdge } | undefined;
+  let running = false;
+  let frame = 0;
+  let wheelTimer = 0;
+  let refreshRequested = false;
+  let saveRequested = false;
+  let sizeChanged = false;
+  let offsetChanged = false;
+  let autoFontSize: number | undefined;
+
+  function refresh() {
+    refreshRequested = true;
+    schedule();
+  }
+
+  function schedule() {
+    if (!mounted || running || frame) return;
+    if (!pending && !saveRequested && !(refreshRequested && !gesture && !wheelTimer)) return;
+    // Throttle updates and retain the newest target while native IPC is busy.
+    frame = window.setTimeout(() => {
+      frame = 0;
+      void flush();
+    }, 16);
+  }
+
+  async function flush() {
+    const request = pending;
+    pending = undefined;
+    inFlight = request;
+    running = true;
+    try {
+      if (request && geometry) {
+        const { width, height, offsetY, scale } = request.target;
+        const before = geometry;
+        const applied = await commands.setBubbleGeometry(width, height, offsetY ?? 0, scale ?? 1, true);
+        geometry = applied;
+        if (request.resize && mounted) {
+          const ratio = sizeRatio(applied);
+          callbacks.onZoom(Math.round(100 * ratio));
+          if (applied.width !== before.width || applied.height !== before.height) {
+            sizeChanged = true;
+            const fontSize = clamp(Math.round(defaultFontSize * ratio), 11, 28);
+            autoFontSize = callbacks.onResize(fontSize) ? fontSize : undefined;
+          }
+        }
+        if (applied.offsetY !== before.offsetY) offsetChanged = true;
+      } else if (saveRequested) {
+        saveRequested = false;
+        if (!geometry || (!sizeChanged && !offsetChanged)) return;
+        const latest = await commands.getConfig();
+        const { width, height, scale, offsetY } = geometry;
+        const bubble = latest.petUi.bubble;
+        const saved = await commands.updateConfig({
+          ...latest,
+          petUi: {
+            ...latest.petUi,
+            bubble: {
+              ...bubble,
+              ...(sizeChanged ? { width, height, scale } : {}),
+              ...(offsetChanged ? { offsetY } : {}),
+              ...(autoFontSize !== undefined && bubble.fontSizeMode === "auto" ? { fontSizePx: autoFontSize } : {}),
+            },
+          },
+        }, "petUi");
+        sizeChanged = false;
+        offsetChanged = false;
+        autoFontSize = undefined;
+        callbacks.onSave(saved.petUi.bubble);
+      } else if (refreshRequested && !gesture && !wheelTimer) {
+        refreshRequested = false;
+        const refreshed = await commands.getBubbleGeometry();
+        if (sizeChanged && (refreshed.width !== geometry?.width || refreshed.height !== geometry?.height)) {
+          sizeChanged = false;
+          autoFontSize = undefined;
+        }
+        if (offsetChanged && refreshed.offsetY !== geometry?.offsetY) offsetChanged = false;
+        geometry = refreshed;
+      }
+    } catch (error) {
+      callbacks.onError(error);
+    } finally {
+      running = false;
+      inFlight = undefined;
+      schedule();
+    }
+  }
+
+  function targetGeometry() {
+    if (!geometry) return;
+    const latest = pending ?? inFlight;
+    return latest ? { ...geometry, ...latest.target } : geometry;
+  }
+
+  function queue(target: Geometry, resize: boolean) {
+    pending = { target, resize: resize || !!pending?.resize };
+    schedule();
+  }
+
+  function requestSave() {
+    saveRequested = true;
+    schedule();
+  }
+
+  function onWheel(event: WheelEvent) {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    const base = targetGeometry();
+    if (!base || !event.deltaY || gesture) return;
+    queue(wheelGeometry(base, event.deltaY < 0), true);
+    saveRequested = false;
+    window.clearTimeout(wheelTimer);
+    wheelTimer = window.setTimeout(() => {
+      wheelTimer = 0;
+      requestSave();
+    }, 300);
+  }
+
+  function onPointerDown(event: PointerEvent) {
+    const base = targetGeometry();
+    const target = event.target;
+    if (!base || gesture || !(target instanceof Element)) return;
+    const edge = target.closest<HTMLElement>("[data-resize-edge]")?.dataset.resizeEdge as ResizeEdge | undefined;
+    const resize = event.button === 0 && edge;
+    const move = event.button === 2 && !target.closest("button, a, [role=button]");
+    if (!resize && !move) return;
+    event.preventDefault();
+    element.setPointerCapture(event.pointerId);
+    window.clearTimeout(wheelTimer);
+    wheelTimer = 0;
+    saveRequested = false;
+    gesture = { pointerId: event.pointerId, x: event.screenX, y: event.screenY, start: base, edge: resize || undefined };
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    if (gesture?.pointerId !== event.pointerId) return;
+    const { start, edge } = gesture;
+    const dx = event.screenX - gesture.x;
+    const dy = event.screenY - gesture.y;
+    // Screen coordinates stay stable as the window moves under pointer capture.
+    const next = edge ? dragGeometry(start, edge, dx, dy)
+      : { ...start, offsetY: clamp((start.offsetY ?? 0) + dy, -360, 360) };
+    const previous = targetGeometry();
+    if (previous && (next.width !== previous.width || next.height !== previous.height || next.offsetY !== previous.offsetY)) {
+      queue(next, !!edge);
+    }
+  }
+
+  function onPointerEnd(event: PointerEvent) {
+    if (gesture?.pointerId !== event.pointerId) return;
+    if (event.type === "pointerup") onPointerMove(event);
+    gesture = undefined;
+    if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
+    requestSave();
+  }
+
+  element.addEventListener("wheel", onWheel, { passive: false });
+  element.addEventListener("pointerdown", onPointerDown);
+  element.addEventListener("pointermove", onPointerMove);
+  element.addEventListener("pointerup", onPointerEnd);
+  element.addEventListener("pointercancel", onPointerEnd);
+  element.addEventListener("lostpointercapture", onPointerEnd);
+
+  return { refresh, dispose() {
+    mounted = false;
+    window.clearTimeout(frame);
+    window.clearTimeout(wheelTimer);
+    element.removeEventListener("wheel", onWheel);
+    element.removeEventListener("pointerdown", onPointerDown);
+    element.removeEventListener("pointermove", onPointerMove);
+    element.removeEventListener("pointerup", onPointerEnd);
+    element.removeEventListener("pointercancel", onPointerEnd);
+    element.removeEventListener("lostpointercapture", onPointerEnd);
+  } };
+}
+
+type Lookup = { query: string; result?: LookupResult_Serialize; enriching?: boolean; error?: string };
+
+function BubbleMessage({ content, lookup, speak }: {
+  content: BubbleContentPayload;
+  lookup: (word: string) => void;
+  speak: (text: string) => void;
+}) {
+  const { kind, statusText, isError, replyJp, replyZh, ruby, echoJp, correction, showCorrection, vocabPicks, badge } = content;
+  if (kind === "empty") return null;
+  return <div className="bubble-message">
+    {badge && <p className="bubble-badge">{badge}</p>}
+    {kind === "status" && <p className={isError ? "bubble-error" : undefined} role={isError ? "alert" : "status"}>{statusText}</p>}
+    {kind === "chat" && echoJp && <div className="bubble-card bubble-echo">
+      <strong>更自然的日语说法</strong>
+      <p className="bubble-japanese"><JapaneseText text={echoJp} showFurigana onLookup={lookup} /></p>
+    </div>}
+    {kind !== "status" && <div aria-live="polite">
+      {(replyJp || (kind === "touch" && statusText)) && <p className="bubble-japanese bubble-reply">
+        <JapaneseText text={replyJp ?? statusText ?? ""} ruby={ruby} showFurigana onLookup={lookup} />
+      </p>}
+      {replyZh && <p className="bubble-translation">{replyZh}</p>}
+    </div>}
+    {kind === "chat" && showCorrection && correction && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
+      <strong>语法纠错</strong>
+      <p className="bubble-translation" lang="ja">{correction.original}</p>
+      <p className="bubble-japanese"><span aria-hidden="true">→ </span>
+        <JapaneseText text={correction.corrected} ruby={correction.ruby} showFurigana onLookup={lookup} />
+      </p>
+      <p>{correction.explanationZh}</p>
+    </aside>}
+    {kind === "screenPeek" && !!vocabPicks?.length && <ul className="bubble-vocab" aria-label="画面词卡">
+      {vocabPicks.map((word, index) => <li className="bubble-card bubble-word-card" key={`${word.jp}-${index}`}>
+        <div className="bubble-card-heading">
+          <p lang="ja"><strong>{word.jp}</strong> {word.reading}</p>
+          <div className="bubble-actions">
+            <button type="button" aria-label={`查词 ${word.jp}`} onClick={() => lookup(word.jp)}>查词</button>
+            <button type="button" aria-label={`朗读 ${word.jp}`} onClick={() => speak(word.jp)}>朗读</button>
+          </div>
+        </div>
+        <p>{word.zh}</p>
+        {word.noteZh && <p className="bubble-translation">{word.noteZh}</p>}
+      </li>)}
+    </ul>}
+  </div>;
+}
+
+export function BubblePage() {
+  const panel = useRef<HTMLElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  const lookupCard = useRef<HTMLElement>(null);
+  const closeWindow = useRef<() => void>(() => undefined);
+  const lookupRevision = useRef(0);
+  const press = useRef<{ pointerId: number; x: number; y: number; moved: boolean }>(null);
+  const [content, setContent] = useState(emptyContent);
+  const [savedAppearance, setSavedAppearance] = useState(defaultAppearance);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [zoomBadge, setZoomBadge] = useState<{ percent: number; revision: number }>();
+  const [lookup, setLookup] = useState<Lookup>();
+  const [error, setError] = useState("");
+  const appearance = preview ?? savedAppearance;
+  const renderedContent = preview && content.kind === "empty" ? previewContent : content;
+
+  useEffect(() => {
+    const element = panel.current;
+    if (!element) return;
+    let mounted = true;
+    let current = emptyContent;
+    let draft: Preview | null = null;
+    let saved = defaultAppearance;
+    let configRevision = 0;
+    let showingSample = false;
+    let closing = false;
+    let visibility = Promise.resolve();
+
+    const report = (error: unknown) => { if (mounted) setError(errorMessage(error)); };
+    const applySaved = (appearance: Appearance) => {
+      if (!mounted) return;
+      saved = appearance;
+      setSavedAppearance(saved);
+    };
+    const motion = bindBubbleMotion(element, {
+      onResize(fontSizePx) {
+        if ((draft ?? saved).fontSizeMode !== "auto") return false;
+        if (draft) {
+          draft = { ...draft, fontSizePx };
+          setPreview(draft);
+        } else {
+          setSavedAppearance({ ...saved, fontSizePx });
+        }
+        // Resizing during a settings preview never persists its unsaved font mode.
+        return saved.fontSizeMode === "auto";
+      },
+      onZoom: (percent) => setZoomBadge((previous) => ({ percent, revision: (previous?.revision ?? 0) + 1 })),
+      onSave: (bubble) => { configRevision++; applySaved(bubble); },
+      onError: report,
+    });
+
+    async function refreshConfig() {
+      const revision = ++configRevision;
+      try {
+        const config = await commands.getConfig();
+        if (revision === configRevision) applySaved(config.petUi.bubble);
+      } catch (error) {
+        report(error);
+      }
+    }
+
+    function queueVisibility(action: () => Promise<void>) {
+      visibility = visibility.then(async () => { if (mounted) await action(); }).catch(report);
+    }
+
+    function showSample() {
+      if (showingSample || closing || !draft || current.kind !== "empty") return;
+      showingSample = true;
+      queueVisibility(async () => {
+        if (!showingSample || !draft || current.kind !== "empty") return;
+        try {
+          await commands.setBubbleVisible(true);
+        } catch (error) {
+          showingSample = false;
+          report(error);
+        }
+      });
+    }
+
+    function receiveContent(next: BubbleContentPayload) {
+      if (next.kind !== current.kind || next.replyJp !== current.replyJp || next.replyZh !== current.replyZh ||
+        next.statusText !== current.statusText) {
+        lookupRevision.current++;
+        setLookup(undefined);
+        if (scroll.current) scroll.current.scrollTop = 0;
+      }
+      current = next;
+      setContent(next);
+      if (next.kind !== "empty") showingSample = false;
+      else showSample();
+    }
+
+    closeWindow.current = () => {
+      if (closing) return;
+      closing = true;
+      const dismissed = current;
+      showingSample = false;
+      queueVisibility(async () => {
+        try {
+          await commands.setBubbleVisible(false);
+          if (mounted && current === dismissed) receiveContent(emptyContent);
+          await emitTo("pet", BUBBLE_CLOSED_EVENT);
+        } finally {
+          closing = false;
+        }
+      });
+    };
+
+    const subscriptions = [
+      listen<BubbleContentPayload>(BUBBLE_CONTENT_EVENT, ({ payload }) => { if (mounted) receiveContent(payload); }),
+      listen<BubblePreviewPayload>(BUBBLE_PREVIEW_EVENT, ({ payload }) => {
+        if (!mounted) return;
+        draft = payload.active ? payload : null;
+        setPreview(draft);
+        if (payload.active) {
+          showSample();
+        } else {
+          showingSample = false;
+          void refreshConfig();
+          if (current.kind === "empty") queueVisibility(async () => {
+            if (!draft && current.kind === "empty") await commands.setBubbleVisible(false);
+          });
+        }
+      }),
+      listen("pet-config-updated", () => {
+        if (!mounted) return;
+        void refreshConfig();
+        motion.refresh();
+      }),
+    ];
+    void Promise.all(subscriptions).then(async () => { if (mounted) await emitTo("pet", BUBBLE_READY_EVENT); }).catch(report);
+    void refreshConfig();
+    motion.refresh();
+    return () => {
+      mounted = false;
+      lookupRevision.current++;
+      motion.dispose();
+      for (const subscription of subscriptions) void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
+
+  const lookupQuery = lookup?.query;
+  useEffect(() => {
+    if (lookupQuery) lookupCard.current?.scrollIntoView({ block: "nearest" });
+  }, [lookupQuery]);
+
+  async function lookupWord(query: string) {
+    const revision = ++lookupRevision.current;
+    setLookup({ query });
+    try {
+      const result = await commands.lookupWord(query);
+      if (revision === lookupRevision.current) setLookup({ query, result });
+    } catch (error) {
+      if (revision === lookupRevision.current) setLookup({ query, error: errorMessage(error) });
+    }
+  }
+
+  async function enrichWord() {
+    if (!lookup?.result || lookup.enriching) return;
+    const { query } = lookup;
+    const revision = ++lookupRevision.current;
+    setLookup({ ...lookup, enriching: true, error: undefined });
+    try {
+      const result = await commands.enrichWord(query);
+      if (revision === lookupRevision.current) setLookup({ query, result });
+    } catch (error) {
+      if (revision === lookupRevision.current) setLookup({ ...lookup, enriching: false, error: errorMessage(error) });
+    }
+  }
+
+  function speak(text: string) {
+    void emitTo("pet", BUBBLE_SPEAK_EVENT, { text }).catch((error) => setError(errorMessage(error)));
+  }
+
+  function trackPress(event: ReactPointerEvent<HTMLElement>) {
+    if (event.type === "pointerdown" && event.button === 0) {
+      press.current = { pointerId: event.pointerId, x: event.screenX, y: event.screenY, moved: false };
+    } else if (press.current?.pointerId === event.pointerId) {
+      const { x, y } = press.current;
+      if (event.type === "pointercancel" || Math.hypot(event.screenX - x, event.screenY - y) >= 5) press.current.moved = true;
+    }
+  }
+
+  function guardLookupClick(event: MouseEvent<HTMLElement>) {
+    if (event.detail === 0 || !(event.target instanceof Element) || !event.target.closest(".bubble-japanese [role=button]")) return;
+    if (press.current?.moved || (appearance.allowTextSelect && window.getSelection()?.toString().trim())) {
+      event.stopPropagation();
+    }
+  }
+
+  return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
+    style={{ "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity, fontSize: appearance.fontSizePx } as CSSProperties}
+    onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
+    onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
+    <header className="bubble-controls">
+      <button type="button" className="bubble-close" aria-label="关闭气泡" onClick={() => closeWindow.current()}>×</button>
+    </header>
+    <div ref={scroll} className="bubble-scroll" role="region" aria-label="气泡内容" tabIndex={0}>
+      {error && <p className="bubble-error" role="alert">{error}</p>}
+      {lookup && <aside ref={lookupCard} className="bubble-card bubble-lookup" aria-label="查词结果">
+        <div className="bubble-card-heading">
+          <strong lang="ja">{lookup.result?.baseForm || lookup.query}</strong>
+          <div className="bubble-actions">
+            <button type="button" onClick={() => speak(lookup.result?.baseForm || lookup.query)}>朗读</button>
+            {lookup.result && <button type="button" disabled={lookup.enriching} onClick={() => void enrichWord()}>
+              {lookup.enriching ? "生成中…" : "AI 例句"}
+            </button>}
+            <button type="button" aria-label="关闭查词" onClick={() => { lookupRevision.current++; setLookup(undefined); }}>×</button>
+          </div>
+        </div>
+        <div aria-live="polite">
+          {lookup.result ? <>
+            <p className="bubble-lookup-meta">
+              <span lang="ja">{lookup.result.readingKana}</span>
+              {lookup.result.jlptLevel && <span>{lookup.result.jlptLevel}</span>}
+            </p>
+            <p>{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
+            {lookup.result.examples.map((example, index) => <div className="bubble-example" key={`${example.jp}-${index}`}>
+              <div className="bubble-card-heading">
+                <p><JapaneseText text={example.jp} ruby={example.ruby} showFurigana /></p>
+                <button type="button" aria-label="朗读例句" onClick={() => speak(example.jp)}>朗读</button>
+              </div>
+              <p className="bubble-translation">{example.zh}</p>
+            </div>)}
+          </> : !lookup.error && <p>查词中…</p>}
+          {lookup.error && <p className="bubble-error" role="alert">{lookup.error}</p>}
+        </div>
+      </aside>}
+      <BubbleMessage content={renderedContent} lookup={(word) => void lookupWord(word)} speak={speak} />
+    </div>
+    {zoomBadge && <output key={zoomBadge.revision} className="bubble-zoom" aria-hidden="true">{zoomBadge.percent}%</output>}
+    {resizeEdges.map((edge) => <span key={edge} className="bubble-resize" data-resize-edge={edge} aria-hidden="true" />)}
+  </main>;
+}

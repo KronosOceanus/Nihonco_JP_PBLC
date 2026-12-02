@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { BubblePage } from "./pages/bubble/BubblePage";
 import { PetPage } from "./pages/pet/PetPage";
 import { SettingsPage } from "./pages/settings/SettingsPage";
 
-type RouteKey = "pet" | "settings";
+type RouteKey = "pet" | "settings" | "bubble";
 
 function resolveRoute(): RouteKey {
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+  if (hash === "bubble") return "bubble";
   return hash.startsWith("settings") ? "settings" : "pet";
 }
 
@@ -18,6 +20,18 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
+  useLayoutEffect(() => {
+    if (route !== "bubble") return;
+    const { documentElement, body } = document;
+    documentElement.classList.add("bubble-route");
+    body.classList.add("bubble-route");
+    return () => {
+      documentElement.classList.remove("bubble-route");
+      body.classList.remove("bubble-route");
+    };
+  }, [route]);
+
+  if (route === "bubble") return <BubblePage />;
   if (route === "settings") {
     return <SettingsPage />;
   }

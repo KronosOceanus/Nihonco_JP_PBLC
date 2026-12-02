@@ -1,0 +1,31 @@
+import type { BubbleFontSizeMode, CorrectionCard, RubySpan, ScreenVocabPick } from "../../bindings";
+
+export const BUBBLE_CONTENT_EVENT = "bubble-content";
+export const BUBBLE_PREVIEW_EVENT = "bubble-preview";
+export const BUBBLE_READY_EVENT = "bubble-ready";
+export const BUBBLE_CLOSED_EVENT = "bubble-closed";
+export const BUBBLE_SPEAK_EVENT = "bubble-speak";
+
+export type BubbleContentPayload = {
+  kind: "empty" | "status" | "chat" | "screenPeek" | "touch";
+  statusText?: string;
+  isError?: boolean;
+  replyJp?: string;
+  replyZh?: string;
+  ruby?: RubySpan[];
+  echoJp?: string | null;
+  correction?: CorrectionCard | null;
+  showCorrection?: boolean;
+  vocabPicks?: ScreenVocabPick[];
+  badge?: string;
+};
+
+export type BubblePreviewPayload =
+  | { active: false }
+  | {
+      active: true;
+      opacity: number;
+      fontSizePx: number;
+      fontSizeMode: BubbleFontSizeMode;
+      allowTextSelect: boolean;
+    };
