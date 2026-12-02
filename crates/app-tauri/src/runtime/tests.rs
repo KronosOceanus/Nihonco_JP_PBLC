@@ -645,3 +645,64 @@ fn voicevox_hot_reload_synthesizes_two_installed_models_with_prosody() {
     assert!(extra_wav != sayo_wav);
     assert!(sayo_wav != adjusted);
 }
+
+#[test]
+fn pet_ui_and_companion_mode_scopes_isolate_and_persist() {
+    use nihonco_core::dto::{BubbleFontSizeMode, CompanionMode};
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+
+    let mut base = state.core.get_config().unwrap();
+    base.llm.model = "sentinel-model".into();
+    state.update_config(base, Some("llm")).unwrap();
+
+    // Update companionMode scope only: must not clobber llm or petUi.
+    let mut mode_patch = AppConfig {
+        companion_mode: CompanionMode::ChatOnly,
+        ..Default::default()
+    };
+    mode_patch.llm.model = "should-be-ignored".into();
+    mode_patch.pet_ui.menu.collapsed = true;
+    let saved_mode = state
+        .update_config(mode_patch, Some("companionMode"))
+        .unwrap();
+    assert_eq!(saved_mode.companion_mode, CompanionMode::ChatOnly);
+    assert_eq!(saved_mode.llm.model, "sentinel-model");
+    assert!(!saved_mode.pet_ui.menu.collapsed);
+
+    // Update petUi scope only: must persist menu & bubble settings without clobbering companionMode.
+    let mut ui_patch = AppConfig {
+        companion_mode: CompanionMode::StudyOnly,
+        ..Default::default()
+    };
+    ui_patch.pet_ui.menu.collapsed = true;
+    ui_patch.pet_ui.menu.show_vocab_button = false;
+    ui_patch.pet_ui.bubble.offset_y = -48.0;
+    ui_patch.pet_ui.bubble.scale = 1.25;
+    ui_patch.pet_ui.bubble.opacity = 0.72;
+    ui_patch.pet_ui.bubble.font_size_mode = BubbleFontSizeMode::Manual;
+    ui_patch.pet_ui.bubble.font_size_px = 18;
+    ui_patch.pet_ui.bubble.allow_text_select = false;
+    let saved_ui = state.update_config(ui_patch, Some("petUi")).unwrap();
+    assert_eq!(saved_ui.companion_mode, CompanionMode::ChatOnly);
+    assert!(saved_ui.pet_ui.menu.collapsed);
+    assert!(!saved_ui.pet_ui.menu.show_vocab_button);
+    assert_eq!(saved_ui.pet_ui.bubble.offset_y, -48.0);
+    assert_eq!(saved_ui.pet_ui.bubble.scale, 1.25);
+    assert_eq!(saved_ui.pet_ui.bubble.opacity, 0.72);
+    assert_eq!(
+        saved_ui.pet_ui.bubble.font_size_mode,
+        BubbleFontSizeMode::Manual
+    );
+    assert_eq!(saved_ui.pet_ui.bubble.font_size_px, 18);
+    assert!(!saved_ui.pet_ui.bubble.allow_text_select);
+
+    // Verify persisted config.json matches live state.
+    let on_disk = config::load(&state.config_path).unwrap();
+    assert_eq!(on_disk.companion_mode, CompanionMode::ChatOnly);
+    assert_eq!(on_disk.llm.model, "sentinel-model");
+    assert!(on_disk.pet_ui.menu.collapsed);
+    assert_eq!(on_disk.pet_ui.bubble.font_size_px, 18);
+    assert!(!on_disk.pet_ui.bubble.allow_text_select);
+}

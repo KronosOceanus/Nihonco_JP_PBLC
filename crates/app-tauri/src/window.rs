@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{
-    App, AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    App, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -21,6 +21,11 @@ mod drag;
 const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
 pub const PET_CONFIG_UPDATED: &str = "pet-config-updated";
+
+pub fn notify_pet_ui_config(app: &AppHandle) -> tauri::Result<()> {
+    app.emit_to("pet", PET_CONFIG_UPDATED, ())?;
+    app.emit_to("settings", "pet-ui-config-updated", ())
+}
 
 #[derive(Default)]
 struct PetDragState(Arc<AtomicBool>);
@@ -162,6 +167,9 @@ pub fn set_pet_ignore_cursor(app: &AppHandle, ignore: bool) -> tauri::Result<()>
 // Screen coordinates are available even when Windows routes mouse events to another window.
 pub fn pet_cursor_position(app: &AppHandle) -> tauri::Result<[f64; 2]> {
     let pet = get_window(app, "pet")?;
+    if !pet.is_visible()? || pet.is_minimized()? {
+        return Ok([-1.0, -1.0]);
+    }
     let cursor = pet.cursor_position()?;
     let origin = pet.inner_position()?;
     Ok([

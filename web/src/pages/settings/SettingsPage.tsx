@@ -6,6 +6,7 @@ import {
   type AppConfig_Serialize,
   type AppHealth_Serialize,
   type LlmConfig,
+  type ReasoningEffort,
   type MicKeepAliveMode,
   type MicStatusDto,
   type TtsConfig_Serialize,
@@ -15,15 +16,18 @@ import { AvatarLibrary } from "./AvatarLibrary";
 import { DataTools, RecentLogs } from "./DataTools";
 import { MemorySettings } from "./MemorySettings";
 import { fieldStyle, primaryButton } from "./PathPicker";
+import { DetectModels, ProviderModelField, ReasoningEffortField, useProviderModels } from "./ProviderModels";
+import { PetUiSettings } from "./PetUiSettings";
 import { ResourceCenter } from "./ResourceCenter";
 import { ScreenPeekSettings } from "./ScreenPeekSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { StudyProgress } from "./StudyProgress";
 import { TtsSettingsFields } from "./TtsSettingsFields";
+import { useVoiceAssets } from "./VoiceAssets";
 
 const micModes = {
   alwaysOn: {
-    name: "常开麦",
+    name: "常驻保活",
     benefit: "设备常驻，点录音即可快速采样。",
     drawback: "系统会持续显示麦克风占用，部分耳机可能切入通话音质。",
   },
@@ -75,11 +79,14 @@ export function SettingsPage() {
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
   const [networkStatus, setNetworkStatus] = useState("");
-  const [llmDraft, setLlmDraft] = useState({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "" });
+  const [llmDraft, setLlmDraft] = useState({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "", reasoningEffort: "auto" as ReasoningEffort });
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
   const [section, setSection] = useState<Section>("general");
   const [importRevision, setImportRevision] = useState(0);
+
+  const chatModels = useProviderModels("chat", llmDraft.baseUrl, llmDraft.apiKey, Number(llmDraft.timeoutSecs),
+    (baseUrl) => setLlmDraft((draft) => ({ ...draft, baseUrl })));
 
   const refreshHealth = useCallback(async () => {
     const revision = ++healthRevision.current;
@@ -95,6 +102,8 @@ export function SettingsPage() {
       if (healthRevision.current === revision) setHealthError(errorMessage(failure));
     }
   }, []);
+
+  const resources = useVoiceAssets(refreshHealth);
 
   const refreshMicStatus = useCallback(async () => {
     const revision = ++micStatusRevision.current;
@@ -136,14 +145,23 @@ export function SettingsPage() {
     });
 
     const sectionListener = listen<string>("settings-section-requested", ({ payload }) => {
-      if (!active || payload !== "llm") return;
+      if (!active || (payload !== "llm" && payload !== "resources")) return;
       setSection("general");
       requestAnimationFrame(() => {
         if (!active) return;
-        llmSection.current?.scrollIntoView({ block: "start" });
-        apiKeyInput.current?.focus({ preventScroll: true });
+        if (payload === "resources") document.getElementById("resources")?.scrollIntoView({ block: "start" });
+        else {
+          llmSection.current?.scrollIntoView({ block: "start" });
+          apiKeyInput.current?.focus({ preventScroll: true });
+        }
       });
     });
+    const uiListener = listen("pet-ui-config-updated", () => {
+      void commands.getConfig().then((latest) => {
+        if (active) setConfig((current) => current && ({ ...current, petUi: latest.petUi, companionMode: latest.companionMode }));
+      }).catch((failure) => { if (active) setStatus(errorMessage(failure)); });
+    });
+    void uiListener.catch((failure) => { if (active) setStatus(errorMessage(failure)); });
     void sectionListener.catch((failure) => {
       if (active) setStatus(errorMessage(failure));
     });
@@ -157,6 +175,7 @@ export function SettingsPage() {
       active = false;
       micStatusRevision.current++;
       healthRevision.current++;
+      void uiListener.then((unlisten) => unlisten(), () => undefined);
       void sectionListener.then((unlisten) => unlisten(), () => undefined);
       clearInterval(timer);
       window.removeEventListener("focus", refreshMicStatus);
@@ -165,7 +184,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "voice" | "network" | "screenPeek",
+    scope: "voice" | "network" | "screenPeek" | "petUi" | "companionMode",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -252,12 +271,14 @@ export function SettingsPage() {
       model: llmDraft.model.trim(),
       temperature: Number(llmDraft.temperature),
       timeoutSecs: Number(llmDraft.timeoutSecs),
+      reasoningEffort: llmDraft.reasoningEffort,
     };
     setSaving(true);
     setLlmStatus({ text: test ? "正在保存并测试连接…" : "" });
     let saved = false;
     try {
-      setConfig(await commands.updateConfig({ ...config, llm }, "llm"));
+      let savedConfig = await commands.updateConfig({ ...config, llm }, "llm");
+      setConfig(savedConfig);
       saved = true;
       if (llm.baseUrl !== config.llm.baseUrl || llm.apiKey !== config.llm.apiKey || llm.model !== config.llm.model) {
         setLlmVerified(false);
@@ -269,9 +290,18 @@ export function SettingsPage() {
       }
       const result = await commands.testLlmConnection();
       setLlmVerified(result.ok);
+      const resolved = result.resolvedBaseUrl;
+      const hint = resolved && resolved !== llm.baseUrl ? ` · 已自动补齐为 ${resolved}` : "";
+      if (resolved) {
+        setLlmDraft((draft) => ({ ...draft, baseUrl: resolved }));
+        if (resolved !== llm.baseUrl) {
+          savedConfig = await commands.updateConfig({ ...savedConfig, llm: { ...savedConfig.llm, baseUrl: resolved } }, "llm");
+          setConfig(savedConfig);
+        }
+      }
       setLlmStatus(result.ok
-        ? { text: `连接成功 · ${result.latencyMs} ms · ${redactLlmDetails(result.model, llm)}` }
-        : { text: `连接失败 · ${redactLlmDetails(result.message, llm)}`, failed: true });
+        ? { text: `连接成功 · ${result.latencyMs} ms · ${redactLlmDetails(result.model, llm)}${hint}` }
+        : { text: `连接失败 · ${redactLlmDetails(result.message, llm)}${hint}`, failed: true });
     } catch (failure) {
       if (test && saved) setLlmVerified(false);
       setLlmStatus({ text: `${saved ? "测试失败" : "保存失败"} · ${redactLlmDetails(errorMessage(failure), llm)}`, failed: true });
@@ -314,7 +344,7 @@ export function SettingsPage() {
           <ol className="space-y-2 text-sm">
             {[
               { done: voiceReady, href: "#resources", label: "模型 / 声线就绪" },
-              { done: llmReady, href: "#llm", label: "填写 LLM API Key 并测试连接" },
+              { done: llmReady, href: "#llm", label: "填写对话模型密钥并测试连接" },
               { done: avatarReady, href: "#avatar", label: "选配 Live2D 形象，默认立绘可直接开聊" },
             ].map(({ done, href, label }, index) => (
               <li key={href} className="flex items-baseline gap-2">
@@ -331,17 +361,18 @@ export function SettingsPage() {
       )}
 
       <section id="llm" ref={llmSection} className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
-        <h2 className="font-semibold mb-3">大模型（LLM）设置</h2>
+        <h2 className="font-semibold mb-3">对话大语言模型（LLM）</h2>
+        <p className="mb-3 text-sm text-slate-600">负责理解你说的话，并生成桌宠的回复。</p>
         <form className="space-y-3" onSubmit={(event) => void saveLlm(event)}>
           <fieldset disabled={!config || saving} className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             <label className="grid gap-1">
-              Base URL
+              服务地址（Base URL）
               <input className={fieldStyle} type="url" required spellCheck={false}
                 value={llmDraft.baseUrl} onChange={(event) => setLlmDraft({ ...llmDraft, baseUrl: event.target.value })} />
             </label>
             <div className="flex flex-wrap items-end gap-2">
               <label className="grid gap-1 min-w-0 flex-1">
-                API Key
+                服务密钥（API Key）
                 <input ref={apiKeyInput} className={fieldStyle} type={showApiKey ? "text" : "password"} autoComplete="off" spellCheck={false}
                   value={llmDraft.apiKey} onChange={(event) => setLlmDraft({ ...llmDraft, apiKey: event.target.value })} />
               </label>
@@ -349,19 +380,19 @@ export function SettingsPage() {
                 {showApiKey ? "隐藏" : "显示"}密钥
               </button>
             </div>
-            <label className="grid gap-1">
-              Model
-              <input className={fieldStyle} required spellCheck={false}
-                value={llmDraft.model} onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })} />
-            </label>
+            <DetectModels state={chatModels} />
+            <ProviderModelField label="对话模型" required value={llmDraft.model} state={chatModels}
+              onChange={(model) => setLlmDraft({ ...llmDraft, model })} />
+            <ReasoningEffortField value={llmDraft.reasoningEffort}
+              onChange={(reasoningEffort) => setLlmDraft({ ...llmDraft, reasoningEffort })} />
             <div className="grid grid-cols-2 gap-2">
               <label className="grid gap-1">
-                Temperature
+                回答随机度（Temperature）
                 <input className={fieldStyle} type="number" min={0} max={2} step="any" required
                   value={llmDraft.temperature} onChange={(event) => setLlmDraft({ ...llmDraft, temperature: event.target.value })} />
               </label>
               <label className="grid gap-1">
-                Timeout（秒）
+                请求超时（Timeout，秒）
                 <input className={fieldStyle} type="number" min={1} max={600} step={1} required
                   value={llmDraft.timeoutSecs} onChange={(event) => setLlmDraft({ ...llmDraft, timeoutSecs: event.target.value })} />
               </label>
@@ -379,6 +410,7 @@ export function SettingsPage() {
 
       <section id="avatar" className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
+        <p className="mb-3 text-sm text-slate-600">想让桌宠眨眼、动嘴或跟随光标，可导入 Live2D 动态形象和 Cubism Core 播放引擎。</p>
         <AvatarLibrary config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
         <form className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-sm" onSubmit={(event) => void saveFrameRates(event)}>
           <fieldset disabled={!frameRates || saving} className="space-y-2">
@@ -407,17 +439,19 @@ export function SettingsPage() {
         </form>
       </section>
 
+      {config && <PetUiSettings config={config} busy={saving} save={saveConfig} />}
       <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
 
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>
+        <p className="mb-3 text-sm text-slate-600">本地语音识别模型 Whisper 把你的录音变成文字，语音合成则把桌宠的回复读出来。</p>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
           <fieldset disabled={!config || saving} className="grid gap-3">
-            {ttsDraft && <TtsSettingsFields tts={ttsDraft} onChange={patchTts} />}
+            {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources} onChange={patchTts} />}
           </fieldset>
           <fieldset disabled={!config || saving} className="flex flex-wrap gap-4">
             <label className="grid gap-1">
-              ASR 识别语言
+              本地语音识别（ASR）语言
               <select className={fieldStyle} value={asrLanguage} onChange={(event) => setAsrLanguage(event.target.value)}>
                 {asrLanguage !== "ja" && asrLanguage !== "zh" && <option value={asrLanguage}>{asrLanguage}</option>}
                 <option value="ja">日语</option>
@@ -436,8 +470,12 @@ export function SettingsPage() {
               启动时播放开场问候
             </label>
           </fieldset>
-          <fieldset className="space-y-2" disabled={!config || saving}>
-            <legend className="font-medium mb-1">麦克风保活</legend>
+          <details className="rounded-lg border border-slate-200 p-3">
+            <summary className="cursor-pointer truncate font-medium">
+              麦克风保活 · {micModes[micStatus?.effectiveMode ?? micMode].name} · 当前设备 {micStatus ? micStatus.deviceName ?? "未连接" : "读取中…"}
+            </summary>
+            <p className="my-2 text-slate-600">Windows 麦克风通道（WASAPI）负责采集声音。保活可以缩短下一次录音的等待时间。</p>
+            <fieldset className="space-y-2" disabled={!config || saving}>
             {(Object.keys(micModes) as MicKeepAliveMode[]).map((key) => {
               const mode = micModes[key];
               return (
@@ -476,7 +514,7 @@ export function SettingsPage() {
               检测到蓝牙耳机时自动回退为仅录音时开麦
             </label>
           </fieldset>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded bg-slate-50 p-2" aria-live="polite">
+          <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded bg-slate-50 p-2" aria-live="polite">
             <dt>默认麦克风</dt>
             <dd>{micStatus ? micStatus.deviceName ?? "未连接" : "读取中…"}</dd>
             <dt>蓝牙通话麦</dt>
@@ -487,6 +525,7 @@ export function SettingsPage() {
             <dd>{micStatus ? micStatus.recording ? "录音中" : micStatus.streamOpen ? "设备保活中" : "设备已释放" : "读取中…"}</dd>
           </dl>
           {micStatusError && <p role="status" className="text-red-800">{micStatusError}</p>}
+          </details>
           <button
             type="submit"
             className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer"
@@ -498,7 +537,7 @@ export function SettingsPage() {
         </form>
       </section>
 
-      {config && <ScreenPeekSettings initial={config.screenPeek} saving={saving}
+      {config && <ScreenPeekSettings initial={config.screenPeek} llm={config.llm} saving={saving}
         save={(screenPeek, report) => saveConfig({ ...config, screenPeek }, "screenPeek", report)} />}
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">下载网络设置</h2>
@@ -521,7 +560,7 @@ export function SettingsPage() {
           <p role="status" className="text-slate-700">{networkStatus}</p>
         </form>
       </section>
-      <ResourceCenter refreshHealth={refreshHealth} />
+      <ResourceCenter resources={resources} refreshHealth={refreshHealth} />
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
       <div hidden={section !== "memory"}><MemorySettings active={section === "memory"} importRevision={importRevision} /></div>

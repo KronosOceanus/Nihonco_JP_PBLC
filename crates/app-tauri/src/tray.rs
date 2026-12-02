@@ -2,7 +2,8 @@
 
 use std::io;
 
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use nihonco_core::dto::{AppConfig, BubbleConfig, CompanionMode};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager};
 
@@ -12,7 +13,47 @@ const TOGGLE_PET: &str = "toggle-pet";
 const OPEN_SETTINGS: &str = "open-settings";
 const ALWAYS_ON_TOP: &str = "always-on-top";
 const RESET_AVATAR_OFFSET: &str = "reset-avatar-offset";
+const TOGGLE_BOTTOM_MENU: &str = "toggle-bottom-menu";
+const RESET_BUBBLE: &str = "reset-bubble";
+const COMPANION_MODES: [(&str, &str, CompanionMode); 3] = [
+    ("companion-balanced", "默认混合", CompanionMode::Balanced),
+    ("companion-chat", "纯聊天", CompanionMode::ChatOnly),
+    ("companion-study", "纯学习", CompanionMode::StudyOnly),
+];
 const QUIT: &str = "quit";
+
+enum PetAction {
+    ToggleBottomMenu,
+    ResetBubble,
+    CompanionMode(CompanionMode),
+}
+
+impl PetAction {
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            TOGGLE_BOTTOM_MENU => Some(Self::ToggleBottomMenu),
+            RESET_BUBBLE => Some(Self::ResetBubble),
+            id => COMPANION_MODES.iter().find(|(key, _, _)| *key == id)
+                .map(|(_, _, mode)| Self::CompanionMode(*mode)),
+        }
+    }
+
+    fn apply(self, config: &mut AppConfig) {
+        match self {
+            Self::ToggleBottomMenu => config.pet_ui.menu.collapsed = !config.pet_ui.menu.collapsed,
+            Self::ResetBubble => {
+                let defaults = BubbleConfig::default();
+                config.pet_ui.bubble.offset_y = defaults.offset_y;
+                config.pet_ui.bubble.scale = defaults.scale;
+            }
+            Self::CompanionMode(mode) => config.companion_mode = mode,
+        }
+    }
+}
+
+fn bottom_menu_label(collapsed: bool) -> &'static str {
+    if collapsed { "展开底部菜单" } else { "收起底部菜单" }
+}
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let icon = app
@@ -49,7 +90,22 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 window::quit(app);
                 return;
             }
-            _ => return,
+            id => {
+                if let Some(action) = PetAction::from_id(id) {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let result = app.state::<AppState>().write_config(|config| {
+                            action.apply(config);
+                            Ok(())
+                        }).map_err(io::Error::other).map_err(tauri::Error::from)
+                            .and_then(|_| window::notify_pet_ui_config(&app));
+                        if let Err(error) = result {
+                            eprintln!("Could not update the pet menu configuration: {error}");
+                        }
+                    });
+                }
+                return;
+            }
         };
         if let Err(error) = result {
             eprintln!("Could not run menu action {}: {error}", event.id().as_ref());
@@ -92,8 +148,43 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let reset = MenuItem::with_id(app, RESET_AVATAR_OFFSET, "重置立绘位置", true, None::<&str>)?;
+    let config = app.state::<AppState>().core.get_config().map_err(io::Error::other)?;
+    let bottom_menu = MenuItem::with_id(app, TOGGLE_BOTTOM_MENU,
+        bottom_menu_label(config.pet_ui.menu.collapsed), true, None::<&str>)?;
+    let reset_bubble = MenuItem::with_id(app, RESET_BUBBLE, "重置对话框位置和大小", true, None::<&str>)?;
+    let modes = Submenu::new(app, "陪伴模式", true)?;
+    for (id, label, mode) in COMPANION_MODES {
+        modes.append(&CheckMenuItem::with_id(app, id, label, true, config.companion_mode == mode, None::<&str>)?)?;
+    }
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&settings, &on_top, &reset, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&settings, &on_top, &bottom_menu, &modes, &reset, &reset_bubble, &separator, &quit])?;
     pet.popup_menu(&menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_click_actions_toggle_menu_set_modes_and_reset_bubble_geometry() {
+        let mut config = AppConfig::default();
+        assert_eq!(bottom_menu_label(config.pet_ui.menu.collapsed), "收起底部菜单");
+        PetAction::from_id(TOGGLE_BOTTOM_MENU).unwrap().apply(&mut config);
+        assert_eq!(bottom_menu_label(config.pet_ui.menu.collapsed), "展开底部菜单");
+        PetAction::from_id(TOGGLE_BOTTOM_MENU).unwrap().apply(&mut config);
+        assert!(!config.pet_ui.menu.collapsed);
+        for (id, _, mode) in [COMPANION_MODES[1], COMPANION_MODES[2], COMPANION_MODES[0]] {
+            PetAction::from_id(id).unwrap().apply(&mut config);
+            assert_eq!(config.companion_mode, mode);
+        }
+        config.pet_ui.bubble.offset_y = 88.0;
+        config.pet_ui.bubble.scale = 1.6;
+        config.pet_ui.bubble.opacity = 0.55;
+        PetAction::from_id(RESET_BUBBLE).unwrap().apply(&mut config);
+        assert_eq!(config.pet_ui.bubble.offset_y, BubbleConfig::default().offset_y);
+        assert_eq!(config.pet_ui.bubble.scale, BubbleConfig::default().scale);
+        assert_eq!(config.pet_ui.bubble.opacity, 0.55);
+        assert!(PetAction::from_id("unknown").is_none());
+    }
 }

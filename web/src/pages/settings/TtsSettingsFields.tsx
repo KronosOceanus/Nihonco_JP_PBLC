@@ -1,9 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
-import { commands, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize } from "../../bindings";
+import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
+import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
+import { AssetDownloadControls, type useVoiceAssets } from "./VoiceAssets";
 
 const routingProsody = [
   { key: "speedScale", label: "语速", min: 0.5, max: 2, defaultValue: 1 },
@@ -27,10 +29,13 @@ function VoiceOptions({ speakers }: { speakers: SpeakerInfo[] }) {
   ));
 }
 
-export function TtsSettingsFields({ tts, onChange }: {
+export function TtsSettingsFields({ tts, llm, resources, onChange }: {
   tts: TtsConfig_Serialize;
+  llm: LlmConfig_Serialize;
+  resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
 }) {
+  const [selectedName, setSelectedName] = useState("");
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
   const [speakerStatus, setSpeakerStatus] = useState("");
   const [loading, setLoading] = useState(false);
@@ -44,6 +49,8 @@ export function TtsSettingsFields({ tts, onChange }: {
   const external = tts.mode === "externalHttp";
   const cloud = tts.mode === "cloudAi";
   const externalUrl = tts.externalUrl?.trim() ?? "";
+  const models = useProviderModels("tts", tts.cloudBaseUrl?.trim() || llm.baseUrl,
+    tts.cloudApiKey?.trim() || llm.apiKey, llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
 
   const refreshSpeakers = useCallback(async (url: string | null, builtin: boolean) => {
     const current = ++revision.current;
@@ -90,6 +97,7 @@ export function TtsSettingsFields({ tts, onChange }: {
     clearSpeakers();
     player.current?.stop();
     setPreviewStatus("");
+    setSelectedName("");
     onChange({ mode });
   }
 
@@ -126,24 +134,40 @@ export function TtsSettingsFields({ tts, onChange }: {
 
   const styles = speakers.flatMap((speaker) => speaker.styles);
   const hasSpeaker = styles.some(({ id }) => id === tts.speakerId);
-  const firstStyle = styles[0]?.id;
+  const personas = resources.personas;
+  const selected = selectedName || speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId))?.name
+    || personas[0]?.speakerName || "";
+  const selectedPersona = personas.find(({ speakerName }) => speakerName.normalize("NFKC") === selected.normalize("NFKC"));
+  const character = speakers.find(({ name }) => name.normalize("NFKC") === selected.normalize("NFKC"));
+  const pack = resources.assets.find(({ id }) => id === selectedPersona?.assetId);
+  const defaultStyle = character?.styles.find(({ name }) => name === "ノーマル") ?? character?.styles[0];
+  const nextStyle = builtin && !character?.styles.some(({ id }) => id === tts.speakerId) ? defaultStyle?.id
+    : external && !hasSpeaker ? styles[0]?.id : undefined;
   useEffect(() => {
-    if (!hasSpeaker && firstStyle !== undefined) onChange({ speakerId: firstStyle });
-  }, [firstStyle, hasSpeaker, onChange]);
+    if (nextStyle !== undefined) onChange({ speakerId: nextStyle });
+  }, [nextStyle, onChange]);
+
+  const characters = [
+    ...[...personas].sort((a, b) => Number(b.featured) - Number(a.featured))
+      .map(({ speakerName, personaZh }) => ({ name: speakerName, label: `${speakerName} · ${personaZh}` })),
+    ...speakers.filter(({ name }) => !personas.some(({ speakerName }) => speakerName.normalize("NFKC") === name.normalize("NFKC")))
+      .map(({ name }) => ({ name, label: `${name} · 同声库附赠` })),
+  ];
 
   return (
     <>
       <label className="grid gap-1">
-        TTS 引擎
+        语音合成方式（TTS）
         <select className={fieldStyle} value={tts.mode} disabled={previewing} onChange={(event) => changeMode(event.target.value as TtsProviderMode)}>
-          <option value="voicevoxBuiltin">内置离线 VOICEVOX</option>
-          <option value="cloudAi">云端 AI 情感语音（OpenAI 兼容）</option>
-          <option value="externalHttp">外部 HTTP TTS</option>
+          <option value="voicevoxBuiltin">本地角色配音（VOICEVOX）</option>
+          <option value="cloudAi">云端情感配音（Cloud AI）</option>
+          <option value="externalHttp">连接外部配音服务（HTTP）</option>
         </select>
       </label>
+      <p className="text-slate-600">把桌宠的文字回复读出声，可选本机配音、云端配音或已有的外部服务。</p>
       {external && (
         <label className="grid gap-1">
-          外部 TTS URL
+          外部配音服务地址
           <input className={fieldStyle} type="url" required spellCheck={false} placeholder="http://127.0.0.1:50021"
             value={tts.externalUrl ?? ""} onChange={(event) => {
               clearSpeakers();
@@ -151,7 +175,43 @@ export function TtsSettingsFields({ tts, onChange }: {
             }} />
         </label>
       )}
-      {(builtin || external) && (
+      {builtin && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="grid content-start gap-1">
+            角色（名字 · 声线人设）
+            <select className={fieldStyle} value={selectedPersona?.speakerName ?? selected} disabled={!characters.length}
+              onChange={(event) => setSelectedName(event.target.value)}>
+              {!characters.length && <option value="">正在读取角色…</option>}
+              {characters.map(({ name, label }) => <option key={name} value={name}>{label}</option>)}
+            </select>
+            {selectedPersona && <span className="text-xs text-slate-600">{selectedPersona.descriptionZh}</span>}
+          </label>
+          {pack && pack.status !== "installed" && !character?.styles.length ? <div className="grid content-start gap-1">
+            <span>默认对话风格</span>
+            <p className="text-slate-600">该声线需下载对应语音包</p>
+            <AssetDownloadControls key={pack.id} item={pack} resources={resources} label="下载语音包" />
+          </div> : <div className="grid content-start gap-1">
+            <label className="grid gap-1">
+              默认对话风格
+              <select className={fieldStyle} disabled={!character?.styles.length}
+                value={character?.styles.some(({ id }) => id === tts.speakerId) ? tts.speakerId : defaultStyle?.id ?? ""}
+                onChange={(event) => onChange({ speakerId: Number(event.target.value) })}>
+                {!character?.styles.length && <option value="">{loading ? "正在读取…" : "暂无可用风格"}</option>}
+                {character?.styles.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            {pack && resources.downloads[pack.id]?.message && (
+              <p role="status" className={resources.downloads[pack.id]?.failed ? "text-xs text-red-800" : "text-xs text-slate-700"}>
+                {resources.downloads[pack.id]?.message}
+              </p>
+            )}
+          </div>}
+          <button type="button" className={`${fieldStyle} justify-self-start`} disabled={loading}
+            onClick={() => { void refreshSpeakers(null, true); void resources.scan(); }}>刷新声线</button>
+          {speakerStatus && <p role="status" className="text-red-800 sm:col-span-2">{speakerStatus}</p>}
+        </div>
+      )}
+      {external && (
         <div className="flex flex-wrap items-end gap-2">
           <label className="grid min-w-48 flex-1 gap-1">
             角色 / 风格
@@ -171,25 +231,23 @@ export function TtsSettingsFields({ tts, onChange }: {
       {cloud && (
         <div className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
           <label className="grid gap-1">
-            云端语音 Base URL
-            <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空复用主 LLM"
+            云端语音服务地址（Base URL）
+            <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空沿用主对话设置"
               value={tts.cloudBaseUrl ?? ""} onChange={(event) => onChange({ cloudBaseUrl: event.target.value })} />
           </label>
           <div className="flex items-end gap-2">
             <label className="grid min-w-0 flex-1 gap-1">
-              云端语音 API Key
-              <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="留空复用主 LLM"
+              云端语音服务密钥（API Key）
+              <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="留空沿用主对话设置"
                 value={tts.cloudApiKey ?? ""} onChange={(event) => onChange({ cloudApiKey: event.target.value })} />
             </label>
             <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
               {showKey ? "隐藏" : "显示"}密钥
             </button>
           </div>
-          <label className="grid gap-1">
-            云端语音 Model
-            <input className={fieldStyle} placeholder="gpt-4o-mini-tts" spellCheck={false}
-              value={tts.cloudModel ?? ""} onChange={(event) => onChange({ cloudModel: event.target.value })} />
-          </label>
+          <DetectModels state={models} />
+          <ProviderModelField label="云端语音模型" placeholder="gpt-4o-mini-tts" value={tts.cloudModel ?? ""}
+            state={models} onChange={(cloudModel) => onChange({ cloudModel })} />
           <label className="grid gap-1">
             音色（可自定义）
             <input className={fieldStyle} list="cloud-tts-voices" placeholder="coral" spellCheck={false}

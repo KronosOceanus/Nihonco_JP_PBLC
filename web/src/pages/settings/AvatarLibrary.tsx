@@ -92,6 +92,10 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig }: {
 
   return (
     <div className="space-y-3 text-sm">
+      <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700 space-y-1">
+        <p><strong>Live2D</strong>：支持眨眼、口型同步和眼神跟随的动态 2D 桌宠模型格式（<code>.model3.json</code>）。</p>
+        <p><strong>Cubism Core</strong>：Live2D 官方提供的网页播放内核脚本（<code>live2dcubismcore.min.js</code>）；因官方授权限制未内置，需在官网免费下载后本地导入一次。</p>
+      </div>
       <p className="text-slate-700">
         从 <a className="text-teal-800 underline" href={sdkUrl} onClick={(event) => {
           event.preventDefault();
