@@ -234,16 +234,16 @@ fn target(scope: ScreenCaptureScope, keywords: &[String]) -> Result<(Window, Rec
     }
     let windows = desktop_windows();
     let foreground = windows.iter().find(|window| window.handle == foreground);
-    if foreground.is_some_and(|window| blocked_title(&window.title, keywords)) {
-        return Err(Skip::Privacy);
+    if let Some(keyword) = foreground.and_then(|window| blocked_title(&window.title, keywords)) {
+        return Err(Skip::Privacy { keyword });
     }
     // When the pet or a shell overlay holds focus, continue through the visible Z-order.
     let window = foreground
         .filter(|window| window.normal)
         .or_else(|| windows.iter().find(|window| window.normal))
         .ok_or(Skip::NoWindow)?;
-    if blocked_title(&window.title, keywords) {
-        return Err(Skip::Privacy);
+    if let Some(keyword) = blocked_title(&window.title, keywords) {
+        return Err(Skip::Privacy { keyword });
     }
     let rect = match scope {
         ScreenCaptureScope::ActiveWindow => window.rect,
@@ -256,10 +256,14 @@ fn target(scope: ScreenCaptureScope, keywords: &[String]) -> Result<(Window, Rec
             };
             // A background window can still be visible on the primary screen. Guard all
             // intersecting external windows conservatively, even if one is fully covered.
-            if windows.iter().any(|window| {
-                window.rect.intersects(rect) && blocked_title(&window.title, keywords)
+            if let Some(keyword) = windows.iter().find_map(|window| {
+                window
+                    .rect
+                    .intersects(rect)
+                    .then(|| blocked_title(&window.title, keywords))
+                    .flatten()
             }) {
-                return Err(Skip::Privacy);
+                return Err(Skip::Privacy { keyword });
             }
             rect
         }
@@ -515,7 +519,7 @@ mod native_tests {
                 capture_with(case, &keywords, |_, _, _| panic!(
                     "privacy guard ran after capture"
                 )),
-                Ok(Err(Skip::Privacy))
+                Ok(Err(Skip::Privacy { .. }))
             ));
         }
     }

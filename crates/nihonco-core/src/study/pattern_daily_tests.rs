@@ -166,6 +166,7 @@ fn service_uses_structured_llm_judgment_and_falls_back_on_malformed_output() {
         let entry = PatternEntry {
             id: "test-wa".into(),
             pattern: "〜は".into(),
+            pattern_speech_text: "わ".into(),
             jlpt_level: "N5".into(),
             gloss_zh: "主题".into(),
             example_jp: String::new(),

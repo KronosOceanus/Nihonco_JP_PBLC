@@ -855,9 +855,12 @@ fn row_to_pattern(row: &Row<'_>) -> rusqlite::Result<PatternEntry> {
             format!("negative streak {streak_raw}"),
         )
     })?;
+    let pattern: String = row.get(1)?;
+    let pattern_speech_text = crate::jp::speech_text::pattern_speech_text(&pattern);
     Ok(PatternEntry {
         id: row.get(0)?,
-        pattern: row.get(1)?,
+        pattern,
+        pattern_speech_text,
         jlpt_level: row.get(2)?,
         gloss_zh: row.get(3)?,
         example_jp: row.get(4)?,

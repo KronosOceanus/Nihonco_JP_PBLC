@@ -3,11 +3,26 @@ use super::*;
 #[test]
 fn privacy_guard_matches_parts_of_titles_case_insensitively() {
     let keywords = ["  bitWARDen", "密码", "Nihonco", "", "  "].map(String::from);
-    for title in ["Vault — BITWARDEN", "更新密码 - Chrome", "NIHONCO Settings"] {
-        assert!(blocked_title(title, &keywords), "{title}");
+    assert_eq!(
+        blocked_title("Vault — BITWARDEN", &keywords).as_deref(),
+        Some("bitWARDen")
+    );
+    assert_eq!(
+        blocked_title("更新密码 - Chrome", &keywords).as_deref(),
+        Some("密码")
+    );
+    assert_eq!(
+        blocked_title("NIHONCO Settings", &keywords).as_deref(),
+        Some("Nihonco")
+    );
+    assert!(blocked_title("Daily notes", &keywords).is_none());
+    assert!(blocked_title("", &keywords).is_none());
+    let msg = Skip::Privacy {
+        keyword: "微信".into(),
     }
-    assert!(!blocked_title("Daily notes", &keywords));
-    assert!(!blocked_title("", &keywords));
+    .error()
+    .to_string();
+    assert!(msg.contains("「微信」"), "{msg}");
 }
 
 fn sample_frame(width: usize, height: usize, color: impl Fn(usize, usize) -> u8) -> Frame {

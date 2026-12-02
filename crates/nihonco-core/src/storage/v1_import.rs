@@ -262,9 +262,11 @@ impl V1Pattern {
         {
             return Err(invalid("invalid pattern id or empty pattern"));
         }
+        let pattern_speech_text = crate::jp::speech_text::pattern_speech_text(&self.pattern);
         Ok(PatternEntry {
             id: key.into(),
             pattern: self.pattern,
+            pattern_speech_text,
             jlpt_level: self.level,
             gloss_zh: self.zh,
             example_jp: self.example_jp,

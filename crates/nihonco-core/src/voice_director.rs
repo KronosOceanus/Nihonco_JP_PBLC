@@ -56,7 +56,7 @@ pub(crate) fn resolve_tts_request(
         }
     }
 
-    let emotion_hint = rule
+    let base_emotion_hint = rule
         .and_then(|rule| non_empty(rule.emotion_hint.as_deref()))
         .map(str::to_owned)
         .or_else(|| {
@@ -66,6 +66,15 @@ pub(crate) fn resolve_tts_request(
                 non_empty(req.expression.as_deref()).map(str::to_owned)
             }
         });
+    let emotion_hint = match non_empty(req.instruction_override.as_deref()) {
+        Some(override_inst) => match base_emotion_hint {
+            Some(base) if cfg.mode == TtsProviderMode::CloudAi => {
+                Some(format!("{base} {override_inst}"))
+            }
+            _ => Some(override_inst.to_owned()),
+        },
+        None => base_emotion_hint,
+    };
     let voice_override = rule
         .and_then(|rule| non_empty(rule.cloud_voice.as_deref()))
         .or_else(|| non_empty(cfg.cloud_voice.as_deref()))
@@ -265,6 +274,7 @@ mod tests {
             mode: Some("chat".into()),
             scene_id: Some("free".into()),
             expression: expression.map(str::to_string),
+            instruction_override: None,
         }
     }
 
@@ -474,5 +484,17 @@ mod tests {
         let routed = resolve(&config, &explain, &[]);
         assert_eq!(routed.voice_override.as_deref(), Some("alloy"));
         assert_eq!(routed.emotion_hint.as_deref(), Some("Whisper softly."));
+
+        let pattern_req = TtsResolveRequest {
+            text: "わ".into(),
+            mode: Some("pattern".into()),
+            scene_id: None,
+            expression: None,
+            instruction_override: Some("Pattern 〜は (example: 私は学生です。)".into()),
+        };
+        let pattern_resolved = resolve(&config, &pattern_req, &[]);
+        let hint = pattern_resolved.emotion_hint.unwrap();
+        assert!(hint.contains("learner-friendly pace"));
+        assert!(hint.contains("Pattern 〜は"));
     }
 }

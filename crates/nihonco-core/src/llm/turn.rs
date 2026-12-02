@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::dto::{AppMode, ChatTurnResponse, CorrectionCard};
 use crate::error::{CoreError, CoreResult};
+use crate::jp::reading_assist::ReadingHint;
 use crate::jp::speech_text::normalize_speech_text;
 
 const REPLY_JP: &[&str] = &["reply_ja", "reply_jp", "replyJp", "replyJa"];
@@ -21,8 +22,30 @@ const NEXT_ZH: &[&str] = &["next_question_zh", "nextQuestionZh"];
 const EXPLAIN_ZH: &[&str] = &["explain_zh", "explainZh"];
 const ECHO_JP: &[&str] = &["echo_jp", "echoJp", "echo_ja", "echoJa"];
 const EXPRESSION: &[&str] = &["expression"];
+const SPEECH_JA: &[&str] = &["speech_ja", "speechJa", "speech_jp", "speechJp"];
+const REPLY_RUBY_JA: &[&str] = &[
+    "reply_ruby_ja",
+    "replyRubyJa",
+    "reply_ruby_jp",
+    "replyRubyJp",
+];
+const NEXT_RUBY_JA: &[&str] = &[
+    "next_question_ruby_ja",
+    "nextQuestionRubyJa",
+    "next_question_ruby_jp",
+    "nextQuestionRubyJp",
+];
+const READING_HINTS: &[&str] = &["reading_hints", "readingHints"];
 const FALLBACK_JP: &str = "ごめん、うまく言えなかった。もう一回いい？";
 const FALLBACK_ZH: &str = "（这次回复格式坏了，能再说一次吗？）";
+
+/// Optional model-provided reading and pronunciation hints extracted from the same JSON turn.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TurnReadingAssist {
+    pub reading_hints: Vec<ReadingHint>,
+    pub speech_ja: Option<String>,
+    pub inline_ruby_ja: Option<String>,
+}
 
 #[derive(Default)]
 struct ModelTurn {
@@ -33,6 +56,10 @@ struct ModelTurn {
     echo_jp: String,
     expression: String,
     correction: Option<CorrectionCard>,
+    reading_hints: Vec<ReadingHint>,
+    speech_ja: String,
+    reply_ruby_ja: String,
+    next_ruby_ja: String,
 }
 
 /// Build the V2 response from model text. Display and speech use the same deduplicated reply;
@@ -44,6 +71,18 @@ pub fn build_chat_turn(
     turn_id: String,
     created_at_ms: i64,
 ) -> CoreResult<ChatTurnResponse> {
+    build_chat_turn_with_assist(raw, mode, is_japanese_input, turn_id, created_at_ms)
+        .map(|(response, _)| response)
+}
+
+/// Same as [`build_chat_turn`], additionally returning any optional model-provided reading/TTS assist fields.
+pub fn build_chat_turn_with_assist(
+    raw: &str,
+    mode: AppMode,
+    is_japanese_input: bool,
+    turn_id: String,
+    created_at_ms: i64,
+) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
     if !matches!(mode, AppMode::Chat | AppMode::Explain) {
         return Err(CoreError::InvalidInput(format!(
             "not a conversation mode: {mode:?}"
@@ -56,7 +95,22 @@ pub fn build_chat_turn(
     let reply_jp = join_reply(turn.reply_jp, &turn.next_jp);
     let reply_zh = join_reply(turn.reply_zh, &turn.next_zh);
     let speech_text = normalize_speech_text(&reply_jp);
-    Ok(ChatTurnResponse {
+    let inline_ruby_ja = if turn.reply_ruby_ja.is_empty() {
+        None
+    } else if !turn.next_jp.is_empty() && !turn.next_ruby_ja.is_empty() {
+        Some(join_reply(
+            normalize_laugh(&turn.reply_ruby_ja),
+            &normalize_laugh(&turn.next_ruby_ja),
+        ))
+    } else {
+        Some(normalize_laugh(&turn.reply_ruby_ja))
+    };
+    let assist = TurnReadingAssist {
+        reading_hints: turn.reading_hints,
+        speech_ja: nonempty(turn.speech_ja),
+        inline_ruby_ja,
+    };
+    let response = ChatTurnResponse {
         turn_id,
         reply_jp,
         reply_zh,
@@ -70,7 +124,8 @@ pub fn build_chat_turn(
         echo_jp: nonempty(turn.echo_jp),
         expression: nonempty(turn.expression),
         created_at_ms,
-    })
+    };
+    Ok((response, assist))
 }
 
 fn nonempty(value: String) -> Option<String> {
@@ -140,6 +195,26 @@ fn correction_card(value: &Value) -> Option<CorrectionCard> {
     })
 }
 
+fn parse_reading_hints(value: &Value) -> Vec<ReadingHint> {
+    let Some(arr) = READING_HINTS
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
+    let mut hints = Vec::new();
+    for item in arr.iter().take(16) {
+        let surface = str_field(item, &["surface", "word", "kanji", "text"]);
+        let reading = str_field(item, &["reading", "kana", "yomi", "furigana"]);
+        if let Some(hint) = ReadingHint::new(surface, reading) {
+            if !hints.iter().any(|existing: &ReadingHint| existing.surface == hint.surface) {
+                hints.push(hint);
+            }
+        }
+    }
+    hints
+}
+
 fn from_object(value: &Value) -> ModelTurn {
     ModelTurn {
         reply_jp: str_field(value, REPLY_JP).to_owned(),
@@ -149,6 +224,10 @@ fn from_object(value: &Value) -> ModelTurn {
         echo_jp: str_field(value, ECHO_JP).to_owned(),
         expression: str_field(value, EXPRESSION).to_owned(),
         correction: correction_card(value),
+        reading_hints: parse_reading_hints(value),
+        speech_ja: str_field(value, SPEECH_JA).to_owned(),
+        reply_ruby_ja: str_field(value, REPLY_RUBY_JA).to_owned(),
+        next_ruby_ja: str_field(value, NEXT_RUBY_JA).to_owned(),
     }
 }
 

@@ -24,9 +24,11 @@ fn word(name: &str, due_at_ms: i64) -> WordProgress {
 }
 
 fn pattern(id: &str, due_at_ms: i64) -> PatternEntry {
+    let pattern = format!("{id}-pattern");
     PatternEntry {
         id: id.to_string(),
-        pattern: format!("{id}-pattern"),
+        pattern_speech_text: crate::jp::speech_text::pattern_speech_text(&pattern),
+        pattern,
         jlpt_level: "N4".to_string(),
         gloss_zh: format!("{id}-zh"),
         example_jp: format!("{id}-jp"),

@@ -100,14 +100,27 @@ impl Live2dLibrary {
         source: &Path,
         apply: impl FnOnce(&Model) -> CoreResult<T>,
     ) -> CoreResult<T> {
+        self.import_models(source, |models| {
+            let primary = models
+                .first()
+                .ok_or_else(|| invalid("找不到 .model3.json，请选择完整的 Live2D 模型"))?;
+            apply(primary)
+        })
+    }
+
+    pub fn import_models<T>(
+        &self,
+        source: &Path,
+        apply: impl FnOnce(&[Model]) -> CoreResult<T>,
+    ) -> CoreResult<T> {
         let _operation = self.lock()?;
         let root = self.directory("models")?;
         let metadata = regular_metadata(source)?;
         let stage = Stage::new(&root)?;
         let files = stage.0.join("files");
         fs::create_dir(&files).map_err(io_error)?;
-        let model = if metadata.is_file() && extension(source, "zip") {
-            extract_model_zip(source, &files)?
+        let (candidates, selected_single) = if metadata.is_file() && extension(source, "zip") {
+            (extract_model_zip(source, &files)?, None)
         } else {
             let (folder, selected) = if metadata.is_dir() {
                 (source, None)
@@ -133,28 +146,106 @@ impl Live2dLibrary {
                 &mut Budget::default(),
                 &mut candidates,
             )?;
-            match selected {
-                Some(path) if candidates.contains(&path) => path,
-                Some(_) => return Err(invalid("无法读取所选的 .model3.json")),
-                None => choose_model(candidates)?,
-            }
+            (candidates, selected)
         };
 
-        let name = model_name(&model).ok_or_else(|| invalid("模型名称无效"))?;
-        let id = next_id(&root, &name)?;
-        let relative = model
-            .to_str()
-            .ok_or_else(|| invalid("模型路径不是有效的 UTF-8"))?;
-        fs::write(stage.0.join("entry"), relative).map_err(io_error)?;
-        let target = root.join(&id);
-        fs::rename(&stage.0, &target).map_err(io_error)?;
-        let saved = apply(&Model {
-            id,
-            name,
-            path: target.join("files").join(model),
+        if let Some(selected) = selected_single {
+            if !candidates.contains(&selected) {
+                return Err(invalid("无法读取所选的 .model3.json"));
+            }
+            let model = commit_single_stage(&root, stage, selected)?;
+            let target_dir = root.join(&model.id);
+            let saved = apply(std::slice::from_ref(&model));
+            if saved.is_err() {
+                let _ = fs::remove_dir_all(&target_dir);
+            }
+            return saved;
+        }
+
+        if candidates.is_empty() {
+            return Err(invalid("找不到 .model3.json，请选择完整的 Live2D 模型"));
+        }
+
+        // Group discovered `.model3.json` files by their parent directory.
+        let mut by_parent: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for path in candidates {
+            let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            by_parent.entry(parent).or_default().push(path);
+        }
+
+        // Only split into multiple library models when distinct non-overlapping model directories exist
+        // (e.g., official sample ZIPs containing both `hiyori_pro/runtime/` and `hiyori_free/runtime/`).
+        let parents: Vec<PathBuf> = by_parent.keys().cloned().collect();
+        let has_nested_parents = parents.iter().enumerate().any(|(i, a)| {
+            parents
+                .iter()
+                .enumerate()
+                .any(|(j, b)| i != j && (a.as_os_str().is_empty() || b.starts_with(a)))
         });
+
+        if by_parent.len() == 1 || has_nested_parents {
+            let all: Vec<PathBuf> = by_parent.into_values().flatten().collect();
+            let chosen = choose_model(all)?;
+            let model = commit_single_stage(&root, stage, chosen)?;
+            let target_dir = root.join(&model.id);
+            let saved = apply(std::slice::from_ref(&model));
+            if saved.is_err() {
+                let _ = fs::remove_dir_all(&target_dir);
+            }
+            return saved;
+        }
+
+        let mut groups: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(by_parent.len());
+        for (parent, paths) in by_parent {
+            let chosen = choose_model(paths)?;
+            groups.push((parent, chosen));
+        }
+        // Prefer `pro` models first so callers that activate `models[0]` pick the Pro variant.
+        groups.sort_by(|(_, a), (_, b)| compare_model_priority(a, b));
+
+        let mut committed_models = Vec::with_capacity(groups.len());
+        let mut committed_dirs = Vec::with_capacity(groups.len());
+        let import_res: CoreResult<()> = (|| {
+            for (parent, rel_model) in groups {
+                let file_name = rel_model
+                    .file_name()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| invalid("模型名称无效"))?;
+                let name = model_name(&file_name).ok_or_else(|| invalid("模型名称无效"))?;
+                let id = next_id(&root, &name)?;
+                let relative = file_name
+                    .to_str()
+                    .ok_or_else(|| invalid("模型路径不是有效的 UTF-8"))?;
+                let model_stage = Stage::new(&root)?;
+                let src_dir = files.join(&parent);
+                let dst_files = model_stage.0.join("files");
+                fs::rename(&src_dir, &dst_files).map_err(io_error)?;
+                fs::write(model_stage.0.join("entry"), relative).map_err(io_error)?;
+                let target = root.join(&id);
+                fs::rename(&model_stage.0, &target).map_err(io_error)?;
+                committed_dirs.push(target.clone());
+                committed_models.push(Model {
+                    id,
+                    name,
+                    path: target.join("files").join(file_name),
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = import_res {
+            for dir in &committed_dirs {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(err);
+        }
+
+        let saved = apply(&committed_models);
         if saved.is_err() {
-            fs::remove_dir_all(&target).map_err(io_error)?;
+            for dir in &committed_dirs {
+                let _ = fs::remove_dir_all(dir);
+            }
         }
         saved
     }
@@ -290,13 +381,47 @@ fn next_id(root: &Path, name: &str) -> CoreResult<String> {
     unreachable!()
 }
 
-fn extract_model_zip(source: &Path, destination: &Path) -> CoreResult<PathBuf> {
+fn commit_single_stage(root: &Path, stage: Stage, model: PathBuf) -> CoreResult<Model> {
+    let name = model_name(&model).ok_or_else(|| invalid("模型名称无效"))?;
+    let id = next_id(root, &name)?;
+    let relative = model
+        .to_str()
+        .ok_or_else(|| invalid("模型路径不是有效的 UTF-8"))?;
+    fs::write(stage.0.join("entry"), relative).map_err(io_error)?;
+    let target = root.join(&id);
+    fs::rename(&stage.0, &target).map_err(io_error)?;
+    Ok(Model {
+        id,
+        name,
+        path: target.join("files").join(model),
+    })
+}
+
+fn is_skipped_authoring_entry(path: &Path) -> bool {
+    if path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("__MACOSX"))
+    }) {
+        return true;
+    }
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("cmo3")
+            || ext.eq_ignore_ascii_case("can3")
+            || ext.eq_ignore_ascii_case("cmp3")
+    })
+}
+
+fn extract_model_zip(source: &Path, destination: &Path) -> CoreResult<Vec<PathBuf>> {
     let mut archive = open_zip(source)?;
     let mut budget = Budget::default();
     let mut models = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(zip_error)?;
         let path = zip_path(&entry)?;
+        if is_skipped_authoring_entry(&path) {
+            continue;
+        }
         let target = destination.join(&path);
         if entry.is_dir() {
             fs::create_dir_all(target).map_err(io_error)?;
@@ -309,7 +434,7 @@ fn extract_model_zip(source: &Path, destination: &Path) -> CoreResult<PathBuf> {
             }
         }
     }
-    choose_model(models)
+    Ok(models)
 }
 
 fn open_zip(source: &Path) -> CoreResult<ZipArchive<File>> {
@@ -392,6 +517,9 @@ fn copy_model_directory(
             return Err(invalid("模型文件夹内文件数量过多"));
         }
         let next = relative.join(name);
+        if is_skipped_authoring_entry(&next) {
+            continue;
+        }
         let target = destination.join(&next);
         let metadata = regular_metadata(&item.path())?;
         if metadata.is_dir() {
@@ -412,15 +540,21 @@ fn copy_model_directory(
     Ok(())
 }
 
+fn is_pro_model(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().contains("pro")
+}
+
+fn compare_model_priority(a: &Path, b: &Path) -> std::cmp::Ordering {
+    is_pro_model(b)
+        .cmp(&is_pro_model(a))
+        .then_with(|| a.components().count().cmp(&b.components().count()))
+        .then_with(|| a.cmp(b))
+}
+
 fn choose_model(models: Vec<PathBuf>) -> CoreResult<PathBuf> {
     models
         .into_iter()
-        .min_by(|a, b| {
-            a.components()
-                .count()
-                .cmp(&b.components().count())
-                .then_with(|| a.cmp(b))
-        })
+        .min_by(|a, b| compare_model_priority(a, b))
         .ok_or_else(|| invalid("找不到 .model3.json，请选择完整的 Live2D 模型"))
 }
 

@@ -1,0 +1,534 @@
+//! AI-assisted furigana and TTS reading disambiguation helpers (pure Rust, zero desktop deps).
+
+use crate::dto::RubySpan;
+use crate::jp::lang_guard::{allows_japanese, looks_chinese};
+use crate::jp::speech_text::normalize_speech_text;
+
+/// A validated reading disambiguation hint returned by the LLM in `light` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingHint {
+    pub surface: String,
+    pub reading: String,
+}
+
+impl ReadingHint {
+    /// Validates and normalizes a raw `(surface, reading)` pair.
+    /// Rejects entries without kanji, non-kana readings, or degenerate overrides.
+    pub fn new(surface: &str, reading: &str) -> Option<Self> {
+        let surface = surface.trim();
+        let reading = katakana_to_hiragana(reading.trim());
+        if surface.is_empty()
+            || reading.is_empty()
+            || surface.chars().count() > 24
+            || reading.chars().count() > 48
+            || !surface.chars().any(is_kanji)
+            || !is_valid_kana_reading(&reading)
+            || surface == reading
+        {
+            return None;
+        }
+        Some(Self {
+            surface: surface.to_owned(),
+            reading,
+        })
+    }
+}
+
+/// Parses inline ruby notation such as `今日[きょう]は本当[ほんとう]に楽[たの]しかった` and verifies
+/// that stripping all `[reading]` annotations matches `expected_plain` strictly.
+/// Returns `None` on any syntax error or plain-text mismatch so callers fall back to Lindera.
+pub fn parse_inline_ruby(annotated: &str, expected_plain: &str) -> Option<Vec<RubySpan>> {
+    let annotated = annotated.trim();
+    let expected_plain = expected_plain.trim();
+    if annotated.is_empty() || expected_plain.is_empty() {
+        return None;
+    }
+
+    let mut raw_spans: Vec<RubySpan> = Vec::new();
+    let mut reconstructed = String::with_capacity(expected_plain.len());
+    let mut pending = String::new();
+    let mut chars = annotated.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let mut reading_raw = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == ']' {
+                    closed = true;
+                    break;
+                }
+                if next == '[' {
+                    return None;
+                }
+                reading_raw.push(next);
+            }
+            if !closed {
+                return None;
+            }
+            let reading = katakana_to_hiragana(reading_raw.trim());
+            if !is_valid_kana_reading(&reading) {
+                return None;
+            }
+            // Attach the reading to the trailing kanji-containing run in `pending`.
+            let (prefix, target) = split_trailing_ruby_target(&pending);
+            if !prefix.is_empty() {
+                raw_spans.push(RubySpan {
+                    text: prefix.to_owned(),
+                    reading: None,
+                });
+            }
+            if target.is_empty() {
+                return None;
+            }
+            align_surface_ruby(target, &reading, &mut raw_spans);
+            pending.clear();
+        } else if ch == ']' {
+            return None;
+        } else {
+            pending.push(ch);
+            reconstructed.push(ch);
+        }
+    }
+
+    if !pending.is_empty() {
+        raw_spans.push(RubySpan {
+            text: pending,
+            reading: None,
+        });
+    }
+
+    if !plain_text_matches(&reconstructed, expected_plain) {
+        return None;
+    }
+
+    Some(merge_plain_spans(raw_spans))
+}
+
+/// Applies validated `ReadingHint` overrides onto an existing `Vec<RubySpan>` (e.g. from Lindera).
+/// Matching surfaces are replaced longest-first without touching other spans.
+pub fn apply_reading_hints_to_ruby(spans: Vec<RubySpan>, hints: &[ReadingHint]) -> Vec<RubySpan> {
+    if spans.is_empty() || hints.is_empty() {
+        return spans;
+    }
+
+    let mut ordered_hints: Vec<&ReadingHint> = hints.iter().collect();
+    ordered_hints.sort_by(|a, b| {
+        b.surface
+            .chars()
+            .count()
+            .cmp(&a.surface.chars().count())
+            .then_with(|| a.surface.cmp(&b.surface))
+    });
+
+    // Build full text + character-indexed mapping to the original spans.
+    let mut full_text = String::new();
+    let mut span_bounds: Vec<(usize, usize, &RubySpan)> = Vec::with_capacity(spans.len());
+    for span in &spans {
+        let start = full_text.len();
+        full_text.push_str(&span.text);
+        let end = full_text.len();
+        span_bounds.push((start, end, span));
+    }
+
+    // Locate non-overlapping matches longest-first.
+    let mut matches: Vec<(usize, usize, &ReadingHint)> = Vec::new();
+    for hint in ordered_hints {
+        let mut search_from = 0;
+        while let Some(rel) = full_text[search_from..].find(&hint.surface) {
+            let start = search_from + rel;
+            let end = start + hint.surface.len();
+            let overlaps = matches.iter().any(|&(s, e, _)| start < e && end > s);
+            if !overlaps {
+                matches.push((start, end, hint));
+            }
+            search_from = end;
+        }
+    }
+
+    if matches.is_empty() {
+        return spans;
+    }
+    matches.sort_by_key(|&(start, _, _)| start);
+
+    // Reconstruct spans, emitting original spans outside matches and aligned hint spans inside.
+    let mut out: Vec<RubySpan> = Vec::with_capacity(spans.len() + matches.len());
+    let mut cursor = 0usize;
+    for (m_start, m_end, hint) in matches {
+        if cursor < m_start {
+            push_original_slice(&full_text, &span_bounds, cursor, m_start, &mut out);
+        }
+        align_surface_ruby(&hint.surface, &hint.reading, &mut out);
+        cursor = m_end;
+    }
+    if cursor < full_text.len() {
+        push_original_slice(&full_text, &span_bounds, cursor, full_text.len(), &mut out);
+    }
+
+    merge_plain_spans(out)
+}
+
+/// Builds the final TTS `speech_text` by optionally adopting a safe LLM-supplied `speech_ja`
+/// (with improved pause punctuation / kana disambiguation) and applying `reading_hints`.
+pub fn build_assisted_speech_text(
+    reply_jp: &str,
+    hints: &[ReadingHint],
+    speech_ja: Option<&str>,
+) -> String {
+    let base = speech_ja
+        .map(str::trim)
+        .filter(|candidate| is_safe_speech_override(reply_jp, candidate))
+        .map(normalize_speech_text)
+        .filter(|normalized| !normalized.is_empty())
+        .unwrap_or_else(|| normalize_speech_text(reply_jp));
+
+    if hints.is_empty() {
+        return base;
+    }
+
+    let mut ordered_hints: Vec<&ReadingHint> = hints.iter().collect();
+    ordered_hints.sort_by(|a, b| {
+        b.surface
+            .chars()
+            .count()
+            .cmp(&a.surface.chars().count())
+            .then_with(|| a.surface.cmp(&b.surface))
+    });
+
+    let mut out = base;
+    for hint in ordered_hints {
+        if out.contains(&hint.surface) {
+            out = out.replace(&hint.surface, &hint.reading);
+        }
+    }
+    out
+}
+
+/// Extracts reading hints for spans where an LLM full-ruby result disagrees with local Lindera
+/// so TTS gets corrected without turning the entire sentence into flat hiragana.
+pub fn diff_ruby_hints(baseline: &[RubySpan], full_ruby: &[RubySpan]) -> Vec<ReadingHint> {
+    let mut hints = Vec::new();
+    let mut base_readings = std::collections::HashMap::<&str, Vec<&str>>::new();
+    for span in baseline {
+        if let Some(reading) = span.reading.as_deref() {
+            base_readings
+                .entry(span.text.as_str())
+                .or_default()
+                .push(reading);
+        }
+    }
+    for span in full_ruby {
+        let Some(reading) = span.reading.as_deref() else {
+            continue;
+        };
+        let differs = match base_readings.get(span.text.as_str()) {
+            Some(list) => !list.contains(&reading),
+            None => true,
+        };
+        if differs {
+            if let Some(hint) = ReadingHint::new(&span.text, reading) {
+                if !hints.iter().any(|existing: &ReadingHint| existing.surface == hint.surface) {
+                    hints.push(hint);
+                }
+            }
+        }
+    }
+    hints
+}
+
+fn push_original_slice(
+    full_text: &str,
+    span_bounds: &[(usize, usize, &RubySpan)],
+    slice_start: usize,
+    slice_end: usize,
+    out: &mut Vec<RubySpan>,
+) {
+    for &(s, e, span) in span_bounds {
+        if e <= slice_start {
+            continue;
+        }
+        if s >= slice_end {
+            break;
+        }
+        if s >= slice_start && e <= slice_end {
+            out.push((*span).clone());
+        } else {
+            let sub_start = s.max(slice_start);
+            let sub_end = e.min(slice_end);
+            if sub_start < sub_end {
+                out.push(RubySpan {
+                    text: full_text[sub_start..sub_end].to_owned(),
+                    reading: None,
+                });
+            }
+        }
+    }
+}
+
+fn is_safe_speech_override(reply_jp: &str, candidate: &str) -> bool {
+    if candidate.is_empty() || !allows_japanese(candidate) || looks_chinese(candidate) {
+        return false;
+    }
+    if reply_jp.chars().any(is_kana) && !candidate.chars().any(is_kana) {
+        return false;
+    }
+    let reply_len = reply_jp.chars().count();
+    let cand_len = candidate.chars().count();
+    if reply_len == 0 || cand_len == 0 {
+        return false;
+    }
+    // Reject truncated or runaway overrides (allow kana expansion up to 3x or minor compression).
+    cand_len * 2 >= reply_len && cand_len <= reply_len.saturating_mul(3).saturating_add(16)
+}
+
+fn plain_text_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    // Allow trivial whitespace differences (e.g. joining reply_ja + next_question_ja with/without space).
+    let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    strip_ws(actual) == strip_ws(expected)
+}
+
+/// Splits `pending` into `(prefix, ruby_target)` where `ruby_target` is the trailing run of kanji
+/// (plus any trailing `々`/`〆`) right before `[reading]`. If the model placed `[reading]` after
+/// a kanji+okurigana token (rare), falls back to the trailing kanji-starting segment.
+fn split_trailing_ruby_target(pending: &str) -> (&str, &str) {
+    let chars: Vec<(usize, char)> = pending.char_indices().collect();
+    if chars.is_empty() {
+        return ("", "");
+    }
+    // Common case: immediately preceded by kanji run (e.g., `今日は` -> `今日[きょう]`).
+    let mut idx = chars.len();
+    while idx > 0 && is_kanji(chars[idx - 1].1) {
+        idx -= 1;
+    }
+    if idx < chars.len() {
+        let split_at = chars[idx].0;
+        return (&pending[..split_at], &pending[split_at..]);
+    }
+    // Fallback: model wrote e.g. `食べる[たべる]` (trailing kana attached to kanji).
+    let mut k_end = chars.len();
+    while k_end > 0 && is_kana(chars[k_end - 1].1) {
+        k_end -= 1;
+    }
+    let mut k_start = k_end;
+    while k_start > 0 && is_kanji(chars[k_start - 1].1) {
+        k_start -= 1;
+    }
+    if k_start < k_end {
+        let split_at = chars[k_start].0;
+        return (&pending[..split_at], &pending[split_at..]);
+    }
+    (pending, "")
+}
+
+/// Aligns prefix/suffix okurigana in `surface` against `reading_hira` so `<ruby>` attaches to kanji.
+fn align_surface_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
+    if surface.is_empty() {
+        return;
+    }
+    if !surface.chars().any(is_kanji) || reading_hira.is_empty() || reading_hira == surface {
+        out.push(RubySpan {
+            text: surface.to_owned(),
+            reading: None,
+        });
+        return;
+    }
+
+    let surf_chars: Vec<char> = surface.chars().collect();
+    let read_chars: Vec<char> = reading_hira.chars().collect();
+
+    let mut p = 0usize;
+    while p < surf_chars.len()
+        && p < read_chars.len()
+        && !is_kanji(surf_chars[p])
+        && to_hira_char(surf_chars[p]) == read_chars[p]
+    {
+        p += 1;
+    }
+
+    let mut s_end = surf_chars.len();
+    let mut r_end = read_chars.len();
+    while s_end > p
+        && r_end > p
+        && !is_kanji(surf_chars[s_end - 1])
+        && to_hira_char(surf_chars[s_end - 1]) == read_chars[r_end - 1]
+    {
+        s_end -= 1;
+        r_end -= 1;
+    }
+
+    if p > 0 {
+        out.push(RubySpan {
+            text: surf_chars[..p].iter().collect(),
+            reading: None,
+        });
+    }
+    let core_text: String = surf_chars[p..s_end].iter().collect();
+    let core_read: String = read_chars[p..r_end].iter().collect();
+    if !core_text.is_empty() {
+        let reading = if !core_read.is_empty() && core_text.chars().any(is_kanji) {
+            Some(core_read)
+        } else {
+            None
+        };
+        out.push(RubySpan {
+            text: core_text,
+            reading,
+        });
+    }
+    if s_end < surf_chars.len() {
+        out.push(RubySpan {
+            text: surf_chars[s_end..].iter().collect(),
+            reading: None,
+        });
+    }
+}
+
+fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
+    let mut merged: Vec<RubySpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if span.reading.is_none() {
+            if let Some(last) = merged.last_mut() {
+                if last.reading.is_none() {
+                    last.text.push_str(&span.text);
+                    continue;
+                }
+            }
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+pub fn katakana_to_hiragana(input: &str) -> String {
+    input.chars().map(to_hira_char).collect()
+}
+
+fn to_hira_char(c: char) -> char {
+    let cp = c as u32;
+    if (0x30A1..=0x30F6).contains(&cp) {
+        char::from_u32(cp - 0x60).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn is_kanji(c: char) -> bool {
+    let cp = c as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || c == '々'
+        || c == '〆'
+}
+
+fn is_kana(c: char) -> bool {
+    let cp = c as u32;
+    (0x3041..=0x3096).contains(&cp) || (0x30A1..=0x30F6).contains(&cp) || c == 'ー'
+}
+
+fn is_valid_kana_reading(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().any(is_kana)
+        && s.chars()
+            .all(|c| is_kana(c) || matches!(c, '・' | 'ゝ' | 'ゞ' | '\u{3099}' | '\u{309a}'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(text: &str, reading: Option<&str>) -> RubySpan {
+        RubySpan {
+            text: text.to_owned(),
+            reading: reading.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn validates_reading_hints_and_normalizes_katakana() {
+        let hint = ReadingHint::new(" 人気 ", " ニンキ ").unwrap();
+        assert_eq!(hint.surface, "人気");
+        assert_eq!(hint.reading, "にんき");
+
+        assert!(ReadingHint::new("にんき", "にんき").is_none());
+        assert!(ReadingHint::new("今日", "kyou").is_none());
+        assert!(ReadingHint::new("", "きょう").is_none());
+    }
+
+    #[test]
+    fn parses_inline_ruby_and_rejects_mismatched_plain_text() {
+        let spans = parse_inline_ruby(
+            "今日[きょう]は本当[ほんとう]に楽[たの]しかったよ。",
+            "今日は本当に楽しかったよ。",
+        )
+        .expect("valid inline ruby");
+        assert_eq!(spans[0].text, "今日");
+        assert_eq!(spans[0].reading.as_deref(), Some("きょう"));
+        assert_eq!(spans[1].text, "は");
+        assert_eq!(spans[1].reading, None);
+        assert_eq!(spans[2].text, "本当");
+        assert_eq!(spans[2].reading.as_deref(), Some("ほんとう"));
+        assert_eq!(spans[3].text, "に");
+        assert_eq!(spans[4].text, "楽");
+        assert_eq!(spans[4].reading.as_deref(), Some("たの"));
+        assert_eq!(spans[5].text, "しかったよ。");
+
+        // Hallucinated character change must fail verification and fall back.
+        assert!(parse_inline_ruby("今日[きょう]は嬉[うれ]しかった。", "今日は楽しかった。").is_none());
+        assert!(parse_inline_ruby("今日[きょうは", "今日は").is_none());
+    }
+
+    #[test]
+    fn applies_light_reading_hints_to_ruby_and_speech_text() {
+        let baseline = vec![
+            span("この", None),
+            span("店", Some("みせ")),
+            span("は", None),
+            span("人気", Some("ひとけ")),
+            span("が", None),
+            span("高", Some("たか")),
+            span("いし、", None),
+            span("開", Some("ひら")),
+            span("くのも", None),
+            span("早", Some("はや")),
+            span("いよ。", None),
+        ];
+        let hints = vec![
+            ReadingHint::new("人気", "にんき").unwrap(),
+            ReadingHint::new("開く", "あく").unwrap(),
+        ];
+
+        let updated = apply_reading_hints_to_ruby(baseline, &hints);
+        let joined: String = updated.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "この店は人気が高いし、開くのも早いよ。");
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき")));
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ")));
+
+        let speech = build_assisted_speech_text(
+            "この店は人気が高いし、開くのも早いよ。",
+            &hints,
+            Some("この店は、人気が高いし、開くのも早いよ。"),
+        );
+        assert_eq!(speech, "この店は、にんきが高いし、あくのも早いよ。");
+    }
+
+    #[test]
+    fn rejects_unsafe_speech_ja_override() {
+        let speech = build_assisted_speech_text(
+            "今日は本当にいい天気だね。",
+            &[],
+            Some("今天天气真好。"),
+        );
+        assert_eq!(speech, "今日は本当にいい天気だね。");
+    }
+}

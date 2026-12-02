@@ -48,6 +48,8 @@ pub fn list_scenes(state: State<'_, AppState>) -> ScenePresets {
                 titleJa: scene.title_ja.into(),
                 titleZh: scene.title_zh.into(),
                 descriptionZh: scene.description_zh.into(),
+                openingJa: scene.opening_ja.into(),
+                openingZh: scene.opening_zh.into(),
             })
             .collect(),
     )

@@ -153,3 +153,38 @@ fn selecting_model_json_copies_its_full_directory_and_preserves_selection() {
         .with_file_name("motion/idle.motion3.json")
         .is_file());
 }
+
+#[test]
+fn multi_model_zip_skips_editor_project_files_and_prefers_pro_first() {
+    let temp = Stage::new(&std::env::temp_dir()).unwrap();
+    let library = Live2dLibrary::new(temp.0.join("live2d"));
+    let zip = temp.0.join("hiyori_zh-Hans.zip");
+    fixture_zip(
+        &zip,
+        &[
+            ("hiyori/hiyori_free/hiyori_free_t08.cmo3", "huge-editor-project"),
+            ("hiyori/hiyori_free/hiyori_free_t08.can3", "animation-project"),
+            ("hiyori/hiyori_free/runtime/hiyori_free_t08.model3.json", "{}"),
+            ("hiyori/hiyori_free/runtime/hiyori_free_t08.moc3", "moc-free"),
+            ("hiyori/hiyori_pro/hiyori_pro_t11.cmo3", "huge-pro-editor"),
+            ("hiyori/hiyori_pro/runtime/hiyori_pro_t11.model3.json", "{}"),
+            ("hiyori/hiyori_pro/runtime/hiyori_pro_t11.moc3", "moc-pro"),
+            ("__MACOSX/._hiyori", "junk"),
+        ],
+    );
+    let imported = library
+        .import_models(&zip, |models| {
+            Ok(models.iter().map(|m| m.name.clone()).collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(imported, vec!["hiyori_pro_t11", "hiyori_free_t08"]);
+
+    let listed = library.list().unwrap();
+    assert_eq!(listed.len(), 2);
+    for model in &listed {
+        let model_root = model.path.parent().unwrap();
+        assert!(!model_root.join("hiyori_pro_t11.cmo3").exists());
+        assert!(!model_root.join("hiyori_free_t08.cmo3").exists());
+        assert!(!model_root.join("hiyori_free_t08.can3").exists());
+    }
+}

@@ -11,16 +11,18 @@ use crate::data::StaticData;
 use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
     AsrSegment, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest, ChatTurnResponse,
-    CompanionMode, ListModelsRequest, ListModelsResponse, LlmTestResult, LogEntry, LookupResult,
-    MemoryEpisode, MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
-    PatternEntry, RubySpan, ScreenPeekRequest, ScreenPeekResponse, SpeakerInfo, SpeakerStyle,
-    Token, TtsRequest, TtsResolveRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary,
-    VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VoicePersonaInfo, WordProgress,
+    CompanionMode, JpReadingAssistMode, ListModelsRequest, ListModelsResponse, LlmTestResult,
+    LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
+    PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
+    ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsResolveRequest,
+    TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest, VocabAnswerResult,
+    VocabDailyBatch, VoicePersonaInfo, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
     lang_guard::{allows_japanese, looks_chinese},
     lookup::{self, LookupCache},
+    reading_assist,
     speech_text::normalize_speech_text,
 };
 use crate::llm::{
@@ -603,14 +605,15 @@ impl CoreService {
     }
 
     /// Select a known scene for subsequent turns, or pass `None` to restore free conversation.
+    /// Legacy `"daily"` (removed in M4.7 as redundant with free conversation) safely falls back to `None`.
     /// This does not change short-term history or durable memory.
     pub fn set_active_scene(&self, scene_id: Option<String>) -> CoreResult<()> {
-        let scene = scene_id
-            .as_deref()
-            .map(|id| {
-                scenes::find(id).ok_or_else(|| CoreError::InvalidInput("未知的对话场景".into()))
-            })
-            .transpose()?;
+        let scene = match scene_id.as_deref().map(str::trim) {
+            None | Some("") | Some("daily") => None,
+            Some(id) => Some(
+                scenes::find(id).ok_or_else(|| CoreError::InvalidInput("未知的对话场景".into()))?,
+            ),
+        };
         self.history
             .write()
             .unwrap_or_else(|err| err.into_inner())
@@ -702,6 +705,11 @@ impl CoreService {
             system.push_str("\n\n");
             system.push_str(patch);
         }
+        let reading_assist_mode = cfg.pet_ui.jp_reading_assist_mode;
+        if let Some(patch) = prompt::reading_assist_patch(reading_assist_mode) {
+            system.push_str("\n\n");
+            system.push_str(patch);
+        }
         let episodes = self
             .store
             .list_memory_episodes(MEMORY_EPISODE_LIMIT)
@@ -753,7 +761,7 @@ impl CoreService {
         let raw = client.complete(&messages)?;
         let created_at_ms = now_ms();
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut response = turn::build_chat_turn(
+        let (mut response, mut assist) = turn::build_chat_turn_with_assist(
             &raw,
             effective_mode,
             is_japanese_input,
@@ -767,6 +775,7 @@ impl CoreService {
             response.speech_text = normalize_speech_text(&response.reply_jp);
             response.correction = None;
             response.expression = None;
+            assist = turn::TurnReadingAssist::default();
         }
         response.echo_jp = response
             .echo_jp
@@ -779,7 +788,53 @@ impl CoreService {
             .read()
             .map_err(|e| CoreError::Tokenizer(e.to_string()))?
             .clone();
-        response.ruby = tokenizer.furigana(&response.reply_jp)?;
+        let baseline_ruby = tokenizer.furigana(&response.reply_jp)?;
+        match reading_assist_mode {
+            JpReadingAssistMode::Off => {
+                response.ruby = baseline_ruby;
+            }
+            JpReadingAssistMode::Light => {
+                response.ruby = reading_assist::apply_reading_hints_to_ruby(
+                    baseline_ruby,
+                    &assist.reading_hints,
+                );
+                response.speech_text = reading_assist::build_assisted_speech_text(
+                    &response.reply_jp,
+                    &assist.reading_hints,
+                    assist.speech_ja.as_deref(),
+                );
+            }
+            JpReadingAssistMode::Full => {
+                if let Some(full_ruby) = assist
+                    .inline_ruby_ja
+                    .as_deref()
+                    .and_then(|ann| reading_assist::parse_inline_ruby(ann, &response.reply_jp))
+                {
+                    let mut diff_hints = reading_assist::diff_ruby_hints(&baseline_ruby, &full_ruby);
+                    for hint in assist.reading_hints {
+                        if !diff_hints.iter().any(|h| h.surface == hint.surface) {
+                            diff_hints.push(hint);
+                        }
+                    }
+                    response.ruby = full_ruby;
+                    response.speech_text = reading_assist::build_assisted_speech_text(
+                        &response.reply_jp,
+                        &diff_hints,
+                        assist.speech_ja.as_deref(),
+                    );
+                } else {
+                    response.ruby = reading_assist::apply_reading_hints_to_ruby(
+                        baseline_ruby,
+                        &assist.reading_hints,
+                    );
+                    response.speech_text = reading_assist::build_assisted_speech_text(
+                        &response.reply_jp,
+                        &assist.reading_hints,
+                        assist.speech_ja.as_deref(),
+                    );
+                }
+            }
+        }
         if let Some(card) = &mut response.correction {
             card.ruby = tokenizer.furigana(&card.corrected)?;
         }

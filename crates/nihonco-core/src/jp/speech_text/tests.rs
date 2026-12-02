@@ -210,3 +210,15 @@ fn v1_reading_fixture_normalizes_offline() {
         );
     }
 }
+
+#[test]
+fn pattern_speech_text_cleans_waves_notes_and_isolated_particles() {
+    assert_eq!(pattern_speech_text("〜は"), "わ");
+    assert_eq!(pattern_speech_text("〜へ"), "え");
+    assert_eq!(pattern_speech_text("〜を"), "お");
+    assert_eq!(pattern_speech_text("〜が（subject）"), "が");
+    assert_eq!(pattern_speech_text("〜たり〜たりする"), "たり、たりする");
+    assert_eq!(pattern_speech_text("〜が上手 / 〜が下手"), "が上手、が下手");
+    assert_eq!(pattern_speech_text("〜は〜です"), "わ、です");
+    assert_eq!(pattern_speech_text("〜てはいけない"), "てはいけない");
+}

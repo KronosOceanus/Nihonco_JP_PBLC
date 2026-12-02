@@ -5,4 +5,5 @@
 pub mod example_check;
 pub mod lang_guard;
 pub mod lookup;
+pub mod reading_assist;
 pub mod speech_text;

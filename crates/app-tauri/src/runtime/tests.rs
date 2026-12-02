@@ -98,7 +98,8 @@ fn scene_selection_round_trips_and_rejects_unknown_ids() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);
     assert!(state.core.active_scene().is_none());
-    assert_eq!(state.core.list_scenes().len(), 4);
+    assert_eq!(state.core.list_scenes().len(), 3);
+    assert!(select_scene(&state.core, Some("daily".into())).unwrap().is_none());
     assert_eq!(
         select_scene(&state.core, Some("cafe".into()))
             .unwrap()
@@ -519,6 +520,7 @@ fn cloud_tts_hot_switch_uses_inherited_settings_and_rolls_back() {
             mode: Some("chat".into()),
             scene_id: None,
             expression: Some("happy".into()),
+            instruction_override: None,
         })
         .unwrap();
     let response = state.core.synthesize_tts(&request).unwrap();
@@ -633,6 +635,7 @@ fn voicevox_hot_reload_synthesizes_two_installed_models_with_prosody() {
                 mode: None,
                 scene_id: None,
                 expression: None,
+                instruction_override: None,
             })
             .unwrap();
         let result = state.core.synthesize_tts(&req).unwrap();

@@ -22,7 +22,7 @@ use crate::error::{CoreError, CoreResult};
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
 /// Current `config.json` schema version understood by this build.
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// Allowed LLM sampling temperature range (OpenAI-compatible endpoints).
 pub const LLM_TEMPERATURE_RANGE: (f32, f32) = (0.0, 2.0);
@@ -52,6 +52,12 @@ pub const BUBBLE_HEIGHT_RANGE: (u32, u32) = (90, 1000);
 pub const BUBBLE_OPACITY_RANGE: (f32, f32) = (0.35, 1.0);
 /// Allowed pet speech bubble font size range in pixels.
 pub const BUBBLE_FONT_SIZE_PX_RANGE: (u32, u32) = (11, 28);
+/// Allowed pet speech bubble auto-hide delay range in seconds (`0` disables auto-hide).
+pub const BUBBLE_AUTO_HIDE_SECS_RANGE: (u32, u32) = (0, 600);
+/// Allowed touch/headpat bubble auto-hide delay range in seconds (`0` disables auto-hide).
+pub const BUBBLE_TOUCH_AUTO_HIDE_SECS_RANGE: (u32, u32) = (0, 600);
+/// Allowed post-playback touch interaction quiet cooldown range in seconds.
+pub const TOUCH_COOLDOWN_SECS_RANGE: (u32, u32) = (0, 30);
 
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
 const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
@@ -142,12 +148,26 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
             "config root must be a JSON object".to_string(),
         ));
     }
+    let raw_schema_version = value
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
     let mut completed = value;
     let defaults = serde_json::to_value(AppConfig::default())?;
     fill_missing(&mut completed, &defaults);
 
     let mut cfg: AppConfig = serde_json::from_value(completed)
         .map_err(|err| CoreError::Config(format!("invalid config values: {err}")))?;
+    if matches!(raw_schema_version, Some(1)) {
+        // One-time v1 -> v2 migration:
+        // 1. Remove legacy default "Nihonco" from screen-peek privacy blacklist so our own
+        //    settings window or browser tabs mentioning Nihonco no longer block screen peek.
+        // 2. Default the bottom-menu scene selector to hidden (users can re-enable in Settings).
+        cfg.screen_peek
+            .blocked_window_keywords
+            .retain(|keyword| !keyword.trim().eq_ignore_ascii_case("nihonco"));
+        cfg.pet_ui.menu.show_scene_button = false;
+    }
     normalize(&mut cfg);
     validate(&cfg)?;
     Ok(cfg)
@@ -377,6 +397,21 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         "petUi.bubble.fontSizePx",
         cfg.pet_ui.bubble.font_size_px,
         BUBBLE_FONT_SIZE_PX_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.bubble.autoHideSecs",
+        cfg.pet_ui.bubble.auto_hide_secs,
+        BUBBLE_AUTO_HIDE_SECS_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.bubble.touchAutoHideSecs",
+        cfg.pet_ui.bubble.touch_auto_hide_secs,
+        BUBBLE_TOUCH_AUTO_HIDE_SECS_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.touchCooldownSecs",
+        cfg.pet_ui.touch_cooldown_secs,
+        TOUCH_COOLDOWN_SECS_RANGE,
     )?;
 
     validate_shortcut("shortcuts.pushToTalk", &cfg.shortcuts.push_to_talk)?;
@@ -1196,5 +1231,61 @@ mod tests {
         let mut bad_font = cfg;
         bad_font.pet_ui.bubble.font_size_px = 60;
         assert!(validate(&bad_font).is_err());
+    }
+
+    #[test]
+    fn schema_v1_migrates_legacy_nihonco_keyword_and_hides_scene_button_once() {
+        let v1 = from_json_str(
+            r#"{
+                "schemaVersion": 1,
+                "petUi": { "menu": { "showSceneButton": true } },
+                "screenPeek": { "blockedWindowKeywords": ["Password", "Nihonco", "NIHONCO", "微信"] }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(v1.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(!v1.pet_ui.menu.show_scene_button);
+        assert_eq!(
+            v1.screen_peek.blocked_window_keywords,
+            vec!["Password", "微信"]
+        );
+        assert_eq!(v1.pet_ui.bubble.auto_hide_secs, 30);
+        assert_eq!(v1.pet_ui.bubble.touch_auto_hide_secs, 10);
+        assert_eq!(v1.pet_ui.touch_cooldown_secs, 2);
+        assert_eq!(
+            v1.pet_ui.jp_reading_assist_mode,
+            crate::dto::JpReadingAssistMode::Light
+        );
+
+        // Once saved at schemaVersion 2, user choices are respected without re-migrating.
+        let v2 = from_json_str(
+            r#"{
+                "schemaVersion": 2,
+                "petUi": {
+                    "menu": { "showSceneButton": true },
+                    "bubble": { "autoHideSecs": 0, "touchAutoHideSecs": 15 },
+                    "touchCooldownSecs": 5,
+                    "jpReadingAssistMode": "full"
+                },
+                "screenPeek": { "blockedWindowKeywords": ["Nihonco", "微信"] }
+            }"#,
+        )
+        .unwrap();
+        assert!(v2.pet_ui.menu.show_scene_button);
+        assert_eq!(
+            v2.screen_peek.blocked_window_keywords,
+            vec!["Nihonco", "微信"]
+        );
+        assert_eq!(v2.pet_ui.bubble.auto_hide_secs, 0);
+        assert_eq!(v2.pet_ui.bubble.touch_auto_hide_secs, 15);
+        assert_eq!(v2.pet_ui.touch_cooldown_secs, 5);
+        assert_eq!(
+            v2.pet_ui.jp_reading_assist_mode,
+            crate::dto::JpReadingAssistMode::Full
+        );
+
+        assert!(from_json_str(r#"{"petUi":{"bubble":{"autoHideSecs":601}}}"#).is_err());
+        assert!(from_json_str(r#"{"petUi":{"bubble":{"touchAutoHideSecs":601}}}"#).is_err());
+        assert!(from_json_str(r#"{"petUi":{"touchCooldownSecs":31}}"#).is_err());
     }
 }

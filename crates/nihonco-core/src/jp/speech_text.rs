@@ -11,6 +11,41 @@ pub fn normalize_speech_text(text: &str) -> String {
     normalize_speech_text_with_options(text, "voicevox", "", "")
 }
 
+/// Prepare a JLPT grammar pattern label (e.g. `〜は`, `〜が（subject）`, `〜たり〜たりする`)
+/// for accurate Japanese TTS playback, ensuring isolated particles (`は`/`へ`/`を`) are
+/// pronounced as `わ`/`え`/`お` on both local VOICEVOX and Cloud AI engines.
+pub fn pattern_speech_text(pattern: &str) -> String {
+    let without_notes = strip_parentheticals(pattern);
+    let mut spoken_branches = Vec::new();
+    for branch in without_notes.split(['/', '／']) {
+        let mut segments = Vec::new();
+        for raw_seg in branch.split(['〜', '～', '~', '…']) {
+            let trimmed = raw_seg.trim_matches(is_js_whitespace);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mapped = match trimmed {
+                "は" => "わ",
+                "へ" => "え",
+                "を" => "お",
+                "のは" => "のわ",
+                "には" => "にわ",
+                "では" => "でわ",
+                "とは" => "とわ",
+                "へは" => "えわ",
+                "をは" => "おわ",
+                other => other,
+            };
+            segments.push(mapped);
+        }
+        if !segments.is_empty() {
+            spoken_branches.push(segments.join("、"));
+        }
+    }
+    let joined = spoken_branches.join("、");
+    normalize_speech_text(&joined)
+}
+
 /// Apply the V1 engine-specific rules and optional nickname reading.
 ///
 /// An empty engine selects VOICEVOX. Other engine names only enable the shared

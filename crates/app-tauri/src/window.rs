@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nihonco_core::config::{BUBBLE_OFFSET_Y_RANGE, BUBBLE_SCALE_RANGE};
 use nihonco_core::dto::{BubbleConfig, BubbleGeometryDto};
@@ -55,16 +55,34 @@ impl From<&BubbleConfig> for BubbleAnchorGeometry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CachedMonitorWorkArea {
+    dpi: f64,
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    captured_at: Instant,
+}
+
 struct BubbleAnchorState {
     visible: AtomicBool,
+    dragging: AtomicBool,
     geometry: Mutex<BubbleAnchorGeometry>,
+    work_area_cache: Mutex<Option<CachedMonitorWorkArea>>,
 }
 
 impl BubbleAnchorState {
     fn new(cfg: &BubbleConfig) -> Self {
         Self {
             visible: AtomicBool::new(false),
+            dragging: AtomicBool::new(false),
             geometry: Mutex::new(BubbleAnchorGeometry::from(cfg)),
+            work_area_cache: Mutex::new(None),
+        }
+    }
+
+    fn invalidate_work_area(&self) {
+        if let Ok(mut cache) = self.work_area_cache.lock() {
+            *cache = None;
         }
     }
 }
@@ -298,8 +316,7 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
     let Some(bubble) = app.get_webview_window("bubble") else {
         return get_bubble_geometry(app);
     };
-    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
-    let (area_pos, area_size) = monitor_work_area(&pet)?;
+    let (dpi, area_pos, area_size) = cached_monitor_work_area(app, &pet)?;
     let wa_w = (f64::from(area_size.width) / dpi).floor().max(640.0);
     let wa_h = (f64::from(area_size.height) / dpi).floor().max(480.0);
 
@@ -315,9 +332,6 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
         (f64::from(clamped.height) * dpi).round().max(1.0) as u32,
     );
-    if bubble.inner_size().ok() != Some(bubble_phys_size) {
-        let _ = bubble.set_size(bubble_phys_size);
-    }
 
     if let Some(pet_geom) = Geometry::capture(&pet)? {
         let offset_y_phys = (f64::from(clamped.offset_y) * dpi).round() as i32;
@@ -329,11 +343,120 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
             area_pos,
             area_size,
         );
+        #[cfg(windows)]
+        {
+            if let Ok(hwnd) = bubble.hwnd() {
+                if drag::set_window_bounds_atomic(
+                    hwnd.0 as isize,
+                    pos.x,
+                    pos.y,
+                    bubble_phys_size.width as i32,
+                    bubble_phys_size.height as i32,
+                ) {
+                    return Ok(clamped);
+                }
+            }
+        }
+        if bubble.inner_size().ok() != Some(bubble_phys_size) {
+            let _ = bubble.set_size(bubble_phys_size);
+        }
         if bubble.outer_position().ok() != Some(pos) {
             let _ = bubble.set_position(pos);
         }
+    } else if bubble.inner_size().ok() != Some(bubble_phys_size) {
+        let _ = bubble.set_size(bubble_phys_size);
     }
     Ok(clamped)
+}
+
+pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
+    #[cfg(windows)]
+    {
+        let state = app.state::<BubbleAnchorState>();
+        let Some(_active) = drag::ActiveDrag::begin(&state.dragging) else {
+            return get_bubble_geometry(app);
+        };
+        let pet = get_window(app, "pet")?;
+        let bubble = get_window(app, "bubble")?;
+        let (dpi, area_pos, area_size) = cached_monitor_work_area(app, &pet)?;
+        let wa_w = (f64::from(area_size.width) / dpi).floor().max(640.0);
+        let wa_h = (f64::from(area_size.height) / dpi).floor().max(480.0);
+        let raw = state
+            .geometry
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(BubbleAnchorGeometry::from(&BubbleConfig::default()));
+        let clamped =
+            compute_clamped_bubble(raw.width, raw.height, raw.offset_y, raw.scale, wa_w, wa_h);
+        let Some(pet_geom) = Geometry::capture(&pet)? else {
+            return Ok(clamped);
+        };
+        let bubble_phys_size = PhysicalSize::new(
+            (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
+            (f64::from(clamped.height) * dpi).round().max(1.0) as u32,
+        );
+        let head_overlap = (f64::from(pet_geom.size.height) * 0.05).round() as i32;
+        let base_y = pet_geom.position.y + head_overlap - (bubble_phys_size.height as i32);
+        let area_min_y = area_pos.y;
+        let area_max_y =
+            (area_pos.y + area_size.height.saturating_sub(bubble_phys_size.height) as i32)
+                .max(area_min_y);
+        let range_min_y = base_y + (f64::from(BUBBLE_OFFSET_Y_RANGE.0) * dpi).round() as i32;
+        let range_max_y = base_y + (f64::from(BUBBLE_OFFSET_Y_RANGE.1) * dpi).round() as i32;
+        let min_y = area_min_y.max(range_min_y);
+        let max_y = area_max_y.min(range_max_y).max(min_y);
+
+        let bubble_outer = bubble.outer_position()?;
+        let final_y = drag::follow_bubble_vertical(
+            bubble.hwnd()?.0 as isize,
+            bubble_outer.x,
+            bubble_outer.y,
+            min_y,
+            max_y,
+        )?;
+        let next_offset_y = ((f64::from(final_y - base_y) / dpi).round() as f32)
+            .clamp(BUBBLE_OFFSET_Y_RANGE.0, BUBBLE_OFFSET_Y_RANGE.1);
+        if let Ok(mut geom) = state.geometry.lock() {
+            geom.offset_y = next_offset_y;
+        }
+        Ok(compute_clamped_bubble(
+            clamped.width,
+            clamped.height,
+            next_offset_y,
+            clamped.scale,
+            wa_w,
+            wa_h,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        get_bubble_geometry(app)
+    }
+}
+
+fn cached_monitor_work_area(
+    app: &AppHandle,
+    pet: &WebviewWindow,
+) -> tauri::Result<(f64, PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    let state = app.state::<BubbleAnchorState>();
+    if let Ok(cache) = state.work_area_cache.lock() {
+        if let Some(entry) = *cache {
+            if entry.captured_at.elapsed() < Duration::from_millis(500) {
+                return Ok((entry.dpi, entry.pos, entry.size));
+            }
+        }
+    }
+    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    let (pos, size) = monitor_work_area(pet)?;
+    if let Ok(mut cache) = state.work_area_cache.lock() {
+        *cache = Some(CachedMonitorWorkArea {
+            dpi,
+            pos,
+            size,
+            captured_at: Instant::now(),
+        });
+    }
+    Ok((dpi, pos, size))
 }
 
 fn monitor_work_area(
@@ -515,6 +638,7 @@ pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Resul
         let app_for_sync = app.clone();
         let (send, receive) = mpsc::sync_channel(1);
         app.run_on_main_thread(move || {
+            app_for_sync.state::<BubbleAnchorState>().invalidate_work_area();
             let _ = sync_bubble_to_pet(&app_for_sync);
             if send.send(writer.flush(&pet)).is_err() {
                 eprintln!("Pet drag finished after its geometry receiver closed");
@@ -788,6 +912,7 @@ fn remember_geometry(
             if dragging.load(Ordering::Acquire) {
                 return;
             }
+            app.state::<BubbleAnchorState>().invalidate_work_area();
             let _ = sync_bubble_to_pet(&app);
             let result = (|| -> tauri::Result<()> {
                 if let Some(geometry) = Geometry::capture(&window)? {

@@ -29,6 +29,7 @@ export const commands = {
 	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
+	beginBubbleDrag: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("begin_bubble_drag", undefined, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
 	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo_Serialize[]>("list_voice_personas", undefined, options),
 	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
@@ -60,7 +61,7 @@ export const commands = {
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
 	getVocabDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", undefined, options),
 	submitVocabAnswer: (req: VocabAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
-	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch>("get_pattern_daily_batch", undefined, options),
+	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch_Serialize>("get_pattern_daily_batch", undefined, options),
 	submitPatternAnswer: (req: PatternAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<PatternAnswerResult_Serialize>("submit_pattern_answer", { req }, options),
 	getMemoryProfile: (options?: InvokeOptions) => __TAURI_INVOKE<MemoryProfile_Serialize>("get_memory_profile", undefined, options),
 	saveMemoryProfile: (profile: MemoryProfile_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_memory_profile", { profile }, options),
@@ -68,11 +69,12 @@ export const commands = {
 	extractMemoryFromRecent: (options?: InvokeOptions) => __TAURI_INVOKE<null>("extract_memory_from_recent", undefined, options),
 	listWordbook: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<WordbookPageDto_Serialize>("list_wordbook", { limit, offset }, options),
 	deleteWordbookEntry: (word: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_wordbook_entry", { word }, options),
-	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry[]>("list_pattern_progress", { limit, offset }, options),
+	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry_Serialize[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
+	importDroppedResources: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<DroppedImportReport_Serialize>("import_dropped_resources", { paths }, options),
 	importV1Data: (req: V1ImportRequest, options?: InvokeOptions) => __TAURI_INVOKE<V1ImportSummary>("import_v1_data", { req }, options),
 	listRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntry[]>("list_recent_logs", { limit }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
@@ -353,6 +355,10 @@ export type BubbleConfig_Deserialize = {
 	fontSizePx?: number,
 	/**  Allow left-drag text selection & copy inside the speech bubble. */
 	allowTextSelect?: boolean,
+	/**  Auto-hide delay in seconds for normal chat / screen-peek bubbles (0 = never auto-hide). */
+	autoHideSecs?: number,
+	/**  Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide). */
+	touchAutoHideSecs?: number,
 };
 
 export type BubbleConfig_Serialize = {
@@ -372,6 +378,10 @@ export type BubbleConfig_Serialize = {
 	fontSizePx: number,
 	/**  Allow left-drag text selection & copy inside the speech bubble. */
 	allowTextSelect: boolean,
+	/**  Auto-hide delay in seconds for normal chat / screen-peek bubbles (0 = never auto-hide). */
+	autoHideSecs: number,
+	/**  Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide). */
+	touchAutoHideSecs: number,
 };
 
 export type BubbleFontSizeMode = "auto" | "manual";
@@ -476,6 +486,57 @@ export type DownloadProgressEvent_Serialize = {
 	stage: string,
 	error: string | null,
 };
+
+export type DroppedImportItem = DroppedImportItem_Serialize | DroppedImportItem_Deserialize;
+
+export type DroppedImportItem_Deserialize = {
+	sourcePath: string,
+	kind: DroppedResourceKind,
+	label: string,
+	targetPath?: string | null,
+	ok: boolean,
+	message: string,
+};
+
+export type DroppedImportItem_Serialize = {
+	sourcePath: string,
+	kind: DroppedResourceKind,
+	label: string,
+	targetPath: string | null,
+	ok: boolean,
+	message: string,
+};
+
+export type DroppedImportReport = DroppedImportReport_Serialize | DroppedImportReport_Deserialize;
+
+export type DroppedImportReport_Deserialize = {
+	items: DroppedImportItem_Deserialize[],
+	importedCount: number,
+	failedCount: number,
+	reloadedTts: boolean,
+	reloadedAsr: boolean,
+	updatedLive2d: boolean,
+};
+
+export type DroppedImportReport_Serialize = {
+	items: DroppedImportItem_Serialize[],
+	importedCount: number,
+	failedCount: number,
+	reloadedTts: boolean,
+	reloadedAsr: boolean,
+	updatedLive2d: boolean,
+};
+
+export type DroppedResourceKind = "live2dCore" | "live2dModel" | "whisperModel" | "voicevoxVvm" | "unknown";
+
+/**  Optional AI-assisted furigana and TTS reading/pausing accuracy mode. */
+export type JpReadingAssistMode = 
+/**  Local Lindera IPADIC dictionary only (zero extra LLM tokens/latency). */
+"off" | 
+/**  Same-turn lightweight disambiguation hints + optional TTS pause punctuation (recommended). */
+"light" | 
+/**  Same-turn full inline ruby annotation with strict Rust verification and Lindera fallback. */
+"full";
 
 export type ListModelsRequest = ListModelsRequest_Serialize | ListModelsRequest_Deserialize;
 
@@ -714,16 +775,40 @@ export type PatternAnswerResult_Serialize = {
 	feedbackZh: string,
 };
 
-export type PatternDailyBatch = {
+export type PatternDailyBatch = PatternDailyBatch_Serialize | PatternDailyBatch_Deserialize;
+
+export type PatternDailyBatch_Deserialize = {
 	dateKey: string,
 	totalTarget: number,
 	completedCount: number,
-	items: PatternEntry[],
+	items: PatternEntry_Deserialize[],
 };
 
-export type PatternEntry = {
+export type PatternDailyBatch_Serialize = {
+	dateKey: string,
+	totalTarget: number,
+	completedCount: number,
+	items: PatternEntry_Serialize[],
+};
+
+export type PatternEntry = PatternEntry_Serialize | PatternEntry_Deserialize;
+
+export type PatternEntry_Deserialize = {
 	id: string,
 	pattern: string,
+	patternSpeechText?: string,
+	jlptLevel: string,
+	glossZh: string,
+	exampleJp: string,
+	exampleZh: string,
+	dueAtMs: number | null,
+	streak: number,
+};
+
+export type PatternEntry_Serialize = {
+	id: string,
+	pattern: string,
+	patternSpeechText: string,
 	jlptLevel: string,
 	glossZh: string,
 	exampleJp: string,
@@ -762,12 +847,20 @@ export type PetUiConfig_Deserialize = {
 	menu?: PetMenuConfig_Deserialize,
 	bubble?: BubbleConfig_Deserialize,
 	touchInteractionEnabled?: boolean,
+	/**  Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30). */
+	touchCooldownSecs?: number,
+	/**  AI-assisted furigana and TTS reading disambiguation mode. */
+	jpReadingAssistMode?: JpReadingAssistMode,
 };
 
 export type PetUiConfig_Serialize = {
 	menu: PetMenuConfig_Serialize,
 	bubble: BubbleConfig_Serialize,
 	touchInteractionEnabled: boolean,
+	/**  Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30). */
+	touchCooldownSecs: number,
+	/**  AI-assisted furigana and TTS reading disambiguation mode. */
+	jpReadingAssistMode: JpReadingAssistMode,
 };
 
 export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;
@@ -809,6 +902,8 @@ export type ScenePresetDto = {
 	titleJa: string,
 	titleZh: string,
 	descriptionZh: string,
+	openingJa: string,
+	openingZh: string,
 };
 
 export type ScenePresets = ScenePresetDto[];
@@ -996,6 +1091,8 @@ export type TtsResolveRequest_Deserialize = {
 	mode?: string | null,
 	sceneId?: string | null,
 	expression?: string | null,
+	/**  Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS). */
+	instructionOverride?: string | null,
 };
 
 export type TtsResolveRequest_Serialize = {
@@ -1003,6 +1100,8 @@ export type TtsResolveRequest_Serialize = {
 	mode: string | null,
 	sceneId: string | null,
 	expression: string | null,
+	/**  Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS). */
+	instructionOverride: string | null,
 };
 
 export type TtsSynthesisResponse = {

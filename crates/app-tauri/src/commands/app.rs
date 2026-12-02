@@ -190,6 +190,15 @@ pub fn get_bubble_geometry(app: AppHandle) -> Result<BubbleGeometryDto, ApiError
     window::get_bubble_geometry(&app).map_err(window_error)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn begin_bubble_drag(app: AppHandle) -> Result<BubbleGeometryDto, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || window::begin_bubble_drag(&app))
+        .await
+        .map_err(|error| window_error(std::io::Error::other(error).into()))?
+        .map_err(window_error)
+}
+
 fn window_error(error: tauri::Error) -> ApiError {
     ApiError {
         code: "WINDOW_ERROR".to_string(),

@@ -11,6 +11,8 @@ pub struct ScenePresetDto {
     pub titleJa: String,
     pub titleZh: String,
     pub descriptionZh: String,
+    pub openingJa: String,
+    pub openingZh: String,
 }
 
 #[derive(Type)]
@@ -27,6 +29,8 @@ impl IpcResponse for ScenePresets {
                     ("titleJa", scene.titleJa),
                     ("titleZh", scene.titleZh),
                     ("descriptionZh", scene.descriptionZh),
+                    ("openingJa", scene.openingJa),
+                    ("openingZh", scene.openingZh),
                 ])
             })
             .collect::<Vec<_>>()

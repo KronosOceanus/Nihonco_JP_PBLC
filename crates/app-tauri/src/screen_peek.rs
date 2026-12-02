@@ -22,21 +22,20 @@ struct LastCapture {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Skip {
-    Privacy,
+    Privacy { keyword: String },
     NoWindow,
     ChangedWindow,
 }
 
 impl Skip {
     fn error(self) -> CoreError {
-        CoreError::InvalidInput(
-            match self {
-                Self::Privacy => "当前画面含有命中隐私黑名单的窗口，已跳过看屏",
-                Self::NoWindow => "没有可看的前台窗口，请解锁电脑并打开一个应用后重试",
-                Self::ChangedWindow => "看屏时窗口发生切换，请重试",
+        CoreError::InvalidInput(match self {
+            Self::Privacy { keyword } => {
+                format!("当前画面有窗口命中隐私黑名单关键词「{keyword}」，已跳过看屏")
             }
-            .into(),
-        )
+            Self::NoWindow => "没有可看的前台窗口，请解锁电脑并打开一个应用后重试".into(),
+            Self::ChangedWindow => "看屏时窗口发生切换，请重试".into(),
+        })
     }
 }
 
@@ -124,11 +123,12 @@ fn capture(scope: ScreenCaptureScope, keywords: &[String]) -> CoreResult<Result<
     }
 }
 
-fn blocked_title(title: &str, keywords: &[String]) -> bool {
+fn blocked_title(title: &str, keywords: &[String]) -> Option<String> {
     let title = title.to_lowercase();
-    keywords.iter().any(|keyword| {
+    keywords.iter().find_map(|keyword| {
         let keyword = keyword.trim();
-        !keyword.is_empty() && title.contains(&keyword.to_lowercase())
+        (!keyword.is_empty() && title.contains(&keyword.to_lowercase()))
+            .then(|| keyword.to_owned())
     })
 }
 

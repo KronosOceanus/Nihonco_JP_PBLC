@@ -46,11 +46,23 @@ impl PatternDaily {
         now: i64,
     ) -> CoreResult<PatternDailyBatch> {
         let batch = self.ensure(store, data, now)?;
+        let items = batch
+            .items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                if item.pattern_speech_text.trim().is_empty() {
+                    item.pattern_speech_text =
+                        crate::jp::speech_text::pattern_speech_text(&item.pattern);
+                }
+                item
+            })
+            .collect();
         Ok(PatternDailyBatch {
             date_key: batch.date.clone(),
             total_target: TARGET as u32,
             completed_count: batch.answered.len() as u32,
-            items: batch.items.clone(),
+            items,
         })
     }
 
@@ -178,6 +190,7 @@ fn fresh(source: &crate::data::PatternEntry) -> PatternEntry {
     let example = source.examples.first();
     PatternEntry {
         id: source.id.clone(),
+        pattern_speech_text: crate::jp::speech_text::pattern_speech_text(&source.pattern),
         pattern: source.pattern.clone(),
         jlpt_level: source.level.clone(),
         gloss_zh: source.meaning_zh.clone(),

@@ -71,7 +71,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: crate::config::CONFIG_SCHEMA_VERSION,
             mode: AppMode::Chat,
             companion_mode: CompanionMode::default(),
             llm: LlmConfig::default(),
@@ -426,6 +426,18 @@ fn default_bubble_height() -> u32 {
     220
 }
 
+fn default_bubble_auto_hide_secs() -> u32 {
+    30
+}
+
+fn default_bubble_touch_auto_hide_secs() -> u32 {
+    10
+}
+
+fn default_touch_cooldown_secs() -> u32 {
+    2
+}
+
 fn default_hover_push_to_talk_key() -> String {
     "F2".to_string()
 }
@@ -439,6 +451,20 @@ pub enum BubbleFontSizeMode {
     Manual,
 }
 
+/// Optional AI-assisted furigana and TTS reading/pausing accuracy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum JpReadingAssistMode {
+    /// Local Lindera IPADIC dictionary only (zero extra LLM tokens/latency).
+    Off,
+    /// Same-turn lightweight disambiguation hints + optional TTS pause punctuation (recommended).
+    #[default]
+    Light,
+    /// Same-turn full inline ruby annotation with strict Rust verification and Lindera fallback.
+    Full,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -447,7 +473,7 @@ pub struct PetMenuConfig {
     pub collapsed: bool,
     #[serde(default = "default_true")]
     pub show_mode_toggle: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_scene_button: bool,
     #[serde(default = "default_true")]
     pub show_vocab_button: bool,
@@ -466,7 +492,7 @@ impl Default for PetMenuConfig {
         Self {
             collapsed: false,
             show_mode_toggle: true,
-            show_scene_button: true,
+            show_scene_button: false,
             show_vocab_button: true,
             show_pattern_button: true,
             show_screen_peek_button: true,
@@ -504,6 +530,12 @@ pub struct BubbleConfig {
     /// Allow left-drag text selection & copy inside the speech bubble.
     #[serde(default = "default_true")]
     pub allow_text_select: bool,
+    /// Auto-hide delay in seconds for normal chat / screen-peek bubbles (0 = never auto-hide).
+    #[serde(default = "default_bubble_auto_hide_secs")]
+    pub auto_hide_secs: u32,
+    /// Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide).
+    #[serde(default = "default_bubble_touch_auto_hide_secs")]
+    pub touch_auto_hide_secs: u32,
 }
 
 impl Default for BubbleConfig {
@@ -517,6 +549,8 @@ impl Default for BubbleConfig {
             font_size_mode: BubbleFontSizeMode::Auto,
             font_size_px: default_bubble_font_size_px(),
             allow_text_select: true,
+            auto_hide_secs: default_bubble_auto_hide_secs(),
+            touch_auto_hide_secs: default_bubble_touch_auto_hide_secs(),
         }
     }
 }
@@ -531,6 +565,12 @@ pub struct PetUiConfig {
     pub bubble: BubbleConfig,
     #[serde(default = "default_true")]
     pub touch_interaction_enabled: bool,
+    /// Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30).
+    #[serde(default = "default_touch_cooldown_secs")]
+    pub touch_cooldown_secs: u32,
+    /// AI-assisted furigana and TTS reading disambiguation mode.
+    #[serde(default)]
+    pub jp_reading_assist_mode: JpReadingAssistMode,
 }
 
 impl Default for PetUiConfig {
@@ -539,6 +579,8 @@ impl Default for PetUiConfig {
             menu: PetMenuConfig::default(),
             bubble: BubbleConfig::default(),
             touch_interaction_enabled: true,
+            touch_cooldown_secs: default_touch_cooldown_secs(),
+            jp_reading_assist_mode: JpReadingAssistMode::default(),
         }
     }
 }
@@ -745,6 +787,9 @@ pub struct TtsResolveRequest {
     pub scene_id: Option<String>,
     #[serde(default)]
     pub expression: Option<String>,
+    /// Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS).
+    #[serde(default)]
+    pub instruction_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1007,6 +1052,8 @@ pub struct VocabAnswerResult {
 pub struct PatternEntry {
     pub id: String,
     pub pattern: String,
+    #[serde(default)]
+    pub pattern_speech_text: String,
     pub jlpt_level: String,
     pub gloss_zh: String,
     pub example_jp: String,
@@ -1228,6 +1275,42 @@ pub struct LlmTestResult {
     pub message: String,
     #[serde(default)]
     pub resolved_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum DroppedResourceKind {
+    Live2dCore,
+    Live2dModel,
+    WhisperModel,
+    VoicevoxVvm,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedImportItem {
+    pub source_path: String,
+    pub kind: DroppedResourceKind,
+    pub label: String,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedImportReport {
+    pub items: Vec<DroppedImportItem>,
+    pub imported_count: u32,
+    pub failed_count: u32,
+    pub reloaded_tts: bool,
+    pub reloaded_asr: bool,
+    pub updated_live2d: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

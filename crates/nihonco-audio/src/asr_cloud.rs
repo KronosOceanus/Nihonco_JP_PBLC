@@ -1,9 +1,11 @@
-//! OpenAI-compatible Cloud AI ASR engine (`POST /v1/audio/transcriptions`).
+//! OpenAI-compatible & Alibaba Cloud Bailian (DashScope) Cloud AI ASR engine.
 //!
-//! Encodes captured 16 kHz mono PCM to a standard WAV buffer and uploads it as
-//! `multipart/form-data`, compatible with OpenAI (`gpt-4o-mini-transcribe`, `whisper-1`),
-//! Groq (`whisper-large-v3-turbo`), SiliconFlow (`FunAudioLLM/SenseVoiceSmall`), and
-//! self-hosted Faster-Whisper / SenseVoice HTTP bridges.
+//! - Universal default: OpenAI-compatible `POST /v1/audio/transcriptions` (`multipart/form-data`),
+//!   compatible with OpenAI (`gpt-4o-mini-transcribe`, `whisper-1`), Groq (`whisper-large-v3-turbo`),
+//!   SiliconFlow (`FunAudioLLM/SenseVoiceSmall`), and self-hosted Faster-Whisper / SenseVoice HTTP bridges.
+//! - Alibaba Cloud Bailian (`*.aliyuncs.com`): automatically routes to DashScope's native synchronous
+//!   multimodal REST endpoint `POST /api/v1/services/aigc/multimodal-generation/generation` with
+//!   Base64 WAV (`type: "input_audio"`, `X-DashScope-SSE: disable`) for `qwen-audio-3.0-asr-flash` etc.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -14,12 +16,14 @@ use nihonco_core::traits::AsrEngine;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
 
 use crate::tts_cloud::extract_safe_error_detail;
 use crate::wav::encode_wav_pcm16;
 
 const DEFAULT_CLOUD_ASR_MODEL: &str = "gpt-4o-mini-transcribe";
+const DEFAULT_DASHSCOPE_ASR_MODEL: &str = "qwen-audio-3.0-asr-flash";
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const ASR_SAMPLE_RATE: u32 = 16_000;
@@ -57,6 +61,7 @@ pub struct CloudAiAsrEngine {
     api_key: String,
     model: String,
     is_aliyun: bool,
+    dashscope_mode: bool,
     client: Client,
 }
 
@@ -82,7 +87,7 @@ impl CloudAiAsrEngine {
             return Err(CoreError::Config("云端 AI 语音识别 API Key 未配置".into()));
         }
 
-        let model = config.model.trim().to_string();
+        let mut model = config.model.trim().to_string();
         if model.is_empty() {
             return Err(CoreError::Config("云端 AI 语音识别模型名称不能为空".into()));
         }
@@ -91,6 +96,13 @@ impl CloudAiAsrEngine {
             h.eq_ignore_ascii_case("aliyuncs.com")
                 || h.to_ascii_lowercase().ends_with(".aliyuncs.com")
         });
+        let dashscope_mode = parsed
+            .path()
+            .ends_with("/multimodal-generation/generation")
+            || (is_aliyun && !parsed.path().ends_with("/audio/transcriptions"));
+        if dashscope_mode && model.eq_ignore_ascii_case(DEFAULT_CLOUD_ASR_MODEL) {
+            model = DEFAULT_DASHSCOPE_ASR_MODEL.to_string();
+        }
 
         let mut builder = Client::builder().timeout(config.timeout);
         if is_loopback(&parsed) {
@@ -105,11 +117,28 @@ impl CloudAiAsrEngine {
             api_key,
             model,
             is_aliyun,
+            dashscope_mode,
             client,
         })
     }
 
     fn transcriptions_url(&self) -> String {
+        if self.dashscope_mode {
+            if self.base_url.ends_with("/multimodal-generation/generation") {
+                return self.base_url.clone();
+            }
+            if let Ok(parsed) = Url::parse(&self.base_url) {
+                let mut origin = format!(
+                    "{}://{}",
+                    parsed.scheme(),
+                    parsed.host_str().unwrap_or("")
+                );
+                if let Some(port) = parsed.port() {
+                    origin.push_str(&format!(":{port}"));
+                }
+                return format!("{origin}/api/v1/services/aigc/multimodal-generation/generation");
+            }
+        }
         if self.base_url.ends_with("/audio/transcriptions") {
             return self.base_url.clone();
         }
@@ -119,6 +148,64 @@ impl CloudAiAsrEngine {
             }
         }
         format!("{}/audio/transcriptions", self.base_url)
+    }
+
+    fn transcribe_dashscope(&self, wav: &[u8]) -> CoreResult<String> {
+        let data_uri = format!("data:audio/wav;base64,{}", encode_base64_standard(wav));
+        let payload = serde_json::json!({
+            "model": self.model,
+            "input": {
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_uri
+                        }
+                    }]
+                }]
+            },
+            "parameters": {
+                "format": "wav",
+                "sample_rate": ASR_SAMPLE_RATE
+            }
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| CoreError::Asr(format!("序列化百炼语音识别请求失败：{e}")))?;
+
+        let resp = self
+            .client
+            .post(self.transcriptions_url())
+            .bearer_auth(&self.api_key)
+            .header("Content-Type", "application/json")
+            .header("X-DashScope-SSE", "disable")
+            .body(body)
+            .send()
+            .map_err(|e| CoreError::Asr(sanitize_network_error(&e)))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let mut err_buf = Vec::new();
+            let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut err_buf);
+            let detail = extract_safe_error_detail(&err_buf);
+            return Err(CoreError::Asr(format_http_status_error(
+                status,
+                detail.as_deref(),
+                self.is_aliyun || self.dashscope_mode,
+            )));
+        }
+
+        let mut resp_bytes = Vec::new();
+        resp.take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut resp_bytes)
+            .map_err(|e| CoreError::Asr(format!("读取百炼语音识别结果失败：{e}")))?;
+        if resp_bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CoreError::Asr("云端语音识别响应体超过限制".into()));
+        }
+
+        let parsed: Value = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| CoreError::Asr(format!("解析百炼语音识别响应失败：{e}")))?;
+        Ok(extract_dashscope_asr_text(&parsed))
     }
 
     fn build_multipart_body(&self, wav: &[u8], opts: &AsrOptions) -> Vec<u8> {
@@ -166,43 +253,47 @@ impl AsrEngine for CloudAiAsrEngine {
         }
         let started = Instant::now();
         let wav = encode_wav_pcm16(pcm_16k_mono, ASR_SAMPLE_RATE);
-        let body = self.build_multipart_body(&wav, opts);
-        let content_type = format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}");
 
-        let resp = self
-            .client
-            .post(self.transcriptions_url())
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", content_type)
-            .body(body)
-            .send()
-            .map_err(|e| CoreError::Asr(sanitize_network_error(&e)))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let mut err_buf = Vec::new();
-            let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut err_buf);
-            let detail = extract_safe_error_detail(&err_buf);
-            return Err(CoreError::Asr(format_http_status_error(
-                status,
-                detail.as_deref(),
-                self.is_aliyun,
-            )));
-        }
-
-        let mut resp_bytes = Vec::new();
-        resp.take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut resp_bytes)
-            .map_err(|e| CoreError::Asr(format!("读取云端语音识别结果失败：{e}")))?;
-        if resp_bytes.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(CoreError::Asr("云端语音识别响应体超过限制".into()));
-        }
-
-        let text = if let Ok(parsed) = serde_json::from_slice::<TranscriptionJsonResponse>(&resp_bytes)
-        {
-            parsed.text.trim().to_string()
+        let text = if self.dashscope_mode {
+            self.transcribe_dashscope(&wav)?
         } else {
-            String::from_utf8_lossy(&resp_bytes).trim().to_string()
+            let body = self.build_multipart_body(&wav, opts);
+            let content_type = format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}");
+
+            let resp = self
+                .client
+                .post(self.transcriptions_url())
+                .bearer_auth(&self.api_key)
+                .header("Content-Type", content_type)
+                .body(body)
+                .send()
+                .map_err(|e| CoreError::Asr(sanitize_network_error(&e)))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let mut err_buf = Vec::new();
+                let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut err_buf);
+                let detail = extract_safe_error_detail(&err_buf);
+                return Err(CoreError::Asr(format_http_status_error(
+                    status,
+                    detail.as_deref(),
+                    self.is_aliyun,
+                )));
+            }
+
+            let mut resp_bytes = Vec::new();
+            resp.take(MAX_RESPONSE_BYTES + 1)
+                .read_to_end(&mut resp_bytes)
+                .map_err(|e| CoreError::Asr(format!("读取云端语音识别结果失败：{e}")))?;
+            if resp_bytes.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(CoreError::Asr("云端语音识别响应体超过限制".into()));
+            }
+
+            if let Ok(parsed) = serde_json::from_slice::<TranscriptionJsonResponse>(&resp_bytes) {
+                parsed.text.trim().to_string()
+            } else {
+                String::from_utf8_lossy(&resp_bytes).trim().to_string()
+            }
         };
 
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
@@ -224,6 +315,65 @@ impl AsrEngine for CloudAiAsrEngine {
             elapsed_ms,
         })
     }
+}
+
+fn extract_dashscope_asr_text(val: &Value) -> String {
+    // 1. output.choices[0].message.content (string or [{text: "..."}])
+    if let Some(content) = val
+        .pointer("/output/choices/0/message/content")
+    {
+        if let Some(s) = content.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(arr) = content.as_array() {
+            let joined = arr
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("");
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+    }
+    // 2. output.text / output.sentence.text / top-level text
+    for ptr in ["/output/text", "/output/sentence/text", "/text"] {
+        if let Some(s) = val.pointer(ptr).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        encoded.push(ALPHABET[(first >> 2) as usize] as char);
+        encoded.push(ALPHABET[((first & 3) << 4 | second >> 4) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            ALPHABET[((second & 15) << 2 | third >> 6) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            ALPHABET[(third & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
 }
 
 fn push_form_field(body: &mut Vec<u8>, name: &str, value: &str) {
@@ -260,9 +410,12 @@ fn format_http_status_error(status: StatusCode, detail: Option<&str>, is_aliyun:
                 status.as_u16()
             )
         }
-        StatusCode::NOT_FOUND if is_aliyun => {
-            "当前阿里云百炼接口未开放标准 /audio/transcriptions 语音转写，请改用本地 Whisper，或为云端识别单独填写硅基流动 / Groq / OpenAI 等兼容接口".into()
-        }
+        StatusCode::NOT_FOUND if is_aliyun => match detail {
+            Some(msg) => format!(
+                "阿里云百炼语音识别返回 HTTP 404（{msg}），请确认模型名称（推荐 qwen-audio-3.0-asr-flash）与 API Key 权限"
+            ),
+            None => "阿里云百炼语音识别返回 HTTP 404，请确认模型名称（推荐 qwen-audio-3.0-asr-flash）与 API Key 权限".into(),
+        },
         StatusCode::NOT_FOUND => match detail {
             Some(msg) => format!("云端语音识别接口不存在（HTTP 404：{msg}），请检查 Base URL（通常以 /v1 结尾）和模型名"),
             None => "云端语音识别接口不存在（HTTP 404），请检查 Base URL（通常以 /v1 结尾）和模型名".into(),
@@ -372,5 +525,73 @@ mod tests {
 
         let msg404 = format_http_status_error(StatusCode::NOT_FOUND, Some("Api not found."), true);
         assert!(msg404.contains("阿里云百炼"));
+        assert!(msg404.contains("qwen-audio-3.0-asr-flash"));
+    }
+
+    #[test]
+    fn dashscope_asr_native_multimodal_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let captured_headers = Arc::new(Mutex::new(String::new()));
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let headers_slot = captured_headers.clone();
+        let body_slot = captured_body.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+                headers.push_str(&line);
+            }
+            *headers_slot.lock().unwrap() = headers;
+            let mut body_bytes = vec![0u8; content_len];
+            reader.read_exact(&mut body_bytes).unwrap();
+            *body_slot.lock().unwrap() = String::from_utf8_lossy(&body_bytes).into_owned();
+
+            let json = r#"{"output":{"choices":[{"message":{"content":[{"text":"こんにちは。今日もいい天気ですね。"}]}}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let engine = CloudAiAsrEngine::new(CloudAiAsrConfig::new(
+            format!("http://{addr}/api/v1/services/aigc/multimodal-generation/generation"),
+            "sk-dashscope-test",
+            None,
+        ))
+        .expect("dashscope engine init");
+
+        let pcm = vec![0.05_f32; 4_000];
+        let result = engine
+            .transcribe(&pcm, &AsrOptions::default())
+            .expect("dashscope transcribe");
+        server.join().unwrap();
+
+        let headers = captured_headers.lock().unwrap().to_ascii_lowercase();
+        assert!(headers.contains("x-dashscope-sse: disable"));
+        assert!(headers.contains("authorization: bearer sk-dashscope-test"));
+
+        let sent: Value = serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+        assert_eq!(sent["model"], "qwen-audio-3.0-asr-flash");
+        assert_eq!(sent["parameters"]["format"], "wav");
+        assert_eq!(sent["parameters"]["sample_rate"], 16000);
+        let data_uri = sent["input"]["messages"][0]["content"][0]["input_audio"]["data"]
+            .as_str()
+            .unwrap();
+        assert!(data_uri.starts_with("data:audio/wav;base64,UklGR"));
+        assert_eq!(result.text, "こんにちは。今日もいい天気ですね。");
     }
 }

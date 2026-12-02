@@ -2,7 +2,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::dto::{AppMode, CompanionMode};
+use crate::dto::{AppMode, CompanionMode, JpReadingAssistMode};
 use crate::error::{CoreError, CoreResult};
 
 use super::scenes::ScenePreset;
@@ -177,6 +177,26 @@ pub fn companion_mode_patch(mode: CompanionMode) -> Option<&'static str> {
             "【当前陪伴模式：纯学习（日语教练）】\n\
              - 用户当前处于专注学日语状态，希望你作为耐心、实用的日语学习伙伴帮助提升表达。\n\
              - 回复保持自然简短的同时，只要用户的日语有明显语法、助词、活用或中式直译问题，就用黄卡（corrections + explain_zh）简洁点出更地道的说法；没有问题则留空，不要硬凑纠错。",
+        ),
+    }
+}
+
+/// Optional reading & TTS pronunciation assist instructions appended to the system prompt.
+pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
+    match mode {
+        JpReadingAssistMode::Off => None,
+        JpReadingAssistMode::Light => Some(
+            "【読音・区切り軽量補助（任意フィールド）】\n\
+             - 同じ JSON に次の任意フィールドを追加してよい：\n\
+               • \"reading_hints\": [{\"surface\":\"漢字語\",\"reading\":\"ひらがな\"}] — reply_ja や next_question_ja の中で、辞書が読み間違いやすい多音語・熟字訓・文脈依存の語（例：人気/開く/空く/方/辛い/市場/行く/今日/大人/上手 等）だけを入れる。通常の読みばかりなら空配列 [] または省略。\n\
+               • \"speech_ja\": \"\" — 音声合成で自然な間（、）や読み分けを補いたい時だけ、reply_ja（＋必要なら next_question_ja）と同じ内容を読みやすく区切って入れる。不要なら空文字または省略。",
+        ),
+        JpReadingAssistMode::Full => Some(
+            "【全句ふりがな校対（追加フィールド）】\n\
+             - 同じ JSON に次を追加する：\n\
+               • \"reply_ruby_ja\": reply_ja と一字一句同じ本文に、すべての漢字語の直後へ [ひらがな] を付けた文字列（例：今日[きょう]は本当[ほんとう]に楽[たの]しかったよ。）。本文の文字を変えないこと。\n\
+               • \"next_question_ruby_ja\": next_question_ja がある場合のみ同じ形式で付ける（空なら空文字）。\n\
+               • \"speech_ja\": 音声合成で自然な間（、）を補いたい場合のみ入れる（不要なら省略）。",
         ),
     }
 }
