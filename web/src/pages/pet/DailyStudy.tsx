@@ -102,10 +102,11 @@ export function useDailyStudy(mode: StudyMode | null) {
   };
 }
 
-export function DailyStudyCard({ study, blocked, speak }: {
+export function DailyStudyCard({ study, blocked, speak, speaking }: {
   study: ReturnType<typeof useDailyStudy>;
   blocked: boolean;
-  speak: (text: string) => void;
+  speak: (text: string, options?: { mode?: "vocab" | "pattern"; instructionOverride?: string }) => void;
+  speaking?: boolean;
 }) {
   const { batch, word, pattern, feedback, failure, loading, submitting } = study;
   const updated = feedback?.mode === "vocab" ? feedback.result.updated : word;
@@ -117,16 +118,34 @@ export function DailyStudyCard({ study, blocked, speak }: {
         <>
           <div className="pet-study-actions">
             <strong lang="ja">{word.word}</strong>
-            <button type="button" disabled={blocked} onClick={() => speak(word.word)} aria-label="朗读单词">朗读</button>
+            <button type="button" disabled={blocked || speaking} onClick={() => speak(word.word, { mode: "vocab" })}
+              aria-label="朗读单词">朗读</button>
           </div>
           <p className="pet-translation"><span lang="ja">{word.reading}</span> · {word.jlptLevel ?? "未分级"} · {updated?.stage}</p>
         </>
       )}
       {pattern && (
         <>
-          <strong lang="ja">{pattern.pattern}</strong>
+          <div className="pet-study-actions">
+            <strong lang="ja">{pattern.pattern}</strong>
+            <button type="button" disabled={blocked || speaking}
+              onClick={() => speak(pattern.patternSpeechText || pattern.pattern, {
+                mode: "pattern",
+                instructionOverride: `Pronounce the Japanese grammar pattern "${pattern.pattern}" clearly (example: ${pattern.exampleJp}). ` +
+                  "Read topic particle は as wa, direction particle へ as e, and object particle を as o.",
+              })}>
+              朗读句型
+            </button>
+          </div>
           <p className="pet-translation">{pattern.jlptLevel} · {pattern.glossZh}</p>
-          <p lang="ja">{pattern.exampleJp}</p>
+          {pattern.exampleJp.trim() && (
+            <div className="pet-study-actions">
+              <p lang="ja">{pattern.exampleJp}</p>
+              <button type="button" disabled={blocked || speaking} onClick={() => speak(pattern.exampleJp, { mode: "pattern" })}>
+                朗读例句
+              </button>
+            </div>
+          )}
           {pattern.exampleZh && <p className="pet-translation">{pattern.exampleZh}</p>}
         </>
       )}
@@ -150,7 +169,7 @@ export function DailyStudyCard({ study, blocked, speak }: {
             {feedback.mode === "vocab" && !feedback.result.correct && feedback.submitted && (
               <button type="button" disabled={blocked} onClick={() => void study.submit("accept")}>也算对</button>
             )}
-            {corrected && <button type="button" disabled={blocked} onClick={() => speak(corrected)}>朗读修改句</button>}
+            {corrected && <button type="button" disabled={blocked || speaking} onClick={() => speak(corrected)}>朗读修改句</button>}
             <button type="button" disabled={blocked} onClick={study.next}>下一题</button>
           </div>
         </div>

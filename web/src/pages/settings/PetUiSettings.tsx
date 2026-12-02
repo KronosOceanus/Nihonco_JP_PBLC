@@ -1,6 +1,6 @@
 import { emitTo, listen, TauriEvent } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type CompanionMode, type PetMenuConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type CompanionMode, type JpReadingAssistMode, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
@@ -14,8 +14,15 @@ const menuLabels = {
   showSettingsButton: "设置",
 } as const;
 
+const readingAssistModes = {
+  off: { label: "关闭", description: "仅使用本地词典注音，零额外耗时。" },
+  light: { label: "轻量纠偏（推荐）", description: "同轮轻量修正多音字与 TTS 断句停顿，同步改善注音与朗读。" },
+  full: { label: "全句校对（不推荐）", description: "同轮逐词校对整句振假名，输出稍慢，若校验有偏差会自动回退本地词典。" },
+} satisfies Record<JpReadingAssistMode, { label: string; description: string }>;
+
 type BubbleAppearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
 type BubblePreview = { active: false } | ({ active: true } & BubbleAppearance);
+type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
 
 export function PetUiSettings({ config, busy, hideRevision, save }: {
   config: AppConfig_Serialize;
@@ -25,7 +32,10 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
 }) {
   const [menuEdits, setMenuEdits] = useState<Partial<PetMenuConfig_Serialize>>({});
   const [bubbleEdits, setBubbleEdits] = useState<Partial<BubbleAppearance>>({});
+  const bubbleEditsRef = useRef(bubbleEdits);
+  const [timingEdits, setTimingEdits] = useState<TimingEdits>({});
   const [touchEdit, setTouchEdit] = useState<boolean>();
+  const [readingAssistEdit, setReadingAssistEdit] = useState<JpReadingAssistMode>();
   const [savingAppearance, setSavingAppearance] = useState(false);
   const [modeStatus, setModeStatus] = useState("");
   const [uiStatus, setUiStatus] = useState("");
@@ -34,6 +44,11 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   const menu = { ...config.petUi.menu, ...menuEdits };
   const bubble = { ...config.petUi.bubble, ...bubbleEdits };
   const disabled = busy || savingAppearance;
+
+  const updateBubbleEdits = useCallback((edits: Partial<BubbleAppearance>) => {
+    bubbleEditsRef.current = edits;
+    setBubbleEdits(edits);
+  }, []);
 
   const sendPreview = useCallback((payload: BubblePreview) => {
     previewActive.current = payload.active;
@@ -52,20 +67,38 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   useEffect(() => { endPreview(); }, [endPreview, hideRevision]);
 
   useEffect(() => {
+    let active = true;
     const onVisibility = () => { if (document.hidden) endPreview(); };
     const closeListener = listen(TauriEvent.WINDOW_CLOSE_REQUESTED, endPreview, { target: { kind: "Window", label: "settings" } });
-    void closeListener.catch(() => undefined);
+    const fontSyncListener = listen<{ fontSizePx: number }>("bubble-font-size-synced", ({ payload }) => {
+      const edits = bubbleEditsRef.current;
+      if (active && (edits.fontSizePx !== undefined || previewActive.current) && edits.fontSizePx !== payload.fontSizePx) {
+        updateBubbleEdits({ ...edits, fontSizePx: payload.fontSizePx });
+      }
+    });
+    const listeners = [closeListener, fontSyncListener];
+    for (const listener of listeners) void listener.catch(() => undefined);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      active = false;
       document.removeEventListener("visibilitychange", onVisibility);
-      void closeListener.then((unlisten) => unlisten(), () => undefined);
+      for (const listener of listeners) void listener.then((unlisten) => unlisten(), () => undefined);
       endPreview();
     };
-  }, [endPreview]);
+  }, [endPreview, updateBubbleEdits]);
+
+  useEffect(() => {
+    const edits = bubbleEditsRef.current;
+    if (previewActive.current || edits.fontSizePx === undefined) return;
+    const otherEdits = { ...edits };
+    delete otherEdits.fontSizePx;
+    updateBubbleEdits(otherEdits);
+  }, [config.petUi.bubble.fontSizePx, updateBubbleEdits]);
 
   function previewAppearance(patch: Partial<BubbleAppearance>) {
-    setBubbleEdits((previous) => ({ ...previous, ...patch }));
-    const next = { ...bubble, ...patch };
+    const edits = { ...bubbleEditsRef.current, ...patch };
+    updateBubbleEdits(edits);
+    const next = { ...config.petUi.bubble, ...edits };
     sendPreview({
       active: true,
       opacity: next.opacity ?? 1,
@@ -73,6 +106,10 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
       fontSizeMode: next.fontSizeMode,
       allowTextSelect: next.allowTextSelect,
     });
+  }
+
+  function changeTiming(field: keyof TimingEdits, value: string) {
+    setTimingEdits((edits) => ({ ...edits, [field]: value }));
   }
 
   async function saveAppearance(event: FormEvent<HTMLFormElement>) {
@@ -85,16 +122,25 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         ...latest,
         petUi: {
           ...latest.petUi,
-            touchInteractionEnabled: touchEdit ?? latest.petUi.touchInteractionEnabled,
+          touchInteractionEnabled: touchEdit ?? latest.petUi.touchInteractionEnabled,
+          touchCooldownSecs: Number(timingEdits.touchCooldownSecs ?? latest.petUi.touchCooldownSecs),
+          jpReadingAssistMode: readingAssistEdit ?? latest.petUi.jpReadingAssistMode,
           menu: { ...latest.petUi.menu, ...menuEdits },
-          bubble: { ...latest.petUi.bubble, ...bubbleEdits },
+          bubble: {
+            ...latest.petUi.bubble,
+            ...bubbleEditsRef.current,
+            autoHideSecs: Number(timingEdits.autoHideSecs ?? latest.petUi.bubble.autoHideSecs),
+            touchAutoHideSecs: Number(timingEdits.touchAutoHideSecs ?? latest.petUi.bubble.touchAutoHideSecs),
+          },
         },
       }, "petUi", setUiStatus);
       if (saved) {
         sendPreview({ active: false });
         setMenuEdits({});
-        setBubbleEdits({});
+        updateBubbleEdits({});
+        setTimingEdits({});
         setTouchEdit(undefined);
+        setReadingAssistEdit(undefined);
       }
     } catch (failure) {
       setUiStatus(errorMessage(failure));
@@ -120,6 +166,14 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         <input type="checkbox" checked={touchEdit ?? config.petUi.touchInteractionEnabled} disabled={disabled}
           onChange={(event) => setTouchEdit(event.target.checked)} />
         启用桌宠点击与摸头互动
+      </label>
+      <label className="grid gap-1">
+        触摸互动播完冷却（秒）
+        <input className={`${fieldStyle} w-24`} type="number" min={0} step={1} required disabled={disabled}
+          max={timingEdits.touchCooldownSecs === undefined ? Math.max(10, config.petUi.touchCooldownSecs) : 10}
+          value={timingEdits.touchCooldownSecs ?? config.petUi.touchCooldownSecs}
+          onChange={(event) => changeTiming("touchCooldownSecs", event.target.value)} />
+        <span className="text-slate-600">可设为 0–10 秒，默认 2 秒。语音合成与播放期间再点桌宠仅触发动作不打断，播完后再间隔此秒数即可触发下一句。</span>
       </label>
       <fieldset disabled={disabled} className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">底部菜单</legend>
@@ -157,11 +211,42 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
             onChange={(event) => previewAppearance({ allowTextSelect: event.target.checked })} />
           允许左键选中文字，按 Ctrl+C 复制
         </label>
+        <label className="grid content-start gap-1">
+          普通对话 / 看屏气泡自动消失时间（秒）
+          <input className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
+            value={timingEdits.autoHideSecs ?? bubble.autoHideSecs}
+            onChange={(event) => changeTiming("autoHideSecs", event.target.value)} />
+          <span className="text-slate-600">默认 30 秒。0 = 永不自动消失；鼠标悬停、选字、查词或朗读时自动暂停，结束后重新倒计时。</span>
+        </label>
+        <label className="grid content-start gap-1">
+          摸头 / 轻点气泡自动消失时间（秒）
+          <input className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
+            value={timingEdits.touchAutoHideSecs ?? bubble.touchAutoHideSecs}
+            onChange={(event) => changeTiming("touchAutoHideSecs", event.target.value)} />
+          <span className="text-slate-600">默认 10 秒。0 = 永不自动消失。</span>
+        </label>
       </fieldset>
+      <div className="space-y-2">
+        <label className="grid max-w-xs gap-1">
+          AI 振假名与读音辅助
+          <select className={fieldStyle} value={readingAssistEdit ?? config.petUi.jpReadingAssistMode} disabled={disabled}
+            onChange={(event) => setReadingAssistEdit(event.target.value as JpReadingAssistMode)}>
+            {Object.entries(readingAssistModes).map(([mode, { label }]) => <option key={mode} value={mode}>{label}</option>)}
+          </select>
+        </label>
+        <dl className="grid gap-x-2 gap-y-1 text-slate-600 sm:grid-cols-[auto_1fr]">
+          {Object.values(readingAssistModes).map(({ label, description }) => (
+            <div key={label} className="sm:contents">
+              <dt className="font-medium">{label}</dt>
+              <dd>{description}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" className={primaryButton} disabled={disabled}>保存桌宠外观与菜单</button>
+        <button type="submit" className={primaryButton} disabled={disabled}>保存桌宠设置</button>
         <button type="button" className={`${fieldStyle} disabled:opacity-40`} disabled={disabled || !Object.keys(bubbleEdits).length}
-          onClick={() => { sendPreview({ active: false }); setBubbleEdits({}); }}>还原预览</button>
+          onClick={() => { sendPreview({ active: false }); updateBubbleEdits({}); }}>还原预览</button>
       </div>
       {uiStatus && <p role="status">{uiStatus}</p>}
     </form>
