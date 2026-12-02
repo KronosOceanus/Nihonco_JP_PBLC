@@ -70,6 +70,7 @@ const MAX_VOICE_RULES: usize = 32;
 const MAX_SCREEN_BLOCKED_KEYWORDS: usize = 64;
 const MAX_SCREEN_BLOCKED_KEYWORD_CHARS: usize = 64;
 const SCREEN_PEEK_INTERVAL_RANGE: (u32, u32) = (5, 120);
+pub const SCREEN_PEEK_MAX_WIDTH_RANGE: (u32, u32) = (512, 1920);
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -210,6 +211,11 @@ pub fn normalize(cfg: &mut AppConfig) {
 
     normalize_optional_string(&mut cfg.avatar.live2d_model_path);
     normalize_optional_string(&mut cfg.avatar.cubism_core_path);
+
+    normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_bg_color);
+    normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_jp_color);
+    normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_example_color);
+    normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_zh_color);
 
     trim_in_place(&mut cfg.shortcuts.push_to_talk);
     trim_in_place(&mut cfg.shortcuts.toggle_pet);
@@ -413,6 +419,22 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         cfg.pet_ui.touch_cooldown_secs,
         TOUCH_COOLDOWN_SECS_RANGE,
     )?;
+    validate_optional_hex_color(
+        "petUi.bubble.customBgColor",
+        cfg.pet_ui.bubble.custom_bg_color.as_deref(),
+    )?;
+    validate_optional_hex_color(
+        "petUi.bubble.customJpColor",
+        cfg.pet_ui.bubble.custom_jp_color.as_deref(),
+    )?;
+    validate_optional_hex_color(
+        "petUi.bubble.customExampleColor",
+        cfg.pet_ui.bubble.custom_example_color.as_deref(),
+    )?;
+    validate_optional_hex_color(
+        "petUi.bubble.customZhColor",
+        cfg.pet_ui.bubble.custom_zh_color.as_deref(),
+    )?;
 
     validate_shortcut("shortcuts.pushToTalk", &cfg.shortcuts.push_to_talk)?;
     validate_shortcut("shortcuts.togglePet", &cfg.shortcuts.toggle_pet)?;
@@ -433,6 +455,11 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         "screenPeek.autoIntervalMins",
         cfg.screen_peek.auto_interval_mins,
         SCREEN_PEEK_INTERVAL_RANGE,
+    )?;
+    validate_range_u32(
+        "screenPeek.maxImageWidth",
+        cfg.screen_peek.max_image_width,
+        SCREEN_PEEK_MAX_WIDTH_RANGE,
     )?;
     if let Some(url) = cfg.screen_peek.vision_base_url.as_deref() {
         validate_http_url("screenPeek.visionBaseUrl", url)?;
@@ -492,6 +519,29 @@ fn normalize_optional_string(value: &mut Option<String>) {
             *value = None;
         }
     }
+}
+
+fn normalize_optional_hex_color(value: &mut Option<String>) {
+    normalize_optional_string(value);
+    if let Some(inner) = value {
+        *inner = inner.to_ascii_lowercase();
+    }
+}
+
+fn validate_optional_hex_color(field: &str, value: Option<&str>) -> CoreResult<()> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let bytes = raw.as_bytes();
+    let valid = bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(CoreError::Config(format!(
+            "{field} must be a 6-digit hex color like #2f2622, got {raw:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {

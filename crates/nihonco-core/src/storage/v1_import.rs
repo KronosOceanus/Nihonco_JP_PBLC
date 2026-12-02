@@ -238,6 +238,14 @@ impl V1Word {
             interval_days,
             due_at_ms,
             alts,
+            mastery_stage: 0,
+            read_ok: 0,
+            write_ok: 0,
+            listen_ok: 0,
+            speak_ok: 0,
+            active_skill: crate::dto::VocabSkill::Read,
+            pos_hint: None,
+            is_consolidation: false,
         })
     }
 }
@@ -271,6 +279,7 @@ impl V1Pattern {
             gloss_zh: self.zh,
             example_jp: self.example_jp,
             example_zh: self.example_zh,
+            example_ruby: Vec::new(),
             due_at_ms: timestamp(&self.due_at)?,
             streak: self.streak,
         })

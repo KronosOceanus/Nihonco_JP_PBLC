@@ -188,7 +188,7 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
         JpReadingAssistMode::Light => Some(
             "【読音・区切り軽量補助（任意フィールド）】\n\
              - 同じ JSON に次の任意フィールドを追加してよい：\n\
-               • \"reading_hints\": [{\"surface\":\"漢字語\",\"reading\":\"ひらがな\"}] — reply_ja や next_question_ja の中で、辞書が読み間違いやすい多音語・熟字訓・文脈依存の語（例：人気/開く/空く/方/辛い/市場/行く/今日/大人/上手 等）だけを入れる。通常の読みばかりなら空配列 [] または省略。\n\
+               • \"reading_hints\": [{\"surface\":\"漢字語または文脈付き短句\",\"reading\":\"ひらがな\"}] — reply_ja や next_question_ja の中で、辞書が読み間違いやすい多音語・熟字訓・文脈依存の語（例：人気/開く/空く/方/辛い/市場/行く/今日/大人/上手 等）だけを入れる。同じ返答の中で同じ語が異なる読みになる場合は、必ず文脈付きの短句を surface に書く（例：{\"surface\":\"人気がない\",\"reading\":\"ひとけがない\"} と {\"surface\":\"人気\",\"reading\":\"にんき\"}）。通常の読みばかりなら空配列 [] または省略。\n\
                • \"speech_ja\": \"\" — 音声合成で自然な間（、）や読み分けを補いたい時だけ、reply_ja（＋必要なら next_question_ja）と同じ内容を読みやすく区切って入れる。不要なら空文字または省略。",
         ),
         JpReadingAssistMode::Full => Some(

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use libloading::Library;
-use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
+use nihonco_core::dto::{RubySpan, SpeakerInfo, SpeakerStyle, TtsRequest};
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{CoreError, CoreResult};
 use serde::Deserialize;
@@ -396,6 +396,74 @@ impl VoicevoxCoreEngine {
         }
         Ok(())
     }
+    fn create_audio_query_raw(
+        &self,
+        synth: *mut c_void,
+        text: &str,
+        speaker_id: u32,
+    ) -> CoreResult<String> {
+        let text_c = CString::new(text)
+            .map_err(|_| CoreError::InvalidInput("TTS text contains interior NUL byte".into()))?;
+        let mut query_ptr: *mut c_char = std::ptr::null_mut();
+        let q_rc = unsafe {
+            (self.syms.create_audio_query)(synth, text_c.as_ptr(), speaker_id, &mut query_ptr)
+        };
+        self.syms.check(q_rc, "synthesizer_create_audio_query")?;
+
+        let query_str = unsafe {
+            let s = CStr::from_ptr(query_ptr).to_string_lossy().into_owned();
+            (self.syms.json_free)(query_ptr);
+            s
+        };
+        Ok(query_str)
+    }
+
+    fn align_audio_query_with_ruby(
+        &self,
+        synth: *mut c_void,
+        req: &TtsRequest,
+        initial_query: String,
+    ) -> CoreResult<String> {
+        let Some(spans) = req.expected_ruby.as_deref() else {
+            return Ok(initial_query);
+        };
+        if !spans.iter().any(|s| s.reading.is_some()) {
+            return Ok(initial_query);
+        }
+        let Some(actual_kana_raw) = extract_query_kana(&initial_query) else {
+            return Ok(initial_query);
+        };
+        let actual_norm = normalize_voicevox_kana(&actual_kana_raw);
+        let expected_norm = expected_ruby_normalized_kana(spans);
+        if expected_norm.is_empty() || actual_norm == expected_norm {
+            return Ok(initial_query);
+        }
+
+        // 1st surgical retry: replace only the kanji spans whose reading diverged in OpenJTalk.
+        if let Some(patched_text) = build_surgically_patched_text(spans, &actual_norm) {
+            if let Ok(retried_query) =
+                self.create_audio_query_raw(synth, &patched_text, req.speaker_id)
+            {
+                let retried_ok = extract_query_kana(&retried_query)
+                    .map(|k| normalize_voicevox_kana(&k) == expected_norm)
+                    .unwrap_or(false);
+                if retried_ok {
+                    return Ok(retried_query);
+                }
+                // 2nd fallback: if a boundary compound still diverged, use all expected kana readings.
+                let full_kana_text = ruby_to_kana_text(spans);
+                if !full_kana_text.trim().is_empty() && full_kana_text != patched_text {
+                    if let Ok(full_query) =
+                        self.create_audio_query_raw(synth, &full_kana_text, req.speaker_id)
+                    {
+                        return Ok(full_query);
+                    }
+                }
+                return Ok(retried_query);
+            }
+        }
+        Ok(initial_query)
+    }
 }
 
 impl TtsEngine for VoicevoxCoreEngine {
@@ -437,20 +505,9 @@ impl TtsEngine for VoicevoxCoreEngine {
         // Ensure target `.vvm` is loaded on demand.
         self.ensure_model_loaded(&mut guard, req.speaker_id)?;
 
-        // 1. Create AudioQuery JSON.
-        let text_c = CString::new(text)
-            .map_err(|_| CoreError::InvalidInput("TTS text contains interior NUL byte".into()))?;
-        let mut query_ptr: *mut c_char = std::ptr::null_mut();
-        let q_rc = unsafe {
-            (self.syms.create_audio_query)(guard.synth, text_c.as_ptr(), req.speaker_id, &mut query_ptr)
-        };
-        self.syms.check(q_rc, "synthesizer_create_audio_query")?;
-
-        let query_str = unsafe {
-            let s = CStr::from_ptr(query_ptr).to_string_lossy().into_owned();
-            (self.syms.json_free)(query_ptr);
-            s
-        };
+        // 1. Create AudioQuery JSON and verify/align against authoritative `expected_ruby` if provided.
+        let initial_query = self.create_audio_query_raw(guard.synth, text, req.speaker_id)?;
+        let query_str = self.align_audio_query_with_ruby(guard.synth, req, initial_query)?;
 
         // 2. Patch optional prosody parameters into AudioQuery JSON.
         let patched_query = patch_audio_query(&query_str, req)?;
@@ -601,17 +658,16 @@ fn scan_vvm_dir(
     Ok((catalog, style_map))
 }
 
-fn patch_audio_query(query_json: &str, req: &TtsRequest) -> CoreResult<String> {
-    if req.speed_scale.is_none()
-        && req.pitch_scale.is_none()
-        && req.intonation_scale.is_none()
-        && req.volume_scale.is_none()
-    {
-        return Ok(query_json.to_string());
-    }
+const CLEAN_TAIL_POST_PHONEME_LENGTH: f64 = 0.04;
 
+fn patch_audio_query(query_json: &str, req: &TtsRequest) -> CoreResult<String> {
     let mut val: serde_json::Value = serde_json::from_str(query_json)?;
     if let Some(obj) = val.as_object_mut() {
+        // Shorten trailing breath silence (0.10s -> 0.04s) to eliminate end-of-utterance drop-off (sample 05).
+        obj.insert(
+            "postPhonemeLength".into(),
+            serde_json::json!(CLEAN_TAIL_POST_PHONEME_LENGTH),
+        );
         if let Some(v) = req.speed_scale {
             obj.insert("speedScale".into(), serde_json::json!(v));
         }
@@ -626,6 +682,152 @@ fn patch_audio_query(query_json: &str, req: &TtsRequest) -> CoreResult<String> {
         }
     }
     Ok(serde_json::to_string(&val)?)
+}
+
+fn extract_query_kana(query_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(query_json).ok()?;
+    val.get("kana").and_then(|v| v.as_str()).map(str::to_owned)
+}
+
+fn normalize_voicevox_kana(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_vowel: Option<char> = None;
+    for ch in raw.chars() {
+        let cp = ch as u32;
+        let hira = if (0x30A1..=0x30F6).contains(&cp) {
+            char::from_u32(cp - 0x60).unwrap_or(ch)
+        } else {
+            ch
+        };
+        let mapped = match hira {
+            'ぁ'..='ゖ' => match hira {
+                'ぢ' => 'じ',
+                'づ' => 'ず',
+                'を' => 'お',
+                'は' => 'わ',
+                'へ' => 'え',
+                other => other,
+            },
+            'ー' => match prev_vowel {
+                Some(v) => v,
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push(mapped);
+        if let Some(v) = kana_vowel(mapped) {
+            prev_vowel = Some(v);
+        }
+    }
+    out
+}
+
+fn kana_vowel(ch: char) -> Option<char> {
+    match ch {
+        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま' | 'や'
+        | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
+        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み' | 'り' | 'ぃ' => {
+            Some('い')
+        }
+        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む' | 'ゆ' | 'る'
+        | 'ぅ' | 'ゅ' => Some('う'),
+        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め' | 'れ'
+        | 'ぇ' => Some('え'),
+        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も' | 'よ'
+        | 'ろ' | 'ぉ' | 'ょ' => Some('お'),
+        _ => None,
+    }
+}
+
+fn expected_ruby_normalized_kana(spans: &[RubySpan]) -> String {
+    let mut joined = String::new();
+    for span in spans {
+        if let Some(reading) = span.reading.as_deref() {
+            joined.push_str(reading);
+        } else {
+            joined.push_str(&span.text);
+        }
+    }
+    normalize_voicevox_kana(&joined)
+}
+
+fn ruby_to_kana_text(spans: &[RubySpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        if let Some(reading) = span.reading.as_deref() {
+            out.push_str(reading);
+        } else {
+            out.push_str(&span.text);
+        }
+    }
+    out
+}
+
+/// Replaces ONLY the kanji spans whose reading is missing at their contextual position inside
+/// OpenJTalk's normalized `actual_kana`, leaving all correctly-read kanji intact for native pitch accent.
+fn build_surgically_patched_text(spans: &[RubySpan], actual_kana: &str) -> Option<String> {
+    let span_norms: Vec<String> = spans
+        .iter()
+        .map(|s| normalize_voicevox_kana(s.reading.as_deref().unwrap_or(&s.text)))
+        .collect();
+
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut replaced_any = false;
+
+    for (i, span) in spans.iter().enumerate() {
+        let Some(reading) = span.reading.as_deref() else {
+            out.push_str(&span.text);
+            let norm = &span_norms[i];
+            if !norm.is_empty() {
+                if let Some(rel) = actual_kana[cursor..].find(norm) {
+                    if rel <= 18 {
+                        cursor += rel + norm.len();
+                    }
+                }
+            }
+            continue;
+        };
+
+        let norm = &span_norms[i];
+        if norm.is_empty() {
+            out.push_str(&span.text);
+            continue;
+        }
+        // Check contextual window (span reading + up to 2 chars of next span's reading) near cursor.
+        let next_ctx: String = span_norms
+            .get(i + 1)
+            .map(|s| s.chars().take(2).collect())
+            .unwrap_or_default();
+        let probe = format!("{norm}{next_ctx}");
+        let search_slice = &actual_kana[cursor..];
+        let matched_rel = search_slice
+            .find(&probe)
+            .filter(|&rel| rel <= 12)
+            .or_else(|| {
+                if next_ctx.is_empty() {
+                    search_slice.find(norm).filter(|&rel| rel <= 12)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(rel) = matched_rel {
+            // OpenJTalk read this kanji span accurately -> keep kanji for native pitch accent!
+            out.push_str(&span.text);
+            cursor += rel + norm.len();
+        } else {
+            // OpenJTalk diverged on this span -> surgically substitute authoritative hiragana reading.
+            out.push_str(reading);
+            replaced_any = true;
+        }
+    }
+
+    if replaced_any {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn ensure_exists(path: &Path, label: &str) -> CoreResult<()> {
@@ -701,6 +903,8 @@ mod tests {
             volume_scale: None,
             emotion_hint: None,
             voice_override: None,
+            expected_ruby: None,
+            use_cache: false,
         };
         let t0 = Instant::now();
         let wav1 = engine.synthesize(&req).expect("cold synthesize should succeed");
@@ -730,5 +934,36 @@ mod tests {
         engine.unload_idle().expect("unload_idle should succeed");
         assert_eq!(engine.loaded_model_count(), 0);
         assert!(!engine.is_speaker_model_loaded(46));
+    }
+
+    #[test]
+    fn surgical_ruby_patch_fixes_openjtalk_misreads_and_keeps_valid_kanji() {
+        let spans = vec![
+            RubySpan { text: "「".into(), reading: None },
+            RubySpan { text: "人気".into(), reading: Some("にんき".into()) },
+            RubySpan { text: "」はふつう「にんき」。でも「".into(), reading: None },
+            RubySpan { text: "人".into(), reading: Some("ひと".into()) },
+            RubySpan { text: "がいない」って".into(), reading: None },
+            RubySpan { text: "意味".into(), reading: Some("いみ".into()) },
+            RubySpan { text: "の「".into(), reading: None },
+            RubySpan { text: "人気".into(), reading: Some("ひとけ".into()) },
+            RubySpan { text: "がない」は「ひとけがない」って".into(), reading: None },
+            RubySpan { text: "読".into(), reading: Some("よ".into()) },
+            RubySpan { text: "むよ。".into(), reading: None },
+        ];
+        // Actual OpenJTalk misread reproduced from user screenshot:
+        // `人がいない` -> `ジンガイナイ`, second `人気がない` -> `ニンキガナイ`
+        let openjtalk_kana =
+            "ニンキ'、ワ'/_フツウ'、ニ'ンキ、デ'モ、ジンガイ'/ナ'イ、ッテ'/イ'ミノ、ニンキガ'/ナ'イ、ワ'、_ヒトケガ'/ナ'イ、ッテ'/ヨ'ムヨ";
+        let actual_norm = normalize_voicevox_kana(openjtalk_kana);
+        let patched = build_surgically_patched_text(&spans, &actual_norm)
+            .expect("should detect misread spans");
+        // 1st 人気 (にんき), 意味, 読 stay kanji for native pitch accent;
+        // misread 人 (ひと) and 2nd 人気 (ひとけ) are surgically replaced with kana!
+        assert!(patched.contains("「人気」はふつう"), "patched={patched}");
+        assert!(patched.contains("「ひとがいない」"), "patched={patched}");
+        assert!(patched.contains("意味の"), "patched={patched}");
+        assert!(patched.contains("「ひとけがない」は"), "patched={patched}");
+        assert!(patched.contains("読むよ"), "patched={patched}");
     }
 }

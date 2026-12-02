@@ -56,6 +56,8 @@ pub async fn preview_cloud_tts(
             volume_scale: None,
             emotion_hint: Some("Speak Japanese in a warm, cheerful, conversational tone.".into()),
             voice_override: tts.cloud_voice,
+            expected_ruby: None,
+            use_cache: false,
         })?;
         Ok(encode_base64(&wav))
     })
@@ -93,6 +95,8 @@ pub async fn preview_tts(
                         "Speak Japanese in a warm, cheerful, conversational tone.".into(),
                     ),
                     voice_override: tts.cloud_voice,
+                    expected_ruby: None,
+                    use_cache: false,
                 })?;
                 Ok(encode_base64(&wav))
             }
@@ -108,6 +112,8 @@ pub async fn preview_tts(
                     volume_scale: Some(tts.volume_scale),
                     emotion_hint: None,
                     voice_override: None,
+                    expected_ruby: None,
+                    use_cache: false,
                 })?;
                 Ok(encode_base64(&wav))
             }
@@ -121,6 +127,8 @@ pub async fn preview_tts(
                     volume_scale: Some(tts.volume_scale),
                     emotion_hint: None,
                     voice_override: None,
+                    expected_ruby: None,
+                    use_cache: false,
                 };
                 if state.core.get_config()?.tts.mode == TtsProviderMode::VoicevoxBuiltin {
                     let synthesized = state.core.synthesize_tts(&req)?;
@@ -156,11 +164,10 @@ pub async fn preload_tts(state: State<'_, AppState>, speaker_id: u32) -> Result<
 #[tauri::command]
 #[specta::specta]
 pub async fn synthesize_tts(
-    state: State<'_, AppState>,
+    app: AppHandle,
     req: TtsRequest,
 ) -> Result<TtsSynthesisResponse, ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || core.synthesize_tts(&req)).await
+    audio_worker(move || app.state::<AppState>().synthesize_tts_cached(&req)).await
 }
 
 #[tauri::command]

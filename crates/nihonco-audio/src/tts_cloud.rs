@@ -659,6 +659,8 @@ mod tests {
                 volume_scale: None,
                 emotion_hint: Some("Playful teasing friend tone in natural Japanese".into()),
                 voice_override: Some("nova".into()),
+                expected_ruby: None,
+                use_cache: false,
             })
             .expect("cloud synthesize");
 
@@ -728,6 +730,8 @@ mod tests {
                 volume_scale: None,
                 emotion_hint: None,
                 voice_override: None,
+                expected_ruby: None,
+                use_cache: false,
             })
             .expect_err("401 should fail");
         server.join().unwrap();
@@ -784,6 +788,8 @@ mod tests {
                 volume_scale: None,
                 emotion_hint: None,
                 voice_override: None,
+                expected_ruby: None,
+                use_cache: false,
             })
             .expect_err("400 should fail");
         server.join().unwrap();
@@ -869,6 +875,8 @@ mod tests {
                 volume_scale: None,
                 emotion_hint: Some("明るく優しく".into()),
                 voice_override: Some("nova".into()),
+                expected_ruby: None,
+                use_cache: false,
             })
             .expect("dashscope synthesize");
         server.join().unwrap();

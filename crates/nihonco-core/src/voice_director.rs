@@ -95,6 +95,8 @@ pub(crate) fn resolve_tts_request(
         volume_scale: Some(cfg.volume_scale),
         emotion_hint,
         voice_override,
+        expected_ruby: req.expected_ruby.clone(),
+        use_cache: req.use_cache,
     }
 }
 
@@ -155,9 +157,9 @@ impl Emotion {
     fn from_expression(expression: Option<&str>) -> Option<Self> {
         use Emotion::*;
         Some(match non_empty(expression)?.to_ascii_lowercase().as_str() {
-            "happy" | "joy" | "smile" | "glad" => Happy,
-            "excited" | "enthusiastic" => Excited,
-            "tease" | "teasing" | "playful" | "smug" => Playful,
+            "happy" | "joy" | "smile" | "glad" | "cheerful" | "warm" | "bright" => Happy,
+            "excited" | "enthusiastic" | "upbeat" | "lively" | "energetic" => Excited,
+            "tease" | "teasing" | "playful" | "smug" | "shy" | "embarrassed" => Playful,
             "angry" | "scold" | "annoyed" => Angry,
             "sad" | "sorrow" | "sadness" => Sad,
             "despair" => Despair,
@@ -173,9 +175,9 @@ impl Emotion {
     fn styles(self) -> &'static [&'static str] {
         use Emotion::*;
         match self {
-            Happy => &["喜び", "楽々", "あまあま", "happy"],
-            Excited => &["熱血", "喜び", "楽々", "あまあま", "excited"],
-            Playful => &["ツンツン", "あまあま", "楽々", "喜び", "playful"],
+            Happy => &["喜び", "あまあま", "楽々", "ルンルン", "楽しい", "happy"],
+            Excited => &["熱血", "喜び", "ルンルン", "楽々", "あまあま", "excited"],
+            Playful => &["ツンツン", "あまあま", "楽々", "喜び", "ルンルン", "playful"],
             Angry => &["怒り", "不機嫌", "ツンツン", "angry"],
             Sad => &["かなしみ", "哀しみ", "悲しみ", "絶望と敗北", "sad"],
             Despair => &["絶望と敗北", "かなしみ", "哀しみ", "悲しみ"],
@@ -275,6 +277,8 @@ mod tests {
             scene_id: Some("free".into()),
             expression: expression.map(str::to_string),
             instruction_override: None,
+            expected_ruby: None,
+            use_cache: false,
         }
     }
 
@@ -491,6 +495,8 @@ mod tests {
             scene_id: None,
             expression: None,
             instruction_override: Some("Pattern 〜は (example: 私は学生です。)".into()),
+            expected_ruby: None,
+            use_cache: false,
         };
         let pattern_resolved = resolve(&config, &pattern_req, &[]);
         let hint = pattern_resolved.emotion_hint.unwrap();

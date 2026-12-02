@@ -7,7 +7,7 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::dto::{WordProgress, WordStage};
+use crate::dto::{VocabSkill, WordProgress, WordStage};
 
 use super::srs::{self, Grade};
 
@@ -57,6 +57,216 @@ pub fn normalize_answer(value: &str) -> String {
 // ECMAScript \s also includes the BOM, which Rust's is_whitespace excludes.
 fn is_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
+}
+
+/// Normalizes kana for study comparison: NFKC, strips whitespace/punctuation,
+/// converts katakana to hiragana, expands `ー` long vowels, and unifies common
+/// homophonous kana (`ぢ→じ`, `づ→ず`, `を→お`, `ゐ→い`, `ゑ→え`).
+/// When `spoken_tolerant` is true, also unifies `は→わ` to absorb particle/ASR ambiguity.
+pub fn normalize_kana_match(value: &str, spoken_tolerant: bool) -> String {
+    let base = normalize_answer(value);
+    let mut out = String::with_capacity(base.len());
+    let mut prev_vowel: Option<char> = None;
+    for ch in base.chars() {
+        let mapped = match ch {
+            'ー' => prev_vowel.unwrap_or('ー'),
+            'ぢ' => 'じ',
+            'づ' => 'ず',
+            'を' => 'お',
+            'ゐ' => 'い',
+            'ゑ' => 'え',
+            'は' if spoken_tolerant => 'わ',
+            other => other,
+        };
+        out.push(mapped);
+        if let Some(v) = hiragana_vowel(mapped) {
+            prev_vowel = Some(v);
+        }
+    }
+    out
+}
+
+fn hiragana_vowel(ch: char) -> Option<char> {
+    match ch {
+        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま' | 'や'
+        | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
+        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み' | 'り'
+        | 'ゐ' | 'ぃ' => Some('い'),
+        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む' | 'ゆ'
+        | 'る' | 'ぅ' | 'ゅ' => Some('う'),
+        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め' | 'れ'
+        | 'ゑ' | 'ぇ' => Some('え'),
+        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も' | 'よ'
+        | 'ろ' | 'を' | 'ぉ' | 'ょ' => Some('お'),
+        _ => None,
+    }
+}
+
+/// Computes Levenshtein edit distance on Unicode scalar values (used for mild 1-mora ASR tolerance).
+pub fn char_edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn contains_kanji(s: &str) -> bool {
+    s.chars().any(|c| {
+        let cp = c as u32;
+        (0x4E00..=0x9FFF).contains(&cp)
+            || (0x3400..=0x4DBF).contains(&cp)
+            || (0xF900..=0xFAFF).contains(&cp)
+            || c == '々'
+    })
+}
+
+/// Result of checking a skill-specific vocab answer (with optional ASR near-match flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillCheck {
+    pub grade: Grade,
+    pub fuzzy_accepted: bool,
+}
+
+/// Skill-aware grading for the 4-step vocab loop:
+/// - `Read`: kana/word match (spoken-tolerant + mild 1-mora ASR tolerance for >=4-mora words);
+///   in `no_speaking_mode`, `"__confirm__"` also passes.
+/// - `Write`: kana reading match (katakana/hiragana/long-vowel/homophone equivalent; rejects raw kanji when word has kanji).
+/// - `Listen`: Chinese gloss (or gloss component / remembered alt) match.
+/// - `Speak`: kana/word match (spoken-tolerant + mild 1-mora ASR tolerance when `from_voice`).
+pub fn check_skill_answer(
+    word: &WordProgress,
+    skill: VocabSkill,
+    answer: &str,
+    from_voice: bool,
+    no_speaking_mode: bool,
+) -> SkillCheck {
+    if no_speaking_mode && skill == VocabSkill::Read && answer.trim() == "__confirm__" {
+        return SkillCheck {
+            grade: Grade::Ok,
+            fuzzy_accepted: false,
+        };
+    }
+    let raw_norm = normalize_answer(answer);
+    if raw_norm.is_empty() {
+        return SkillCheck {
+            grade: Grade::Skip,
+            fuzzy_accepted: false,
+        };
+    }
+
+    match skill {
+        VocabSkill::Listen => {
+            let exact = normalize_answer(&word.gloss_zh) == raw_norm
+                || word
+                    .alts
+                    .iter()
+                    .any(|alt| !alt.trim().is_empty() && normalize_answer(alt) == raw_norm);
+            let component = word
+                .gloss_zh
+                .split(['、', '，', ',', '；', ';', '/', '／', '|', '｜', '\n'])
+                .any(|part| {
+                    let p = normalize_answer(part);
+                    !p.is_empty() && p == raw_norm
+                });
+            SkillCheck {
+                grade: if exact || component {
+                    Grade::Ok
+                } else {
+                    Grade::Wrong
+                },
+                fuzzy_accepted: false,
+            }
+        }
+        VocabSkill::Write => {
+            // In Write mode, learner sees kanji and must type the kana reading.
+            if contains_kanji(&word.word) && contains_kanji(answer) {
+                return SkillCheck {
+                    grade: Grade::Wrong,
+                    fuzzy_accepted: false,
+                };
+            }
+            let ans_kana = normalize_kana_match(answer, false);
+            let target_reading = if !word.reading.trim().is_empty() {
+                normalize_kana_match(&word.reading, false)
+            } else {
+                normalize_kana_match(&word.word, false)
+            };
+            let matched = (!target_reading.is_empty() && ans_kana == target_reading)
+                || word.alts.iter().any(|alt| {
+                    !contains_kanji(alt) && {
+                        let a = normalize_kana_match(alt, false);
+                        !a.is_empty() && a == ans_kana
+                    }
+                });
+            SkillCheck {
+                grade: if matched { Grade::Ok } else { Grade::Wrong },
+                fuzzy_accepted: false,
+            }
+        }
+        VocabSkill::Read | VocabSkill::Speak => {
+            let spoken = from_voice || !no_speaking_mode;
+            let ans_strict = normalize_kana_match(answer, false);
+            let ans_spoken = normalize_kana_match(answer, spoken);
+            let mut targets: Vec<String> = Vec::new();
+            if !word.reading.trim().is_empty() {
+                targets.push(normalize_kana_match(&word.reading, spoken));
+            }
+            if !word.word.trim().is_empty() {
+                targets.push(normalize_kana_match(&word.word, spoken));
+            }
+            for alt in &word.alts {
+                let norm = normalize_kana_match(alt, spoken);
+                if !norm.is_empty() {
+                    targets.push(norm);
+                }
+            }
+            if targets
+                .iter()
+                .any(|t| !t.is_empty() && (*t == ans_strict || *t == ans_spoken))
+            {
+                return SkillCheck {
+                    grade: Grade::Ok,
+                    fuzzy_accepted: false,
+                };
+            }
+            // Mild 1-mora tolerance for voice input on >=4-mora words (absorbs minor ASR drift).
+            if from_voice {
+                let target_kana = if !word.reading.trim().is_empty() {
+                    normalize_kana_match(&word.reading, true)
+                } else {
+                    normalize_kana_match(&word.word, true)
+                };
+                if target_kana.chars().count() >= 4
+                    && ans_spoken.chars().count() >= 3
+                    && char_edit_distance(&target_kana, &ans_spoken) <= 1
+                {
+                    return SkillCheck {
+                        grade: Grade::Ok,
+                        fuzzy_accepted: true,
+                    };
+                }
+            }
+            SkillCheck {
+                grade: Grade::Wrong,
+                fuzzy_accepted: false,
+            }
+        }
+    }
 }
 
 /// Checks Japanese spelling, reading, confirmed alternatives, or a Chinese
@@ -158,6 +368,14 @@ mod tests {
             interval_days: 0.0,
             due_at_ms: 0,
             alts: vec![],
+            mastery_stage: 1,
+            read_ok: 0,
+            write_ok: 0,
+            listen_ok: 0,
+            speak_ok: 0,
+            active_skill: VocabSkill::Read,
+            pos_hint: None,
+            is_consolidation: false,
         }
     }
 

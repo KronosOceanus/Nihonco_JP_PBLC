@@ -150,8 +150,19 @@ impl CloudAiAsrEngine {
         format!("{}/audio/transcriptions", self.base_url)
     }
 
-    fn transcribe_dashscope(&self, wav: &[u8]) -> CoreResult<String> {
+    fn transcribe_dashscope(&self, wav: &[u8], opts: &AsrOptions) -> CoreResult<String> {
         let data_uri = format!("data:audio/wav;base64,{}", encode_base64_standard(wav));
+        let mut params = serde_json::json!({
+            "format": "wav",
+            "sample_rate": ASR_SAMPLE_RATE
+        });
+        let lang = opts.language.trim();
+        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+            let short_lang = lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase();
+            params["asr_options"] = serde_json::json!({
+                "language": short_lang
+            });
+        }
         let payload = serde_json::json!({
             "model": self.model,
             "input": {
@@ -165,10 +176,7 @@ impl CloudAiAsrEngine {
                     }]
                 }]
             },
-            "parameters": {
-                "format": "wav",
-                "sample_rate": ASR_SAMPLE_RATE
-            }
+            "parameters": params
         });
         let body = serde_json::to_vec(&payload)
             .map_err(|e| CoreError::Asr(format!("序列化百炼语音识别请求失败：{e}")))?;
@@ -255,7 +263,7 @@ impl AsrEngine for CloudAiAsrEngine {
         let wav = encode_wav_pcm16(pcm_16k_mono, ASR_SAMPLE_RATE);
 
         let text = if self.dashscope_mode {
-            self.transcribe_dashscope(&wav)?
+            self.transcribe_dashscope(&wav, opts)?
         } else {
             let body = self.build_multipart_body(&wav, opts);
             let content_type = format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}");
@@ -493,6 +501,7 @@ mod tests {
                     language: "ja".into(),
                     initial_prompt: Some("Nihonco".into()),
                     translate: false,
+                    study_mode: Default::default(),
                 },
             )
             .expect("cloud transcribe");
@@ -588,6 +597,7 @@ mod tests {
         assert_eq!(sent["model"], "qwen-audio-3.0-asr-flash");
         assert_eq!(sent["parameters"]["format"], "wav");
         assert_eq!(sent["parameters"]["sample_rate"], 16000);
+        assert_eq!(sent["parameters"]["asr_options"]["language"], "ja");
         let data_uri = sent["input"]["messages"][0]["content"][0]["input_audio"]["data"]
             .as_str()
             .unwrap();

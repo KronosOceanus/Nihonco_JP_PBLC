@@ -39,7 +39,7 @@ export function useDailyStudy(mode: StudyMode | null) {
     setFailure("");
     setLoading(true);
     const request: Promise<Batch> = mode === "vocab"
-      ? commands.getVocabDailyBatch().then((data) => ({ mode, data }))
+      ? commands.getVocabDailyBatch(null, null).then((data) => ({ mode, data }))
       : commands.getPatternDailyBatch().then((data) => ({ mode, data }));
     void request.then((loaded) => {
       if (!active) return;

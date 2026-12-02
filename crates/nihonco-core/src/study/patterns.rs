@@ -13,6 +13,10 @@ static END: LazyLock<Regex> = LazyLock::new(|| {
 pub fn normalize(text: &str) -> String {
     text.nfkc()
         .filter(|ch| !ch.is_whitespace() && !"、。，．,.!！?？「」『』（）()・…".contains(*ch))
+        .map(|ch| match ch {
+            '\u{30a1}'..='\u{30f6}' => char::from_u32(ch as u32 - 0x60).unwrap_or(ch),
+            _ => ch,
+        })
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -60,7 +64,51 @@ pub fn rule_match(pattern: &str, sentence: &str, id: &str, tokenizer: &dyn Token
     if id == "na-prohibition" {
         return text.chars().count() > 2 && text.ends_with('な');
     }
-    let pattern = COMMENTS.replace_all(pattern, "").replace(['～', '~'], "〜");
+    let pattern_clean = COMMENTS.replace_all(pattern, "").replace(['～', '~'], "〜");
+    if match_pattern_branches(&pattern_clean, &text, &tokens, has_tokens) {
+        return true;
+    }
+    // Pure-kana voice answers (e.g. "にほんごがじょうずです" for "〜が上手"):
+    // if the pattern contains kanji, also check its hiragana reading via the tokenizer.
+    if pattern_clean.chars().any(is_kanji_char) {
+        if let Ok(kana_pattern) = pattern_to_hiragana(&pattern_clean, tokenizer) {
+            if kana_pattern != pattern_clean
+                && match_pattern_branches(&kana_pattern, &text, &tokens, has_tokens)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_kanji_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || c == '々'
+}
+
+fn pattern_to_hiragana(pattern: &str, tokenizer: &dyn Tokenizer) -> crate::error::CoreResult<String> {
+    let spans = tokenizer.furigana(pattern)?;
+    let mut out = String::with_capacity(pattern.len());
+    for span in spans {
+        if let Some(reading) = span.reading {
+            out.push_str(&reading);
+        } else {
+            out.push_str(&span.text);
+        }
+    }
+    Ok(out)
+}
+
+fn match_pattern_branches(
+    pattern: &str,
+    text: &str,
+    tokens: &[crate::dto::Token],
+    has_tokens: bool,
+) -> bool {
     for branch in pattern.split('/') {
         let branch = branch.trim();
         let parts: Vec<_> = branch
@@ -73,7 +121,7 @@ pub fn rule_match(pattern: &str, sentence: &str, id: &str, tokenizer: &dyn Token
             continue;
         }
         if parts.len() > 1 || (!branch.starts_with('〜') && !branch.ends_with('〜')) {
-            let mut rest = text.as_str();
+            let mut rest = text;
             if branch.starts_with('〜') {
                 rest = &rest[text.chars().next().unwrap().len_utf8()..];
             }
@@ -104,7 +152,7 @@ pub fn rule_match(pattern: &str, sentence: &str, id: &str, tokenizer: &dyn Token
                 ]
                 .contains(&literal.as_str())
             {
-                if at + literal.len() < text.len() && END.is_match(&text) {
+                if at + literal.len() < text.len() && END.is_match(text) {
                     return true;
                 }
                 continue;
@@ -123,7 +171,7 @@ pub fn rule_match(pattern: &str, sentence: &str, id: &str, tokenizer: &dyn Token
                             .iter()
                             .any(|end| text.ends_with(&format!("{literal}{end}")))
                 };
-                if suffix && END.is_match(&text) {
+                if suffix && END.is_match(text) {
                     return true;
                 }
                 continue;

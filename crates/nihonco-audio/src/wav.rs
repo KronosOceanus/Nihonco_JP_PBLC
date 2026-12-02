@@ -247,11 +247,66 @@ pub fn wav_to_16k_f32(wav_bytes: &[u8]) -> CoreResult<Vec<f32>> {
     Ok(resample_mono(&decoded.samples, decoded.sample_rate, 16_000))
 }
 
-/// Post-processes synthesized TTS WAV audio with peak normalization (0.92) and 10ms anti-pop edge fades.
+/// Trims low-level trailing breath/silence noise below `threshold` (e.g. `0.015`) while keeping
+/// a short `keep_tail_ms` safety margin and preserving at least `min_duration_ms` of audio.
+/// Must run BEFORE peak normalization so weak breath noise is removed rather than amplified.
+pub fn trim_trailing_breath_noise(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    threshold: f32,
+    keep_tail_ms: f32,
+    min_duration_ms: f32,
+) {
+    if samples.is_empty() || sample_rate == 0 {
+        return;
+    }
+    let Some(last_loud) = samples.iter().rposition(|&s| s.abs() >= threshold) else {
+        return;
+    };
+    let keep_tail_samples = ((sample_rate as f32 * keep_tail_ms / 1000.0).round() as usize).max(1);
+    let min_samples = ((sample_rate as f32 * min_duration_ms / 1000.0).round() as usize).min(samples.len());
+    let target_len = (last_loud + 1 + keep_tail_samples).max(min_samples).min(samples.len());
+    samples.truncate(target_len);
+}
+
+/// Applies raised-cosine fade-in (`fade_in_ms`) and fade-out (`fade_out_ms`) independently.
+pub fn apply_asymmetric_edge_fade(
+    samples: &mut [f32],
+    sample_rate: u32,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+) {
+    if samples.is_empty() || sample_rate == 0 {
+        return;
+    }
+    let len = samples.len();
+    if fade_in_ms > 0.0 {
+        let fade_in = ((sample_rate as f32 * fade_in_ms / 1000.0).round() as usize).min(len / 2);
+        for (i, sample) in samples.iter_mut().take(fade_in).enumerate() {
+            let t = i as f32 / fade_in as f32;
+            let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+            *sample *= gain;
+        }
+    }
+    if fade_out_ms > 0.0 {
+        let fade_out = ((sample_rate as f32 * fade_out_ms / 1000.0).round() as usize).min(len / 2);
+        for i in 0..fade_out {
+            let t = i as f32 / fade_out as f32;
+            let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+            samples[len - 1 - i] *= gain;
+        }
+    }
+}
+
+/// Post-processes synthesized TTS WAV audio:
+/// 1. Trims weak trailing breath noise (`< 0.015`) BEFORE peak normalization so breath tails are not amplified.
+/// 2. Peak-normalizes to `0.92`.
+/// 3. Applies 10ms anti-pop fade-in and smooth 45ms raised-cosine tail fade-out (sample 05 clean ending).
 pub fn postprocess_tts_wav(wav_bytes: &[u8]) -> CoreResult<Vec<u8>> {
     let mut decoded = decode_wav(wav_bytes)?;
+    trim_trailing_breath_noise(&mut decoded.samples, decoded.sample_rate, 0.015, 25.0, 120.0);
     peak_normalize(&mut decoded.samples, 0.92);
-    apply_edge_fade(&mut decoded.samples, decoded.sample_rate, 10.0);
+    apply_asymmetric_edge_fade(&mut decoded.samples, decoded.sample_rate, 10.0, 45.0);
     Ok(encode_wav_pcm16(&decoded.samples, decoded.sample_rate))
 }
 

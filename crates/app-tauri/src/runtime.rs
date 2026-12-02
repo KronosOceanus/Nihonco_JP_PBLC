@@ -19,7 +19,7 @@ use nihonco_core::dto::{
     AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrConfig, AsrOptions,
     AsrProviderMode, AsrResult, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
     AvatarConfig, LlmConfig, MicKeepAliveMode, SpeakerInfo, TtsConfig, TtsProviderMode,
-    TtsRequest,
+    TtsRequest, TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -55,6 +55,7 @@ pub struct AppState {
     avatar_frame_rates_path: PathBuf,
     avatar_frame_rates: Mutex<[u32; 2]>,
     tts_idle_secs: Arc<AtomicU32>,
+    tts_cache: Mutex<HashMap<String, TtsSynthesisResponse>>,
     tokenizer_ready: bool,
 }
 
@@ -147,6 +148,7 @@ impl AppState {
             avatar_frame_rates_path,
             avatar_frame_rates: Mutex::new(avatar_frame_rates),
             tts_idle_secs,
+            tts_cache: Mutex::new(HashMap::new()),
             tokenizer_ready,
         })
     }
@@ -292,8 +294,67 @@ impl AppState {
             enrichEntries: enrich_entries as f64,
             ..Default::default()
         };
+        if let Ok(mut cache) = self.tts_cache.lock() {
+            cache.clear();
+        }
+        let tts_cache_dir = self.user_data.join("tts-cache");
+        if tts_cache_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&tts_cache_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && fs::remove_file(&path).is_ok() {
+                        summary.partialFiles += 1.0;
+                    }
+                }
+            }
+        }
         clear_partial_files(&self.user_data, &protected, &mut summary)?;
         Ok(summary)
+    }
+
+    /// Synthesizes TTS audio, transparently serving fixed phrases (such as the 13 touch reactions)
+    /// from an in-memory + on-disk cache keyed by TTS engine configuration signature + text + parameters.
+    pub(crate) fn synthesize_tts_cached(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
+        if !req.use_cache {
+            return self.core.synthesize_tts(req);
+        }
+        let cfg = self.core.get_config()?;
+        let cache_key = tts_cache_key(&cfg.tts, req);
+
+        if let Ok(cache) = self.tts_cache.lock() {
+            if let Some(hit) = cache.get(&cache_key) {
+                let mut cloned = hit.clone();
+                cloned.elapsed_ms = 0;
+                return Ok(cloned);
+            }
+        }
+
+        let cache_dir = self.user_data.join("tts-cache");
+        let cache_path = cache_dir.join(format!("{cache_key}.tts"));
+        if let Ok(raw) = fs::read_to_string(&cache_path) {
+            if let Some(parsed) = decode_tts_cache_entry(&raw) {
+                if let Ok(mut cache) = self.tts_cache.lock() {
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, parsed.clone());
+                }
+                return Ok(parsed);
+            }
+        }
+
+        let synthesized = self.core.synthesize_tts(req)?;
+        if let Ok(mut cache) = self.tts_cache.lock() {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(cache_key.clone(), synthesized.clone());
+        }
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let encoded = encode_tts_cache_entry(&synthesized);
+            let _ = fs::write(&cache_path, encoded);
+        }
+        Ok(synthesized)
     }
 
     pub(crate) fn export_data_backup(&self, target_dir: &Path) -> CoreResult<PathBuf> {
@@ -1185,4 +1246,66 @@ impl TtsEngine for IdleVoicevox {
         *last_use = None;
         Ok(())
     }
+}
+
+fn tts_cache_key(cfg: &TtsConfig, req: &TtsRequest) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mode_tag = match cfg.mode {
+        TtsProviderMode::VoicevoxBuiltin => "voicevox",
+        TtsProviderMode::ExternalHttp => "http",
+        TtsProviderMode::CloudAi => "cloud",
+    };
+    feed(b"v2-tts-cache-1");
+    feed(mode_tag.as_bytes());
+    feed(cfg.cloud_base_url.as_deref().unwrap_or("").as_bytes());
+    feed(cfg.cloud_model.as_deref().unwrap_or("").as_bytes());
+    feed(cfg.cloud_voice.as_deref().unwrap_or("").as_bytes());
+    feed(cfg.external_url.as_deref().unwrap_or("").as_bytes());
+    feed(&req.speaker_id.to_le_bytes());
+    feed(&req.speed_scale.unwrap_or(cfg.speed_scale).to_bits().to_le_bytes());
+    feed(&req.pitch_scale.unwrap_or(cfg.pitch_scale).to_bits().to_le_bytes());
+    feed(
+        &req.intonation_scale
+            .unwrap_or(cfg.intonation_scale)
+            .to_bits()
+            .to_le_bytes(),
+    );
+    feed(&req.volume_scale.unwrap_or(cfg.volume_scale).to_bits().to_le_bytes());
+    feed(req.emotion_hint.as_deref().unwrap_or("").as_bytes());
+    feed(req.voice_override.as_deref().unwrap_or("").as_bytes());
+    feed(req.text.trim().as_bytes());
+    format!("{hash:016x}")
+}
+
+fn encode_tts_cache_entry(resp: &TtsSynthesisResponse) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        resp.sample_rate, resp.duration_ms, resp.engine_id, resp.wav_base64
+    )
+}
+
+fn decode_tts_cache_entry(raw: &str) -> Option<TtsSynthesisResponse> {
+    let mut lines = raw.lines();
+    let sample_rate = lines.next()?.trim().parse::<u32>().ok()?;
+    let duration_ms = lines.next()?.trim().parse::<u32>().ok()?;
+    let engine_id = lines.next()?.trim().to_string();
+    let wav_base64 = lines.next()?.trim().to_string();
+    if wav_base64.is_empty() {
+        return None;
+    }
+    Some(TtsSynthesisResponse {
+        wav_base64,
+        sample_rate,
+        duration_ms,
+        engine_id,
+        elapsed_ms: 0,
+    })
 }

@@ -1,6 +1,6 @@
 use nihonco_core::dto::{
     MemoryEpisode, MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
-    PatternEntry, VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch,
+    PatternEntry, VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VocabDrillMode,
 };
 use nihonco_core::traits::StudyStore;
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -14,9 +14,12 @@ use crate::AppState;
 #[specta::specta]
 pub async fn get_vocab_daily_batch(
     state: State<'_, AppState>,
+    drill_mode: Option<VocabDrillMode>,
+    no_speaking_mode: Option<bool>,
 ) -> Result<VocabDailyBatch, ApiError> {
     let core = state.core.clone();
-    study_worker(move || core.get_vocab_daily_batch()).await
+    study_worker(move || core.get_vocab_daily_batch_with_options(drill_mode, no_speaking_mode))
+        .await
 }
 
 #[tauri::command]

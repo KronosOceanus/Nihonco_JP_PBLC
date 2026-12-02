@@ -21,10 +21,16 @@ fn daily_tracks_due_first_distinct_answers_levels_and_calendar_rollover() {
     due.due_at_ms = now - 1;
     store.upsert_pattern(&due).unwrap();
     let mut daily = PatternDaily::default();
-    let batch = daily.get(&store, &data, now).unwrap();
+    let batch = daily.get(&store, &data, &MockTokenizer, now).unwrap();
     assert_eq!(batch.items.len(), 5);
     assert_eq!(batch.items[0].id, due.id);
     assert_eq!(batch.date_key, date_key(now).unwrap());
+    // Verify bundled pattern example ruby alignment populated non-empty spans with readings.
+    let wa_batch = daily.get(&store, &data, &MockTokenizer, now).unwrap();
+    assert!(
+        wa_batch.items.iter().any(|it| it.example_ruby.iter().any(|sp| sp.reading.is_some())),
+        "expected example_ruby with aligned readings from bundled pattern data"
+    );
     let req = PatternAnswerRequest {
         pattern_id: due.id.clone(),
         user_sentence_jp: String::new(),
@@ -52,20 +58,35 @@ fn daily_tracks_due_first_distinct_answers_levels_and_calendar_rollover() {
             now,
         )
         .unwrap();
-    assert_eq!(daily.get(&store, &data, now).unwrap().completed_count, 1);
+    assert_eq!(
+        daily
+            .get(&store, &data, &MockTokenizer, now)
+            .unwrap()
+            .completed_count,
+        1
+    );
     daily.catalog_changed();
-    assert_eq!(daily.get(&store, &data, now).unwrap().completed_count, 0);
+    assert_eq!(
+        daily
+            .get(&store, &data, &MockTokenizer, now)
+            .unwrap()
+            .completed_count,
+        0
+    );
     let saved = all_patterns(&store).unwrap().remove(0);
     assert_eq!(saved.streak, 0);
     assert_eq!(saved.due_at_ms, now + DAY_MS);
     let mut profile = store.get_memory_profile().unwrap();
     profile.jlpt_target = Some("n3".into());
     store.save_memory_profile(&profile).unwrap();
-    let changed = daily.get(&store, &data, now).unwrap();
+    let changed = daily.get(&store, &data, &MockTokenizer, now).unwrap();
     assert_eq!(changed.completed_count, 0);
     assert!(changed.items.iter().all(|entry| entry.jlpt_level == "N3"));
     assert_ne!(
-        daily.get(&store, &data, now + DAY_MS).unwrap().date_key,
+        daily
+            .get(&store, &data, &MockTokenizer, now + DAY_MS)
+            .unwrap()
+            .date_key,
         batch.date_key
     );
 }
@@ -171,6 +192,7 @@ fn service_uses_structured_llm_judgment_and_falls_back_on_malformed_output() {
             gloss_zh: "主题".into(),
             example_jp: String::new(),
             example_zh: String::new(),
+            example_ruby: Vec::new(),
             due_at_ms: 0,
             streak: 2,
         };

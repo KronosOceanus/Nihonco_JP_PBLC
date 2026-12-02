@@ -451,6 +451,35 @@ pub enum BubbleFontSizeMode {
     Manual,
 }
 
+/// Curated visual theme presets shared by the standalone bubble and study cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleThemePreset {
+    /// Warm paper palette (existing default).
+    #[default]
+    WarmPaper,
+    /// Clean snow-white high-clarity surface.
+    SnowWhite,
+    /// Gentle eye-care matcha paper tint.
+    MatchaPaper,
+    /// Low-glare twilight dark palette for night study.
+    NightInk,
+    /// Custom colors controlled by the 4 color pickers.
+    Custom,
+}
+
+/// Text contrast/ink depth level for bubble and study card typography.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleTextContrast {
+    Soft,
+    #[default]
+    Standard,
+    High,
+}
+
 /// Optional AI-assisted furigana and TTS reading/pausing accuracy mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -536,6 +565,24 @@ pub struct BubbleConfig {
     /// Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide).
     #[serde(default = "default_bubble_touch_auto_hide_secs")]
     pub touch_auto_hide_secs: u32,
+    /// Shared color palette preset for bubble and study cards (defaults to warm paper).
+    #[serde(default)]
+    pub theme_preset: BubbleThemePreset,
+    /// Text ink contrast/depth level (Soft / Standard / High).
+    #[serde(default)]
+    pub text_contrast: BubbleTextContrast,
+    /// Optional custom surface background hex color (`#RRGGBB`).
+    #[serde(default)]
+    pub custom_bg_color: Option<String>,
+    /// Optional custom Japanese body text hex color (`#RRGGBB`).
+    #[serde(default)]
+    pub custom_jp_color: Option<String>,
+    /// Optional custom example sentence hex color (`#RRGGBB`).
+    #[serde(default)]
+    pub custom_example_color: Option<String>,
+    /// Optional custom Chinese translation hex color (`#RRGGBB`).
+    #[serde(default)]
+    pub custom_zh_color: Option<String>,
 }
 
 impl Default for BubbleConfig {
@@ -551,6 +598,12 @@ impl Default for BubbleConfig {
             allow_text_select: true,
             auto_hide_secs: default_bubble_auto_hide_secs(),
             touch_auto_hide_secs: default_bubble_touch_auto_hide_secs(),
+            theme_preset: BubbleThemePreset::default(),
+            text_contrast: BubbleTextContrast::default(),
+            custom_bg_color: None,
+            custom_jp_color: None,
+            custom_example_color: None,
+            custom_zh_color: None,
         }
     }
 }
@@ -571,6 +624,12 @@ pub struct PetUiConfig {
     /// AI-assisted furigana and TTS reading disambiguation mode.
     #[serde(default)]
     pub jp_reading_assist_mode: JpReadingAssistMode,
+    /// Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge.
+    #[serde(default = "default_true")]
+    pub edge_peek_enabled: bool,
+    /// Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress.
+    #[serde(default)]
+    pub vocab_no_speaking_mode: bool,
 }
 
 impl Default for PetUiConfig {
@@ -581,6 +640,8 @@ impl Default for PetUiConfig {
             touch_interaction_enabled: true,
             touch_cooldown_secs: default_touch_cooldown_secs(),
             jp_reading_assist_mode: JpReadingAssistMode::default(),
+            edge_peek_enabled: true,
+            vocab_no_speaking_mode: false,
         }
     }
 }
@@ -651,6 +712,10 @@ fn default_peek_interval() -> u32 {
     15
 }
 
+fn default_screen_peek_max_width() -> u32 {
+    1024
+}
+
 fn default_blocked_window_keywords() -> Vec<String> {
     [
         "1Password",
@@ -696,6 +761,9 @@ pub struct ScreenPeekConfig {
     pub vision_reasoning_effort: ReasoningEffort,
     #[serde(default = "default_blocked_window_keywords")]
     pub blocked_window_keywords: Vec<String>,
+    /// Maximum encoded JPEG width in pixels (`768` data-saver or `1024` standard).
+    #[serde(default = "default_screen_peek_max_width")]
+    pub max_image_width: u32,
 }
 
 impl Default for ScreenPeekConfig {
@@ -711,6 +779,7 @@ impl Default for ScreenPeekConfig {
             vision_model: None,
             vision_reasoning_effort: ReasoningEffort::Auto,
             blocked_window_keywords: default_blocked_window_keywords(),
+            max_image_width: default_screen_peek_max_width(),
         }
     }
 }
@@ -774,6 +843,14 @@ pub struct TtsRequest {
     pub emotion_hint: Option<String>,
     #[serde(default)]
     pub voice_override: Option<String>,
+    /// Authoritative furigana spans (Lindera + AI reading assist) used by local VOICEVOX
+    /// to auto-align misread OpenJTalk spans without flattening pitch accent.
+    #[serde(default)]
+    pub expected_ruby: Option<Vec<RubySpan>>,
+    /// When true, the desktop host caches the synthesized WAV keyed by TTS signature + text + parameters
+    /// (used for fixed touch reaction phrases so subsequent plays are 0ms and incur zero cloud cost).
+    #[serde(default)]
+    pub use_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,6 +867,12 @@ pub struct TtsResolveRequest {
     /// Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS).
     #[serde(default)]
     pub instruction_override: Option<String>,
+    /// Optional authoritative furigana spans forwarded to the resolved `TtsRequest`.
+    #[serde(default)]
+    pub expected_ruby: Option<Vec<RubySpan>>,
+    /// Forwarded to `TtsRequest.use_cache` for fixed short phrases such as touch reactions.
+    #[serde(default)]
+    pub use_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +907,21 @@ pub struct AsrBackendInfo {
     pub fallback_reason: Option<String>,
 }
 
+/// Study-specific ASR post-processing and language-locking mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum AsrStudyMode {
+    /// Normal chat / explain input: keep kanji + kana mixed output.
+    #[default]
+    None,
+    /// Vocab (Read/Speak) & Pattern voice answer: force Japanese (`ja`), reject Hangul/Chinese drift,
+    /// and convert output into pure kana (preserving katakana loanwords).
+    JpKana,
+    /// Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`).
+    ZhMeaning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -831,6 +929,8 @@ pub struct AsrOptions {
     pub language: String,
     pub initial_prompt: Option<String>,
     pub translate: bool,
+    #[serde(default)]
+    pub study_mode: AsrStudyMode,
 }
 
 impl Default for AsrOptions {
@@ -839,6 +939,7 @@ impl Default for AsrOptions {
             language: "ja".to_string(),
             initial_prompt: None,
             translate: false,
+            study_mode: AsrStudyMode::None,
         }
     }
 }
@@ -1001,6 +1102,34 @@ pub enum WordStage {
     Mastered,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum VocabSkill {
+    /// Stage 1: follow-along reading with kanji + kana + Chinese + audio.
+    #[default]
+    Read,
+    /// Stage 2: see kanji, type kana reading.
+    Write,
+    /// Stage 3: listen to audio only (hide Japanese), type Chinese meaning.
+    Listen,
+    /// Stage 4: see Chinese meaning, speak/type Japanese.
+    Speak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum VocabDrillMode {
+    /// Recommended smart 4-step SRS loop (Read -> Write -> Listen -> Speak -> Long-term Listen/Speak).
+    #[default]
+    SmartCycle,
+    ReadOnly,
+    WriteOnly,
+    ListenOnly,
+    SpeakOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -1015,6 +1144,27 @@ pub struct WordProgress {
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub due_at_ms: i64,
     pub alts: Vec<String>,
+    /// 4-step mastery stage: 1=Read, 2=Write, 3=Listen, 4=Speak, 5=Long-term Review (random Listen/Speak).
+    /// `0` in legacy rows is derived automatically from `stage`.
+    #[serde(default)]
+    pub mastery_stage: u32,
+    #[serde(default)]
+    pub read_ok: u32,
+    #[serde(default)]
+    pub write_ok: u32,
+    #[serde(default)]
+    pub listen_ok: u32,
+    #[serde(default)]
+    pub speak_ok: u32,
+    /// Computed skill to quiz for this card in the current batch.
+    #[serde(default)]
+    pub active_skill: VocabSkill,
+    /// Optional disambiguation hint (e.g. part-of-speech / homophone clue) for pure-audio Listen cards.
+    #[serde(default)]
+    pub pos_hint: Option<String>,
+    /// True when this card is an end-of-session consolidation retry (consolidates without promoting).
+    #[serde(default)]
+    pub is_consolidation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1025,6 +1175,10 @@ pub struct VocabDailyBatch {
     pub total_target: u32,
     pub completed_count: u32,
     pub items: Vec<WordProgress>,
+    #[serde(default)]
+    pub drill_mode: VocabDrillMode,
+    #[serde(default)]
+    pub no_speaking_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1034,6 +1188,27 @@ pub struct VocabAnswerRequest {
     pub word: String,
     pub user_answer: String,
     pub force_accept: bool,
+    /// Active skill for this card (`None` falls back to word's current stage / legacy check).
+    #[serde(default)]
+    pub skill: Option<VocabSkill>,
+    /// Drill mode active when submitting (dedicated drills never skip stages).
+    #[serde(default)]
+    pub drill_mode: VocabDrillMode,
+    /// True if the learner revealed a hint before answering (holds stage & shortens next interval).
+    #[serde(default)]
+    pub used_hint: bool,
+    /// True if the learner gave up / skipped to view the full review card.
+    #[serde(default)]
+    pub give_up: bool,
+    /// True when answering an end-of-session consolidation card (never promotes stage).
+    #[serde(default)]
+    pub is_consolidation: bool,
+    /// True when 「免开口模式」 is enabled.
+    #[serde(default)]
+    pub no_speaking_mode: bool,
+    /// True when the answer originated from voice ASR (enables mild 1-mora tolerance on >=4-mora words).
+    #[serde(default)]
+    pub from_voice: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1044,6 +1219,22 @@ pub struct VocabAnswerResult {
     pub correct: bool,
     pub feedback_zh: String,
     pub updated: WordProgress,
+    /// Whether this submission settled SRS/stage progression.
+    #[serde(default)]
+    pub srs_settled: bool,
+    #[serde(default)]
+    pub previous_stage: u32,
+    #[serde(default)]
+    pub next_stage: u32,
+    /// Whether the UI should display the full review card (kanji + kana + zh).
+    #[serde(default)]
+    pub show_review_card: bool,
+    /// Whether a same-skill consolidation retry was queued at the end of the active batch.
+    #[serde(default)]
+    pub queued_consolidation: bool,
+    /// Whether ASR near-match tolerance accepted the spoken answer.
+    #[serde(default)]
+    pub fuzzy_accepted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,6 +1249,9 @@ pub struct PatternEntry {
     pub gloss_zh: String,
     pub example_jp: String,
     pub example_zh: String,
+    /// Pre-aligned furigana spans for `example_jp` (bundled readings + Lindera fallback).
+    #[serde(default)]
+    pub example_ruby: Vec<RubySpan>,
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub due_at_ms: i64,
     pub streak: u32,
@@ -1230,6 +1424,22 @@ pub struct BubbleGeometryDto {
     pub max_width: u32,
     pub max_height: u32,
     pub max_area: u32,
+}
+
+/// Logical monitor work-area and pet window geometry used for screen-edge peek detection/snapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct PetMonitorBoundsDto {
+    pub work_x: f64,
+    pub work_y: f64,
+    pub work_width: f64,
+    pub work_height: f64,
+    pub pet_x: f64,
+    pub pet_y: f64,
+    pub pet_width: f64,
+    pub pet_height: f64,
+    pub scale_factor: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

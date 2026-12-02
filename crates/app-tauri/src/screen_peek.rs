@@ -78,7 +78,9 @@ pub async fn capture_and_peek_screen(
             return Ok(None);
         }
         let request = ScreenPeekRequest {
-            image_base64_jpeg: crate::commands::audio::encode_base64(&captured.frame.jpeg()?),
+            image_base64_jpeg: crate::commands::audio::encode_base64(
+                &captured.frame.jpeg(cfg.max_image_width)?,
+            ),
             window_title: cfg.send_window_title.then_some(captured.title),
             user_hint,
         };
@@ -88,6 +90,7 @@ pub async fn capture_and_peek_screen(
             || latest.capture_scope != cfg.capture_scope
             || latest.blocked_window_keywords != cfg.blocked_window_keywords
             || latest.send_window_title != cfg.send_window_title
+            || latest.max_image_width != cfg.max_image_width
         {
             return if auto {
                 Ok(None)
@@ -210,11 +213,12 @@ impl Frame {
         }
     }
 
-    fn jpeg(self) -> CoreResult<Vec<u8>> {
+    fn jpeg(self, max_width: u32) -> CoreResult<Vec<u8>> {
         #[cfg(windows)]
         {
-            let mut frame = if self.width > 1024 {
-                self.scaled(1024, (self.height * 1024 / self.width).max(1))
+            let max_w = (max_width as usize).clamp(512, 1920);
+            let mut frame = if self.width > max_w {
+                self.scaled(max_w, (self.height * max_w / self.width).max(1))
             } else {
                 self
             };
@@ -222,6 +226,7 @@ impl Frame {
         }
         #[cfg(not(windows))]
         {
+            let _ = max_width;
             Err(CoreError::NotImplemented("看屏暂仅支持 Windows".into()))
         }
     }

@@ -10,13 +10,13 @@ use crate::assets;
 use crate::data::StaticData;
 use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
-    AsrSegment, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest, ChatTurnResponse,
-    CompanionMode, JpReadingAssistMode, ListModelsRequest, ListModelsResponse, LlmTestResult,
-    LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
+    AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest,
+    ChatTurnResponse, CompanionMode, JpReadingAssistMode, ListModelsRequest, ListModelsResponse,
+    LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
     PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
     ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsResolveRequest,
     TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest, VocabAnswerResult,
-    VocabDailyBatch, VoicePersonaInfo, WordProgress,
+    VocabDailyBatch, VocabDrillMode, VoicePersonaInfo, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -563,12 +563,67 @@ impl CoreService {
             .decode(req.wav_base64.trim())
             .map_err(|e| CoreError::InvalidInput(format!("invalid base64 audio: {e}")))?;
         let pcm_16k = decode_wav_or_pcm16_to_f32(&raw)?;
+        let mut effective_opts = req.options.clone();
+        match effective_opts.study_mode {
+            AsrStudyMode::JpKana => {
+                effective_opts.language = "ja".to_string();
+                if effective_opts
+                    .initial_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    effective_opts.initial_prompt = Some(
+                        "日本語の単語や例文をそのまま自然な日本語（かな）で文字起こししてください。韓国語や中国語に翻訳しないでください。"
+                            .to_string(),
+                    );
+                }
+            }
+            AsrStudyMode::ZhMeaning => {
+                effective_opts.language = "zh".to_string();
+            }
+            AsrStudyMode::None => {}
+        }
+
         let asr = self
             .asr
             .read()
             .map_err(|e| CoreError::Asr(e.to_string()))?
             .clone();
-        asr.transcribe(&pcm_16k, &req.options)
+        let mut result = asr.transcribe(&pcm_16k, &effective_opts)?;
+
+        if effective_opts.study_mode == AsrStudyMode::JpKana {
+            let trimmed = result.text.trim();
+            if !trimmed.is_empty() {
+                if reading_assist::contains_hangul(trimmed) || looks_chinese(trimmed) {
+                    return Err(CoreError::InvalidInput(
+                        "语音识别疑似漂移为韩语或中文，请再读一次，或切回本地 Whisper 识别（本次不计答错）。"
+                            .into(),
+                    ));
+                }
+                let tokenizer = self
+                    .tokenizer
+                    .read()
+                    .map_err(|e| CoreError::Tokenizer(e.to_string()))?
+                    .clone();
+                if let Ok(tokens) = tokenizer.tokenize(trimmed) {
+                    let kana = reading_assist::tokens_to_study_kana(&tokens);
+                    if !kana.trim().is_empty() {
+                        result.text = kana.clone();
+                        for seg in &mut result.segments {
+                            if let Ok(seg_tokens) = tokenizer.tokenize(&seg.text) {
+                                let seg_kana = reading_assist::tokens_to_study_kana(&seg_tokens);
+                                if !seg_kana.trim().is_empty() {
+                                    seg.text = seg_kana;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>> {
@@ -1031,12 +1086,30 @@ impl CoreService {
     }
 
     pub fn get_vocab_daily_batch(&self) -> CoreResult<VocabDailyBatch> {
+        self.get_vocab_daily_batch_with_options(None, None)
+    }
+
+    pub fn get_vocab_daily_batch_with_options(
+        &self,
+        drill_mode: Option<VocabDrillMode>,
+        no_speaking_mode: Option<bool>,
+    ) -> CoreResult<VocabDailyBatch> {
         let mut daily = self
             .vocab_daily
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let data = self.vocab_data()?;
-        daily.get(self.store.as_ref(), data.as_ref(), now_ms())
+        let effective_no_speaking = match no_speaking_mode {
+            Some(v) => v,
+            None => self.get_config()?.pet_ui.vocab_no_speaking_mode,
+        };
+        daily.get_with_options(
+            self.store.as_ref(),
+            data.as_ref(),
+            drill_mode.unwrap_or(VocabDrillMode::SmartCycle),
+            effective_no_speaking,
+            now_ms(),
+        )
     }
 
     pub fn submit_vocab_answer(&self, req: &VocabAnswerRequest) -> CoreResult<VocabAnswerResult> {
@@ -1062,7 +1135,12 @@ impl CoreService {
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let data = self.pattern_data()?;
-        daily.get(self.store.as_ref(), data.as_ref(), now_ms())
+        let tokenizer = self
+            .tokenizer
+            .read()
+            .map_err(|err| CoreError::Tokenizer(err.to_string()))?
+            .clone();
+        daily.get(self.store.as_ref(), data.as_ref(), tokenizer.as_ref(), now_ms())
     }
 
     pub fn submit_pattern_answer(
@@ -1385,6 +1463,13 @@ mod tests {
             word: word.clone(),
             user_answer: " Ｎｅｗ　ＡＮＳＷＥＲ！ ".into(),
             force_accept: false,
+            skill: None,
+            drill_mode: VocabDrillMode::SmartCycle,
+            used_hint: false,
+            give_up: false,
+            is_consolidation: false,
+            no_speaking_mode: false,
+            from_voice: false,
         };
         let result = svc.submit_vocab_answer(&req).unwrap();
         assert!(!result.correct);
@@ -1447,6 +1532,8 @@ mod tests {
                 volume_scale: None,
                 emotion_hint: None,
                 voice_override: None,
+                expected_ruby: None,
+                use_cache: false,
             })
             .expect("mock tts should synthesize wav");
         assert_eq!(tts.sample_rate, 24_000);

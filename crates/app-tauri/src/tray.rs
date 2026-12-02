@@ -10,6 +10,7 @@ use tauri::{App, AppHandle, Emitter, Manager};
 use crate::{window, AppState};
 
 const TOGGLE_PET: &str = "toggle-pet";
+const HIDE_PET: &str = "hide-pet";
 const OPEN_SETTINGS: &str = "open-settings";
 const ALWAYS_ON_TOP: &str = "always-on-top";
 const RESET_AVATAR_OFFSET: &str = "reset-avatar-offset";
@@ -71,6 +72,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     app.on_menu_event(|app, event| {
         let result = match event.id().as_ref() {
             TOGGLE_PET => window::toggle_pet(app),
+            HIDE_PET => window::hide_pet(app),
             OPEN_SETTINGS => window::show_settings(app),
             ALWAYS_ON_TOP => window::toggle_pet_on_top(app),
             RESET_AVATAR_OFFSET => {
@@ -159,8 +161,22 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
         modes.append(&CheckMenuItem::with_id(app, id, label, true, config.companion_mode == mode, None::<&str>)?)?;
     }
     let separator = PredefinedMenuItem::separator(app)?;
+    let hide_pet = MenuItem::with_id(app, HIDE_PET, "隐藏桌宠", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&settings, &on_top, &bottom_menu, &modes, &reset, &reset_bubble, &separator, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &settings,
+            &on_top,
+            &bottom_menu,
+            &modes,
+            &reset,
+            &reset_bubble,
+            &separator,
+            &hide_pet,
+            &quit,
+        ],
+    )?;
     pet.popup_menu(&menu)
 }
 

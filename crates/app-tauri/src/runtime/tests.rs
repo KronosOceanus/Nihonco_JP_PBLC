@@ -52,6 +52,7 @@ fn app_state(dir: &Path) -> AppState {
         avatar_frame_rates_path: dir.join("avatar-frame-rates.state"),
         avatar_frame_rates: Mutex::new(DEFAULT_AVATAR_FRAME_RATES),
         tts_idle_secs: Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs)),
+        tts_cache: Mutex::new(HashMap::new()),
         screen_peek: Default::default(),
         tokenizer_ready: false,
     }
@@ -68,6 +69,14 @@ fn word(name: &str) -> WordProgress {
         interval_days: 1.0,
         due_at_ms: 0,
         alts: vec!["别名".into()],
+        mastery_stage: 0,
+        read_ok: 0,
+        write_ok: 0,
+        listen_ok: 0,
+        speak_ok: 0,
+        active_skill: nihonco_core::dto::VocabSkill::Read,
+        pos_hint: None,
+        is_consolidation: false,
     }
 }
 
@@ -521,6 +530,8 @@ fn cloud_tts_hot_switch_uses_inherited_settings_and_rolls_back() {
             scene_id: None,
             expression: Some("happy".into()),
             instruction_override: None,
+            expected_ruby: None,
+            use_cache: false,
         })
         .unwrap();
     let response = state.core.synthesize_tts(&request).unwrap();
@@ -636,6 +647,8 @@ fn voicevox_hot_reload_synthesizes_two_installed_models_with_prosody() {
                 scene_id: None,
                 expression: None,
                 instruction_override: None,
+                expected_ruby: None,
+                use_cache: false,
             })
             .unwrap();
         let result = state.core.synthesize_tts(&req).unwrap();

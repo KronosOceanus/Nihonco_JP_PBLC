@@ -36,7 +36,7 @@
     },
     {
       "id": "ga-subject",
-      "pattern": "〜が（subject）",
+      "pattern": "〜が（主语）",
       "reading": "",
       "romaji": "ga (subject)",
       "level": "N5",
@@ -96,7 +96,7 @@
     },
     {
       "id": "ni-time",
-      "pattern": "〜に（time）",
+      "pattern": "〜に（时间）",
       "reading": "",
       "romaji": "ni (time)",
       "level": "N5",
@@ -127,7 +127,7 @@
     },
     {
       "id": "ni-destination",
-      "pattern": "〜に（destination）",
+      "pattern": "〜に（目的地）",
       "reading": "",
       "romaji": "ni (destination)",
       "level": "N5",
@@ -157,7 +157,7 @@
     },
     {
       "id": "ni-location",
-      "pattern": "〜に（place of existence）",
+      "pattern": "〜に（存在场所）",
       "reading": "",
       "romaji": "ni (location)",
       "level": "N5",
@@ -187,7 +187,7 @@
     },
     {
       "id": "ni-indirect-object",
-      "pattern": "〜に（indirect object）",
+      "pattern": "〜に（间接宾语）",
       "reading": "",
       "romaji": "ni (indirect object)",
       "level": "N5",
@@ -217,7 +217,7 @@
     },
     {
       "id": "ni-frequency",
-      "pattern": "〜に（frequency）",
+      "pattern": "〜に（频率）",
       "reading": "",
       "romaji": "ni (frequency)",
       "level": "N5",
@@ -278,7 +278,7 @@
     },
     {
       "id": "de-place",
-      "pattern": "〜で（place of action）",
+      "pattern": "〜で（动作场所）",
       "reading": "",
       "romaji": "de (place)",
       "level": "N5",
@@ -308,7 +308,7 @@
     },
     {
       "id": "de-means",
-      "pattern": "〜で（means）",
+      "pattern": "〜で（手段）",
       "reading": "",
       "romaji": "de (means)",
       "level": "N5",
@@ -339,7 +339,7 @@
     },
     {
       "id": "to-and",
-      "pattern": "〜と（and）",
+      "pattern": "〜と（和）",
       "reading": "",
       "romaji": "to (and)",
       "level": "N5",
@@ -370,7 +370,7 @@
     },
     {
       "id": "to-with",
-      "pattern": "〜と（with）",
+      "pattern": "〜と（和…一起）",
       "reading": "",
       "romaji": "to (with)",
       "level": "N5",
@@ -426,7 +426,7 @@
     },
     {
       "id": "ka-or",
-      "pattern": "〜か（or）",
+      "pattern": "〜か（或者）",
       "reading": "",
       "romaji": "ka (or)",
       "level": "N5",
@@ -487,7 +487,7 @@
     },
     {
       "id": "no",
-      "pattern": "〜の（possessive）",
+      "pattern": "〜の（所属）",
       "reading": "",
       "romaji": "no",
       "level": "N5",
@@ -517,7 +517,7 @@
     },
     {
       "id": "kara-from",
-      "pattern": "〜から（from）",
+      "pattern": "〜から（起点）",
       "reading": "",
       "romaji": "kara (from)",
       "level": "N5",
@@ -549,7 +549,7 @@
     },
     {
       "id": "made",
-      "pattern": "〜まで（until）",
+      "pattern": "〜まで（直到）",
       "reading": "",
       "romaji": "made",
       "level": "N5",
@@ -581,7 +581,7 @@
     },
     {
       "id": "ka-question",
-      "pattern": "〜か（question）",
+      "pattern": "〜か（疑问）",
       "reading": "",
       "romaji": "ka (question)",
       "level": "N5",
@@ -1690,7 +1690,7 @@
     },
     {
       "id": "nagara",
-      "pattern": "〜ながら（while）",
+      "pattern": "〜ながら（一边…一边）",
       "reading": "",
       "romaji": "nagara",
       "level": "N5",
@@ -1840,7 +1840,7 @@
     },
     {
       "id": "kara-reason",
-      "pattern": "〜から（reason）",
+      "pattern": "〜から（原因）",
       "reading": "",
       "romaji": "kara (reason)",
       "level": "N5",
@@ -1870,7 +1870,7 @@
     },
     {
       "id": "ga-but",
-      "pattern": "〜が（but）",
+      "pattern": "〜が（但是）",
       "reading": "",
       "romaji": "ga (but)",
       "level": "N5",
@@ -1961,7 +1961,7 @@
     },
     {
       "id": "ni-suru",
-      "pattern": "〜にする（decide）",
+      "pattern": "〜にする（决定）",
       "reading": "",
       "romaji": "ni suru",
       "level": "N5",
@@ -2145,7 +2145,7 @@
     },
     {
       "id": "kurai-gurai",
-      "pattern": "〜くらい / 〜ぐらい（approximately）",
+      "pattern": "〜くらい / 〜ぐらい（大约）",
       "reading": "",
       "romaji": "kurai / gurai",
       "level": "N5",
@@ -2388,7 +2388,7 @@
     },
     {
       "id": "na-na-adjective",
-      "pattern": "〜な（na-adjective）",
+      "pattern": "〜な（な形容词）",
       "reading": "",
       "romaji": "na (na-adjective)",
       "level": "N5",
@@ -2449,7 +2449,7 @@
     },
     {
       "id": "to-iu-named",
-      "pattern": "〜という（named）",
+      "pattern": "〜という（叫做）",
       "reading": "",
       "romaji": "to iu (named)",
       "level": "N5",

@@ -26,6 +26,9 @@ export const commands = {
 	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
+	hidePetWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_pet_window", undefined, options),
+	getPetMonitorBounds: (options?: InvokeOptions) => __TAURI_INVOKE<PetMonitorBoundsDto>("get_pet_monitor_bounds", undefined, options),
+	setPetPosition: (x: number | null, y: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_position", { x, y }, options),
 	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
@@ -59,8 +62,8 @@ export const commands = {
 	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult_Serialize>("test_llm_connection", undefined, options),
 	listProviderModels: (req: ListModelsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListModelsResponse_Serialize>("list_provider_models", { req }, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
-	getVocabDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", undefined, options),
-	submitVocabAnswer: (req: VocabAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
+	getVocabDailyBatch: (drillMode: VocabDrillMode | null, noSpeakingMode: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", { drillMode, noSpeakingMode }, options),
+	submitVocabAnswer: (req: VocabAnswerRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
 	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch_Serialize>("get_pattern_daily_batch", undefined, options),
 	submitPatternAnswer: (req: PatternAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<PatternAnswerResult_Serialize>("submit_pattern_answer", { req }, options),
 	getMemoryProfile: (options?: InvokeOptions) => __TAURI_INVOKE<MemoryProfile_Serialize>("get_memory_profile", undefined, options),
@@ -202,12 +205,14 @@ export type AsrOptions_Deserialize = {
 	language: string,
 	initialPrompt?: string | null,
 	translate: boolean,
+	studyMode?: AsrStudyMode,
 };
 
 export type AsrOptions_Serialize = {
 	language: string,
 	initialPrompt: string | null,
 	translate: boolean,
+	studyMode: AsrStudyMode,
 };
 
 export type AsrProviderMode = "localWhisper" | "cloudAi";
@@ -233,6 +238,18 @@ export type AsrSegment = {
 	endMs: number,
 	text: string,
 };
+
+/**  Study-specific ASR post-processing and language-locking mode. */
+export type AsrStudyMode = 
+/**  Normal chat / explain input: keep kanji + kana mixed output. */
+"none" | 
+/**
+ *  Vocab (Read/Speak) & Pattern voice answer: force Japanese (`ja`), reject Hangul/Chinese drift,
+ *  and convert output into pure kana (preserving katakana loanwords).
+ */
+"jpKana" | 
+/**  Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`). */
+"zhMeaning";
 
 /**
  *  IPC request for transcribing recorded audio.
@@ -359,6 +376,18 @@ export type BubbleConfig_Deserialize = {
 	autoHideSecs?: number,
 	/**  Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide). */
 	touchAutoHideSecs?: number,
+	/**  Shared color palette preset for bubble and study cards (defaults to warm paper). */
+	themePreset?: BubbleThemePreset,
+	/**  Text ink contrast/depth level (Soft / Standard / High). */
+	textContrast?: BubbleTextContrast,
+	/**  Optional custom surface background hex color (`#RRGGBB`). */
+	customBgColor?: string | null,
+	/**  Optional custom Japanese body text hex color (`#RRGGBB`). */
+	customJpColor?: string | null,
+	/**  Optional custom example sentence hex color (`#RRGGBB`). */
+	customExampleColor?: string | null,
+	/**  Optional custom Chinese translation hex color (`#RRGGBB`). */
+	customZhColor?: string | null,
 };
 
 export type BubbleConfig_Serialize = {
@@ -382,6 +411,18 @@ export type BubbleConfig_Serialize = {
 	autoHideSecs: number,
 	/**  Auto-hide delay in seconds for touch / headpat bubbles (0 = never auto-hide). */
 	touchAutoHideSecs: number,
+	/**  Shared color palette preset for bubble and study cards (defaults to warm paper). */
+	themePreset: BubbleThemePreset,
+	/**  Text ink contrast/depth level (Soft / Standard / High). */
+	textContrast: BubbleTextContrast,
+	/**  Optional custom surface background hex color (`#RRGGBB`). */
+	customBgColor: string | null,
+	/**  Optional custom Japanese body text hex color (`#RRGGBB`). */
+	customJpColor: string | null,
+	/**  Optional custom example sentence hex color (`#RRGGBB`). */
+	customExampleColor: string | null,
+	/**  Optional custom Chinese translation hex color (`#RRGGBB`). */
+	customZhColor: string | null,
 };
 
 export type BubbleFontSizeMode = "auto" | "manual";
@@ -395,6 +436,22 @@ export type BubbleGeometryDto = {
 	maxHeight: number,
 	maxArea: number,
 };
+
+/**  Text contrast/ink depth level for bubble and study card typography. */
+export type BubbleTextContrast = "soft" | "standard" | "high";
+
+/**  Curated visual theme presets shared by the standalone bubble and study cards. */
+export type BubbleThemePreset = 
+/**  Warm paper palette (existing default). */
+"warmPaper" | 
+/**  Clean snow-white high-clarity surface. */
+"snowWhite" | 
+/**  Gentle eye-care matcha paper tint. */
+"matchaPaper" | 
+/**  Low-glare twilight dark palette for night study. */
+"nightInk" | 
+/**  Custom colors controlled by the 4 color pickers. */
+"custom";
 
 export type CacheClearSummaryDto = {
 	enrichEntries: number | null,
@@ -801,6 +858,8 @@ export type PatternEntry_Deserialize = {
 	glossZh: string,
 	exampleJp: string,
 	exampleZh: string,
+	/**  Pre-aligned furigana spans for `example_jp` (bundled readings + Lindera fallback). */
+	exampleRuby?: RubySpan_Deserialize[],
 	dueAtMs: number | null,
 	streak: number,
 };
@@ -813,6 +872,8 @@ export type PatternEntry_Serialize = {
 	glossZh: string,
 	exampleJp: string,
 	exampleZh: string,
+	/**  Pre-aligned furigana spans for `example_jp` (bundled readings + Lindera fallback). */
+	exampleRuby: RubySpan_Serialize[],
 	dueAtMs: number | null,
 	streak: number,
 };
@@ -841,6 +902,19 @@ export type PetMenuConfig_Serialize = {
 	showSettingsButton: boolean,
 };
 
+/**  Logical monitor work-area and pet window geometry used for screen-edge peek detection/snapping. */
+export type PetMonitorBoundsDto = {
+	workX: number | null,
+	workY: number | null,
+	workWidth: number | null,
+	workHeight: number | null,
+	petX: number | null,
+	petY: number | null,
+	petWidth: number | null,
+	petHeight: number | null,
+	scaleFactor: number | null,
+};
+
 export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
 
 export type PetUiConfig_Deserialize = {
@@ -851,6 +925,10 @@ export type PetUiConfig_Deserialize = {
 	touchCooldownSecs?: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode?: JpReadingAssistMode,
+	/**  Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge. */
+	edgePeekEnabled?: boolean,
+	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
+	vocabNoSpeakingMode?: boolean,
 };
 
 export type PetUiConfig_Serialize = {
@@ -861,6 +939,10 @@ export type PetUiConfig_Serialize = {
 	touchCooldownSecs: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode: JpReadingAssistMode,
+	/**  Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge. */
+	edgePeekEnabled: boolean,
+	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
+	vocabNoSpeakingMode: boolean,
 };
 
 export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;
@@ -923,6 +1005,8 @@ export type ScreenPeekConfig_Deserialize = {
 	visionModel?: string | null,
 	visionReasoningEffort?: ReasoningEffort,
 	blockedWindowKeywords?: string[],
+	/**  Maximum encoded JPEG width in pixels (`768` data-saver or `1024` standard). */
+	maxImageWidth?: number,
 };
 
 export type ScreenPeekConfig_Serialize = {
@@ -936,6 +1020,8 @@ export type ScreenPeekConfig_Serialize = {
 	visionModel: string | null,
 	visionReasoningEffort: ReasoningEffort,
 	blockedWindowKeywords: string[],
+	/**  Maximum encoded JPEG width in pixels (`768` data-saver or `1024` standard). */
+	maxImageWidth: number,
 };
 
 export type ScreenPeekResponse = ScreenPeekResponse_Serialize | ScreenPeekResponse_Deserialize;
@@ -1071,6 +1157,16 @@ export type TtsRequest_Deserialize = {
 	volumeScale?: number | null,
 	emotionHint?: string | null,
 	voiceOverride?: string | null,
+	/**
+	 *  Authoritative furigana spans (Lindera + AI reading assist) used by local VOICEVOX
+	 *  to auto-align misread OpenJTalk spans without flattening pitch accent.
+	 */
+	expectedRuby?: RubySpan_Deserialize[] | null,
+	/**
+	 *  When true, the desktop host caches the synthesized WAV keyed by TTS signature + text + parameters
+	 *  (used for fixed touch reaction phrases so subsequent plays are 0ms and incur zero cloud cost).
+	 */
+	useCache?: boolean,
 };
 
 export type TtsRequest_Serialize = {
@@ -1082,6 +1178,16 @@ export type TtsRequest_Serialize = {
 	volumeScale: number | null,
 	emotionHint: string | null,
 	voiceOverride: string | null,
+	/**
+	 *  Authoritative furigana spans (Lindera + AI reading assist) used by local VOICEVOX
+	 *  to auto-align misread OpenJTalk spans without flattening pitch accent.
+	 */
+	expectedRuby: RubySpan_Serialize[] | null,
+	/**
+	 *  When true, the desktop host caches the synthesized WAV keyed by TTS signature + text + parameters
+	 *  (used for fixed touch reaction phrases so subsequent plays are 0ms and incur zero cloud cost).
+	 */
+	useCache: boolean,
 };
 
 export type TtsResolveRequest = TtsResolveRequest_Serialize | TtsResolveRequest_Deserialize;
@@ -1093,6 +1199,10 @@ export type TtsResolveRequest_Deserialize = {
 	expression?: string | null,
 	/**  Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS). */
 	instructionOverride?: string | null,
+	/**  Optional authoritative furigana spans forwarded to the resolved `TtsRequest`. */
+	expectedRuby?: RubySpan_Deserialize[] | null,
+	/**  Forwarded to `TtsRequest.use_cache` for fixed short phrases such as touch reactions. */
+	useCache?: boolean,
 };
 
 export type TtsResolveRequest_Serialize = {
@@ -1102,6 +1212,10 @@ export type TtsResolveRequest_Serialize = {
 	expression: string | null,
 	/**  Optional explicit TTS pronunciation / delivery instruction (e.g. pattern study context for Cloud AI TTS). */
 	instructionOverride: string | null,
+	/**  Optional authoritative furigana spans forwarded to the resolved `TtsRequest`. */
+	expectedRuby: RubySpan_Serialize[] | null,
+	/**  Forwarded to `TtsRequest.use_cache` for fixed short phrases such as touch reactions. */
+	useCache: boolean,
 };
 
 export type TtsSynthesisResponse = {
@@ -1124,10 +1238,46 @@ export type V1ImportSummary = {
 	warnings: string[],
 };
 
-export type VocabAnswerRequest = {
+export type VocabAnswerRequest = VocabAnswerRequest_Serialize | VocabAnswerRequest_Deserialize;
+
+export type VocabAnswerRequest_Deserialize = {
 	word: string,
 	userAnswer: string,
 	forceAccept: boolean,
+	/**  Active skill for this card (`None` falls back to word's current stage / legacy check). */
+	skill?: VocabSkill | null,
+	/**  Drill mode active when submitting (dedicated drills never skip stages). */
+	drillMode?: VocabDrillMode,
+	/**  True if the learner revealed a hint before answering (holds stage & shortens next interval). */
+	usedHint?: boolean,
+	/**  True if the learner gave up / skipped to view the full review card. */
+	giveUp?: boolean,
+	/**  True when answering an end-of-session consolidation card (never promotes stage). */
+	isConsolidation?: boolean,
+	/**  True when 「免开口模式」 is enabled. */
+	noSpeakingMode?: boolean,
+	/**  True when the answer originated from voice ASR (enables mild 1-mora tolerance on >=4-mora words). */
+	fromVoice?: boolean,
+};
+
+export type VocabAnswerRequest_Serialize = {
+	word: string,
+	userAnswer: string,
+	forceAccept: boolean,
+	/**  Active skill for this card (`None` falls back to word's current stage / legacy check). */
+	skill: VocabSkill | null,
+	/**  Drill mode active when submitting (dedicated drills never skip stages). */
+	drillMode: VocabDrillMode,
+	/**  True if the learner revealed a hint before answering (holds stage & shortens next interval). */
+	usedHint: boolean,
+	/**  True if the learner gave up / skipped to view the full review card. */
+	giveUp: boolean,
+	/**  True when answering an end-of-session consolidation card (never promotes stage). */
+	isConsolidation: boolean,
+	/**  True when 「免开口模式」 is enabled. */
+	noSpeakingMode: boolean,
+	/**  True when the answer originated from voice ASR (enables mild 1-mora tolerance on >=4-mora words). */
+	fromVoice: boolean,
 };
 
 export type VocabAnswerResult = VocabAnswerResult_Serialize | VocabAnswerResult_Deserialize;
@@ -1137,6 +1287,16 @@ export type VocabAnswerResult_Deserialize = {
 	correct: boolean,
 	feedbackZh: string,
 	updated: WordProgress_Deserialize,
+	/**  Whether this submission settled SRS/stage progression. */
+	srsSettled?: boolean,
+	previousStage?: number,
+	nextStage?: number,
+	/**  Whether the UI should display the full review card (kanji + kana + zh). */
+	showReviewCard?: boolean,
+	/**  Whether a same-skill consolidation retry was queued at the end of the active batch. */
+	queuedConsolidation?: boolean,
+	/**  Whether ASR near-match tolerance accepted the spoken answer. */
+	fuzzyAccepted?: boolean,
 };
 
 export type VocabAnswerResult_Serialize = {
@@ -1144,6 +1304,16 @@ export type VocabAnswerResult_Serialize = {
 	correct: boolean,
 	feedbackZh: string,
 	updated: WordProgress_Serialize,
+	/**  Whether this submission settled SRS/stage progression. */
+	srsSettled: boolean,
+	previousStage: number,
+	nextStage: number,
+	/**  Whether the UI should display the full review card (kanji + kana + zh). */
+	showReviewCard: boolean,
+	/**  Whether a same-skill consolidation retry was queued at the end of the active batch. */
+	queuedConsolidation: boolean,
+	/**  Whether ASR near-match tolerance accepted the spoken answer. */
+	fuzzyAccepted: boolean,
 };
 
 export type VocabDailyBatch = VocabDailyBatch_Serialize | VocabDailyBatch_Deserialize;
@@ -1153,6 +1323,8 @@ export type VocabDailyBatch_Deserialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Deserialize[],
+	drillMode?: VocabDrillMode,
+	noSpeakingMode?: boolean,
 };
 
 export type VocabDailyBatch_Serialize = {
@@ -1160,7 +1332,23 @@ export type VocabDailyBatch_Serialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Serialize[],
+	drillMode: VocabDrillMode,
+	noSpeakingMode: boolean,
 };
+
+export type VocabDrillMode = 
+/**  Recommended smart 4-step SRS loop (Read -> Write -> Listen -> Speak -> Long-term Listen/Speak). */
+"smartCycle" | "readOnly" | "writeOnly" | "listenOnly" | "speakOnly";
+
+export type VocabSkill = 
+/**  Stage 1: follow-along reading with kanji + kana + Chinese + audio. */
+"read" | 
+/**  Stage 2: see kanji, type kana reading. */
+"write" | 
+/**  Stage 3: listen to audio only (hide Japanese), type Chinese meaning. */
+"listen" | 
+/**  Stage 4: see Chinese meaning, speak/type Japanese. */
+"speak";
 
 /**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
 export type VoicePersonaInfo = VoicePersonaInfo_Serialize | VoicePersonaInfo_Deserialize;
@@ -1263,6 +1451,21 @@ export type WordProgress_Deserialize = {
 	intervalDays: number | null,
 	dueAtMs: number | null,
 	alts: string[],
+	/**
+	 *  4-step mastery stage: 1=Read, 2=Write, 3=Listen, 4=Speak, 5=Long-term Review (random Listen/Speak).
+	 *  `0` in legacy rows is derived automatically from `stage`.
+	 */
+	masteryStage?: number,
+	readOk?: number,
+	writeOk?: number,
+	listenOk?: number,
+	speakOk?: number,
+	/**  Computed skill to quiz for this card in the current batch. */
+	activeSkill?: VocabSkill,
+	/**  Optional disambiguation hint (e.g. part-of-speech / homophone clue) for pure-audio Listen cards. */
+	posHint?: string | null,
+	/**  True when this card is an end-of-session consolidation retry (consolidates without promoting). */
+	isConsolidation?: boolean,
 };
 
 export type WordProgress_Serialize = {
@@ -1275,6 +1478,21 @@ export type WordProgress_Serialize = {
 	intervalDays: number | null,
 	dueAtMs: number | null,
 	alts: string[],
+	/**
+	 *  4-step mastery stage: 1=Read, 2=Write, 3=Listen, 4=Speak, 5=Long-term Review (random Listen/Speak).
+	 *  `0` in legacy rows is derived automatically from `stage`.
+	 */
+	masteryStage: number,
+	readOk: number,
+	writeOk: number,
+	listenOk: number,
+	speakOk: number,
+	/**  Computed skill to quiz for this card in the current batch. */
+	activeSkill: VocabSkill,
+	/**  Optional disambiguation hint (e.g. part-of-speech / homophone clue) for pure-audio Listen cards. */
+	posHint: string | null,
+	/**  True when this card is an end-of-session consolidation retry (consolidates without promoting). */
+	isConsolidation: boolean,
 };
 
 export type WordStage = "new" | "learning" | "review" | "mastered";

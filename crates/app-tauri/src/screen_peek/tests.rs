@@ -87,9 +87,13 @@ fn capture_jpeg_scales_in_memory_and_never_creates_a_file() {
         );
         return;
     }
-    for (width, height, expected) in [(1600, 900, (1024, 576)), (120, 90, (120, 90))] {
+    for (width, height, max_width, expected) in [
+        (1600, 900, 1024, (1024, 576)),
+        (1600, 900, 768, (768, 432)),
+        (120, 90, 1024, (120, 90)),
+    ] {
         let jpeg = sample_frame(width, height, |x, y| ((x + y) % 256) as u8)
-            .jpeg()
+            .jpeg(max_width)
             .unwrap();
         assert_eq!(jpeg_dimensions(&jpeg), expected);
     }

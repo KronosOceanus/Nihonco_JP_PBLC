@@ -14,7 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::dto::{LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, WordProgress, WordStage};
+use crate::dto::{
+    LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, VocabSkill, WordProgress, WordStage,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::traits::StudyStore;
 
@@ -446,7 +448,12 @@ impl StudyStore for SqliteStudyStore {
                     entry.due_at_ms,
                     alts_json.as_str(),
                     now,
-                    now
+                    now,
+                    i64::from(entry.mastery_stage),
+                    i64::from(entry.read_ok),
+                    i64::from(entry.write_ok),
+                    i64::from(entry.listen_ok),
+                    i64::from(entry.speak_ok),
                 ],
             )
             .map_err(storage_err)?;
@@ -653,8 +660,8 @@ fn enable_wal(conn: &Connection) -> CoreResult<()> {
 const UPSERT_WORD_SQL: &str = r#"
 INSERT INTO word_progress
     (word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms,
-     alts_json, created_at_ms, updated_at_ms)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+     alts_json, created_at_ms, updated_at_ms, mastery_stage, read_ok, write_ok, listen_ok, speak_ok)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
 ON CONFLICT(word) DO UPDATE SET
     reading       = excluded.reading,
     gloss_zh      = excluded.gloss_zh,
@@ -664,24 +671,32 @@ ON CONFLICT(word) DO UPDATE SET
     interval_days = excluded.interval_days,
     due_at_ms     = excluded.due_at_ms,
     alts_json     = excluded.alts_json,
-    updated_at_ms = excluded.updated_at_ms
+    updated_at_ms = excluded.updated_at_ms,
+    mastery_stage = excluded.mastery_stage,
+    read_ok       = excluded.read_ok,
+    write_ok      = excluded.write_ok,
+    listen_ok     = excluded.listen_ok,
+    speak_ok      = excluded.speak_ok
 "#;
 
 const LIST_WORDS_SQL: &str = r#"
-SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json,
+       mastery_stage, read_ok, write_ok, listen_ok, speak_ok
 FROM word_progress
 ORDER BY due_at_ms ASC, word ASC
 LIMIT ?1 OFFSET ?2
 "#;
 
 const GET_WORD_SQL: &str = r#"
-SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json,
+       mastery_stage, read_ok, write_ok, listen_ok, speak_ok
 FROM word_progress
 WHERE word = ?1
 "#;
 
 const DUE_WORDS_SQL: &str = r#"
-SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json
+SELECT word, reading, gloss_zh, jlpt_level, stage, streak, interval_days, due_at_ms, alts_json,
+       mastery_stage, read_ok, write_ok, listen_ok, speak_ok
 FROM word_progress
 WHERE due_at_ms <= ?1
 ORDER BY due_at_ms ASC, word ASC
@@ -833,6 +848,11 @@ fn row_to_word(row: &Row<'_>) -> rusqlite::Result<WordProgress> {
             format!("negative streak {streak_raw}"),
         )
     })?;
+    let mastery_stage = u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
+    let read_ok = u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
+    let write_ok = u32::try_from(row.get::<_, i64>(11)?).unwrap_or(0);
+    let listen_ok = u32::try_from(row.get::<_, i64>(12)?).unwrap_or(0);
+    let speak_ok = u32::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
     Ok(WordProgress {
         word: row.get(0)?,
         reading: row.get(1)?,
@@ -843,6 +863,14 @@ fn row_to_word(row: &Row<'_>) -> rusqlite::Result<WordProgress> {
         interval_days: row.get::<_, f64>(6)? as f32,
         due_at_ms: row.get(7)?,
         alts: json_column(row, 8)?,
+        mastery_stage,
+        read_ok,
+        write_ok,
+        listen_ok,
+        speak_ok,
+        active_skill: VocabSkill::Read,
+        pos_hint: None,
+        is_consolidation: false,
     })
 }
 
@@ -865,6 +893,7 @@ fn row_to_pattern(row: &Row<'_>) -> rusqlite::Result<PatternEntry> {
         gloss_zh: row.get(3)?,
         example_jp: row.get(4)?,
         example_zh: row.get(5)?,
+        example_ruby: Vec::new(),
         due_at_ms: row.get(6)?,
         streak,
     })

@@ -123,20 +123,36 @@ CREATE INDEX IF NOT EXISTS idx_asr_logs_created ON asr_logs (created_at_ms DESC,
 CREATE INDEX IF NOT EXISTS idx_asr_logs_conv ON asr_logs (conv_log_id);
 "#;
 
+/// Version 2: 4-step vocab mastery stage and per-skill practice counters.
+const VOCAB_FOUR_STEP_MIGRATION: &str = r#"
+ALTER TABLE word_progress ADD COLUMN mastery_stage INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE word_progress ADD COLUMN read_ok       INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE word_progress ADD COLUMN write_ok      INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE word_progress ADD COLUMN listen_ok     INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE word_progress ADD COLUMN speak_ok      INTEGER NOT NULL DEFAULT 0;
+"#;
+
 pub(crate) struct Migration {
     pub(crate) version: u32,
     pub(crate) name: &'static str,
     pub(crate) sql: &'static str,
 }
 
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: INITIAL_SCHEMA,
-}];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: INITIAL_SCHEMA,
+    },
+    Migration {
+        version: 2,
+        name: "vocab_four_step_progress",
+        sql: VOCAB_FOUR_STEP_MIGRATION,
+    },
+];
 
 /// Highest schema version known to this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 1;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 2;
 
 /// Returns the highest schema version this build can migrate to.
 pub fn latest_schema_version() -> u32 {

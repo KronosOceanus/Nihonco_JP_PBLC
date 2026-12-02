@@ -1,6 +1,6 @@
 //! AI-assisted furigana and TTS reading disambiguation helpers (pure Rust, zero desktop deps).
 
-use crate::dto::RubySpan;
+use crate::dto::{RubySpan, Token};
 use crate::jp::lang_guard::{allows_japanese, looks_chinese};
 use crate::jp::speech_text::normalize_speech_text;
 
@@ -407,6 +407,178 @@ fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
 
 pub fn katakana_to_hiragana(input: &str) -> String {
     input.chars().map(to_hira_char).collect()
+}
+
+/// Converts tokenized Japanese text into pure kana for study-mode voice input:
+/// kanji-containing tokens become hiragana readings, while katakana loanwords and plain kana
+/// preserve their original surface script.
+pub fn tokens_to_study_kana(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for tok in tokens {
+        if tok.surface.chars().any(is_kanji) && !tok.reading_kana.is_empty() {
+            out.push_str(&katakana_to_hiragana(&tok.reading_kana));
+        } else {
+            out.push_str(&tok.surface);
+        }
+    }
+    out
+}
+
+/// Detects Korean Hangul characters (used to catch Cloud ASR language drift on Japanese speech).
+pub fn contains_hangul(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF
+        )
+    })
+}
+
+/// Aligns a Japanese sentence with its full kana reading string (e.g. from bundled JLPT pattern
+/// examples) into kanji-level `RubySpan`s using memoized anchor matching.
+/// Returns `None` if `reading` is empty or cannot align cleanly (callers fall back to Lindera).
+pub fn align_sentence_reading(surface: &str, reading: &str) -> Option<Vec<RubySpan>> {
+    let surface = surface.trim();
+    let reading = reading.trim();
+    if surface.is_empty() {
+        return Some(Vec::new());
+    }
+    if !surface.chars().any(is_kanji) {
+        return Some(vec![RubySpan {
+            text: surface.to_owned(),
+            reading: None,
+        }]);
+    }
+    if reading.is_empty() {
+        return None;
+    }
+
+    // Split `surface` into alternating kanji / non-kanji runs.
+    #[derive(Clone)]
+    struct Run {
+        is_kanji: bool,
+        text: String,
+        hira_chars: Vec<char>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for ch in surface.chars() {
+        let k = is_kanji(ch);
+        if let Some(last) = runs.last_mut() {
+            if last.is_kanji == k {
+                last.text.push(ch);
+                last.hira_chars.push(to_hira_char(ch));
+                continue;
+            }
+        }
+        runs.push(Run {
+            is_kanji: k,
+            text: ch.to_string(),
+            hira_chars: vec![to_hira_char(ch)],
+        });
+    }
+
+    let read_chars: Vec<char> = katakana_to_hiragana(reading).chars().collect();
+    if read_chars.is_empty() {
+        return None;
+    }
+
+    // Memoized recursive backtracking over (run_idx, read_pos).
+    // Returns the list of (start, end) reading slices for each run.
+    let n_runs = runs.len();
+    let n_read = read_chars.len();
+    let mut failed = vec![vec![false; n_read + 1]; n_runs + 1];
+    let mut ranges: Vec<(usize, usize)> = vec![(0, 0); n_runs];
+
+    fn solve(
+        run_idx: usize,
+        r_pos: usize,
+        runs: &[Run],
+        read_chars: &[char],
+        failed: &mut [Vec<bool>],
+        ranges: &mut [(usize, usize)],
+    ) -> bool {
+        if run_idx == runs.len() {
+            // Allow trailing whitespace/punctuation in reading only if empty
+            return r_pos == read_chars.len();
+        }
+        if failed[run_idx][r_pos] {
+            return false;
+        }
+        let run = &runs[run_idx];
+        if !run.is_kanji {
+            let len = run.hira_chars.len();
+            if r_pos + len <= read_chars.len()
+                && read_chars[r_pos..r_pos + len] == run.hira_chars[..]
+            {
+                ranges[run_idx] = (r_pos, r_pos + len);
+                if solve(run_idx + 1, r_pos + len, runs, read_chars, failed, ranges) {
+                    return true;
+                }
+            }
+            // Tolerate skipped ASCII/fullwidth whitespace in non-kanji anchors.
+            let anchor_no_ws: Vec<char> = run
+                .hira_chars
+                .iter()
+                .copied()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let mut r_cursor = r_pos;
+            while r_cursor < read_chars.len() && read_chars[r_cursor].is_whitespace() {
+                r_cursor += 1;
+            }
+            let mut a_idx = 0usize;
+            while a_idx < anchor_no_ws.len() && r_cursor < read_chars.len() {
+                if read_chars[r_cursor].is_whitespace() {
+                    r_cursor += 1;
+                    continue;
+                }
+                if read_chars[r_cursor] != anchor_no_ws[a_idx] {
+                    break;
+                }
+                a_idx += 1;
+                r_cursor += 1;
+            }
+            if a_idx == anchor_no_ws.len() && r_cursor != r_pos + len {
+                ranges[run_idx] = (r_pos, r_cursor);
+                if solve(run_idx + 1, r_cursor, runs, read_chars, failed, ranges) {
+                    return true;
+                }
+            }
+        } else {
+            // Kanji run consumes at least 1 char and at most a reasonable upper bound.
+            let min_end = (r_pos + 1).min(read_chars.len());
+            let max_end = (r_pos + run.hira_chars.len() * 6 + 4).min(read_chars.len());
+            for end in min_end..=max_end {
+                ranges[run_idx] = (r_pos, end);
+                if solve(run_idx + 1, end, runs, read_chars, failed, ranges) {
+                    return true;
+                }
+            }
+        }
+        failed[run_idx][r_pos] = true;
+        false
+    }
+
+    if !solve(0, 0, &runs, &read_chars, &mut failed, &mut ranges) {
+        return None;
+    }
+
+    let mut spans = Vec::with_capacity(n_runs);
+    for (run, &(start, end)) in runs.into_iter().zip(ranges.iter()) {
+        if run.is_kanji {
+            let r: String = read_chars[start..end].iter().collect();
+            spans.push(RubySpan {
+                text: run.text,
+                reading: if r.is_empty() { None } else { Some(r) },
+            });
+        } else {
+            spans.push(RubySpan {
+                text: run.text,
+                reading: None,
+            });
+        }
+    }
+    Some(merge_plain_spans(spans))
 }
 
 fn to_hira_char(c: char) -> char {

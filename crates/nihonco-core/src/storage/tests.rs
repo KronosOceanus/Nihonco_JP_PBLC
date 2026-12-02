@@ -20,6 +20,14 @@ fn word(name: &str, due_at_ms: i64) -> WordProgress {
         interval_days: 0.0,
         due_at_ms,
         alts: Vec::new(),
+        mastery_stage: 0,
+        read_ok: 0,
+        write_ok: 0,
+        listen_ok: 0,
+        speak_ok: 0,
+        active_skill: crate::dto::VocabSkill::Read,
+        pos_hint: None,
+        is_consolidation: false,
     }
 }
 
@@ -33,6 +41,7 @@ fn pattern(id: &str, due_at_ms: i64) -> PatternEntry {
         gloss_zh: format!("{id}-zh"),
         example_jp: format!("{id}-jp"),
         example_zh: format!("{id}-example-zh"),
+        example_ruby: Vec::new(),
         due_at_ms,
         streak: 0,
     }
@@ -79,7 +88,7 @@ fn schema_is_created_with_wal_and_foreign_keys() {
     assert!(store.foreign_keys_enabled().expect("foreign keys pragma"));
     assert_eq!(
         store.applied_migration_versions().expect("migrations"),
-        vec![1]
+        vec![1, 2]
     );
 
     let tables = store.table_names().expect("table names");
@@ -117,10 +126,10 @@ fn migrations_are_idempotent_and_preserve_data() {
 
     for _ in 0..2 {
         let store = SqliteStudyStore::open(&path).expect("reopen store");
-        assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert_eq!(store.schema_version().expect("schema version"), 2);
         assert_eq!(
             store.applied_migration_versions().expect("migrations"),
-            vec![1]
+            vec![1, 2]
         );
         assert_eq!(store.count_words().expect("count"), 1);
         assert_eq!(
@@ -140,7 +149,7 @@ fn migration_checksum_tampering_is_detected() {
     let path = dir.join("nihonco.db");
     {
         let store = SqliteStudyStore::open(&path).expect("store opens");
-        assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert_eq!(store.schema_version().expect("schema version"), 2);
     }
 
     {
@@ -245,8 +254,8 @@ fn concurrent_first_opens_apply_migration_once() {
                 scope.spawn(|| {
                     start.wait();
                     let store = SqliteStudyStore::open(&path).unwrap();
-                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1]);
-                    assert_eq!(store.schema_version().unwrap(), 1);
+                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1, 2]);
+                    assert_eq!(store.schema_version().unwrap(), 2);
                     assert_eq!(store.journal_mode().unwrap(), "wal");
                 });
             }
@@ -341,6 +350,14 @@ fn word_roundtrips_all_fields_including_alts() {
         interval_days: 4.25,
         due_at_ms: 1_700_000_000_000,
         alts: vec!["べんきょう".to_string(), "勉強する".to_string()],
+        mastery_stage: 5,
+        read_ok: 2,
+        write_ok: 3,
+        listen_ok: 4,
+        speak_ok: 5,
+        active_skill: crate::dto::VocabSkill::Read,
+        pos_hint: None,
+        is_consolidation: false,
     };
     store.upsert_word(&entry).expect("insert");
 
@@ -365,6 +382,14 @@ fn word_roundtrips_all_fields_including_alts() {
         interval_days: 0.0,
         due_at_ms: 0,
         alts: Vec::new(),
+        mastery_stage: 0,
+        read_ok: 0,
+        write_ok: 0,
+        listen_ok: 0,
+        speak_ok: 0,
+        active_skill: crate::dto::VocabSkill::Read,
+        pos_hint: None,
+        is_consolidation: false,
     };
     store.upsert_word(&minimal).expect("insert minimal");
     assert_word_eq(

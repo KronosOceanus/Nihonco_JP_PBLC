@@ -403,7 +403,7 @@
     },
     {
       "id": "sou-da-appearance",
-      "pattern": "〜そうだ（appearance）",
+      "pattern": "〜そうだ（好像）",
       "reading": "",
       "romaji": "sou da (appearance)",
       "level": "N4",
@@ -434,7 +434,7 @@
     },
     {
       "id": "sou-da-hearsay",
-      "pattern": "〜そうだ（hearsay）",
+      "pattern": "〜そうだ（传闻）",
       "reading": "",
       "romaji": "sou da (hearsay)",
       "level": "N4",
@@ -464,7 +464,7 @@
     },
     {
       "id": "rashii",
-      "pattern": "〜らしい（hearsay/conjecture）",
+      "pattern": "〜らしい（传闻/推测）",
       "reading": "",
       "romaji": "rashii",
       "level": "N4",
@@ -803,7 +803,7 @@
     },
     {
       "id": "eru-rareru-potential",
-      "pattern": "〜える / 〜られる（potential）",
+      "pattern": "〜える / 〜られる（可能）",
       "reading": "",
       "romaji": "eru / rareru (potential)",
       "level": "N4",
@@ -834,7 +834,7 @@
     },
     {
       "id": "reru-rareru-passive",
-      "pattern": "〜れる / 〜られる（passive）",
+      "pattern": "〜れる / 〜られる（被动）",
       "reading": "",
       "romaji": "reru / rareru (passive)",
       "level": "N4",
@@ -1020,7 +1020,7 @@
     },
     {
       "id": "na-prohibition",
-      "pattern": "〜な（prohibition）",
+      "pattern": "〜な（禁止）",
       "reading": "",
       "romaji": "na (prohibition)",
       "level": "N4",
@@ -1173,7 +1173,7 @@
     },
     {
       "id": "to",
-      "pattern": "〜と（conditional）",
+      "pattern": "〜と（条件）",
       "reading": "",
       "romaji": "to",
       "level": "N4",
@@ -1234,7 +1234,7 @@
     },
     {
       "id": "noni-although",
-      "pattern": "〜のに（although）",
+      "pattern": "〜のに（虽然）",
       "reading": "",
       "romaji": "noni (although)",
       "level": "N4",
@@ -1265,7 +1265,7 @@
     },
     {
       "id": "noni-purpose",
-      "pattern": "〜のに（purpose）",
+      "pattern": "〜のに（目的）",
       "reading": "",
       "romaji": "noni (purpose)",
       "level": "N4",
@@ -1325,7 +1325,7 @@
     },
     {
       "id": "te-reason",
-      "pattern": "〜て（reason）",
+      "pattern": "〜て（原因）",
       "reading": "",
       "romaji": "te (reason)",
       "level": "N4",
@@ -1448,7 +1448,7 @@
     },
     {
       "id": "you-ni",
-      "pattern": "〜ように（purpose）",
+      "pattern": "〜ように（目的）",
       "reading": "",
       "romaji": "you ni",
       "level": "N4",
@@ -1815,7 +1815,7 @@
     },
     {
       "id": "ka-embedded-question",
-      "pattern": "〜か（embedded question）",
+      "pattern": "〜か（间接疑问）",
       "reading": "",
       "romaji": "ka (embedded question)",
       "level": "N4",
@@ -2210,7 +2210,7 @@
     },
     {
       "id": "mo-emphasis",
-      "pattern": "〜も（emphasis）",
+      "pattern": "〜も（强调）",
       "reading": "",
       "romaji": "mo (emphasis)",
       "level": "N4",
@@ -2547,7 +2547,7 @@
     },
     {
       "id": "no-koto-nominalizer",
-      "pattern": "〜の / 〜こと（nominalizer）",
+      "pattern": "〜の / 〜こと（名词化）",
       "reading": "",
       "romaji": "no / koto (nominalizer)",
       "level": "N4",
@@ -2724,7 +2724,7 @@
     },
     {
       "id": "de-mo-suggestion",
-      "pattern": "〜でも（suggestion）",
+      "pattern": "〜でも（提议）",
       "reading": "",
       "romaji": "de mo (suggestion)",
       "level": "N4",
@@ -2847,7 +2847,7 @@
     },
     {
       "id": "ku-suru-ni-suru",
-      "pattern": "〜くする / 〜にする（make）",
+      "pattern": "〜くする / 〜にする（使役）",
       "reading": "",
       "romaji": "ku suru / ni suru",
       "level": "N4",

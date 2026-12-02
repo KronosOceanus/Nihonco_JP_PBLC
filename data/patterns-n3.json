@@ -378,7 +378,7 @@
     },
     {
       "id": "koto-instruction",
-      "pattern": "〜こと（instruction）",
+      "pattern": "〜こと（指示）",
       "reading": "",
       "romaji": "koto (instruction)",
       "level": "N3",
@@ -781,7 +781,7 @@
     },
     {
       "id": "rashii-typical-of",
-      "pattern": "〜らしい（typical of）",
+      "pattern": "〜らしい（典型）",
       "reading": "",
       "romaji": "rashii (typical of)",
       "level": "N3",
@@ -875,7 +875,7 @@
     },
     {
       "id": "you-na-you-ni-like",
-      "pattern": "〜ような / 〜ように（like）",
+      "pattern": "〜ような / 〜ように（像）",
       "reading": "",
       "romaji": "you na / you ni (like)",
       "level": "N3",
@@ -1218,7 +1218,7 @@
     },
     {
       "id": "kurai-gurai-extent",
-      "pattern": "〜くらい / 〜ぐらい（extent）",
+      "pattern": "〜くらい / 〜ぐらい（程度）",
       "reading": "",
       "romaji": "kurai / gurai (extent)",
       "level": "N3",
@@ -2242,7 +2242,7 @@
     },
     {
       "id": "toka-hearsay",
-      "pattern": "〜とか（hearsay）",
+      "pattern": "〜とか（传闻）",
       "reading": "",
       "romaji": "toka (hearsay)",
       "level": "N3",
@@ -2986,7 +2986,7 @@
     },
     {
       "id": "made-even",
-      "pattern": "〜まで（even）",
+      "pattern": "〜まで（甚至）",
       "reading": "",
       "romaji": "made (even)",
       "level": "N3",

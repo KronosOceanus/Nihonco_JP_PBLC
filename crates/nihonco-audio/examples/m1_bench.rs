@@ -61,6 +61,8 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         volume_scale: None,
         emotion_hint: None,
         voice_override: None,
+        expected_ruby: None,
+        use_cache: false,
     };
     let short_req = TtsRequest {
         text: "こんにちは！".to_string(),
@@ -71,6 +73,8 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         volume_scale: None,
         emotion_hint: None,
         voice_override: None,
+        expected_ruby: None,
+        use_cache: false,
     };
 
     let t0 = Instant::now();
@@ -193,6 +197,7 @@ fn run_asr(dev_runtime: &Path, wav_path: &Path, backend: &str) {
         language: "ja".to_string(),
         initial_prompt: None,
         translate: false,
+        study_mode: Default::default(),
     };
 
     let r1 = engine.transcribe(&pcm_16k, &opts).expect("run 1");

@@ -351,6 +351,14 @@ mod tests {
             interval_days: 0.0,
             due_at_ms: 0,
             alts: vec!["架空語る".into()],
+            mastery_stage: 0,
+            read_ok: 0,
+            write_ok: 0,
+            listen_ok: 0,
+            speak_ok: 0,
+            active_skill: crate::dto::VocabSkill::Read,
+            pos_hint: None,
+            is_consolidation: false,
         }
     }
 
