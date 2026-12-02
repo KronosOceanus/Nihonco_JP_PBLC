@@ -18,9 +18,11 @@ import { errorMessage } from "../../errors";
 import {
   BUBBLE_CLOSED_EVENT,
   BUBBLE_CONTENT_EVENT,
+  BUBBLE_INTERACTION_EVENT,
   BUBBLE_READY_EVENT,
   BUBBLE_SPEAK_EVENT,
   type BubbleContentPayload,
+  type BubbleInteractionPayload,
 } from "../bubble/bubbleProtocol";
 import { clamp, positionPetDialog } from "./dialogLayout";
 import { DailyStudyCard, useDailyStudy } from "./DailyStudy";
@@ -88,9 +90,8 @@ const IDLE_AFTER_MS = 1500;
 const MIDDLE_CLICK_COOLDOWN_MS = 350;
 const MIC_START_TIMEOUT_MS = 12_000;
 const TRANSCRIBE_TIMEOUT_MS = 45_000;
-const TOUCH_REACTION_COOLDOWN_MS = 1800;
-const HEADPAT_COOLDOWN_MS = 3200;
-const TOUCH_TTS_COOLDOWN_MS = 3200;
+const HEADPAT_GESTURE_COOLDOWN_MS = 1200;
+const AUTO_PEEK_QUIET_MS = 15_000;
 const POKE_WINDOW_MS = 2500;
 const POKE_ANNOYED_COUNT = 4;
 
@@ -244,14 +245,19 @@ export function PetPage() {
   const lastMiddleClickAt = useRef(0);
   const whisperWarmed = useRef(false);
   const pokeTimestamps = useRef<number[]>([]);
-  const lastTouchAt = useRef(0);
   const lastHeadpatAt = useRef(0);
-  const lastTouchTtsAt = useRef(0);
-  const touchClearTimer = useRef(0);
+  const touchBusyRef = useRef(false);
+  const touchCooldownUntilRef = useRef(0);
+  const speakLockRef = useRef(false);
+  const lastInteractionEndedAt = useRef(0);
+  const bubbleInteractingRef = useRef(false);
   const patTracker = useRef<{ lastX: number; lastDir: number; reversals: number; travel: number; startedAt: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [micWarmingUp, setMicWarmingUp] = useState(false);
   const [stage, setStage] = useState<Stage>("idle");
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [touchTtsBusy, setTouchTtsBusy] = useState(false);
+  const [bubbleInteracting, setBubbleInteracting] = useState(false);
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
@@ -382,6 +388,10 @@ export function PetPage() {
     const isActive = bubblePayload.kind !== "empty";
     const wasActive = prevBubbleActive.current;
     prevBubbleActive.current = isActive;
+    if (!isActive) {
+      bubbleInteractingRef.current = false;
+      setBubbleInteracting(false);
+    }
     bubbleSyncQueue.current = bubbleSyncQueue.current
       .then(async () => {
         await emitTo("bubble", BUBBLE_CONTENT_EVENT, bubblePayload);
@@ -393,6 +403,35 @@ export function PetPage() {
       })
       .catch(console.error);
   }, [bubblePayload]);
+
+  // Auto-hide normal / touch bubbles after configured duration.
+  // Pauses whenever the user hovers, selects text, opens lookup, drags/resizes, or TTS is active,
+  // and restarts the full countdown once all interactions end.
+  useEffect(() => {
+    const kind = bubblePayload.kind;
+    if (kind !== "chat" && kind !== "screenPeek" && kind !== "touch") return;
+    if (bubbleInteracting || audioPlaying || touchTtsBusy || stage !== "idle" || peeking) return;
+    const secs = kind === "touch"
+      ? (config?.petUi.bubble.touchAutoHideSecs ?? 10)
+      : (config?.petUi.bubble.autoHideSecs ?? 30);
+    if (secs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setTouchReaction(undefined);
+      setReply(undefined);
+      setScreenReply(undefined);
+      setTranscript("");
+    }, secs * 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    bubblePayload,
+    bubbleInteracting,
+    audioPlaying,
+    touchTtsBusy,
+    stage,
+    peeking,
+    config?.petUi.bubble.autoHideSecs,
+    config?.petUi.bubble.touchAutoHideSecs,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -406,12 +445,19 @@ export function PetPage() {
       }),
       listen(BUBBLE_CLOSED_EVENT, () => {
         if (!active) return;
-        clearTimeout(touchClearTimer.current);
+        bubbleInteractingRef.current = false;
+        setBubbleInteracting(false);
         setTouchReaction(undefined);
         setReply(undefined);
         setScreenReply(undefined);
         setTranscript("");
         setError("");
+      }),
+      listen<BubbleInteractionPayload>(BUBBLE_INTERACTION_EVENT, ({ payload }) => {
+        if (!active) return;
+        const interacting = !!payload?.active;
+        bubbleInteractingRef.current = interacting;
+        setBubbleInteracting(interacting);
       }),
       listen<{ text?: string }>(BUBBLE_SPEAK_EVENT, ({ payload }) => {
         const text = payload?.text?.trim();
@@ -473,7 +519,9 @@ export function PetPage() {
     dialogObserver.observe(dialog.current!);
     runtime.player.onMouth((rms) => runtime.avatar.setMouth(rms));
     runtime.player.onPlaying((playing) => {
+      if (runtime.alive) setAudioPlaying(playing);
       if (playing) runtime.avatar.setActive?.(true);
+      else lastInteractionEndedAt.current = performance.now();
     });
     const listeners: Promise<() => void>[] = [];
     let configRevision = 0;
@@ -694,7 +742,7 @@ export function PetPage() {
                   }
                   tracker.lastDir = dir;
                   tracker.lastX = x;
-                  if (tracker.reversals >= 2 && tracker.travel >= 48 && now - lastHeadpatAt.current >= HEADPAT_COOLDOWN_MS) {
+                  if (tracker.reversals >= 2 && tracker.travel >= 48 && now - lastHeadpatAt.current >= HEADPAT_GESTURE_COOLDOWN_MS) {
                     lastHeadpatAt.current = now;
                     patTracker.current = null;
                     triggerTouch.current("headpat");
@@ -738,7 +786,6 @@ export function PetPage() {
       runtime.alive = false;
       session.current = null;
       clearTimeout(timer);
-      clearTimeout(touchClearTimer.current);
       dialogObserver.disconnect();
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
@@ -771,32 +818,32 @@ export function PetPage() {
   function handleTouchReaction(kind: AvatarReactionKind) {
     const runtime = session.current;
     if (!runtime?.config || !(runtime.config.petUi.touchInteractionEnabled ?? true)) return;
-    const now = performance.now();
-    if (kind !== "headpat" && now - lastTouchAt.current < TOUCH_REACTION_COOLDOWN_MS) {
-      runtime.avatar.react?.(kind);
-      return;
-    }
-    lastTouchAt.current = now;
     wakeAvatar(runtime);
+    // Always trigger visual Live2D reaction animation/expression even while locked.
     runtime.avatar.react?.(kind);
 
     // Do not interrupt an active recording/chat turn or overwrite a study card.
     if (runtime.turn || studyMode) return;
+
+    // State-driven lock: while synthesizing or playing previous touch voice, or within
+    // the short post-playback quiet cooldown, keep current bubble & audio intact.
+    const now = performance.now();
+    if (touchBusyRef.current || runtime.player.playing || now < touchCooldownUntilRef.current) {
+      return;
+    }
+
     const reaction = pickTouchReaction(kind);
     setReply(undefined);
     setScreenReply(undefined);
     setTranscript("");
     setError("");
     setTouchReaction(reaction);
-    clearTimeout(touchClearTimer.current);
-    touchClearTimer.current = window.setTimeout(() => {
-      setTouchReaction((prev) => (prev === reaction ? undefined : prev));
-    }, 4500);
 
-    // Play short Japanese emotional reaction voice if unlocked and cooldown allows.
-    if (now - lastTouchTtsAt.current >= TOUCH_TTS_COOLDOWN_MS) {
-      lastTouchTtsAt.current = now;
-      void runtime.player.tryStartupUnlock().then(async (unlocked) => {
+    touchBusyRef.current = true;
+    setTouchTtsBusy(true);
+    void (async () => {
+      try {
+        const unlocked = await runtime.player.tryStartupUnlock();
         if (!unlocked || !runtime.alive || runtime.turn) return;
         const req = await commands.resolveTtsRequest({
           text: reaction.jp,
@@ -805,19 +852,74 @@ export function PetPage() {
           expression: reaction.expression,
         });
         const speech = await commands.synthesizeTts(req);
-        if (!runtime.alive || runtime.turn || (runtime.config?.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts")) {
+        if (
+          !runtime.alive ||
+          runtime.turn ||
+          (runtime.config?.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts")
+        ) {
           return;
         }
         await runtime.player.playWavBase64(speech.wavBase64);
-      }).catch(() => undefined);
-    }
+      } catch {
+        // Best-effort touch voice; bubble text remains visible even if TTS fails.
+      } finally {
+        touchBusyRef.current = false;
+        if (runtime.alive) setTouchTtsBusy(false);
+        const endedAt = performance.now();
+        lastInteractionEndedAt.current = endedAt;
+        const cooldownMs = Math.max(0, (runtime.config?.petUi.touchCooldownSecs ?? 2) * 1000);
+        touchCooldownUntilRef.current = endedAt + cooldownMs;
+      }
+    })();
   }
 
   async function changeScene(id: string) {
     setSceneBusy(true);
     setError("");
     try {
-      setActiveScene(await commands.setActiveScene(id || null));
+      const nextId = await commands.setActiveScene(id || null);
+      setActiveScene(nextId);
+      const preset = scenes.find((item) => item.id === nextId);
+      const runtime = session.current;
+      if (preset && preset.openingJa && runtime?.alive && !studyMode && !runtime.turn) {
+        const ruby = await commands.furiganaJp(preset.openingJa).catch(() => []);
+        if (!runtime.alive || runtime.turn) return;
+        const openingMode: ChatMode = mode === "explain" ? "explain" : "chat";
+        setScreenReply(undefined);
+        setTouchReaction(undefined);
+        setTranscript("");
+        setReply({
+          mode: openingMode,
+          response: {
+            turnId: `scene-${preset.id}-${Date.now()}`,
+            replyJp: preset.openingJa,
+            replyZh: preset.openingZh,
+            speechText: preset.openingJa,
+            ruby,
+            correction: null,
+            echoJp: null,
+            expression: "happy",
+            createdAtMs: Date.now(),
+          },
+        });
+        wakeAvatar(runtime);
+        runtime.avatar.setExpression("happy");
+        runtime.avatar.playMotion("greet");
+        const turn: Turn = { stage: "playing", mode: openingMode, requestedEnd: null };
+        runtime.turn = turn;
+        setStage("playing");
+        try {
+          if (runtime.player.unlocked || await runtime.player.tryStartupUnlock()) {
+            if (isCurrent(runtime, turn)) {
+              await playSpeech(runtime, turn, preset.openingJa, "happy", preset.id);
+            }
+          }
+        } catch (failure) {
+          if (isCurrent(runtime, turn)) reportVoiceFailure(failure);
+        } finally {
+          if (isCurrent(runtime, turn)) endTurn(runtime);
+        }
+      }
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
@@ -829,7 +931,6 @@ export function PetPage() {
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
     setResourceHint(undefined);
-    clearTimeout(touchClearTimer.current);
     setTouchReaction(undefined);
     runtime.player.stop();
     wakeAvatar(runtime);
@@ -849,6 +950,7 @@ export function PetPage() {
 
   function endTurn(runtime: Session) {
     runtime.turn = null;
+    lastInteractionEndedAt.current = performance.now();
     setStage("idle");
     void playGreetingIfReady(runtime).catch((failure) => {
       if (runtime.alive && !runtime.turn) setError(errorMessage(failure));
@@ -977,8 +1079,22 @@ export function PetPage() {
 
   async function peekScreen(auto: boolean) {
     const runtime = session.current;
-    if (!runtime?.config || runtime.turn || runtime.clearing || sceneBusy || runtime.player.playing ||
-        study.submitting || (auto && studyMode)) return;
+    if (
+      !runtime?.config ||
+      runtime.turn ||
+      runtime.clearing ||
+      sceneBusy ||
+      runtime.player.playing ||
+      touchBusyRef.current ||
+      study.submitting ||
+      (auto && (
+        studyMode ||
+        bubbleInteractingRef.current ||
+        performance.now() - lastInteractionEndedAt.current < AUTO_PEEK_QUIET_MS
+      ))
+    ) {
+      return;
+    }
     const turn: Turn = { stage: "processing", mode: "screenPeek", requestedEnd: null };
     runtime.turn = turn;
     setStage(turn.stage);
@@ -1018,27 +1134,59 @@ export function PetPage() {
     triggerTouch.current = (kind) => handleTouchReaction(kind);
   });
 
-  async function speakWord(text: string, speechMode: SpeechMode) {
+  async function speakWord(
+    text: string,
+    speechMode: SpeechMode,
+    options?: { instructionOverride?: string },
+  ) {
     const runtime = session.current;
-    if (!runtime?.config || !canStartTurn || (speechMode === "screenPeek" && runtime.turn)) return;
+    if (
+      !runtime?.config ||
+      !canStartTurn ||
+      speakLockRef.current ||
+      touchBusyRef.current ||
+      runtime.turn
+    ) {
+      return;
+    }
+    speakLockRef.current = true;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null };
     beginTurn(runtime, turn);
     runtime.avatar.setExpression("neutral");
-    await completeTurn(runtime, turn, async () => {
-      await unlock;
-      if (isCurrent(runtime, turn)) await playSpeech(runtime, turn, text);
-    });
+    try {
+      await completeTurn(runtime, turn, async () => {
+        await unlock;
+        if (isCurrent(runtime, turn)) {
+          await playSpeech(runtime, turn, text, null, undefined, options?.instructionOverride);
+        }
+      });
+    } finally {
+      speakLockRef.current = false;
+    }
   }
 
-  async function playSpeech(runtime: Session, turn: Turn, text: string, expression: string | null = null) {
+  async function playSpeech(
+    runtime: Session,
+    turn: Turn,
+    text: string,
+    expression: string | null = null,
+    sceneIdOverride?: string | null,
+    instructionOverride?: string,
+  ) {
     const sentences = splitSpeech(text);
     if (!sentences.length) return;
-    const sceneId = activeScene;
+    const sceneId = sceneIdOverride !== undefined ? sceneIdOverride : activeScene;
 
     setTurnStage(turn, "playing");
     await runtime.player.playSequence(sentences, async (sentence) => {
-      const request = await commands.resolveTtsRequest({ text: sentence, mode: turn.mode, sceneId, expression });
+      const request = await commands.resolveTtsRequest({
+        text: sentence,
+        mode: turn.mode,
+        sceneId,
+        expression,
+        instructionOverride: instructionOverride ?? null,
+      });
       return synthesizeSpeech(runtime, request);
     });
   }
@@ -1320,7 +1468,14 @@ export function PetPage() {
               </button>
             </div>
           )}
-          {studyMode && <DailyStudyCard study={study} blocked={!canStartTurn} speak={(text) => void speakWord(text, studyMode)} />}
+          {studyMode && (
+            <DailyStudyCard
+              study={study}
+              blocked={!canStartTurn}
+              speaking={stage === "playing" || audioPlaying || touchTtsBusy}
+              speak={(text, options) => void speakWord(text, options?.mode ?? studyMode, options)}
+            />
+          )}
         </div>
       </div>
       {expanded && menu.showTextInputButton && textOpen && (

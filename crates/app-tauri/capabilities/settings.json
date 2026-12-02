@@ -7,7 +7,11 @@
     "dialog:allow-open",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://www.live2d.com/en/sdk/download/web/" }]
+      "allow": [
+        { "url": "https://www.live2d.com/zh-CHS/sdk/download/web/" },
+        { "url": "https://www.live2d.com/zh-CHS/learn/sample/" },
+        { "url": "https://www.live2d.com/en/sdk/download/web/" }
+      ]
     }
   ]
 }

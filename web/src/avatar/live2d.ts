@@ -27,6 +27,79 @@ function assetUrl(path: string): string {
   return url.href;
 }
 
+interface CubismCoreGlobal {
+  Version?: { csmGetVersion?: () => number };
+  Model?: {
+    fromMoc?: (...args: unknown[]) => unknown;
+    __nihoncoCore6Shimmed?: boolean;
+  };
+}
+
+function getCubismCore(): CubismCoreGlobal | undefined {
+  return (window as unknown as { Live2DCubismCore?: CubismCoreGlobal }).Live2DCubismCore;
+}
+
+/**
+ * Live2D Cubism Core 6.x initializes its embedded Emscripten WASM asynchronously after
+ * `script.onload`. Wait until `csmGetVersion()` succeeds before instantiating any model.
+ */
+async function waitForCubismCoreReady(timeoutMs = 5000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    const core = getCubismCore();
+    if (core?.Version?.csmGetVersion) {
+      try {
+        const version = core.Version.csmGetVersion();
+        if (typeof version === "number" && version > 0) return;
+      } catch {
+        // Core 6 WASM module is still compiling; retry shortly.
+      }
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 15));
+  }
+  throw new Error("Live2D Cubism Core 初始化超时，请检查脚本文件是否完整");
+}
+
+/**
+ * Bridges Cubism Core 6.x's moved `renderOrders` field (top-level `model.renderOrders`
+ * instead of `model.drawables.renderOrders`) so `pixi-live2d-display` works seamlessly
+ * across Cubism Core 4, 5, and 6.
+ */
+function installCubismCore6CompatShim(): void {
+  const modelApi = getCubismCore()?.Model;
+  if (!modelApi || typeof modelApi.fromMoc !== "function" || modelApi.__nihoncoCore6Shimmed) {
+    return;
+  }
+  const originalFromMoc = modelApi.fromMoc.bind(modelApi);
+  modelApi.fromMoc = (...args: unknown[]) => {
+    const model = originalFromMoc(...args) as {
+      drawables?: { count?: number; renderOrders?: Int32Array };
+      renderOrders?: Int32Array;
+    } | null;
+    if (
+      model &&
+      model.drawables &&
+      model.drawables.renderOrders === undefined &&
+      model.renderOrders !== undefined
+    ) {
+      Object.defineProperty(model.drawables, "renderOrders", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const orders = model.renderOrders;
+          const count = model.drawables?.count;
+          if (orders && typeof count === "number" && orders.length > count && typeof orders.subarray === "function") {
+            return orders.subarray(0, count);
+          }
+          return orders;
+        },
+      });
+    }
+    return model;
+  };
+  modelApi.__nihoncoCore6Shimmed = true;
+}
+
 function loadCore(path: string): Promise<void> {
   if (loadedCore) {
     if (loadedCore.path !== path) {
@@ -47,6 +120,9 @@ function loadCore(path: string): Promise<void> {
       reject(new Error("无法读取本地 Cubism Core 脚本"));
     };
     document.head.append(script);
+  }).then(async () => {
+    await waitForCubismCoreReady();
+    installCubismCore6CompatShim();
   });
   loadedCore = { path, ready };
   return ready.catch((error) => {
@@ -226,6 +302,10 @@ export class Live2dAvatar implements AvatarController {
       this.observer = new ResizeObserver(resize);
       this.observer.observe(container);
       resize();
+      // Trial-render the first frame synchronously so any Core/WebGL incompatibility
+      // fails inside mount() before PetPage disposes the fallback sprite.
+      model.update(16);
+      app.render();
       app.start();
     } catch (error) {
       this.dispose();
