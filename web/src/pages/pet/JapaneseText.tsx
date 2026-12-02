@@ -87,9 +87,16 @@ export function JapaneseText({
         return (
           <span key={start}>
             {gap}
-            <button type="button" className="pet-word" onClick={() => onLookup(word)} aria-label={`查词 ${word}`}>
+            <span role="button" tabIndex={0} className="pet-word" aria-label={`查词 ${word}`}
+              onClick={() => onLookup(word)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onLookup(word);
+                }
+              }}>
               {renderRange({ start, end: wordEnd })}
-            </button>
+            </span>
           </span>
         );
       })}
