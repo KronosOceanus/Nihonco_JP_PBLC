@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { commands, type AssetManifestItem, type AssetPathsDto_Serialize } from "../../bindings";
+import { commands, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle } from "./PathPicker";
+import { ResourceDropZone } from "./ResourceDropZone";
 import { AssetDownloadControls, formatSize, type VoiceAssets } from "./VoiceAssets";
 
 const assetStatuses = {
@@ -42,7 +43,8 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
     setStatus(undefined);
     try {
       const warning = await commands.importLocalAsset(item.id, path);
-      setStatus(warning ? { text: `资源已保存，引擎加载失败 · ${warning}`, failed: true } : { text: "本地导入完成" });
+      const copied = "已复制到 Nihonco 本地资源目录，可安心删除原文件。";
+      setStatus(warning ? { text: `${copied}引擎加载失败 · ${warning}`, failed: true } : { text: copied });
     } catch (failure) {
       setStatus({ text: errorMessage(failure), failed: true });
     } finally {
@@ -79,7 +81,12 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
   </li>;
 }
 
-export function ResourceCenter({ resources }: { resources: VoiceAssets }) {
+export function ResourceCenter({ resources, dragging, dropBusy, dropReport }: {
+  resources: VoiceAssets;
+  dragging?: boolean;
+  dropBusy?: boolean;
+  dropReport?: DroppedImportReport_Serialize | null;
+}) {
   const [paths, setPaths] = useState<AssetPathsDto_Serialize>();
   const [pathsError, setPathsError] = useState("");
   const [openError, setOpenError] = useState("");
@@ -115,6 +122,11 @@ export function ResourceCenter({ resources }: { resources: VoiceAssets }) {
       <span className="min-w-0 flex-1 break-all text-slate-600">{paths?.modelsDir ?? (pathsError ? "路径读取失败" : "读取中…")}</span>
       <button type="button" className={`${actionStyle} shrink-0 text-xs`} onClick={() => void openDirectory(null)}>一键打开存放位置</button>
       {paths && <CopyPathButton key={paths.modelsDir} path={paths.modelsDir} />}
+    </div>
+    <div className="mb-3 text-sm">
+      <ResourceDropZone title="拖拽一键导入语音与模型资源"
+        supportedHint="支持拖入：Whisper 模型（ggml-*.bin / .zip）、VOICEVOX 语音包（*.vvm / .zip），也可直接拖入 Live2D 模型或 Cubism SDK 压缩包。"
+        dragging={dragging} busy={dropBusy} report={dropReport} />
     </div>
     {(pathsError || openError) && <p role="status" className="mb-2 text-sm text-red-800">{pathsError || openError}</p>}
     {resources.scanStatus && <p role="status" className="mb-2 text-sm">{resources.scanStatus}</p>}

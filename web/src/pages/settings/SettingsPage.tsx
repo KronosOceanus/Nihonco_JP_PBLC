@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type { AvatarFrameRates } from "../../avatar/controller";
 import {
@@ -6,6 +7,7 @@ import {
   type AppConfig_Serialize,
   type AppHealth_Serialize,
   type AsrConfig_Serialize,
+  type DroppedImportReport_Serialize,
   type LlmConfig,
   type ReasoningEffort,
   type MicKeepAliveMode,
@@ -45,12 +47,17 @@ const micModes = {
 } satisfies Record<MicKeepAliveMode, { name: string; benefit: string; drawback: string }>;
 
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
+const bailianAsrModel = "qwen-audio-3.0-asr-flash";
 const asrEngines = {
   vulkan: "本地 Whisper · Vulkan", cuda: "本地 Whisper · CUDA", cpu: "本地 Whisper · CPU",
   cloud: "云端 AI", mock: "未就绪",
 } satisfies Record<AppHealth_Serialize["asr"]["kind"], string>;
 const sections = { general: "常规", progress: "学习进度", memory: "长期记忆", data: "导入与维护", logs: "日志" } as const;
 type Section = keyof typeof sections;
+
+function usesLlmForAsr(asr: AsrConfig_Serialize) {
+  return !(asr.cloudBaseUrl?.trim() || asr.cloudApiKey?.trim());
+}
 
 function redactLlmDetails(message: string, config: LlmConfig): string {
   for (const secret of [config.baseUrl, config.apiKey]) {
@@ -91,6 +98,11 @@ export function SettingsPage() {
   const [section, setSection] = useState<Section>("general");
   const [importRevision, setImportRevision] = useState(0);
   const [hideRevision, setHideRevision] = useState(0);
+  const [dropDragging, setDropDragging] = useState(false);
+  const [dropBusy, setDropBusy] = useState(false);
+  const [dropReport, setDropReport] = useState<DroppedImportReport_Serialize | null>(null);
+  const [dropError, setDropError] = useState("");
+  const [avatarRefreshToken, setAvatarRefreshToken] = useState(0);
 
   const chatModels = useProviderModels("chat", llmDraft.baseUrl, llmDraft.apiKey, Number(llmDraft.timeoutSecs),
     (baseUrl) => setLlmDraft((draft) => ({ ...draft, baseUrl })));
@@ -115,6 +127,8 @@ export function SettingsPage() {
   }, []);
 
   const resources = useVoiceAssets(refreshHealth);
+  const refreshResources = useRef(resources.refresh);
+  useEffect(() => { refreshResources.current = resources.refresh; }, [resources.refresh]);
 
   const refreshMicStatus = useCallback(async () => {
     const revision = ++micStatusRevision.current;
@@ -137,7 +151,7 @@ export function SettingsPage() {
       setReleaseSeconds(String(result.mic.releaseAfterSecs));
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
       setAsrDraft(result.asr);
-      setReuseAsrLlm(!(result.asr.cloudBaseUrl?.trim() || result.asr.cloudApiKey?.trim()));
+      setReuseAsrLlm(usesLlmForAsr(result.asr));
       setTtsDraft(result.tts);
       setHttpProxy(result.network.httpProxy ?? "");
       setGithubProxyPrefix(result.network.githubProxyPrefix ?? "");
@@ -198,6 +212,64 @@ export function SettingsPage() {
       window.removeEventListener("focus", refreshMicStatus);
     };
   }, [refreshHealth, refreshMicStatus]);
+
+  useEffect(() => {
+    let active = true;
+    let importing = false;
+
+    async function refreshAvatar() {
+      try {
+        const latest = await commands.getConfig();
+        if (active) setConfig((current) => current ? { ...current, avatar: latest.avatar } : latest);
+      } catch (failure) {
+        if (active) setDropError(`无法刷新形象设置 · ${errorMessage(failure)}`);
+      } finally {
+        if (active) setAvatarRefreshToken((token) => token + 1);
+      }
+    }
+
+    async function importDropped(paths: string[]) {
+      importing = true;
+      setDropBusy(true);
+      setDropError("");
+      try {
+        const report = await commands.importDroppedResources(paths);
+        if (!active) return;
+        setDropReport(report);
+        await Promise.all([
+          report.updatedLive2d && refreshAvatar(),
+          // The resource refresh also refreshes engine health.
+          (report.reloadedTts || report.reloadedAsr) && refreshResources.current(),
+        ]);
+      } catch (failure) {
+        if (active) setDropError(`拖拽导入失败 · ${errorMessage(failure)}`);
+      } finally {
+        importing = false;
+        if (active) setDropBusy(false);
+      }
+    }
+
+    async function listenForDrops() {
+      return getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (!active) return;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDropDragging(true);
+        } else {
+          setDropDragging(false);
+          if (payload.type === "drop" && payload.paths.length > 0 && !importing) void importDropped(payload.paths);
+        }
+      });
+    }
+
+    const subscription = listenForDrops();
+    void subscription.catch((failure) => {
+      if (active) setDropError(`无法启用拖拽导入 · ${errorMessage(failure)}`);
+    });
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
 
   async function saveConfig(
     next: AppConfig_Serialize,
@@ -267,6 +339,10 @@ export function SettingsPage() {
     if (saved) {
       setTtsDraft(saved.tts);
       setAsrDraft(saved.asr);
+      setReuseAsrLlm(usesLlmForAsr(saved.asr));
+      setMicMode(saved.mic.mode);
+      setReleaseSeconds(String(saved.mic.releaseAfterSecs));
+      setAutoDowngrade(saved.mic.autoDowngradeBluetooth);
     }
   }
 
@@ -336,6 +412,14 @@ export function SettingsPage() {
     }
   }
 
+  const voiceDirty = !!config && !!ttsDraft && !!asrDraft && (
+    JSON.stringify(ttsDraft) !== JSON.stringify(config.tts) ||
+    JSON.stringify(asrDraft) !== JSON.stringify(config.asr) ||
+    micMode !== config.mic.mode ||
+    Number(releaseSeconds) !== config.mic.releaseAfterSecs ||
+    autoDowngrade !== config.mic.autoDowngradeBluetooth ||
+    reuseAsrLlm !== usesLlmForAsr(config.asr)
+  );
   const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts";
   const llmReady = !!health?.llmConfigured && llmVerified;
   const avatarReady = !!config && (config.avatar.mode === "sprite" ||
@@ -343,6 +427,11 @@ export function SettingsPage() {
 
   return (
     <main className="w-full h-full bg-[#f7f5f1] text-slate-900 p-6 overflow-auto">
+      {(dropDragging || dropBusy) && (
+        <p role="status" className="pointer-events-none fixed inset-x-6 top-3 z-20 rounded-lg bg-teal-800 px-3 py-2 text-center text-sm font-medium text-white">
+          {dropBusy ? "正在导入拖入的资源，请稍候…" : "松开鼠标即可自动识别并导入资源"}
+        </p>
+      )}
       <header className="mb-6 flex items-center justify-between gap-4">
         <h1 className="text-xl font-bold">Nihonco 设置</h1>
         <button
@@ -364,6 +453,7 @@ export function SettingsPage() {
         ))}
       </nav>
       {status && <p role="alert" className="mb-4 text-sm text-red-800">{status}</p>}
+      {dropError && <p role="alert" className="mb-4 text-sm text-red-800">{dropError}</p>}
 
       <div hidden={section !== "general"}>
       {healthError && <p role="status" className="mb-4 text-sm text-red-800">读取引擎状态失败 · {healthError}</p>}
@@ -440,7 +530,8 @@ export function SettingsPage() {
       <section id="avatar" className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
         <p className="mb-3 text-sm text-slate-600">想让桌宠眨眼、动嘴或跟随光标，可导入 Live2D 动态形象和 Cubism Core 播放引擎。</p>
-        <AvatarLibrary config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
+        <AvatarLibrary config={config} busy={saving || dropBusy} onBusy={setSaving} onConfig={setConfig}
+          dragging={dropDragging} dropReport={dropReport} refreshToken={avatarRefreshToken} />
         <form className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-sm" onSubmit={(event) => void saveFrameRates(event)}>
           <fieldset disabled={!frameRates || saving} className="space-y-2">
             <legend className="font-medium mb-2">Live2D 帧率</legend>
@@ -475,6 +566,12 @@ export function SettingsPage() {
         <h2 className="font-semibold mb-3">语音设置</h2>
         <p className="mb-3 text-sm text-slate-600">语音识别把录音变成文字，语音合成把桌宠的回复读出来。</p>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
+          <div className={`rounded-lg border px-3 py-2 text-xs ${voiceDirty
+            ? "border-amber-300 bg-amber-50 font-medium text-amber-950"
+            : "border-teal-200 bg-teal-50 text-teal-950"}`}>
+            <p>提醒：更改语音合成（TTS）、语音识别（ASR）或麦克风设置后，均需点击底部「应用语音设置」保存才会生效。</p>
+            <p aria-live="polite">{voiceDirty && "检测到未保存的语音设置修改，请点击底部「应用语音设置」保存。"}</p>
+          </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
             {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources} onChange={patchTts} />}
           </fieldset>
@@ -518,12 +615,17 @@ export function SettingsPage() {
                 </label>
               </>}
               <DetectModels state={asrModels} />
-              <div className="sm:col-span-2">
+              <div className="space-y-2 sm:col-span-2">
                 <ProviderModelField label="云端识别模型" placeholder="gpt-4o-mini-transcribe / whisper-large-v3-turbo / FunAudioLLM/SenseVoiceSmall"
                   value={asrDraft.cloudModel ?? ""} state={asrModels} onChange={(cloudModel) => patchAsr({ cloudModel })} />
+                <button type="button" className={`${fieldStyle} bg-white text-teal-800 disabled:opacity-40`}
+                  disabled={asrDraft.cloudModel === bailianAsrModel} onClick={() => patchAsr({ cloudModel: bailianAsrModel })}>
+                  快捷填入百炼 {bailianAsrModel}
+                </button>
               </div>
               <p className="text-slate-600 sm:col-span-2">
-                走标准 OpenAI <code>/audio/transcriptions</code> 协议，推荐 Groq / 硅基流动 / OpenAI。阿里云百炼 Token Plan 暂不开放此接口，建议用本地 Whisper 或单独填写兼容接口。
+                标准 OpenAI 兼容接口使用 <code>/audio/transcriptions</code>，推荐 Groq、硅基流动或 OpenAI。
+                阿里云百炼（<code>*.aliyuncs.com</code>）已自动适配原生同步识别接口，推荐使用 <code>{bailianAsrModel}</code>。
               </p>
             </>}
           </fieldset>}
@@ -596,7 +698,7 @@ export function SettingsPage() {
           </details>
           <button
             type="submit"
-            className="rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer"
+            className={voiceDirty ? `${primaryButton} ring-2 ring-amber-400` : primaryButton}
             disabled={!config || saving}
           >
             应用语音设置
@@ -628,7 +730,7 @@ export function SettingsPage() {
           <p role="status" className="text-slate-700">{networkStatus}</p>
         </form>
       </section>
-      <ResourceCenter resources={resources} />
+      <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport} />
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
       <div hidden={section !== "memory"}><MemorySettings active={section === "memory"} importRevision={importRevision} /></div>
