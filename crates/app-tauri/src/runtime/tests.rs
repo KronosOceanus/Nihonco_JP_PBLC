@@ -41,6 +41,7 @@ fn app_state(dir: &Path) -> AppState {
         )),
         store,
         mic: Arc::new(NativeMicRecorder::new(cfg.mic)),
+        mic_warming_up: Arc::new(AtomicBool::new(false)),
         database_writes: RwLock::new(()),
         config_path: dir.join("config.json"),
         config_write: Mutex::new(()),

@@ -2,7 +2,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
-use nihonco_core::dto::{AssetKind, AssetManifestItem, LogEntry, V1ImportRequest, V1ImportSummary};
+use nihonco_core::dto::{
+    AssetKind, AssetManifestItem, AssetPathsDto, LogEntry, V1ImportRequest, V1ImportSummary,
+};
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -93,10 +95,26 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
             if kind == AssetKind::VoicevoxVvm {
                 let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
             }
+            if kind == AssetKind::WhisperModel {
+                let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
+                let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
+            }
             None
         }
         Err(error) => Some(error.to_string()),
     }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_asset_paths(app: AppHandle) -> Result<AssetPathsDto, ApiError> {
+    asset_worker(move || Ok(app.state::<AppState>().asset_paths())).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn open_models_dir(app: AppHandle, subdir: Option<String>) -> Result<(), ApiError> {
+    asset_worker(move || app.state::<AppState>().open_models_dir(subdir.as_deref())).await
 }
 
 async fn asset_worker<T: Send + 'static>(

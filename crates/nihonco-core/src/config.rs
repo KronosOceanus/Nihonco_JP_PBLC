@@ -41,12 +41,16 @@ pub const AVATAR_OFFSET_Y_RANGE: (f32, f32) = (-0.5, 0.9);
 /// Allowed timed microphone keep-alive release delay in seconds.
 pub const MIC_RELEASE_AFTER_SECS_RANGE: (u32, u32) = (5, 3600);
 /// Allowed pet speech bubble vertical offset range in logical pixels.
-pub const BUBBLE_OFFSET_Y_RANGE: (f32, f32) = (-240.0, 320.0);
+pub const BUBBLE_OFFSET_Y_RANGE: (f32, f32) = (-360.0, 360.0);
 /// Allowed pet speech bubble independent scale range.
-pub const BUBBLE_SCALE_RANGE: (f32, f32) = (0.7, 1.8);
+pub const BUBBLE_SCALE_RANGE: (f32, f32) = (0.55, 2.2);
+/// Allowed standalone bubble width range in logical pixels.
+pub const BUBBLE_WIDTH_RANGE: (u32, u32) = (200, 1600);
+/// Allowed standalone bubble height range in logical pixels.
+pub const BUBBLE_HEIGHT_RANGE: (u32, u32) = (90, 1000);
 /// Allowed pet speech bubble opacity range.
 pub const BUBBLE_OPACITY_RANGE: (f32, f32) = (0.35, 1.0);
-/// Allowed pet speech bubble manual font size range in pixels.
+/// Allowed pet speech bubble font size range in pixels.
 pub const BUBBLE_FONT_SIZE_PX_RANGE: (u32, u32) = (11, 28);
 
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
@@ -180,6 +184,9 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut cfg.asr.language);
     cfg.asr.language = cfg.asr.language.to_ascii_lowercase();
     cfg.asr.hotwords = normalize_list(cfg.asr.hotwords.iter().map(String::as_str));
+    normalize_optional_string(&mut cfg.asr.cloud_base_url);
+    normalize_optional_string(&mut cfg.asr.cloud_api_key);
+    normalize_optional_string(&mut cfg.asr.cloud_model);
 
     normalize_optional_string(&mut cfg.avatar.live2d_model_path);
     normalize_optional_string(&mut cfg.avatar.cubism_core_path);
@@ -315,6 +322,9 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
             )));
         }
     }
+    if let Some(url) = cfg.asr.cloud_base_url.as_deref() {
+        validate_http_url("asr.cloudBaseUrl", url)?;
+    }
 
     validate_range_u32(
         "mic.releaseAfterSecs",
@@ -347,6 +357,16 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         "petUi.bubble.scale",
         cfg.pet_ui.bubble.scale,
         BUBBLE_SCALE_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.bubble.width",
+        cfg.pet_ui.bubble.width,
+        BUBBLE_WIDTH_RANGE,
+    )?;
+    validate_range_u32(
+        "petUi.bubble.height",
+        cfg.pet_ui.bubble.height,
+        BUBBLE_HEIGHT_RANGE,
     )?;
     validate_range_f32(
         "petUi.bubble.opacity",

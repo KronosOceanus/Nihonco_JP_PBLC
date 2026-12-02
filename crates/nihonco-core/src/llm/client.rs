@@ -404,12 +404,19 @@ fn is_recommended_model(id: &str, kind: ProviderModelKind) -> bool {
         || lower.contains("kokoro")
         || lower.contains("fish-speech")
         || lower.contains("audio-preview");
+    let is_asr = lower.contains("whisper")
+        || lower.contains("transcribe")
+        || lower.contains("sensevoice")
+        || lower.contains("paraformer")
+        || lower.contains("-asr")
+        || lower.contains("_asr")
+        || lower.contains("asr-")
+        || lower.contains("stt");
     let is_non_chat = is_tts
+        || is_asr
         || lower.contains("embedding")
         || lower.contains("embed-")
         || lower.contains("rerank")
-        || lower.contains("whisper")
-        || lower.contains("transcribe")
         || lower.contains("moderation")
         || lower.contains("dall-e")
         || lower.contains("imagen")
@@ -443,6 +450,7 @@ fn is_recommended_model(id: &str, kind: ProviderModelKind) -> bool {
         ProviderModelKind::Chat => !is_non_chat,
         ProviderModelKind::Vision => is_vision,
         ProviderModelKind::Tts => is_tts,
+        ProviderModelKind::Asr => is_asr,
     }
 }
 

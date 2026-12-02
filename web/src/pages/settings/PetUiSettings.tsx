@@ -32,6 +32,7 @@ export function PetUiSettings({ config, busy, save }: {
       const saved = await save({
         ...latest,
         petUi: {
+          ...latest.petUi,
           menu: { ...latest.petUi.menu, ...menuEdits },
           bubble: { ...latest.petUi.bubble, ...bubbleEdits },
         },

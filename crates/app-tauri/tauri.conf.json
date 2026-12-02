@@ -37,6 +37,23 @@
         "height": 680,
         "resizable": true,
         "visible": false
+      },
+      {
+        "label": "bubble",
+        "create": false,
+        "title": "Nihonco Bubble",
+        "url": "index.html#/bubble",
+        "width": 360,
+        "height": 220,
+        "minWidth": 200,
+        "minHeight": 90,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": false
       }
     ],
     "security": {

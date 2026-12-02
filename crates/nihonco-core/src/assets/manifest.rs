@@ -16,7 +16,7 @@
 //! unavailable. Local import support must handle these user-supplied files.
 
 use super::AssetDefinition;
-use crate::dto::{AssetKind, AssetManifestItem, AssetStatus, VoicePersonaInfo};
+use crate::dto::{AssetKind, AssetManifestItem, AssetStatus, VoicePersonaInfo, VoiceStyleLabel};
 
 /// Return the built-in catalog in download-source preference order.
 ///
@@ -64,7 +64,7 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
             manifest: AssetManifestItem {
                 id: "voicevox-0-zundamon".into(),
                 kind: AssetKind::VoicevoxVvm,
-                name: "VOICEVOX 0.vvm ずんだもん・四国めたん".into(),
+                name: "VOICEVOX 0.vvm ずんだもん・四国めたん・春日部つむぎ・雨晴はう".into(),
                 version: "0.16.4".into(),
                 size_bytes: 58_214_379,
                 sha256: "917e592cae92a02fb7668bd9e168df4e39c8ab2f5302c2be71906c70ec4e2df2".into(),
@@ -161,72 +161,153 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
     ]
 }
 
+fn style_labels(pairs: &[(&str, &str)]) -> Vec<VoiceStyleLabel> {
+    pairs
+        .iter()
+        .map(|(jp, zh)| VoiceStyleLabel {
+            style_jp: (*jp).into(),
+            style_zh: (*zh).into(),
+        })
+        .collect()
+}
+
 /// Curated Chinese voice persona metadata for built-in official VOICEVOX `.vvm` packs.
 pub fn builtin_voice_personas() -> Vec<VoicePersonaInfo> {
     vec![
         VoicePersonaInfo {
             speaker_name: "小夜/SAYO".into(),
-            persona_zh: "温和轻柔少女音".into(),
+            persona_zh: "温和轻柔少女".into(),
             description_zh: "语调轻柔温和、亲切耐听，适合日常陪伴与轻松聊天".into(),
             asset_id: "voicevox-15-sayo".into(),
             vvm_file: "15.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[("ノーマル", "平静")]),
         },
         VoicePersonaInfo {
             speaker_name: "青山龍星".into(),
-            persona_zh: "靠谱男低音".into(),
-            description_zh: "沉稳清朗的男性声线，支持多种情绪风格，聊天与讲解都很稳".into(),
+            persona_zh: "靠谱青年".into(),
+            description_zh: "沉稳清朗的青年声线，支持多种情绪风格，聊天与讲解都很稳".into(),
             asset_id: "voicevox-15-sayo".into(),
             vvm_file: "15.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("熱血", "阳光"),
+                ("不機嫌", "严肃"),
+                ("喜び", "开心"),
+                ("しっとり", "失落"),
+                ("かなしみ", "哭哭"),
+                ("囁き", "悄悄话"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "ずんだもん".into(),
-            persona_zh: "清脆少女音".into(),
+            persona_zh: "清脆少女".into(),
             description_zh: "元气清脆的高辨识度声线，情绪风格切换生动活泼".into(),
             asset_id: "voicevox-0-zundamon".into(),
             vvm_file: "0.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("あまあま", "亲切"),
+                ("ツンツン", "傲娇"),
+                ("セクシー", "魅惑"),
+                ("ささやき", "悄悄话"),
+                ("ヒソヒソ", "细语"),
+                ("ヘロヘロ", "被玩坏"),
+                ("なみだめ", "哭哭"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "ナースロボ＿タイプＴ".into(),
-            persona_zh: "无口少女音".into(),
-            description_zh: "冷静轻声的无口系少女音，带有柔和耳语感".into(),
+            persona_zh: "无口少女".into(),
+            description_zh: "冷静轻声的无口系少女，带有柔和耳语感".into(),
             asset_id: "voicevox-11-nurserobo".into(),
             vvm_file: "11.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("楽々", "开心"),
+                ("恐怖", "胆小"),
+                ("内緒話", "悄悄话"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "中部つるぎ".into(),
-            persona_zh: "女骑士音".into(),
+            persona_zh: "女骑士".into(),
             description_zh: "凛然帅气的女骑士声线，吐字清晰有力".into(),
             asset_id: "voicevox-18-tsurugi".into(),
             vvm_file: "18.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("怒り", "严肃"),
+                ("ヒソヒソ", "悄悄话"),
+                ("おどおど", "哭哭"),
+                ("絶望と敗北", "生无可恋"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "暁記ミタマ".into(),
-            persona_zh: "安静女仆音".into(),
+            persona_zh: "安静女仆".into(),
             description_zh: "轻盈安静的神秘女仆声线，柔和治愈".into(),
             asset_id: "voicevox-24-mitama".into(),
             vvm_file: "24.vvm".into(),
             featured: true,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("怒り", "严肃"),
+                ("哀しみ", "失落"),
+                ("ささやき", "悄悄话"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "四国めたん".into(),
-            persona_zh: "同声库附赠 · 优雅少女音".into(),
-            description_zh: "随 0.vvm 附赠的清晰大方女声，情绪风格多样".into(),
+            persona_zh: "优雅少女".into(),
+            description_zh: "清晰大方的优雅女声，情绪风格多样".into(),
             asset_id: "voicevox-0-zundamon".into(),
             vvm_file: "0.vvm".into(),
             featured: false,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("あまあま", "亲切"),
+                ("ツンツン", "傲娇"),
+                ("セクシー", "魅惑"),
+                ("ささやき", "悄悄话"),
+                ("ヒソヒソ", "细语"),
+            ]),
         },
         VoicePersonaInfo {
             speaker_name: "夜語トバリ".into(),
-            persona_zh: "同声库附赠 · 沉静御姐音".into(),
-            description_zh: "随 24.vvm 附赠的柔和成熟女声".into(),
+            persona_zh: "沉静御姐".into(),
+            description_zh: "柔和沉静的成熟御姐声线".into(),
             asset_id: "voicevox-24-mitama".into(),
             vvm_file: "24.vvm".into(),
             featured: false,
+            style_names_zh: style_labels(&[
+                ("ノーマル", "平静"),
+                ("明るい", "阳光"),
+                ("哀しみ", "失落"),
+                ("呆れ", "无奈"),
+            ]),
+        },
+        VoicePersonaInfo {
+            speaker_name: "春日部つむぎ".into(),
+            persona_zh: "元气辣妹".into(),
+            description_zh: "活泼开朗的元气辣妹声线".into(),
+            asset_id: "voicevox-0-zundamon".into(),
+            vvm_file: "0.vvm".into(),
+            featured: false,
+            style_names_zh: style_labels(&[("ノーマル", "平静")]),
+        },
+        VoicePersonaInfo {
+            speaker_name: "雨晴はう".into(),
+            persona_zh: "温柔小护士".into(),
+            description_zh: "温柔亲切的软萌小护士声线".into(),
+            asset_id: "voicevox-0-zundamon".into(),
+            vvm_file: "0.vvm".into(),
+            featured: false,
+            style_names_zh: style_labels(&[("ノーマル", "平静")]),
         },
     ]
 }

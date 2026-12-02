@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nihonco_audio::asr_cloud::{CloudAiAsrConfig, CloudAiAsrEngine};
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_audio::tokenizer::LinderaTokenizer;
@@ -15,15 +16,16 @@ use nihonco_audio::tts_voicevox::{VoicevoxConfig, VoicevoxCoreEngine};
 use nihonco_core::assets::{self, AssetDefinition};
 use nihonco_core::config;
 use nihonco_core::dto::{
-    AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrOptions, AsrResult, AssetKind,
-    AssetManifestItem, AssetStatus, AvatarConfig, LlmConfig, SpeakerInfo, TtsConfig,
-    TtsProviderMode, TtsRequest,
+    AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrConfig, AsrOptions,
+    AsrProviderMode, AsrResult, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
+    AvatarConfig, LlmConfig, MicKeepAliveMode, SpeakerInfo, TtsConfig, TtsProviderMode,
+    TtsRequest,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
 use nihonco_core::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 use nihonco_core::{CoreError, CoreResult, CoreService};
-use tauri::{App, Manager};
+use tauri::{App, AppHandle, Emitter, Manager};
 
 use crate::commands::dto::{CacheClearSummaryDto, WordbookPageDto};
 use crate::live2d::Live2dLibrary;
@@ -32,12 +34,16 @@ use crate::live2d::Live2dLibrary;
 mod tests;
 
 const WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
-const DEFAULT_AVATAR_FRAME_RATES: [u32; 2] = [60, 30];
+const WHISPER_MODEL_EXPECTED_BYTES: u64 = 190_085_487;
+const DEFAULT_AVATAR_FRAME_RATES: [u32; 2] = [60, 60];
+pub const MIC_WARMUP_READY: &str = "mic-warmup-ready";
+pub const ASR_ENGINE_UPDATED: &str = "asr-engine-updated";
 
 pub struct AppState {
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
     pub mic: Arc<NativeMicRecorder>,
+    pub(crate) mic_warming_up: Arc<AtomicBool>,
     pub(crate) screen_peek: crate::screen_peek::ScreenPeekState,
     database_writes: RwLock<()>,
     config_path: PathBuf,
@@ -94,14 +100,13 @@ impl AppState {
                 Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
             }
         };
-        let asr: Arc<dyn AsrEngine> =
-            match open_whisper(&root, &user_data, cfg.asr.backend_preference) {
-                Ok(engine) => Arc::new(engine),
-                Err(error) => {
-                    warn_mock("ASR", &error);
-                    Arc::new(UnavailableAsr(error.to_string()))
-                }
-            };
+        let asr: Arc<dyn AsrEngine> = match open_asr(&root, &user_data, &cfg.asr, &cfg.llm) {
+            Ok(engine) => engine,
+            Err(error) => {
+                warn_mock("ASR", &error);
+                Arc::new(UnavailableAsr(error.to_string()))
+            }
+        };
         let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) =
             match LinderaTokenizer::from_dir(root.join("lindera-ipadic")) {
                 Ok(engine) => (Arc::new(engine), true),
@@ -111,6 +116,9 @@ impl AppState {
                 }
             };
 
+        let mic_warming_up = Arc::new(AtomicBool::new(
+            cfg.mic.mode == MicKeepAliveMode::AlwaysOn,
+        ));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
@@ -125,6 +133,7 @@ impl AppState {
 
         Ok(Self {
             mic,
+            mic_warming_up,
             screen_peek: Default::default(),
             core: Arc::new(core),
             store,
@@ -140,6 +149,93 @@ impl AppState {
             tts_idle_secs,
             tokenizer_ready,
         })
+    }
+
+    pub fn is_mic_warming_up(&self) -> bool {
+        self.mic_warming_up.load(Ordering::Acquire)
+    }
+
+    /// Waits on a background thread for `AlwaysOn` cold-start mic initialization to finish,
+    /// then unlocks voice input and notifies the pet window.
+    pub fn start_mic_warmup(&self, app: AppHandle) {
+        if !self.is_mic_warming_up() {
+            return;
+        }
+        let mic = self.mic.clone();
+        let flag = self.mic_warming_up.clone();
+        let _ = std::thread::Builder::new()
+            .name("mic-startup-warmup".into())
+            .spawn(move || {
+                let _ = mic.status();
+                flag.store(false, Ordering::Release);
+                let _ = app.emit_to("pet", MIC_WARMUP_READY, ());
+            });
+    }
+
+    pub fn asset_paths(&self) -> AssetPathsDto {
+        let data_dir = self
+            .config_path
+            .parent()
+            .unwrap_or(&self.user_data)
+            .to_path_buf();
+        let models_dir = self.user_data.join("models");
+        let vvms_dir = user_vvm_dir(&self.user_data);
+        let assets_dir = self.user_data.join("assets");
+        let v1_whisper_candidate = self
+            .detect_v1_whisper_candidate()
+            .map(|p| p.to_string_lossy().into_owned());
+        AssetPathsDto {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            models_dir: models_dir.to_string_lossy().into_owned(),
+            vvms_dir: vvms_dir.to_string_lossy().into_owned(),
+            assets_dir: assets_dir.to_string_lossy().into_owned(),
+            v1_whisper_candidate,
+        }
+    }
+
+    fn detect_v1_whisper_candidate(&self) -> Option<PathBuf> {
+        let target = self.user_data.join("models").join(WHISPER_MODEL);
+        if target.is_file() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        #[cfg(windows)]
+        {
+            if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                candidates.push(roaming.join("Nihonco").join("models").join(WHISPER_MODEL));
+                candidates.push(
+                    roaming
+                        .join("Nihonco")
+                        .join("data")
+                        .join("models")
+                        .join(WHISPER_MODEL),
+                );
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                candidates.push(local.join("Nihonco").join("models").join(WHISPER_MODEL));
+            }
+            candidates.push(PathBuf::from(r"C:\nihonco\.whisper\models").join(WHISPER_MODEL));
+        }
+        candidates.into_iter().find(|path| {
+            fs::metadata(path)
+                .map(|m| m.is_file() && m.len() == WHISPER_MODEL_EXPECTED_BYTES)
+                .unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn open_models_dir(&self, subdir: Option<&str>) -> CoreResult<()> {
+        let dir = match subdir.map(str::trim) {
+            Some("vvms") => user_vvm_dir(&self.user_data),
+            Some("assets") => self.user_data.join("assets"),
+            Some("data") => self
+                .config_path
+                .parent()
+                .unwrap_or(&self.user_data)
+                .to_path_buf(),
+            _ => self.user_data.join("models"),
+        };
+        fs::create_dir_all(&dir)?;
+        open_directory_in_explorer(&dir)
     }
 
     pub fn health(&self) -> CoreResult<AppHealth> {
@@ -171,20 +267,7 @@ impl AppState {
             .parent()
             .filter(|dir| dir.is_dir())
             .ok_or_else(|| CoreError::NotFound("应用数据目录不存在".into()))?;
-        #[cfg(windows)]
-        {
-            std::process::Command::new("explorer.exe")
-                .arg(dir)
-                .spawn()?;
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = dir;
-            Err(CoreError::NotImplemented(
-                "打开数据目录暂仅支持 Windows".into(),
-            ))
-        }
+        open_directory_in_explorer(dir)
     }
 
     pub(crate) fn clear_app_cache(&self) -> CoreResult<CacheClearSummaryDto> {
@@ -351,11 +434,13 @@ impl AppState {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {
-            AssetKind::WhisperModel => self.core.set_asr_engine(Arc::new(open_whisper(
-                &self.runtime_root,
-                &self.user_data,
-                cfg.asr.backend_preference,
-            )?)),
+            AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
+                self.core.set_asr_engine(Arc::new(open_whisper(
+                    &self.runtime_root,
+                    &self.user_data,
+                    cfg.asr.backend_preference,
+                )?))
+            }
             AssetKind::VoicevoxVvm if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin => {
                 let engine = open_voicevox(
                     &self.runtime_root,
@@ -372,6 +457,15 @@ impl AppState {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn open_builtin_tts_engine(&self) -> CoreResult<Arc<dyn TtsEngine>> {
+        let engine = open_voicevox(
+            &self.runtime_root,
+            &self.user_data,
+            self.tts_idle_secs.clone(),
+        )?;
+        Ok(engine)
     }
 
     pub(crate) fn list_builtin_tts_speakers(&self) -> CoreResult<Vec<SpeakerInfo>> {
@@ -442,7 +536,13 @@ impl AppState {
                 current.tts.cloud_api_key = next.tts.cloud_api_key;
                 current.tts.cloud_model = next.tts.cloud_model;
                 current.tts.cloud_voice = next.tts.cloud_voice;
+                current.asr.provider_mode = next.asr.provider_mode;
+                current.asr.backend_preference = next.asr.backend_preference;
                 current.asr.language = next.asr.language;
+                current.asr.hotwords = next.asr.hotwords;
+                current.asr.cloud_base_url = next.asr.cloud_base_url;
+                current.asr.cloud_api_key = next.asr.cloud_api_key;
+                current.asr.cloud_model = next.asr.cloud_model;
                 current.mic = next.mic;
                 Ok(())
             }
@@ -514,10 +614,14 @@ impl AppState {
             return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
         }
         let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm)?;
+        let asr = self.prepare_asr_update(&current, &next.asr, &next.llm)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
         if let Some(engine) = tts {
             self.core.set_tts_engine(engine)?;
+        }
+        if let Some(engine) = asr {
+            self.core.set_asr_engine(engine)?;
         }
         self.tts_idle_secs
             .store(config.tts.idle_unload_secs, Ordering::Relaxed);
@@ -593,6 +697,61 @@ impl AppState {
             _ => available_speaker(&engine.list_speakers()?, next.speaker_id)?,
         };
         Ok(Some(engine))
+    }
+
+    fn prepare_asr_update(
+        &self,
+        previous: &AppConfig,
+        next: &AsrConfig,
+        llm: &LlmConfig,
+    ) -> CoreResult<Option<Arc<dyn AsrEngine>>> {
+        let current = &previous.asr;
+        let switching_mode = current.provider_mode != next.provider_mode;
+        let engine: Arc<dyn AsrEngine> = match next.provider_mode {
+            AsrProviderMode::CloudAi
+                if switching_mode
+                    || current.cloud_base_url != next.cloud_base_url
+                    || current.cloud_api_key != next.cloud_api_key
+                    || current.cloud_model != next.cloud_model
+                    || (uses_llm_setting(&next.cloud_base_url)
+                        && previous.llm.base_url != llm.base_url)
+                    || (uses_llm_setting(&next.cloud_api_key)
+                        && previous.llm.api_key != llm.api_key) =>
+            {
+                Arc::new(open_cloud_asr(next, llm)?)
+            }
+            AsrProviderMode::LocalWhisper
+                if switching_mode || current.backend_preference != next.backend_preference =>
+            {
+                match open_whisper(&self.runtime_root, &self.user_data, next.backend_preference) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(error) if switching_mode => {
+                        warn_mock("ASR", &error);
+                        Arc::new(UnavailableAsr(error.to_string()))
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(engine))
+    }
+}
+
+fn open_directory_in_explorer(dir: &Path) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Err(CoreError::NotImplemented(
+            "打开本地目录暂仅支持 Windows".into(),
+        ))
     }
 }
 
@@ -827,6 +986,42 @@ impl AsrEngine for UnavailableAsr {
 
 fn user_vvm_dir(user_data: &Path) -> PathBuf {
     user_data.join("models").join("vvms")
+}
+
+pub fn open_cloud_asr(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<CloudAiAsrEngine> {
+    let base_url = asr
+        .cloud_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&llm.base_url);
+    let api_key = asr
+        .cloud_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&llm.api_key);
+    CloudAiAsrEngine::new(CloudAiAsrConfig::new(
+        base_url,
+        api_key,
+        asr.cloud_model.clone(),
+    ))
+}
+
+fn open_asr(
+    root: &Path,
+    data_dir: &Path,
+    asr: &AsrConfig,
+    llm: &LlmConfig,
+) -> CoreResult<Arc<dyn AsrEngine>> {
+    match asr.provider_mode {
+        AsrProviderMode::CloudAi => Ok(Arc::new(open_cloud_asr(asr, llm)?)),
+        AsrProviderMode::LocalWhisper => Ok(Arc::new(open_whisper(
+            root,
+            data_dir,
+            asr.backend_preference,
+        )?)),
+    }
 }
 
 pub fn open_external_tts(url: &str) -> CoreResult<ExternalHttpTtsEngine> {

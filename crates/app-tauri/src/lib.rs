@@ -36,9 +36,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::move_pet_with_cursor,
             commands::app::zoom_pet_window,
             commands::app::show_pet_context_menu,
+            commands::app::set_bubble_visible,
+            commands::app::set_bubble_geometry,
+            commands::app::get_bubble_geometry,
             commands::audio::list_tts_speakers,
             commands::audio::list_voice_personas,
             commands::audio::preview_cloud_tts,
+            commands::audio::preview_tts,
             commands::audio::resolve_tts_request,
             commands::audio::preload_tts,
             commands::audio::synthesize_tts,
@@ -78,6 +82,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::assets::import_v1_data,
             commands::assets::list_recent_logs,
             commands::assets::open_data_dir,
+            commands::assets::get_asset_paths,
+            commands::assets::open_models_dir,
             commands::assets::clear_app_cache,
             commands::assets::export_data_backup,
             commands::live2d::import_live2d_core,
@@ -129,6 +135,7 @@ pub fn run() {
             shortcuts::Shortcuts::init(app.handle())?;
             builder.mount_events(app);
             window::init_windows(app)?;
+            app.state::<AppState>().start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
             Ok(())
         })

@@ -26,9 +26,17 @@ export const commands = {
 	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
+	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
+	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
+	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
-	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo[]>("list_voice_personas", undefined, options),
+	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo_Serialize[]>("list_voice_personas", undefined, options),
 	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
+	/**
+	 *  Unified TTS preview for all three modes (built-in VOICEVOX, External HTTP, Cloud AI)
+	 *  using the unsaved draft settings so users can audition voice/style/prosody before saving.
+	 */
+	previewTts: (tts: TtsConfig_Deserialize, sampleText: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_tts", { tts, sampleText }, options),
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
@@ -68,6 +76,8 @@ export const commands = {
 	importV1Data: (req: V1ImportRequest, options?: InvokeOptions) => __TAURI_INVOKE<V1ImportSummary>("import_v1_data", { req }, options),
 	listRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntry[]>("list_recent_logs", { limit }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
+	getAssetPaths: (options?: InvokeOptions) => __TAURI_INVOKE<AssetPathsDto_Serialize>("get_asset_paths", undefined, options),
+	openModelsDir: (subdir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_models_dir", { subdir }, options),
 	clearAppCache: (options?: InvokeOptions) => __TAURI_INVOKE<CacheClearSummaryDto>("clear_app_cache", undefined, options),
 	exportDataBackup: (targetDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_data_backup", { targetDir }, options),
 	importLive2dCore: (sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("import_live2d_core", { sourcePath }, options),
@@ -92,7 +102,7 @@ export type AppConfig_Deserialize = {
 	companionMode?: CompanionMode,
 	llm: LlmConfig_Deserialize,
 	tts: TtsConfig_Deserialize,
-	asr: AsrConfig,
+	asr: AsrConfig_Deserialize,
 	mic?: MicConfig,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
@@ -108,7 +118,7 @@ export type AppConfig_Serialize = {
 	companionMode: CompanionMode,
 	llm: LlmConfig_Serialize,
 	tts: TtsConfig_Serialize,
-	asr: AsrConfig,
+	asr: AsrConfig_Serialize,
 	mic: MicConfig,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
@@ -156,15 +166,32 @@ export type AsrBackendInfo_Serialize = {
 	fallbackReason: string | null,
 };
 
-export type AsrBackendKind = "vulkan" | "cuda" | "cpu" | "mock";
+export type AsrBackendKind = "vulkan" | "cuda" | "cpu" | "cloud" | "mock";
 
 export type AsrBackendPreference = "auto" | "vulkan" | "cuda" | "cpu";
 
-export type AsrConfig = {
+export type AsrConfig = AsrConfig_Serialize | AsrConfig_Deserialize;
+
+export type AsrConfig_Deserialize = {
+	providerMode?: AsrProviderMode,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
 	hotwords: string[],
+	cloudBaseUrl?: string | null,
+	cloudApiKey?: string | null,
+	cloudModel?: string | null,
+};
+
+export type AsrConfig_Serialize = {
+	providerMode: AsrProviderMode,
+	backendPreference: AsrBackendPreference,
+	modelId: string,
+	language: string,
+	hotwords: string[],
+	cloudBaseUrl: string | null,
+	cloudApiKey: string | null,
+	cloudModel: string | null,
 };
 
 export type AsrOptions = AsrOptions_Serialize | AsrOptions_Deserialize;
@@ -180,6 +207,8 @@ export type AsrOptions_Serialize = {
 	initialPrompt: string | null,
 	translate: boolean,
 };
+
+export type AsrProviderMode = "localWhisper" | "cloudAi";
 
 export type AsrResult = AsrResult_Serialize | AsrResult_Deserialize;
 
@@ -257,6 +286,24 @@ export type AssetManifestItem_Serialize = {
 	localPath: string | null,
 };
 
+export type AssetPathsDto = AssetPathsDto_Serialize | AssetPathsDto_Deserialize;
+
+export type AssetPathsDto_Deserialize = {
+	dataDir: string,
+	modelsDir: string,
+	vvmsDir: string,
+	assetsDir: string,
+	v1WhisperCandidate?: string | null,
+};
+
+export type AssetPathsDto_Serialize = {
+	dataDir: string,
+	modelsDir: string,
+	vvmsDir: string,
+	assetsDir: string,
+	v1WhisperCandidate: string | null,
+};
+
 export type AssetStatus = "notInstalled" | "downloading" | "installed" | "error";
 
 export type AvatarConfig = AvatarConfig_Serialize | AvatarConfig_Deserialize;
@@ -292,13 +339,17 @@ export type BubbleConfig = BubbleConfig_Serialize | BubbleConfig_Deserialize;
 export type BubbleConfig_Deserialize = {
 	/**  Vertical offset in logical pixels relative to the default head-anchored position. */
 	offsetY?: number | null,
-	/**  Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8). */
+	/**  Independent bubble size multiplier (Ctrl+wheel zoom over bubble; range 0.55..=2.2). */
 	scale?: number | null,
-	/**  Bubble surface opacity (range 0.35..=1.0). */
+	/**  Standalone bubble width in logical pixels (range 200..=1600; further clamped to <= 1/8 monitor work area). */
+	width?: number,
+	/**  Standalone bubble height in logical pixels (range 90..=1000; further clamped to <= 1/8 monitor work area). */
+	height?: number,
+	/**  Bubble surface opacity (range 0.35..=1.0; text remains 100% opaque). */
 	opacity?: number | null,
-	/**  Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`). */
+	/**  Font size behavior: `Auto` updates `font_size_px` on bubble resize while still allowing manual overrides in between. */
 	fontSizeMode?: BubbleFontSizeMode,
-	/**  Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28). */
+	/**  Active bubble font size in CSS pixels (range 11..=28). */
 	fontSizePx?: number,
 	/**  Allow left-drag text selection & copy inside the speech bubble. */
 	allowTextSelect?: boolean,
@@ -307,19 +358,33 @@ export type BubbleConfig_Deserialize = {
 export type BubbleConfig_Serialize = {
 	/**  Vertical offset in logical pixels relative to the default head-anchored position. */
 	offsetY: number | null,
-	/**  Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8). */
+	/**  Independent bubble size multiplier (Ctrl+wheel zoom over bubble; range 0.55..=2.2). */
 	scale: number | null,
-	/**  Bubble surface opacity (range 0.35..=1.0). */
+	/**  Standalone bubble width in logical pixels (range 200..=1600; further clamped to <= 1/8 monitor work area). */
+	width: number,
+	/**  Standalone bubble height in logical pixels (range 90..=1000; further clamped to <= 1/8 monitor work area). */
+	height: number,
+	/**  Bubble surface opacity (range 0.35..=1.0; text remains 100% opaque). */
 	opacity: number | null,
-	/**  Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`). */
+	/**  Font size behavior: `Auto` updates `font_size_px` on bubble resize while still allowing manual overrides in between. */
 	fontSizeMode: BubbleFontSizeMode,
-	/**  Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28). */
+	/**  Active bubble font size in CSS pixels (range 11..=28). */
 	fontSizePx: number,
 	/**  Allow left-drag text selection & copy inside the speech bubble. */
 	allowTextSelect: boolean,
 };
 
 export type BubbleFontSizeMode = "auto" | "manual";
+
+export type BubbleGeometryDto = {
+	width: number,
+	height: number,
+	offsetY: number | null,
+	scale: number | null,
+	maxWidth: number,
+	maxHeight: number,
+	maxArea: number,
+};
 
 export type CacheClearSummaryDto = {
 	enrichEntries: number | null,
@@ -584,6 +649,7 @@ export type MicStatusDto_Deserialize = {
 	effectiveMode: MicKeepAliveMode,
 	streamOpen: boolean,
 	recording: boolean,
+	warmingUp?: boolean,
 };
 
 /**  Live status of the native OS microphone capture engine. */
@@ -593,6 +659,7 @@ export type MicStatusDto_Serialize = {
 	effectiveMode: MicKeepAliveMode,
 	streamOpen: boolean,
 	recording: boolean,
+	warmingUp: boolean,
 };
 
 /**  Result of stopping native OS microphone capture and running ASR in-process. */
@@ -694,11 +761,13 @@ export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
 export type PetUiConfig_Deserialize = {
 	menu?: PetMenuConfig_Deserialize,
 	bubble?: BubbleConfig_Deserialize,
+	touchInteractionEnabled?: boolean,
 };
 
 export type PetUiConfig_Serialize = {
 	menu: PetMenuConfig_Serialize,
 	bubble: BubbleConfig_Serialize,
+	touchInteractionEnabled: boolean,
 };
 
 export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;
@@ -715,7 +784,7 @@ export type ProviderModelItem_Serialize = {
 	recommended: boolean,
 };
 
-export type ProviderModelKind = "chat" | "vision" | "tts";
+export type ProviderModelKind = "chat" | "vision" | "tts" | "asr";
 
 /**
  *  Optional OpenAI-compatible reasoning effort level.
@@ -995,13 +1064,28 @@ export type VocabDailyBatch_Serialize = {
 };
 
 /**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
-export type VoicePersonaInfo = {
+export type VoicePersonaInfo = VoicePersonaInfo_Serialize | VoicePersonaInfo_Deserialize;
+
+/**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
+export type VoicePersonaInfo_Deserialize = {
 	speakerName: string,
 	personaZh: string,
 	descriptionZh: string,
 	assetId: string,
 	vvmFile: string,
 	featured: boolean,
+	styleNamesZh?: VoiceStyleLabel[],
+};
+
+/**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
+export type VoicePersonaInfo_Serialize = {
+	speakerName: string,
+	personaZh: string,
+	descriptionZh: string,
+	assetId: string,
+	vvmFile: string,
+	featured: boolean,
+	styleNamesZh: VoiceStyleLabel[],
 };
 
 /**
@@ -1040,6 +1124,12 @@ export type VoiceRouteRule_Serialize = {
 	speedScale: number | null,
 	pitchScale: number | null,
 	intonationScale: number | null,
+};
+
+/**  Chinese label mapping for a VOICEVOX speaker style name. */
+export type VoiceStyleLabel = {
+	styleJp: string,
+	styleZh: string,
 };
 
 export type WindowConfig = WindowConfig_Serialize | WindowConfig_Deserialize;

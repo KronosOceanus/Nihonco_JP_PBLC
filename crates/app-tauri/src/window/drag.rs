@@ -70,7 +70,18 @@ impl Drop for TimerResolution {
     }
 }
 
-pub(super) fn follow_cursor(window: isize, anchor_x: f64, anchor_y: f64) -> io::Result<()> {
+pub(super) struct LinkedWindow {
+    pub(super) hwnd: isize,
+    pub(super) dx: i32,
+    pub(super) dy: i32,
+}
+
+pub(super) fn follow_cursor(
+    window: isize,
+    anchor_x: f64,
+    anchor_y: f64,
+    linked: Option<LinkedWindow>,
+) -> io::Result<()> {
     // SAFETY: These system calls need no borrowed memory or window-thread access.
     let _timer = TimerResolution(unsafe { timeBeginPeriod(1) } == 0);
     let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
@@ -91,6 +102,13 @@ pub(super) fn follow_cursor(window: isize, anchor_x: f64, anchor_y: f64) -> io::
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             if unsafe { SetWindowPos(window, 0, x, y, 0, 0, flags) } == 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(ref peer) = linked {
+                if unsafe { IsWindowVisible(peer.hwnd) } != 0 {
+                    let _ = unsafe {
+                        SetWindowPos(peer.hwnd, 0, x + peer.dx, y + peer.dy, 0, 0, flags)
+                    };
+                }
             }
             previous = Some(cursor);
         }

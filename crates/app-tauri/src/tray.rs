@@ -45,6 +45,8 @@ impl PetAction {
                 let defaults = BubbleConfig::default();
                 config.pet_ui.bubble.offset_y = defaults.offset_y;
                 config.pet_ui.bubble.scale = defaults.scale;
+                config.pet_ui.bubble.width = defaults.width;
+                config.pet_ui.bubble.height = defaults.height;
             }
             Self::CompanionMode(mode) => config.companion_mode = mode,
         }

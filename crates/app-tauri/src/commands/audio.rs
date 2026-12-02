@@ -2,8 +2,8 @@ use nihonco_audio::mic::{NativeMicStatus, ASR_SAMPLE_RATE};
 use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
     AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
-    SpeakerInfo, Token, TtsConfig, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
-    VoicePersonaInfo,
+    SpeakerInfo, Token, TtsConfig, TtsProviderMode, TtsRequest, TtsResolveRequest,
+    TtsSynthesisResponse, VoicePersonaInfo,
 };
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -36,6 +36,8 @@ pub fn list_voice_personas(state: State<'_, AppState>) -> Vec<VoicePersonaInfo> 
     state.core.list_voice_personas()
 }
 
+const PREVIEW_SAMPLE_JP: &str = "こんにちは！今日も一緒に日本語を楽しもうね。";
+
 #[tauri::command]
 #[specta::specta]
 pub async fn preview_cloud_tts(
@@ -46,7 +48,7 @@ pub async fn preview_cloud_tts(
     audio_worker(move || {
         let engine = crate::runtime::open_cloud_tts(&tts, &core.get_config()?.llm)?;
         let wav = engine.synthesize(&TtsRequest {
-            text: "こんにちは！今日も一緒に日本語を楽しもうね。".into(),
+            text: PREVIEW_SAMPLE_JP.into(),
             speaker_id: 0,
             speed_scale: Some(tts.speed_scale),
             pitch_scale: None,
@@ -56,6 +58,80 @@ pub async fn preview_cloud_tts(
             voice_override: tts.cloud_voice,
         })?;
         Ok(encode_base64(&wav))
+    })
+    .await
+}
+
+/// Unified TTS preview for all three modes (built-in VOICEVOX, External HTTP, Cloud AI)
+/// using the unsaved draft settings so users can audition voice/style/prosody before saving.
+#[tauri::command]
+#[specta::specta]
+pub async fn preview_tts(
+    app: AppHandle,
+    tts: TtsConfig,
+    sample_text: Option<String>,
+) -> Result<String, ApiError> {
+    audio_worker(move || {
+        let state = app.state::<AppState>();
+        let text = sample_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(PREVIEW_SAMPLE_JP)
+            .to_string();
+        match tts.mode {
+            TtsProviderMode::CloudAi => {
+                let engine = crate::runtime::open_cloud_tts(&tts, &state.core.get_config()?.llm)?;
+                let wav = engine.synthesize(&TtsRequest {
+                    text,
+                    speaker_id: 0,
+                    speed_scale: Some(tts.speed_scale),
+                    pitch_scale: None,
+                    intonation_scale: None,
+                    volume_scale: None,
+                    emotion_hint: Some(
+                        "Speak Japanese in a warm, cheerful, conversational tone.".into(),
+                    ),
+                    voice_override: tts.cloud_voice,
+                })?;
+                Ok(encode_base64(&wav))
+            }
+            TtsProviderMode::ExternalHttp => {
+                let url = tts.external_url.as_deref().unwrap_or_default();
+                let engine = crate::runtime::open_external_tts(url)?;
+                let wav = engine.synthesize(&TtsRequest {
+                    text,
+                    speaker_id: tts.speaker_id,
+                    speed_scale: Some(tts.speed_scale),
+                    pitch_scale: Some(tts.pitch_scale),
+                    intonation_scale: Some(tts.intonation_scale),
+                    volume_scale: Some(tts.volume_scale),
+                    emotion_hint: None,
+                    voice_override: None,
+                })?;
+                Ok(encode_base64(&wav))
+            }
+            TtsProviderMode::VoicevoxBuiltin => {
+                let req = TtsRequest {
+                    text,
+                    speaker_id: tts.speaker_id,
+                    speed_scale: Some(tts.speed_scale),
+                    pitch_scale: Some(tts.pitch_scale),
+                    intonation_scale: Some(tts.intonation_scale),
+                    volume_scale: Some(tts.volume_scale),
+                    emotion_hint: None,
+                    voice_override: None,
+                };
+                if state.core.get_config()?.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+                    let synthesized = state.core.synthesize_tts(&req)?;
+                    Ok(synthesized.wav_base64)
+                } else {
+                    let engine = state.open_builtin_tts_engine()?;
+                    let wav = engine.synthesize(&req)?;
+                    Ok(encode_base64(&wav))
+                }
+            }
+        }
     })
     .await
 }
@@ -108,14 +184,29 @@ pub async fn transcribe_asr(
 #[specta::specta]
 pub async fn get_mic_status(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
     let mic = state.mic.clone();
-    audio_worker(move || mic.status().map(mic_status_dto)).await
+    let warming = state.mic_warming_up.clone();
+    audio_worker(move || {
+        let is_warming = warming.load(std::sync::atomic::Ordering::Acquire);
+        mic.status().map(|s| mic_status_dto(s, is_warming))
+    })
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
 pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+    if state.is_mic_warming_up() {
+        return Err(CoreError::Audio("语音输入正在冷启动预热，请稍候…".into()).into());
+    }
     let mic = state.mic.clone();
-    audio_worker(move || mic.start_recording().map(mic_status_dto)).await
+    let warming = state.mic_warming_up.clone();
+    audio_worker(move || {
+        if warming.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CoreError::Audio("语音输入正在冷启动预热，请稍候…".into()));
+        }
+        mic.start_recording().map(|s| mic_status_dto(s, false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -136,7 +227,7 @@ pub async fn stop_mic_and_transcribe(
         Ok(MicTranscribeResult {
             asr,
             duration_ms: captured.duration_ms,
-            mic_status: mic_status_dto(status),
+            mic_status: mic_status_dto(status, false),
         })
     })
     .await
@@ -146,16 +237,22 @@ pub async fn stop_mic_and_transcribe(
 #[specta::specta]
 pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
     let mic = state.mic.clone();
-    audio_worker(move || mic.cancel_recording().map(mic_status_dto)).await
+    let warming = state.mic_warming_up.clone();
+    audio_worker(move || {
+        let is_warming = warming.load(std::sync::atomic::Ordering::Acquire);
+        mic.cancel_recording().map(|s| mic_status_dto(s, is_warming))
+    })
+    .await
 }
 
-fn mic_status_dto(status: NativeMicStatus) -> MicStatusDto {
+fn mic_status_dto(status: NativeMicStatus, warming_up: bool) -> MicStatusDto {
     MicStatusDto {
         device_name: status.device_name,
         is_bluetooth: status.is_bluetooth,
         effective_mode: status.effective_mode,
         stream_open: status.stream_open,
         recording: status.recording,
+        warming_up,
     }
 }
 

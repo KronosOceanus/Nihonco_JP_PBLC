@@ -1,4 +1,4 @@
-use nihonco_core::dto::{AppConfig, AppHealth, ShortcutConfig};
+use nihonco_core::dto::{AppConfig, AppHealth, BubbleGeometryDto, ShortcutConfig};
 use nihonco_core::{ApiError, CoreError};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -60,6 +60,10 @@ pub async fn update_config(
         } else if scope.as_deref() != Some("shortcuts") {
             app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
                 .map_err(window_error)?;
+        }
+        if matches!(scope.as_deref(), None | Some("voice" | "llm")) {
+            let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
+            let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
         }
         Ok(config)
     })
@@ -158,6 +162,32 @@ pub fn zoom_pet_window(app: AppHandle, factor: f64) -> Result<(), ApiError> {
 #[specta::specta]
 pub fn show_pet_context_menu(app: AppHandle) -> Result<(), ApiError> {
     crate::tray::show_pet_context_menu(&app).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_bubble_visible(app: AppHandle, visible: bool) -> Result<BubbleGeometryDto, ApiError> {
+    window::set_bubble_visible(&app, visible).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_bubble_geometry(
+    app: AppHandle,
+    width: u32,
+    height: u32,
+    offset_y: f32,
+    scale: f32,
+    recenter: bool,
+) -> Result<BubbleGeometryDto, ApiError> {
+    window::set_bubble_geometry(&app, width, height, offset_y, scale, recenter)
+        .map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_bubble_geometry(app: AppHandle) -> Result<BubbleGeometryDto, ApiError> {
+    window::get_bubble_geometry(&app).map_err(window_error)
 }
 
 fn window_error(error: tauri::Error) -> ApiError {

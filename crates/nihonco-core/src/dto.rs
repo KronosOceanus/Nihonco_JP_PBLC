@@ -239,6 +239,15 @@ impl Default for TtsConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
+pub enum AsrProviderMode {
+    #[default]
+    LocalWhisper,
+    CloudAi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
 pub enum AsrBackendPreference {
     #[default]
     Auto,
@@ -251,19 +260,31 @@ pub enum AsrBackendPreference {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct AsrConfig {
+    #[serde(default)]
+    pub provider_mode: AsrProviderMode,
     pub backend_preference: AsrBackendPreference,
     pub model_id: String,
     pub language: String,
     pub hotwords: Vec<String>,
+    #[serde(default)]
+    pub cloud_base_url: Option<String>,
+    #[serde(default)]
+    pub cloud_api_key: Option<String>,
+    #[serde(default)]
+    pub cloud_model: Option<String>,
 }
 
 impl Default for AsrConfig {
     fn default() -> Self {
         Self {
+            provider_mode: AsrProviderMode::LocalWhisper,
             backend_preference: AsrBackendPreference::Auto,
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
             hotwords: Vec::new(),
+            cloud_base_url: None,
+            cloud_api_key: None,
+            cloud_model: None,
         }
     }
 }
@@ -311,6 +332,8 @@ pub struct MicStatusDto {
     pub effective_mode: MicKeepAliveMode,
     pub stream_open: bool,
     pub recording: bool,
+    #[serde(default)]
+    pub warming_up: bool,
 }
 
 /// Result of stopping native OS microphone capture and running ASR in-process.
@@ -395,6 +418,14 @@ fn default_bubble_font_size_px() -> u32 {
     14
 }
 
+fn default_bubble_width() -> u32 {
+    360
+}
+
+fn default_bubble_height() -> u32 {
+    220
+}
+
 fn default_hover_push_to_talk_key() -> String {
     "F2".to_string()
 }
@@ -452,16 +483,22 @@ pub struct BubbleConfig {
     /// Vertical offset in logical pixels relative to the default head-anchored position.
     #[serde(default)]
     pub offset_y: f32,
-    /// Independent bubble size multiplier (wheel zoom over bubble; range 0.7..=1.8).
+    /// Independent bubble size multiplier (Ctrl+wheel zoom over bubble; range 0.55..=2.2).
     #[serde(default = "default_one_f32")]
     pub scale: f32,
-    /// Bubble surface opacity (range 0.35..=1.0).
+    /// Standalone bubble width in logical pixels (range 200..=1600; further clamped to <= 1/8 monitor work area).
+    #[serde(default = "default_bubble_width")]
+    pub width: u32,
+    /// Standalone bubble height in logical pixels (range 90..=1000; further clamped to <= 1/8 monitor work area).
+    #[serde(default = "default_bubble_height")]
+    pub height: u32,
+    /// Bubble surface opacity (range 0.35..=1.0; text remains 100% opaque).
     #[serde(default = "default_bubble_opacity")]
     pub opacity: f32,
-    /// Font size behavior: follow bubble scale (`Auto`) or fixed pixel size (`Manual`).
+    /// Font size behavior: `Auto` updates `font_size_px` on bubble resize while still allowing manual overrides in between.
     #[serde(default)]
     pub font_size_mode: BubbleFontSizeMode,
-    /// Font size in CSS pixels when `font_size_mode` is `Manual` (range 11..=28).
+    /// Active bubble font size in CSS pixels (range 11..=28).
     #[serde(default = "default_bubble_font_size_px")]
     pub font_size_px: u32,
     /// Allow left-drag text selection & copy inside the speech bubble.
@@ -474,6 +511,8 @@ impl Default for BubbleConfig {
         Self {
             offset_y: 0.0,
             scale: default_one_f32(),
+            width: default_bubble_width(),
+            height: default_bubble_height(),
             opacity: default_bubble_opacity(),
             font_size_mode: BubbleFontSizeMode::Auto,
             font_size_px: default_bubble_font_size_px(),
@@ -482,7 +521,7 @@ impl Default for BubbleConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct PetUiConfig {
@@ -490,6 +529,18 @@ pub struct PetUiConfig {
     pub menu: PetMenuConfig,
     #[serde(default)]
     pub bubble: BubbleConfig,
+    #[serde(default = "default_true")]
+    pub touch_interaction_enabled: bool,
+}
+
+impl Default for PetUiConfig {
+    fn default() -> Self {
+        Self {
+            menu: PetMenuConfig::default(),
+            bubble: BubbleConfig::default(),
+            touch_interaction_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,7 +624,6 @@ fn default_blocked_window_keywords() -> Vec<String> {
         "Incognito",
         "无痕",
         "隐私",
-        "Nihonco",
     ]
     .into_iter()
     .map(String::from)
@@ -644,6 +694,15 @@ pub struct SpeakerInfo {
     pub styles: Vec<SpeakerStyle>,
 }
 
+/// Chinese label mapping for a VOICEVOX speaker style name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceStyleLabel {
+    pub style_jp: String,
+    pub style_zh: String,
+}
+
 /// Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -655,6 +714,8 @@ pub struct VoicePersonaInfo {
     pub asset_id: String,
     pub vvm_file: String,
     pub featured: bool,
+    #[serde(default)]
+    pub style_names_zh: Vec<VoiceStyleLabel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,6 +765,7 @@ pub enum AsrBackendKind {
     Vulkan,
     Cuda,
     Cpu,
+    Cloud,
     Mock,
 }
 
@@ -1095,6 +1157,32 @@ pub enum ProviderModelKind {
     Chat,
     Vision,
     Tts,
+    Asr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct AssetPathsDto {
+    pub data_dir: String,
+    pub models_dir: String,
+    pub vvms_dir: String,
+    pub assets_dir: String,
+    #[serde(default)]
+    pub v1_whisper_candidate: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct BubbleGeometryDto {
+    pub width: u32,
+    pub height: u32,
+    pub offset_y: f32,
+    pub scale: f32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_area: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

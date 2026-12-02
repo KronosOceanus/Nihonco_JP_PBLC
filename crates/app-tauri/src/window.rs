@@ -5,9 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nihonco_core::config::{BUBBLE_OFFSET_Y_RANGE, BUBBLE_SCALE_RANGE};
+use nihonco_core::dto::{BubbleConfig, BubbleGeometryDto};
 use tauri::{
     App, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
@@ -20,15 +22,52 @@ mod drag;
 
 const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
+const BUBBLE_MIN_WIDTH: u32 = 200;
+const BUBBLE_MIN_HEIGHT: u32 = 90;
 pub const PET_CONFIG_UPDATED: &str = "pet-config-updated";
 
 pub fn notify_pet_ui_config(app: &AppHandle) -> tauri::Result<()> {
+    let _ = sync_bubble_from_config(app);
     app.emit_to("pet", PET_CONFIG_UPDATED, ())?;
+    let _ = app.emit_to("bubble", PET_CONFIG_UPDATED, ());
     app.emit_to("settings", "pet-ui-config-updated", ())
 }
 
 #[derive(Default)]
 struct PetDragState(Arc<AtomicBool>);
+
+#[derive(Clone, Copy, Debug)]
+struct BubbleAnchorGeometry {
+    width: u32,
+    height: u32,
+    offset_y: f32,
+    scale: f32,
+}
+
+impl From<&BubbleConfig> for BubbleAnchorGeometry {
+    fn from(cfg: &BubbleConfig) -> Self {
+        Self {
+            width: cfg.width,
+            height: cfg.height,
+            offset_y: cfg.offset_y,
+            scale: cfg.scale,
+        }
+    }
+}
+
+struct BubbleAnchorState {
+    visible: AtomicBool,
+    geometry: Mutex<BubbleAnchorGeometry>,
+}
+
+impl BubbleAnchorState {
+    fn new(cfg: &BubbleConfig) -> Self {
+        Self {
+            visible: AtomicBool::new(false),
+            geometry: Mutex::new(BubbleAnchorGeometry::from(cfg)),
+        }
+    }
+}
 
 pub fn init_windows(app: &App) -> tauri::Result<()> {
     app.manage(PetDragState::default());
@@ -36,12 +75,21 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     // scripts can never race IPC commands (`get_config`, `get_app_health`) during startup.
     let pet = ensure_window(app, "pet")?;
     let settings = ensure_window(app, "settings")?;
+    let bubble = ensure_window(app, "bubble")?;
     let path = app.path().app_config_dir()?.join("pet-window.state");
+
+    let config = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?;
+    app.manage(BubbleAnchorState::new(&config.pet_ui.bubble));
 
     if let Some(geometry) = Geometry::load(&path)? {
         geometry.restore(&pet)?;
     }
     app.manage(remember_geometry(
+        app.handle().clone(),
         &pet,
         path,
         app.state::<PetDragState>().0.clone(),
@@ -55,15 +103,21 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
             }
         }
     });
+    let bubble_for_close = bubble.clone();
+    bubble.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            match bubble_for_close.hide() {
+                Ok(()) => api.prevent_close(),
+                Err(err) => eprintln!("Could not hide the bubble window: {err}"),
+            }
+        }
+    });
 
-    let config = app
-        .state::<AppState>()
-        .core
-        .get_config()
-        .map_err(io::Error::other)?;
     pet.set_always_on_top(config.window.always_on_top)?;
+    bubble.set_always_on_top(config.window.always_on_top)?;
     pet.set_ignore_cursor_events(true)?;
     pet.show()?;
+    let _ = sync_bubble_to_pet(app.handle());
     Ok(())
 }
 
@@ -107,7 +161,8 @@ pub fn show_pet(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
     pet.unminimize()?;
     pet.show()?;
-    pet.set_focus()
+    pet.set_focus()?;
+    sync_bubble_visibility_with_pet(app, true)
 }
 
 pub fn reveal_pet(app: &AppHandle) -> tauri::Result<()> {
@@ -118,12 +173,13 @@ pub fn reveal_pet(app: &AppHandle) -> tauri::Result<()> {
     if !pet.is_visible()? {
         pet.show()?;
     }
-    Ok(())
+    sync_bubble_visibility_with_pet(app, true)
 }
 
 pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
     if pet.is_visible()? && !pet.is_minimized()? {
+        let _ = sync_bubble_visibility_with_pet(app, false);
         pet.hide()
     } else {
         show_pet(app)
@@ -132,7 +188,242 @@ pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
-    pet.set_always_on_top(!pet.is_always_on_top()?)
+    let next = !pet.is_always_on_top()?;
+    pet.set_always_on_top(next)?;
+    if let Some(bubble) = app.get_webview_window("bubble") {
+        let _ = bubble.set_always_on_top(next);
+    }
+    Ok(())
+}
+
+pub fn set_bubble_visible(app: &AppHandle, visible: bool) -> tauri::Result<BubbleGeometryDto> {
+    let state = app.state::<BubbleAnchorState>();
+    state.visible.store(visible, Ordering::Release);
+    let dto = sync_bubble_to_pet(app)?;
+    if let Some(bubble) = app.get_webview_window("bubble") {
+        let pet_visible = app
+            .get_webview_window("pet")
+            .and_then(|pet| Some(pet.is_visible().ok()? && !pet.is_minimized().ok()?))
+            .unwrap_or(false);
+        if visible && pet_visible {
+            if !bubble.is_visible()? {
+                bubble.show()?;
+            }
+        } else if bubble.is_visible()? {
+            bubble.hide()?;
+        }
+    }
+    Ok(dto)
+}
+
+pub fn set_bubble_geometry(
+    app: &AppHandle,
+    width: u32,
+    height: u32,
+    offset_y: f32,
+    scale: f32,
+    _recenter: bool,
+) -> tauri::Result<BubbleGeometryDto> {
+    {
+        let state = app.state::<BubbleAnchorState>();
+        if let Ok(mut geom) = state.geometry.lock() {
+            geom.width = width;
+            geom.height = height;
+            if offset_y.is_finite() {
+                geom.offset_y = offset_y;
+            }
+            if scale.is_finite() {
+                geom.scale = scale;
+            }
+        };
+    }
+    sync_bubble_to_pet(app)
+}
+
+pub fn get_bubble_geometry(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
+    let pet = get_window(app, "pet")?;
+    let (wa_w, wa_h) = monitor_logical_work_area(&pet)?;
+    let raw = app
+        .state::<BubbleAnchorState>()
+        .geometry
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(BubbleAnchorGeometry::from(&BubbleConfig::default()));
+    Ok(compute_clamped_bubble(
+        raw.width,
+        raw.height,
+        raw.offset_y,
+        raw.scale,
+        wa_w,
+        wa_h,
+    ))
+}
+
+pub fn sync_bubble_from_config(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
+    let cfg = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?;
+    {
+        let state = app.state::<BubbleAnchorState>();
+        if let Ok(mut geom) = state.geometry.lock() {
+            *geom = BubbleAnchorGeometry::from(&cfg.pet_ui.bubble);
+        };
+    }
+    sync_bubble_to_pet(app)
+}
+
+fn sync_bubble_visibility_with_pet(app: &AppHandle, pet_visible: bool) -> tauri::Result<()> {
+    let Some(bubble) = app.get_webview_window("bubble") else {
+        return Ok(());
+    };
+    let want_visible = app
+        .state::<BubbleAnchorState>()
+        .visible
+        .load(Ordering::Acquire);
+    if pet_visible && want_visible {
+        let _ = sync_bubble_to_pet(app);
+        if !bubble.is_visible()? {
+            bubble.show()?;
+        }
+    } else if bubble.is_visible()? {
+        bubble.hide()?;
+    }
+    Ok(())
+}
+
+pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
+    let pet = get_window(app, "pet")?;
+    let Some(bubble) = app.get_webview_window("bubble") else {
+        return get_bubble_geometry(app);
+    };
+    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    let (area_pos, area_size) = monitor_work_area(&pet)?;
+    let wa_w = (f64::from(area_size.width) / dpi).floor().max(640.0);
+    let wa_h = (f64::from(area_size.height) / dpi).floor().max(480.0);
+
+    let raw = app
+        .state::<BubbleAnchorState>()
+        .geometry
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(BubbleAnchorGeometry::from(&BubbleConfig::default()));
+    let clamped = compute_clamped_bubble(raw.width, raw.height, raw.offset_y, raw.scale, wa_w, wa_h);
+
+    let bubble_phys_size = PhysicalSize::new(
+        (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
+        (f64::from(clamped.height) * dpi).round().max(1.0) as u32,
+    );
+    if bubble.inner_size().ok() != Some(bubble_phys_size) {
+        let _ = bubble.set_size(bubble_phys_size);
+    }
+
+    if let Some(pet_geom) = Geometry::capture(&pet)? {
+        let offset_y_phys = (f64::from(clamped.offset_y) * dpi).round() as i32;
+        let pos = compute_bubble_physical_position(
+            pet_geom.position,
+            pet_geom.size,
+            bubble_phys_size,
+            offset_y_phys,
+            area_pos,
+            area_size,
+        );
+        if bubble.outer_position().ok() != Some(pos) {
+            let _ = bubble.set_position(pos);
+        }
+    }
+    Ok(clamped)
+}
+
+fn monitor_work_area(
+    pet: &WebviewWindow,
+) -> tauri::Result<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    let monitor = pet.current_monitor()?.or(pet.primary_monitor()?);
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        Ok((area.position, area.size))
+    } else {
+        Ok((PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)))
+    }
+}
+
+fn monitor_logical_work_area(pet: &WebviewWindow) -> tauri::Result<(f64, f64)> {
+    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
+    let (_, area_size) = monitor_work_area(pet)?;
+    Ok((
+        (f64::from(area_size.width) / dpi).floor().max(640.0),
+        (f64::from(area_size.height) / dpi).floor().max(480.0),
+    ))
+}
+
+fn compute_clamped_bubble(
+    width: u32,
+    height: u32,
+    offset_y: f32,
+    scale: f32,
+    wa_w: f64,
+    wa_h: f64,
+) -> BubbleGeometryDto {
+    let min_area = f64::from(BUBBLE_MIN_WIDTH * BUBBLE_MIN_HEIGHT);
+    let max_area = ((wa_w * wa_h) / 8.0).max(min_area);
+    let max_width = (wa_w * 0.55).clamp(260.0, 1400.0).floor() as u32;
+    let max_height = (wa_h * 0.55).clamp(160.0, 900.0).floor() as u32;
+
+    let mut w = width.clamp(BUBBLE_MIN_WIDTH, max_width);
+    let mut h = height.clamp(BUBBLE_MIN_HEIGHT, max_height);
+    let area = f64::from(w) * f64::from(h);
+    if area > max_area {
+        let ratio = (max_area / area).sqrt();
+        w = ((f64::from(w) * ratio).floor() as u32).clamp(BUBBLE_MIN_WIDTH, max_width);
+        h = ((f64::from(h) * ratio).floor() as u32).clamp(BUBBLE_MIN_HEIGHT, max_height);
+        let max_area_u32 = max_area.floor() as u32;
+        if u64::from(w) * u64::from(h) > u64::from(max_area_u32) {
+            if w == BUBBLE_MIN_WIDTH {
+                h = (max_area_u32 / w).clamp(BUBBLE_MIN_HEIGHT, max_height);
+            } else {
+                w = (max_area_u32 / h).clamp(BUBBLE_MIN_WIDTH, max_width);
+            }
+        }
+    }
+
+    BubbleGeometryDto {
+        width: w,
+        height: h,
+        offset_y: if offset_y.is_finite() {
+            offset_y.clamp(BUBBLE_OFFSET_Y_RANGE.0, BUBBLE_OFFSET_Y_RANGE.1)
+        } else {
+            0.0
+        },
+        scale: if scale.is_finite() {
+            scale.clamp(BUBBLE_SCALE_RANGE.0, BUBBLE_SCALE_RANGE.1)
+        } else {
+            1.0
+        },
+        max_width,
+        max_height,
+        max_area: max_area.floor() as u32,
+    }
+}
+
+fn compute_bubble_physical_position(
+    pet_pos: PhysicalPosition<i32>,
+    pet_size: PhysicalSize<u32>,
+    bubble_size: PhysicalSize<u32>,
+    offset_y_phys: i32,
+    area_pos: PhysicalPosition<i32>,
+    area_size: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let pet_center_x = pet_pos.x + (pet_size.width as i32) / 2;
+    let raw_x = pet_center_x - (bubble_size.width as i32) / 2;
+    let max_x = area_pos.x + area_size.width.saturating_sub(bubble_size.width) as i32;
+    let x = raw_x.clamp(area_pos.x, max_x.max(area_pos.x));
+
+    let head_overlap = (f64::from(pet_size.height) * 0.05).round() as i32;
+    let raw_y = pet_pos.y + head_overlap - (bubble_size.height as i32) + offset_y_phys;
+    let max_y = area_pos.y + area_size.height.saturating_sub(bubble_size.height) as i32;
+    let y = raw_y.clamp(area_pos.y, max_y.max(area_pos.y));
+    PhysicalPosition::new(x, y)
 }
 
 pub fn quit(app: &AppHandle) {
@@ -198,16 +489,33 @@ pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Resul
         pet.set_ignore_cursor_events(false)?;
         let outer = pet.outer_position()?;
         let inner = pet.inner_position()?;
+        let linked = app
+            .get_webview_window("bubble")
+            .and_then(|bubble| {
+                if !bubble.is_visible().ok()? {
+                    return None;
+                }
+                let bpos = bubble.outer_position().ok()?;
+                let hwnd = bubble.hwnd().ok()?.0 as isize;
+                Some(drag::LinkedWindow {
+                    hwnd,
+                    dx: bpos.x - outer.x,
+                    dy: bpos.y - outer.y,
+                })
+            });
         let result = drag::follow_cursor(
             pet.hwnd()?.0 as isize,
             grab_x + f64::from(inner.x - outer.x),
             grab_y + f64::from(inner.y - outer.y),
+            linked,
         );
 
         // The native moves are posted to the window thread. Capture the final geometry there.
         let writer = app.state::<GeometryWriter>().inner().clone();
+        let app_for_sync = app.clone();
         let (send, receive) = mpsc::sync_channel(1);
         app.run_on_main_thread(move || {
+            let _ = sync_bubble_to_pet(&app_for_sync);
             if send.send(writer.flush(&pet)).is_err() {
                 eprintln!("Pet drag finished after its geometry receiver closed");
             }
@@ -229,7 +537,9 @@ pub fn resize_pet(app: &AppHandle, width: u32, height: u32) -> tauri::Result<()>
     get_window(app, "pet")?.set_size(LogicalSize::new(
         width.max(MIN_WIDTH),
         height.max(MIN_HEIGHT),
-    ))
+    ))?;
+    let _ = sync_bubble_to_pet(app);
+    Ok(())
 }
 
 pub fn move_pet_with_cursor(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Result<()> {
@@ -243,6 +553,7 @@ pub fn move_pet_with_cursor(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri:
     );
     if position != outer {
         pet.set_position(position)?;
+        let _ = sync_bubble_to_pet(app);
     }
     Ok(())
 }
@@ -300,7 +611,9 @@ pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<()> {
         ),
     );
     pet.set_size(size)?;
-    pet.set_position(position)
+    pet.set_position(position)?;
+    let _ = sync_bubble_to_pet(app);
+    Ok(())
 }
 
 fn zoom_origin(cursor: f64, origin: i32, old_size: f64, size: u32, edge: i32, extent: u32) -> i32 {
@@ -419,6 +732,7 @@ impl GeometryWriter {
 }
 
 fn remember_geometry(
+    app: AppHandle,
     pet: &WebviewWindow,
     path: PathBuf,
     dragging: Arc<AtomicBool>,
@@ -465,6 +779,7 @@ fn remember_geometry(
             if let Err(err) = event_writer.flush(&window) {
                 eprintln!("Could not record pet geometry: {err}");
             }
+            let _ = sync_bubble_visibility_with_pet(&app, false);
             if let Err(err) = window.hide() {
                 eprintln!("Could not hide the pet window: {err}");
             }
@@ -473,6 +788,7 @@ fn remember_geometry(
             if dragging.load(Ordering::Acquire) {
                 return;
             }
+            let _ = sync_bubble_to_pet(&app);
             let result = (|| -> tauri::Result<()> {
                 if let Some(geometry) = Geometry::capture(&window)? {
                     event_writer
@@ -508,5 +824,27 @@ mod tests {
         })();
         let cleanup = fs::remove_file(path);
         result.and(cleanup)
+    }
+
+    #[test]
+    fn bubble_clamps_to_eighth_of_monitor_area_and_centers_horizontally() {
+        // 1920x1040 work area -> 1/8 = 249,600 px^2
+        let clamped = compute_clamped_bubble(1000, 600, 0.0, 1.5, 1920.0, 1040.0);
+        assert!(clamped.width >= BUBBLE_MIN_WIDTH);
+        assert!(clamped.height >= BUBBLE_MIN_HEIGHT);
+        assert!(u64::from(clamped.width) * u64::from(clamped.height) <= u64::from(clamped.max_area));
+
+        let pos = compute_bubble_physical_position(
+            PhysicalPosition::new(800, 500),
+            PhysicalSize::new(420, 540),
+            PhysicalSize::new(360, 220),
+            0,
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1040),
+        );
+        // Pet center X = 800 + 210 = 1010 -> bubble X = 1010 - 180 = 830
+        assert_eq!(pos.x, 830);
+        // Bubble bottom sits slightly above pet top (head_overlap = 27) -> 500 + 27 - 220 = 307
+        assert_eq!(pos.y, 307);
     }
 }

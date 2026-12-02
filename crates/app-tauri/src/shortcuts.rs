@@ -391,6 +391,13 @@ pub fn handle(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
 }
 
 fn emit_recording(app: &AppHandle, pressed: bool, reveal: bool) {
+    if pressed
+        && app
+            .try_state::<AppState>()
+            .is_some_and(|state| state.is_mic_warming_up())
+    {
+        return;
+    }
     let result = if pressed && reveal {
         window::reveal_pet(app)
     } else {

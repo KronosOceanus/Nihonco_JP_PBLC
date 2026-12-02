@@ -18,8 +18,11 @@ use url::Url;
 use crate::wav::{decode_wav, postprocess_tts_wav};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const DEFAULT_CLOUD_MODEL: &str = "gpt-4o-mini-tts";
 const DEFAULT_CLOUD_VOICE: &str = "coral";
+const DEFAULT_DASHSCOPE_FEMALE_VOICE: &str = "longanlingxin";
+const DEFAULT_DASHSCOPE_MALE_VOICE: &str = "longanlufeng";
 
 const BUILTIN_VOICES: &[(&str, &str)] = &[
     ("coral", "Coral（自然活泼女声）"),
@@ -33,6 +36,11 @@ const BUILTIN_VOICES: &[(&str, &str)] = &[
     ("echo", "Echo（温和男声）"),
     ("onyx", "Onyx（低沉男声）"),
     ("fable", "Fable（轻快故事感）"),
+];
+
+const DASHSCOPE_VOICES: &[(&str, &str)] = &[
+    ("longanlingxin", "龙安灵心（温柔知心女声）"),
+    ("longanlufeng", "龙安鲁风（明亮开朗男声）"),
 ];
 
 #[derive(Debug, Clone)]
@@ -76,6 +84,7 @@ pub struct CloudAiTtsEngine {
     api_key: String,
     model: String,
     default_voice: String,
+    dashscope_mode: bool,
     postprocess_wav: bool,
     client: Client,
 }
@@ -90,6 +99,38 @@ struct SpeechRequest<'a> {
     speed: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct DashScopeSpeechRequest<'a> {
+    model: &'a str,
+    input: DashScopeSpeechInput<'a>,
+}
+
+#[derive(Serialize)]
+struct DashScopeSpeechInput<'a> {
+    text: &'a str,
+    voice: &'a str,
+    format: &'static str,
+    sample_rate: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+struct DashScopeSpeechResponse {
+    output: Option<DashScopeSpeechOutput>,
+}
+
+#[derive(serde::Deserialize)]
+struct DashScopeSpeechOutput {
+    audio: Option<DashScopeSpeechAudio>,
+}
+
+#[derive(serde::Deserialize)]
+struct DashScopeSpeechAudio {
+    url: Option<String>,
+    data: Option<String>,
 }
 
 impl CloudAiTtsEngine {
@@ -118,6 +159,8 @@ impl CloudAiTtsEngine {
             return Err(CoreError::Config("云端 AI 语音音色不能为空".into()));
         }
 
+        let dashscope_mode = is_dashscope_tts(&parsed, &model);
+
         let mut builder = Client::builder().timeout(config.timeout);
         if is_loopback(&parsed) {
             builder = builder.no_proxy();
@@ -131,21 +174,45 @@ impl CloudAiTtsEngine {
             api_key,
             model,
             default_voice,
+            dashscope_mode,
             postprocess_wav: config.postprocess_wav,
             client,
         })
     }
 
     fn speech_url(&self) -> String {
+        if self.dashscope_mode {
+            if self.base_url.ends_with("/SpeechSynthesizer") {
+                return self.base_url.clone();
+            }
+            if let Ok(parsed) = Url::parse(&self.base_url) {
+                let mut origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+                if let Some(port) = parsed.port() {
+                    origin.push_str(&format!(":{port}"));
+                }
+                return format!("{origin}/api/v1/services/audio/tts/SpeechSynthesizer");
+            }
+        }
         if self.base_url.ends_with("/audio/speech") {
             self.base_url.clone()
+        } else if let Ok(parsed) = Url::parse(&self.base_url) {
+            if parsed.path().is_empty() || parsed.path() == "/" {
+                format!("{}/v1/audio/speech", self.base_url)
+            } else {
+                format!("{}/audio/speech", self.base_url)
+            }
         } else {
             format!("{}/audio/speech", self.base_url)
         }
     }
 
     fn known_voices(&self) -> Vec<(&str, String)> {
-        let mut voices: Vec<(&str, String)> = BUILTIN_VOICES
+        let presets = if self.dashscope_mode {
+            DASHSCOPE_VOICES
+        } else {
+            BUILTIN_VOICES
+        };
+        let mut voices: Vec<(&str, String)> = presets
             .iter()
             .map(|(id, label)| (*id, (*label).to_string()))
             .collect();
@@ -159,19 +226,108 @@ impl CloudAiTtsEngine {
     }
 
     fn resolve_voice<'a>(&'a self, req: &'a TtsRequest) -> &'a str {
-        if let Some(override_voice) = req
+        let raw = if let Some(override_voice) = req
             .voice_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return override_voice;
+            override_voice
+        } else {
+            let voices = self.known_voices();
+            voices
+                .get(req.speaker_id as usize)
+                .map(|(id, _)| *id)
+                .unwrap_or(self.default_voice.as_str())
+        };
+        if self.dashscope_mode {
+            map_openai_voice_for_dashscope(raw)
+        } else {
+            raw
         }
-        let voices = self.known_voices();
-        voices
-            .get(req.speaker_id as usize)
-            .map(|(id, _)| *id)
-            .unwrap_or(self.default_voice.as_str())
+    }
+
+    fn synthesize_dashscope(
+        &self,
+        text: &str,
+        voice: &str,
+        instructions: Option<&str>,
+    ) -> CoreResult<Vec<u8>> {
+        let payload = DashScopeSpeechRequest {
+            model: &self.model,
+            input: DashScopeSpeechInput {
+                text,
+                voice,
+                format: "wav",
+                sample_rate: 24_000,
+                instruction: instructions,
+            },
+        };
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| CoreError::Tts(format!("序列化百炼语音请求失败：{e}")))?;
+
+        let resp = self
+            .client
+            .post(self.speech_url())
+            .bearer_auth(&self.api_key)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let detail = read_error_detail(resp);
+            return Err(CoreError::Tts(format_http_status_error(
+                status,
+                detail.as_deref(),
+            )));
+        }
+
+        let mut json_bytes = Vec::new();
+        resp.take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut json_bytes)
+            .map_err(|e| CoreError::Tts(format!("读取百炼语音响应失败：{e}")))?;
+        let parsed: DashScopeSpeechResponse = serde_json::from_slice(&json_bytes)
+            .map_err(|e| CoreError::Tts(format!("解析百炼语音响应失败：{e}")))?;
+        let audio = parsed
+            .output
+            .and_then(|o| o.audio)
+            .ok_or_else(|| CoreError::Tts("百炼语音服务未返回音频对象".into()))?;
+
+        if let Some(url) = audio.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let audio_resp = self
+                .client
+                .get(url)
+                .send()
+                .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+            let audio_status = audio_resp.status();
+            if !audio_status.is_success() {
+                let detail = read_error_detail(audio_resp);
+                return Err(CoreError::Tts(format_http_status_error(
+                    audio_status,
+                    detail.as_deref(),
+                )));
+            }
+            let mut wav = Vec::new();
+            audio_resp
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_to_end(&mut wav)
+                .map_err(|e| CoreError::Tts(format!("下载百炼 WAV 音频失败：{e}")))?;
+            return Ok(wav);
+        }
+
+        if let Some(b64) = audio
+            .data
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return decode_base64_standard(b64)
+                .map_err(|e| CoreError::Tts(format!("解码百炼音频数据失败：{e}")));
+        }
+
+        Err(CoreError::Tts("百炼语音服务未返回有效的音频地址或数据".into()))
     }
 }
 
@@ -214,36 +370,45 @@ impl TtsEngine for CloudAiTtsEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let payload = SpeechRequest {
-            model: &self.model,
-            input: text,
-            voice,
-            response_format: "wav",
-            speed,
-            instructions,
+        let wav = if self.dashscope_mode {
+            self.synthesize_dashscope(text, voice, instructions)?
+        } else {
+            let payload = SpeechRequest {
+                model: &self.model,
+                input: text,
+                voice,
+                response_format: "wav",
+                speed,
+                instructions,
+            };
+
+            let body = serde_json::to_vec(&payload)
+                .map_err(|e| CoreError::Tts(format!("序列化云端语音请求失败：{e}")))?;
+
+            let resp = self
+                .client
+                .post(self.speech_url())
+                .bearer_auth(&self.api_key)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let detail = read_error_detail(resp);
+                return Err(CoreError::Tts(format_http_status_error(
+                    status,
+                    detail.as_deref(),
+                )));
+            }
+
+            let mut wav = Vec::new();
+            resp.take(MAX_RESPONSE_BYTES + 1)
+                .read_to_end(&mut wav)
+                .map_err(|e| CoreError::Tts(format!("读取云端语音数据失败：{e}")))?;
+            wav
         };
-
-        let body = serde_json::to_vec(&payload)
-            .map_err(|e| CoreError::Tts(format!("序列化云端语音请求失败：{e}")))?;
-
-        let resp = self
-            .client
-            .post(self.speech_url())
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(CoreError::Tts(format_http_status_error(status)));
-        }
-
-        let mut wav = Vec::new();
-        resp.take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut wav)
-            .map_err(|e| CoreError::Tts(format!("读取云端语音数据失败：{e}")))?;
 
         if wav.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(CoreError::Tts("云端语音返回体积超过 16 MiB 上限".into()));
@@ -267,6 +432,103 @@ impl TtsEngine for CloudAiTtsEngine {
     }
 }
 
+fn is_dashscope_tts(url: &Url, model: &str) -> bool {
+    if url.path().ends_with("/SpeechSynthesizer") {
+        return true;
+    }
+    let is_aliyun = url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("aliyuncs.com") || h.to_ascii_lowercase().ends_with(".aliyuncs.com"));
+    if !is_aliyun {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("qwen") || lower.starts_with("cosyvoice") || lower.contains("tts")
+}
+
+fn map_openai_voice_for_dashscope(voice: &str) -> &str {
+    match voice.to_ascii_lowercase().as_str() {
+        "coral" | "nova" | "shimmer" | "sage" | "alloy" | "ballad" | "verse" | "fable" => {
+            DEFAULT_DASHSCOPE_FEMALE_VOICE
+        }
+        "ash" | "echo" | "onyx" => DEFAULT_DASHSCOPE_MALE_VOICE,
+        _ => voice,
+    }
+}
+
+fn read_error_detail(resp: reqwest::blocking::Response) -> Option<String> {
+    let mut buf = Vec::new();
+    let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut buf);
+    extract_safe_error_detail(&buf)
+}
+
+pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(body).ok()?.trim();
+    if raw.is_empty() || raw.starts_with("<!") || raw.starts_with("<html") {
+        return None;
+    }
+    let extracted = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        val.get("error")
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+            .or_else(|| val.get("detail").and_then(|m| m.as_str()))
+            .map(str::to_string)
+    } else {
+        Some(raw.to_string())
+    }?;
+    let cleaned: String = extracted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty()
+        || collapsed.contains("sk-")
+        || collapsed.to_ascii_lowercase().contains("bearer ")
+    {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(180).collect();
+    Some(truncated)
+}
+
+fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 长度无效".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err("base64 含非法字符".into()),
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad < 1 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
 fn is_loopback(url: &Url) -> bool {
     matches!(
         url.host_str(),
@@ -284,18 +546,26 @@ fn sanitize_network_error(err: &reqwest::Error) -> String {
     }
 }
 
-fn format_http_status_error(status: StatusCode) -> String {
+fn format_http_status_error(status: StatusCode, detail: Option<&str>) -> String {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            format!("云端语音鉴权失败（HTTP {}），请检查 API Key 与模型权限", status.as_u16())
+            format!(
+                "云端语音鉴权失败（HTTP {}），请检查 API Key 与模型权限",
+                status.as_u16()
+            )
         }
-        StatusCode::NOT_FOUND => {
-            "云端语音接口不存在（HTTP 404），请检查 Base URL（通常以 /v1 结尾）和模型名".into()
-        }
-        StatusCode::TOO_MANY_REQUESTS => {
-            "云端语音请求触发限流（HTTP 429），请稍后重试".into()
-        }
-        _ => format!("云端语音服务返回错误（HTTP {}）", status.as_u16()),
+        StatusCode::NOT_FOUND => match detail {
+            Some(msg) => format!("云端语音接口不存在（HTTP 404：{msg}），请检查 Base URL 和模型名"),
+            None => "云端语音接口不存在（HTTP 404），请检查 Base URL（通常以 /v1 结尾）和模型名".into(),
+        },
+        StatusCode::TOO_MANY_REQUESTS => match detail {
+            Some(msg) => format!("云端语音请求触发限流（HTTP 429：{msg}），请稍后重试"),
+            None => "云端语音请求触发限流（HTTP 429），请稍后重试".into(),
+        },
+        _ => match detail {
+            Some(msg) => format!("云端语音服务返回错误（HTTP {}：{msg}）", status.as_u16()),
+            None => format!("云端语音服务返回错误（HTTP {}）", status.as_u16()),
+        },
     }
 }
 
@@ -466,5 +736,166 @@ mod tests {
         assert!(msg.contains("401"));
         assert!(!msg.contains("sk-very-secret-key"));
         assert!(!msg.contains("upstream-secret-token-leak"));
+    }
+
+    #[test]
+    fn cloud_ai_tts_surfaces_safe_http_400_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut drain = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut drain);
+            let body = r#"{"code":"InvalidParameter","message":"unsupported voice Cherry"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+            format!("http://{addr}/v1"),
+            "sk-test-key",
+            None,
+            None,
+        ))
+        .unwrap();
+        let err = engine
+            .synthesize(&TtsRequest {
+                text: "テスト".into(),
+                speaker_id: 0,
+                speed_scale: None,
+                pitch_scale: None,
+                intonation_scale: None,
+                volume_scale: None,
+                emotion_hint: None,
+                voice_override: None,
+            })
+            .expect_err("400 should fail");
+        server.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 400"));
+        assert!(msg.contains("unsupported voice Cherry"));
+    }
+
+    #[test]
+    fn dashscope_tts_roundtrip_fetches_wav_url_and_maps_default_voice() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let body_slot = captured_body.clone();
+
+        let server = thread::spawn(move || {
+            // Request 1: POST SpeechSynthesizer -> returns JSON with WAV URL
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                reader.read_exact(&mut body_bytes).unwrap();
+                *body_slot.lock().unwrap() = String::from_utf8_lossy(&body_bytes).into_owned();
+
+                let json = format!(
+                    r#"{{"output":{{"audio":{{"url":"http://{addr}/result.wav"}}}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            // Request 2: GET /result.wav -> returns WAV bytes
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let pcm: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+                let wav = encode_wav_pcm16(&pcm, 24_000);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&wav).unwrap();
+            }
+        });
+
+        let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+            format!("http://{addr}/api/v1/services/audio/tts/SpeechSynthesizer"),
+            "sk-sp-test",
+            Some("qwen-audio-3.0-tts-plus".into()),
+            Some("nova".into()),
+        ))
+        .expect("dashscope engine");
+
+        let wav = engine
+            .synthesize(&TtsRequest {
+                text: "こんにちは".into(),
+                speaker_id: 0,
+                speed_scale: None,
+                pitch_scale: None,
+                intonation_scale: None,
+                volume_scale: None,
+                emotion_hint: Some("明るく優しく".into()),
+                voice_override: Some("nova".into()),
+            })
+            .expect("dashscope synthesize");
+        server.join().unwrap();
+
+        let sent: serde_json::Value =
+            serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+        assert_eq!(sent["model"], "qwen-audio-3.0-tts-plus");
+        assert_eq!(sent["input"]["voice"], "longanlingxin");
+        assert_eq!(sent["input"]["format"], "wav");
+        assert_eq!(sent["input"]["instruction"], "明るく優しく");
+
+        let decoded = decode_wav(&wav).expect("valid decoded wav");
+        assert_eq!(decoded.sample_rate, 24_000);
+    }
+
+    #[test]
+    fn dashscope_url_rewrites_compatible_mode_to_speech_synthesizer() {
+        let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "sk-sp-test",
+            Some("qwen-audio-3.0-tts-plus".into()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            engine.speech_url(),
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+        );
     }
 }
