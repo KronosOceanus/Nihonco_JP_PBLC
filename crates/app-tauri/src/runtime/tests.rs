@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
@@ -51,6 +51,7 @@ fn app_state(dir: &Path) -> AppState {
         avatar_frame_rates_path: dir.join("avatar-frame-rates.state"),
         avatar_frame_rates: Mutex::new(DEFAULT_AVATAR_FRAME_RATES),
         tts_idle_secs: Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs)),
+        screen_peek: Default::default(),
         tokenizer_ready: false,
     }
 }
@@ -422,4 +423,225 @@ fn http_tts_switch_probes_and_keeps_last_engine_on_failure() {
     let builtin = state.update_config(builtin, Some("voice")).unwrap();
     assert_eq!(builtin.tts.speaker_id, TtsConfig::default().speaker_id);
     assert_eq!(state.health().unwrap().tts_engine_id, "mock-tts");
+}
+
+#[test]
+fn vvm_directory_uses_any_real_model_file_in_the_user_catalog() {
+    let dir = TestDir::new();
+    let bundled = dir.0.join("bundled");
+    let user = dir.0.join("user");
+    let selected = || select_vvm_dir(bundled.clone(), user.clone()).unwrap();
+    assert_eq!(selected(), bundled);
+    fs::create_dir_all(user.join("directory.vvm")).unwrap();
+    fs::write(user.join("15.vvm.part"), []).unwrap();
+    assert_eq!(selected(), bundled);
+    fs::write(user.join("another.VVM"), []).unwrap();
+    fs::write(user.join("extra.vvm"), []).unwrap();
+    assert_eq!(selected(), user);
+}
+
+#[test]
+fn cloud_tts_hot_switch_uses_inherited_settings_and_rolls_back() {
+    use nihonco_core::dto::{
+        ScreenCaptureScope, ScreenPeekStyle, TtsResolveRequest, VoiceRouteRule,
+    };
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut cfg = state.core.get_config().unwrap();
+    cfg.tts.mode = TtsProviderMode::CloudAi;
+    assert!(state.update_config(cfg.clone(), Some("voice")).is_err());
+    assert_eq!(state.health().unwrap().tts_engine_id, "mock-tts");
+
+    cfg.llm.api_key = "local-test-key".into();
+    state.update_config(cfg.clone(), Some("llm")).unwrap();
+    cfg.tts.cloud_voice = Some("local-test-voice".into());
+    cfg.tts.cloud_model = Some("local-test-model".into());
+    cfg.tts.pitch_scale = 0.06;
+    cfg.tts.intonation_scale = 1.35;
+    cfg.tts.volume_scale = 0.7;
+    cfg.tts.auto_emotion_style = false;
+    cfg.tts.voice_rules.push(VoiceRouteRule {
+        mode: Some("chat".into()),
+        ..Default::default()
+    });
+    let cloud = state.update_config(cfg, Some("voice")).unwrap();
+    assert_eq!(state.health().unwrap().tts_engine_id, "cloud-ai-tts");
+    assert_eq!(
+        state.core.list_tts_speakers().unwrap()[0].styles[0].name,
+        "local-test-voice"
+    );
+
+    let (listener, address) = local_http();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with("POST /v1/audio/speech HTTP/"));
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer local-test-key"));
+        let length = lower
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains(r#""voice":"local-test-voice""#), "{body}");
+        assert!(body.contains(r#""model":"local-test-model""#), "{body}");
+        assert!(body.contains(r#""instructions":""#), "{body}");
+        let wav = nihonco_audio::wav::encode_wav_pcm16(&[0.25; 4800], 24_000);
+        let mut stream = reader.into_inner();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len()).unwrap();
+        stream.write_all(&wav).unwrap();
+    });
+
+    let mut next = cloud;
+    next.llm.base_url = format!("{address}/v1");
+    let active = state.update_config(next, Some("llm")).unwrap();
+    let request = state
+        .core
+        .resolve_tts_request(&TtsResolveRequest {
+            text: "こんにちは".into(),
+            mode: Some("chat".into()),
+            scene_id: None,
+            expression: Some("happy".into()),
+        })
+        .unwrap();
+    let response = state.core.synthesize_tts(&request).unwrap();
+    assert_eq!(response.engine_id, "cloud-ai-tts");
+    assert!(response.wav_base64.starts_with("UklGR"));
+    server.join().unwrap();
+
+    let mut invalid = active.clone();
+    invalid.llm.api_key.clear();
+    assert!(state.update_config(invalid, Some("llm")).is_err());
+    let mut invalid = active.clone();
+    invalid.tts.cloud_base_url = Some("invalid-url".into());
+    assert!(state.update_config(invalid, Some("voice")).is_err());
+    assert_eq!(state.health().unwrap().tts_engine_id, "cloud-ai-tts");
+    assert_eq!(
+        state.core.get_config().unwrap().llm.api_key,
+        "local-test-key"
+    );
+
+    let mut next = active;
+    next.screen_peek.auto_enabled = true;
+    next.screen_peek.auto_interval_mins = 10;
+    next.screen_peek.capture_scope = ScreenCaptureScope::PrimaryScreen;
+    next.screen_peek.style = ScreenPeekStyle::StudyTutor;
+    next.screen_peek.send_window_title = false;
+    next.screen_peek.vision_api_key = Some("vision-local-test".into());
+    next.screen_peek.vision_base_url = Some(format!("{address}/v1"));
+    next.screen_peek.vision_model = Some("vision-model".into());
+    next.screen_peek
+        .blocked_window_keywords
+        .push("secret test".into());
+    state
+        .update_config(next.clone(), Some("screenPeek"))
+        .unwrap();
+    let saved = config::load(&state.config_path).unwrap();
+    assert_eq!(saved.llm.api_key, "local-test-key");
+    assert_eq!(saved.tts.mode, TtsProviderMode::CloudAi);
+    assert_eq!(saved.tts.cloud_voice.as_deref(), Some("local-test-voice"));
+    assert!(saved.tts.cloud_base_url.is_none());
+    assert_eq!(saved.tts.pitch_scale, 0.06);
+    assert_eq!(saved.tts.intonation_scale, 1.35);
+    assert_eq!(saved.tts.volume_scale, 0.7);
+    assert!(!saved.tts.auto_emotion_style);
+    assert_eq!(saved.tts.voice_rules.len(), 1);
+    assert!(saved.screen_peek.auto_enabled && !saved.screen_peek.send_window_title);
+    assert_eq!(saved.screen_peek.auto_interval_mins, 10);
+    assert_eq!(
+        saved.screen_peek.capture_scope,
+        ScreenCaptureScope::PrimaryScreen
+    );
+    assert_eq!(saved.screen_peek.style, ScreenPeekStyle::StudyTutor);
+    assert_eq!(
+        saved.screen_peek.vision_base_url,
+        next.screen_peek.vision_base_url
+    );
+    assert_eq!(
+        saved.screen_peek.vision_api_key,
+        next.screen_peek.vision_api_key
+    );
+    assert_eq!(
+        saved.screen_peek.vision_model,
+        next.screen_peek.vision_model
+    );
+    assert_eq!(
+        saved.screen_peek.blocked_window_keywords,
+        next.screen_peek.blocked_window_keywords
+    );
+    next.screen_peek.auto_interval_mins = 4;
+    assert!(state.update_config(next, Some("screenPeek")).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a second official VVM and the native VOICEVOX runtime"]
+fn voicevox_hot_reload_synthesizes_two_installed_models_with_prosody() {
+    use nihonco_core::dto::TtsResolveRequest;
+
+    let dir = TestDir::new();
+    let mut state = app_state(&dir.0);
+    state.runtime_root = std::env::var_os("NIHONCO_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime"));
+    let extra = PathBuf::from(std::env::var_os("NIHONCO_TEST_EXTRA_VVM").unwrap());
+    let user_models = user_vvm_dir(&state.user_data);
+    fs::create_dir_all(&user_models).unwrap();
+    fs::copy(extra, user_models.join("extra.vvm")).unwrap();
+    state.reload_asset_engine(AssetKind::VoicevoxVvm).unwrap();
+    let first = state.core.get_config().unwrap().tts.speaker_id;
+    assert_ne!(first, 46);
+    assert_eq!(
+        first,
+        config::load(&state.config_path).unwrap().tts.speaker_id
+    );
+    let initial_catalog = state.core.list_tts_speakers().unwrap();
+
+    let bundled = VoicevoxConfig::from_runtime_root(state.runtime_root.join("voicevox")).vvm_dir;
+    fs::copy(bundled.join("15.vvm"), user_models.join("15.vvm")).unwrap();
+    state.reload_asset_engine(AssetKind::VoicevoxVvm).unwrap();
+    let expanded = state.core.list_tts_speakers().unwrap();
+    assert!(expanded.len() > initial_catalog.len());
+    assert_eq!(state.core.get_config().unwrap().tts.speaker_id, first);
+    let synthesize = |speaker_id, pitch, intonation| {
+        let mut cfg = state.core.get_config().unwrap();
+        cfg.tts.speaker_id = speaker_id;
+        cfg.tts.pitch_scale = pitch;
+        cfg.tts.intonation_scale = intonation;
+        state.update_config(cfg, Some("voice")).unwrap();
+        let req = state
+            .core
+            .resolve_tts_request(&TtsResolveRequest {
+                text: "日本語の練習を続けましょう。".into(),
+                mode: None,
+                scene_id: None,
+                expression: None,
+            })
+            .unwrap();
+        let result = state.core.synthesize_tts(&req).unwrap();
+        assert_eq!(result.engine_id, "voicevox-core-0.16");
+        assert!(result.duration_ms > 300);
+        result.wav_base64
+    };
+    let extra_wav = synthesize(first, 0.0, 1.0);
+    let sayo_wav = synthesize(46, 0.0, 1.0);
+    let adjusted = synthesize(46, 0.1, 1.4);
+    assert!(extra_wav != sayo_wav);
+    assert!(sayo_wav != adjusted);
 }

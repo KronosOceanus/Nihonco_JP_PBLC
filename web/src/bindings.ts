@@ -25,7 +25,9 @@ export const commands = {
 	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
-	listTtsSpeakers: (externalUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl }, options),
+	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
+	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
+	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
 	unloadIdleTts: (options?: InvokeOptions) => __TAURI_INVOKE<null>("unload_idle_tts", undefined, options),
@@ -37,6 +39,7 @@ export const commands = {
 	tokenizeJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<Token[]>("tokenize_jp", { text }, options),
 	furiganaJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<RubySpan_Serialize[]>("furigana_jp", { text }, options),
 	runChatTurn: (req: ChatTurnRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ChatTurnResponse_Serialize>("run_chat_turn", { req }, options),
+	captureAndPeekScreen: (userHint: string | null, auto: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ScreenPeekResponse_Serialize | null>("capture_and_peek_screen", { userHint, auto }, options),
 	lookupWord: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<LookupResult_Serialize>("lookup_word", { query }, options),
 	enrichWord: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<LookupResult_Serialize>("enrich_word", { query }, options),
 	listScenes: (options?: InvokeOptions) => __TAURI_INVOKE<ScenePresets>("list_scenes", undefined, options),
@@ -606,7 +609,47 @@ export type ScreenPeekConfig_Serialize = {
 	blockedWindowKeywords: string[],
 };
 
+export type ScreenPeekResponse = ScreenPeekResponse_Serialize | ScreenPeekResponse_Deserialize;
+
+export type ScreenPeekResponse_Deserialize = {
+	turnId: string,
+	replyJp: string,
+	replyZh: string,
+	speechText: string,
+	ruby: RubySpan_Deserialize[],
+	vocabPicks: ScreenVocabPick_Deserialize[],
+	expression?: string | null,
+	createdAtMs: number | null,
+};
+
+export type ScreenPeekResponse_Serialize = {
+	turnId: string,
+	replyJp: string,
+	replyZh: string,
+	speechText: string,
+	ruby: RubySpan_Serialize[],
+	vocabPicks: ScreenVocabPick_Serialize[],
+	expression: string | null,
+	createdAtMs: number | null,
+};
+
 export type ScreenPeekStyle = "playfulFriend" | "studyTutor";
+
+export type ScreenVocabPick = ScreenVocabPick_Serialize | ScreenVocabPick_Deserialize;
+
+export type ScreenVocabPick_Deserialize = {
+	jp: string,
+	reading: string,
+	zh: string,
+	noteZh?: string | null,
+};
+
+export type ScreenVocabPick_Serialize = {
+	jp: string,
+	reading: string,
+	zh: string,
+	noteZh: string | null,
+};
 
 export type ShortcutConfig = {
 	pushToTalk: string,
@@ -698,6 +741,22 @@ export type TtsRequest_Serialize = {
 	volumeScale: number | null,
 	emotionHint: string | null,
 	voiceOverride: string | null,
+};
+
+export type TtsResolveRequest = TtsResolveRequest_Serialize | TtsResolveRequest_Deserialize;
+
+export type TtsResolveRequest_Deserialize = {
+	text: string,
+	mode?: string | null,
+	sceneId?: string | null,
+	expression?: string | null,
+};
+
+export type TtsResolveRequest_Serialize = {
+	text: string,
+	mode: string | null,
+	sceneId: string | null,
+	expression: string | null,
 };
 
 export type TtsSynthesisResponse = {

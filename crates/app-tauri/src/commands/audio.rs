@@ -2,27 +2,65 @@ use nihonco_audio::mic::{NativeMicStatus, ASR_SAMPLE_RATE};
 use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
     AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
-    SpeakerInfo, Token, TtsRequest, TtsSynthesisResponse,
+    SpeakerInfo, Token, TtsConfig, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
 };
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::AppState;
 
 #[tauri::command]
 #[specta::specta]
 pub async fn list_tts_speakers(
-    state: State<'_, AppState>,
+    app: AppHandle,
     external_url: Option<String>,
+    builtin: Option<bool>,
 ) -> Result<Vec<SpeakerInfo>, ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || match external_url {
-        Some(url) => crate::runtime::open_external_tts(&url)?.list_speakers(),
-        None => core.list_tts_speakers(),
+    audio_worker(move || {
+        let state = app.state::<AppState>();
+        match external_url {
+            Some(url) => crate::runtime::open_external_tts(&url)?.list_speakers(),
+            None if builtin == Some(true) => state.list_builtin_tts_speakers(),
+            None => state.core.list_tts_speakers(),
+        }
     })
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn preview_cloud_tts(
+    state: State<'_, AppState>,
+    tts: TtsConfig,
+) -> Result<String, ApiError> {
+    let core = state.core.clone();
+    audio_worker(move || {
+        let engine = crate::runtime::open_cloud_tts(&tts, &core.get_config()?.llm)?;
+        let wav = engine.synthesize(&TtsRequest {
+            text: "こんにちは！今日も一緒に日本語を楽しもうね。".into(),
+            speaker_id: 0,
+            speed_scale: Some(tts.speed_scale),
+            pitch_scale: None,
+            intonation_scale: None,
+            volume_scale: None,
+            emotion_hint: Some("Speak Japanese in a warm, cheerful, conversational tone.".into()),
+            voice_override: tts.cloud_voice,
+        })?;
+        Ok(encode_base64(&wav))
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn resolve_tts_request(
+    state: State<'_, AppState>,
+    req: TtsResolveRequest,
+) -> Result<TtsRequest, ApiError> {
+    let core = state.core.clone();
+    audio_worker(move || core.resolve_tts_request(&req)).await
 }
 
 #[tauri::command]
@@ -115,7 +153,7 @@ fn mic_status_dto(status: NativeMicStatus) -> MicStatusDto {
 }
 
 // The existing core request takes standard padded Base64. Keep the WAV in-process.
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

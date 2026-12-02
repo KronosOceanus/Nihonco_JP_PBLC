@@ -90,6 +90,9 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
     match app.state::<AppState>().reload_asset_engine(kind) {
         Ok(()) => {
             let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
+            if kind == AssetKind::VoicevoxVvm {
+                let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
+            }
             None
         }
         Err(error) => Some(error.to_string()),

@@ -8,8 +8,7 @@ import {
   type LlmConfig,
   type MicKeepAliveMode,
   type MicStatusDto,
-  type SpeakerInfo,
-  type TtsProviderMode,
+  type TtsConfig_Serialize,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { AvatarLibrary } from "./AvatarLibrary";
@@ -17,8 +16,10 @@ import { DataTools, RecentLogs } from "./DataTools";
 import { MemorySettings } from "./MemorySettings";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { ResourceCenter } from "./ResourceCenter";
+import { ScreenPeekSettings } from "./ScreenPeekSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { StudyProgress } from "./StudyProgress";
+import { TtsSettingsFields } from "./TtsSettingsFields";
 
 const micModes = {
   alwaysOn: {
@@ -69,17 +70,8 @@ export function SettingsPage() {
   const [micMode, setMicMode] = useState<MicKeepAliveMode>("alwaysOn");
   const [releaseSeconds, setReleaseSeconds] = useState("");
   const [autoDowngrade, setAutoDowngrade] = useState(true);
-  const [preloadOnStartup, setPreloadOnStartup] = useState(false);
-  const [startupGreeting, setStartupGreeting] = useState(false);
   const [asrLanguage, setAsrLanguage] = useState("ja");
-  const [speedScale, setSpeedScale] = useState("1");
-  const [ttsMode, setTtsMode] = useState<TtsProviderMode>("voicevoxBuiltin");
-  const [externalUrl, setExternalUrl] = useState("");
-  const [speakerId, setSpeakerId] = useState<number>();
-  const [speakers, setSpeakers] = useState<SpeakerInfo[]>();
-  const [speakerStatus, setSpeakerStatus] = useState("");
-  const [loadingSpeakers, setLoadingSpeakers] = useState(false);
-  const speakerRevision = useRef(0);
+  const [ttsDraft, setTtsDraft] = useState<TtsConfig_Serialize>();
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
   const [networkStatus, setNetworkStatus] = useState("");
@@ -124,13 +116,8 @@ export function SettingsPage() {
       setMicMode(result.mic.mode);
       setReleaseSeconds(String(result.mic.releaseAfterSecs));
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
-      setPreloadOnStartup(result.tts.preloadOnStartup);
-      setStartupGreeting(result.tts.startupGreeting);
       setAsrLanguage(result.asr.language);
-      setSpeedScale(String(result.tts.speedScale ?? 1));
-      setTtsMode(result.tts.mode);
-      setExternalUrl(result.tts.externalUrl ?? "");
-      setSpeakerId(result.tts.speakerId);
+      setTtsDraft(result.tts);
       setHttpProxy(result.network.httpProxy ?? "");
       setGithubProxyPrefix(result.network.githubProxyPrefix ?? "");
       setLlmDraft({
@@ -170,7 +157,6 @@ export function SettingsPage() {
       active = false;
       micStatusRevision.current++;
       healthRevision.current++;
-      speakerRevision.current++;
       void sectionListener.then((unlisten) => unlisten(), () => undefined);
       clearInterval(timer);
       window.removeEventListener("focus", refreshMicStatus);
@@ -179,7 +165,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "voice" | "network",
+    scope: "voice" | "network" | "screenPeek",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -217,64 +203,31 @@ export function SettingsPage() {
 
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!config || saving) return;
+    if (!config || !ttsDraft || saving) return;
     const seconds = micMode === "timed" ? Number(releaseSeconds) : config.mic.releaseAfterSecs;
     if (!Number.isInteger(seconds) || seconds < 5 || seconds > 3600) {
       setVoiceStatus("请输入 5–3600 之间的整数秒数");
-      return;
-    }
-    const speed = Number(speedScale);
-    if (!Number.isFinite(speed) || speed < 0.5 || speed > 2) {
-      setVoiceStatus("请输入 0.5–2.0 之间的语速倍率");
       return;
     }
     const saved = await saveConfig({
       ...config,
       asr: { ...config.asr, language: asrLanguage },
       tts: {
-        ...config.tts,
-        mode: ttsMode,
-        externalUrl: ttsMode === "externalHttp" ? externalUrl.trim() : config.tts.externalUrl,
-        speakerId: speakerId ?? config.tts.speakerId,
-        preloadOnStartup,
-        startupGreeting,
-        speedScale: speed,
+        ...ttsDraft,
+        externalUrl: ttsDraft.mode === "externalHttp" ? ttsDraft.externalUrl?.trim() || null : config.tts.externalUrl,
+        cloudBaseUrl: ttsDraft.cloudBaseUrl?.trim() || null,
+        cloudApiKey: ttsDraft.cloudApiKey?.trim() || null,
+        cloudModel: ttsDraft.cloudModel?.trim() || null,
+        cloudVoice: ttsDraft.cloudVoice?.trim() || null,
       },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
-    if (saved) setSpeakerId(saved.tts.speakerId);
+    if (saved) setTtsDraft(saved.tts);
   }
 
-  function clearSpeakers() {
-    speakerRevision.current++;
-    setSpeakers(undefined);
-    setSpeakerStatus("");
-    setLoadingSpeakers(false);
-    setSpeakerId(undefined);
-  }
-
-  async function refreshSpeakers() {
-    const revision = ++speakerRevision.current;
-    setLoadingSpeakers(true);
-    setSpeakerStatus("");
-    try {
-      const url = externalUrl.trim();
-      const live = config?.tts.mode === "externalHttp" && config.tts.externalUrl === url;
-      const result = await commands.listTtsSpeakers(live ? null : url);
-      if (speakerRevision.current !== revision) return;
-      setSpeakers(result);
-      const styles = result.flatMap((speaker) => speaker.styles);
-      setSpeakerId((current) => {
-        const preferred = current ?? (live ? config.tts.speakerId : undefined);
-        return styles.some((style) => style.id === preferred) ? preferred : styles[0]?.id;
-      });
-      if (!styles.length) setSpeakerStatus("外部 TTS 服务没有可用说话人");
-    } catch (failure) {
-      if (speakerRevision.current === revision) setSpeakerStatus(errorMessage(failure));
-    } finally {
-      if (speakerRevision.current === revision) setLoadingSpeakers(false);
-    }
-  }
+  const patchTts = useCallback((patch: Partial<TtsConfig_Serialize>) => {
+    setTtsDraft((previous) => previous && { ...previous, ...patch });
+  }, []);
 
   async function saveNetwork(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -460,48 +413,7 @@ export function SettingsPage() {
         <h2 className="font-semibold mb-3">语音设置</h2>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
           <fieldset disabled={!config || saving} className="grid gap-3">
-            <label className="grid gap-1">
-              TTS 引擎
-              <select className={fieldStyle} value={ttsMode} onChange={(event) => {
-                setTtsMode(event.target.value as TtsProviderMode);
-                clearSpeakers();
-              }}>
-                <option value="voicevoxBuiltin">内置 VOICEVOX（推荐，零后台进程）</option>
-                <option value="externalHttp">外部 VOICEVOX / AivisSpeech HTTP URL</option>
-              </select>
-            </label>
-            {ttsMode === "externalHttp" && (
-              <>
-                <label className="grid gap-1">
-                  外部 TTS URL
-                  <input className={fieldStyle} type="url" required spellCheck={false}
-                    placeholder="http://127.0.0.1:10101 或 http://127.0.0.1:50021"
-                    value={externalUrl} onChange={(event) => {
-                      setExternalUrl(event.target.value);
-                      clearSpeakers();
-                    }} />
-                </label>
-                <div className="flex flex-wrap items-end gap-2">
-                  <label className="grid min-w-48 flex-1 gap-1">
-                    说话人 / 风格
-                    <select className={fieldStyle} disabled={loadingSpeakers || !speakers?.length}
-                      value={speakerId ?? ""} onChange={(event) => setSpeakerId(Number(event.target.value))}>
-                      {!speakers?.length && <option value={speakerId ?? ""}>
-                        {speakerId === undefined ? "刷新后选择" : `当前风格 ID ${speakerId}`}
-                      </option>}
-                      {speakers?.map((speaker) => (
-                        <optgroup key={speaker.uuid} label={speaker.name}>
-                          {speaker.styles.map((style) => <option key={style.id} value={style.id}>{style.name}</option>)}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </label>
-                  <button type="button" className={fieldStyle} disabled={!externalUrl.trim() || loadingSpeakers}
-                    onClick={() => void refreshSpeakers()}>{loadingSpeakers ? "正在读取…" : "刷新说话人"}</button>
-                </div>
-                {speakerStatus && <p role="status" className="text-red-800">{speakerStatus}</p>}
-              </>
-            )}
+            {ttsDraft && <TtsSettingsFields tts={ttsDraft} onChange={patchTts} />}
           </fieldset>
           <fieldset disabled={!config || saving} className="flex flex-wrap gap-4">
             <label className="grid gap-1">
@@ -512,20 +424,15 @@ export function SettingsPage() {
                 <option value="zh">中文</option>
               </select>
             </label>
-            <label className="grid gap-1">
-              TTS 语速倍率
-              <input className={fieldStyle} type="number" min={0.5} max={2} step="any" required
-                value={speedScale} onChange={(event) => setSpeedScale(event.target.value)} />
-            </label>
           </fieldset>
           <fieldset className="space-y-2" disabled={!config || saving}>
             <legend className="font-medium mb-1">启动语音</legend>
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={preloadOnStartup} onChange={(event) => setPreloadOnStartup(event.target.checked)} />
+              <input type="checkbox" checked={ttsDraft?.preloadOnStartup ?? false} onChange={(event) => patchTts({ preloadOnStartup: event.target.checked })} />
               启动时预加载语音模型
             </label>
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={startupGreeting} onChange={(event) => setStartupGreeting(event.target.checked)} />
+              <input type="checkbox" checked={ttsDraft?.startupGreeting ?? false} onChange={(event) => patchTts({ startupGreeting: event.target.checked })} />
               启动时播放开场问候
             </label>
           </fieldset>
@@ -591,6 +498,8 @@ export function SettingsPage() {
         </form>
       </section>
 
+      {config && <ScreenPeekSettings initial={config.screenPeek} saving={saving}
+        save={(screenPeek, report) => saveConfig({ ...config, screenPeek }, "screenPeek", report)} />}
       <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">下载网络设置</h2>
         <form className="space-y-3 text-sm" onSubmit={(event) => void saveNetwork(event)}>

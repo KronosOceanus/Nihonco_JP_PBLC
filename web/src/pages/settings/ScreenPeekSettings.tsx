@@ -1,0 +1,130 @@
+import { useState, type FormEvent } from "react";
+import type { AppConfig_Serialize, ScreenPeekConfig_Serialize } from "../../bindings";
+import { fieldStyle, primaryButton } from "./PathPicker";
+
+export function ScreenPeekSettings({ initial, saving, save }: {
+  initial: ScreenPeekConfig_Serialize;
+  saving: boolean;
+  save: (draft: ScreenPeekConfig_Serialize, report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
+}) {
+  const [draft, setDraft] = useState(initial);
+  const [interval, setIntervalValue] = useState(String(initial.autoIntervalMins));
+  const [keyword, setKeyword] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [status, setStatus] = useState("");
+  const patch = (next: Partial<ScreenPeekConfig_Serialize>) => setDraft((previous) => ({ ...previous, ...next }));
+
+  function addKeyword() {
+    const value = keyword.trim();
+    if (!value || draft.blockedWindowKeywords.some((item) => item.toLowerCase() === value.toLowerCase())) return;
+    patch({ blockedWindowKeywords: [...draft.blockedWindowKeywords, value] });
+    setKeyword("");
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const saved = await save({
+      ...draft,
+      autoIntervalMins: Number(interval),
+      visionBaseUrl: draft.visionBaseUrl?.trim() || null,
+      visionApiKey: draft.visionApiKey?.trim() || null,
+      visionModel: draft.visionModel?.trim() || null,
+    }, setStatus);
+    if (saved) {
+      setDraft(saved.screenPeek);
+      setIntervalValue(String(saved.screenPeek.autoIntervalMins));
+    }
+  }
+
+  return (
+    <section className="mb-6 rounded-xl border border-slate-200 bg-white p-4">
+      <h2 className="mb-3 font-semibold">屏幕陪伴（一起看）</h2>
+      <form className="grid gap-3 text-sm" onSubmit={(event) => void submit(event)}>
+        <fieldset className="grid gap-3" disabled={saving}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={draft.autoEnabled} onChange={(event) => patch({ autoEnabled: event.target.checked })} />
+              开启定时自动窥屏
+            </label>
+            <label className="grid gap-1">
+              间隔（分钟）
+              <input className={fieldStyle} type="number" min={5} max={120} step={1} required
+                value={interval} onChange={(event) => setIntervalValue(event.target.value)} />
+            </label>
+            <label className="grid gap-1">
+              截屏范围
+              <select className={fieldStyle} value={draft.captureScope}
+                onChange={(event) => patch({ captureScope: event.target.value as ScreenPeekConfig_Serialize["captureScope"] })}>
+                <option value="activeWindow">当前激活窗口</option>
+                <option value="primaryScreen">整个主屏幕</option>
+              </select>
+            </label>
+            <label className="grid gap-1">
+              吐槽风格
+              <select className={fieldStyle} value={draft.style}
+                onChange={(event) => patch({ style: event.target.value as ScreenPeekConfig_Serialize["style"] })}>
+                <option value="playfulFriend">轻松朋友吐槽</option>
+                <option value="studyTutor">正经学习老师</option>
+              </select>
+            </label>
+          </div>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={draft.sendWindowTitle} onChange={(event) => patch({ sendWindowTitle: event.target.checked })} />
+            向视觉模型附带窗口标题
+          </label>
+          <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+            <legend className="px-1 font-medium">独立视觉模型</legend>
+            <p className="text-slate-600 sm:col-span-2">留空的字段复用主 LLM 设置。</p>
+            <label className="grid gap-1">
+              视觉模型 Base URL
+              <input className={fieldStyle} type="url" pattern="https?://.+" spellCheck={false}
+                value={draft.visionBaseUrl ?? ""} onChange={(event) => patch({ visionBaseUrl: event.target.value })} />
+            </label>
+            <div className="flex items-end gap-2">
+              <label className="grid min-w-0 flex-1 gap-1">
+                视觉模型 API Key
+                <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off"
+                  value={draft.visionApiKey ?? ""} onChange={(event) => patch({ visionApiKey: event.target.value })} />
+              </label>
+              <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
+                {showKey ? "隐藏" : "显示"}密钥
+              </button>
+            </div>
+            <label className="grid gap-1">
+              视觉模型 Model
+              <input className={fieldStyle} spellCheck={false} value={draft.visionModel ?? ""}
+                onChange={(event) => patch({ visionModel: event.target.value })} />
+            </label>
+          </fieldset>
+          <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3">
+            <legend className="px-1 font-medium">隐私黑名单</legend>
+            <p className="text-slate-600">窗口标题包含任一关键词时跳过截图，忽略大小写。</p>
+            <ul className="flex flex-wrap gap-2">
+              {draft.blockedWindowKeywords.map((value, index) => (
+                <li key={`${value}-${index}`} className="flex items-center gap-1 rounded-full bg-slate-100 px-2">
+                  <span>{value}</span>
+                  <button type="button" className="px-1 text-slate-700" aria-label={`删除关键词 ${value}`}
+                    onClick={() => patch({ blockedWindowKeywords: draft.blockedWindowKeywords.filter((_, i) => i !== index) })}>×</button>
+                </li>
+              ))}
+            </ul>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="grid gap-1">
+                窗口标题关键词
+                <input className={fieldStyle} value={keyword} onChange={(event) => setKeyword(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    addKeyword();
+                  }} />
+              </label>
+              <button type="button" className={fieldStyle} disabled={!keyword.trim()} onClick={addKeyword}>添加关键词</button>
+            </div>
+          </fieldset>
+        </fieldset>
+        <button type="submit" className={`${primaryButton} justify-self-start`} disabled={saving}>保存屏幕陪伴设置</button>
+        <p role="status" className="text-slate-700">{status}</p>
+      </form>
+    </section>
+  );
+}

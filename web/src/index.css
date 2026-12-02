@@ -91,6 +91,38 @@ input, textarea, [contenteditable="true"] {
   font-weight: 400;
 }
 
+.pet-peeking {
+  background: #e9f4ee;
+}
+
+.pet-screen-words {
+  display: grid;
+  gap: 5px;
+  margin-top: 7px;
+  text-align: left;
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+
+.pet-screen-words li {
+  display: flex;
+  align-items: start;
+  gap: 5px;
+}
+
+.pet .pet-screen-word {
+  flex: 1;
+  display: grid;
+  text-align: left;
+  border-radius: 9px;
+  background: #e9f4ee;
+  color: #35263a;
+}
+
+.pet-screen-word small {
+  color: #65535c;
+}
+
 .pet-echo {
   background: #e9f4ee;
 }
