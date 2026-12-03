@@ -1,17 +1,17 @@
 //! Optional external VOICEVOX / AivisSpeech compatible HTTP TTS client.
 //!
 //! Allows advanced users who manually run full VOICEVOX Engine (`http://127.0.0.1:50021`)
-//! or AivisSpeech Engine (`http://127.0.0.1:10101`) to connect directly via HTTP without
-//! any process supervision or heavyweight bundling in Nihonco V2.
+//! or AivisSpeech Engine (`http://127.0.0.1:10101`) to connect directly via HTTP.
 
+use std::path::Path;
 use std::time::Duration;
 
 use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{CoreError, CoreResult};
-use reqwest::blocking::Client;
+use reqwest::blocking::{multipart::Form, Client, Response};
 use serde::Deserialize;
-use url::Url;
+use url::{Host, Url};
 
 use crate::wav;
 
@@ -80,8 +80,13 @@ impl ExternalHttpTtsEngine {
         }
 
         let timeout = Duration::from_secs(config.timeout_secs.clamp(2, 180));
-        let client = Client::builder()
-            .timeout(timeout)
+        let mut client = Client::builder().timeout(timeout);
+        if is_loopback(&parsed) {
+            client = client
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        }
+        let client = client
             .build()
             .map_err(|e| CoreError::Tts(format!("failed to build HTTP TTS client: {e}")))?;
 
@@ -98,6 +103,66 @@ impl ExternalHttpTtsEngine {
         Url::parse(&full)
             .map_err(|e| CoreError::Tts(format!("failed to construct endpoint '{full}': {e}")))
     }
+
+    pub fn probe_version(&self) -> CoreResult<String> {
+        let response = self
+            .client
+            .get(self.endpoint("version")?)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .map_err(|error| CoreError::Tts(format!("GET /version failed: {error}")))?;
+        let body = require_success(response, "/version")?
+            .text()
+            .map_err(|error| CoreError::Tts(format!("reading /version failed: {error}")))?;
+        let version: String = serde_json::from_str(&body)
+            .map_err(|error| CoreError::Tts(format!("invalid /version response: {error}")))?;
+        if version.trim().is_empty() {
+            return Err(CoreError::Tts("empty /version response".into()));
+        }
+        Ok(version)
+    }
+
+    pub fn install_aivmx(&self, path: &Path) -> CoreResult<()> {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aivmx"))
+            || !path.is_file()
+        {
+            return Err(CoreError::InvalidInput("请选择存在的 .aivmx 文件".into()));
+        }
+        let form = Form::new().file("file", path)?;
+        let response = self
+            .client
+            .post(self.endpoint("aivm_models/install")?)
+            .timeout(Duration::from_secs(180))
+            .multipart(form)
+            .send()
+            .map_err(|error| {
+                CoreError::Tts(format!("POST /aivm_models/install failed: {error}"))
+            })?;
+        require_success(response, "/aivm_models/install")?;
+        Ok(())
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(host)) => host.is_loopback(),
+        Some(Host::Ipv6(host)) => host.is_loopback(),
+        None => false,
+    }
+}
+
+fn require_success(response: Response, endpoint: &str) -> CoreResult<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let detail = response.text().unwrap_or_default();
+    Err(CoreError::Tts(format!(
+        "{endpoint} returned HTTP {status}: {detail}"
+    )))
 }
 
 impl TtsEngine for ExternalHttpTtsEngine {
@@ -258,7 +323,7 @@ mod tests {
         wav::encode_wav_pcm16(&samples, sr)
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, String, Vec<u8>) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let header_end;
@@ -300,7 +365,7 @@ mod tests {
             body.extend_from_slice(&tmp[..n]);
         }
         body.truncate(content_len);
-        (method, target, body)
+        (method, target, headers_str, body)
     }
 
     fn write_http_response(
@@ -326,6 +391,89 @@ mod tests {
     }
 
     #[test]
+    fn loopback_hosts_use_direct_connections() {
+        for host in ["127.0.0.1", "LOCALHOST", "[::1]"] {
+            assert!(is_loopback(
+                &Url::parse(&format!("http://{host}:10101")).unwrap()
+            ));
+        }
+        for host in ["localhost.example", "192.168.1.1", "[::2]"] {
+            assert!(!is_loopback(
+                &Url::parse(&format!("http://{host}:10101")).unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn probes_version_and_rejects_an_error_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )))
+        .unwrap();
+        let server = thread::spawn(move || {
+            for (status, body) in [("200 OK", r#""1.3.0""#), ("503 Unavailable", "{}")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (method, target, _, _) = read_http_request(&mut stream);
+                assert_eq!((method.as_str(), target.as_str()), ("GET", "/version"));
+                write_http_response(&mut stream, status, "application/json", body.as_bytes());
+            }
+        });
+        assert_eq!(engine.probe_version().unwrap(), "1.3.0");
+        assert!(engine
+            .probe_version()
+            .unwrap_err()
+            .to_string()
+            .contains("503"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn installs_aivmx_as_multipart_file() {
+        let model = tempfile::Builder::new()
+            .suffix(".AIVMX")
+            .tempfile()
+            .unwrap();
+        std::fs::write(model.path(), b"test-model-bytes").unwrap();
+        let filename = model
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )))
+        .unwrap();
+        assert!(engine
+            .install_aivmx(&model.path().with_extension("aivmx-missing"))
+            .is_err());
+        assert!(engine
+            .install_aivmx(&model.path().with_extension("missing.aivmx"))
+            .is_err());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, target, headers, body) = read_http_request(&mut stream);
+            assert_eq!(
+                (method.as_str(), target.as_str()),
+                ("POST", "/aivm_models/install")
+            );
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("content-type: multipart/form-data; boundary="));
+            let body = String::from_utf8(body).unwrap();
+            assert!(body.contains(&format!("name=\"file\"; filename=\"{filename}\"")));
+            assert!(body.contains("\r\n\r\ntest-model-bytes\r\n"));
+            write_http_response(&mut stream, "204 No Content", "application/json", b"");
+        });
+        engine.install_aivmx(model.path()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn external_http_tts_roundtrip_and_prosody_patch() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -335,7 +483,7 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..4 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let (method, target, body) = read_http_request(&mut stream);
+                let (method, target, _, body) = read_http_request(&mut stream);
                 if method == "GET" && target == "/speakers" {
                     let json = r#"[{"name":"Aivis Anneli","speaker_uuid":"uuid-1","styles":[{"id":888,"name":"ノーマル"}]}]"#;
                     write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());

@@ -27,6 +27,7 @@ use nihonco_core::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 use nihonco_core::{CoreError, CoreResult, CoreService};
 use tauri::{App, AppHandle, Emitter, Manager};
 
+use crate::aivis_runtime::{self, AivisRuntime};
 use crate::commands::dto::{CacheClearSummaryDto, WordbookPageDto};
 use crate::live2d::Live2dLibrary;
 
@@ -45,6 +46,7 @@ pub struct AppState {
     pub mic: Arc<NativeMicRecorder>,
     pub(crate) mic_warming_up: Arc<AtomicBool>,
     pub(crate) screen_peek: crate::screen_peek::ScreenPeekState,
+    pub(crate) aivis: Arc<AivisRuntime>,
     database_writes: RwLock<()>,
     config_path: PathBuf,
     config_write: Mutex<()>,
@@ -135,6 +137,7 @@ impl AppState {
             mic,
             mic_warming_up,
             screen_peek: Default::default(),
+            aivis: Arc::default(),
             core: Arc::new(core),
             store,
             database_writes: RwLock::new(()),
@@ -726,6 +729,7 @@ impl AppState {
             Some("voice") => {
                 current.tts.mode = next.tts.mode;
                 current.tts.external_url = next.tts.external_url;
+                current.tts.aivis = next.tts.aivis;
                 current.tts.speaker_id = next.tts.speaker_id;
                 current.tts.vvm_file = next.tts.vvm_file;
                 current.tts.preload_on_startup = next.tts.preload_on_startup;
@@ -832,6 +836,7 @@ impl AppState {
         if let Some(engine) = asr {
             self.core.set_asr_engine(engine)?;
         }
+        self.aivis.reconcile(Some(&current.tts), &config.tts);
         self.tts_idle_secs
             .store(config.tts.idle_unload_secs, Ordering::Relaxed);
         if (
@@ -907,6 +912,10 @@ impl AppState {
         next.speaker_id = match (next.mode, engine.engine_id()) {
             (TtsProviderMode::VoicevoxBuiltin, "mock-tts") => TtsConfig::default().speaker_id,
             (TtsProviderMode::CloudAi, _) => 0,
+            (TtsProviderMode::ExternalHttp, _) if aivis_runtime::auto_start(next) => {
+                // The supervised engine may still be starting when its configuration is saved.
+                next.speaker_id
+            }
             _ => available_speaker(&engine.list_speakers()?, next.speaker_id)?,
         };
         Ok(Some(engine))

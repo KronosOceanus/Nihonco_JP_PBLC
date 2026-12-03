@@ -201,6 +201,7 @@ pub fn normalize(cfg: &mut AppConfig) {
 
     trim_in_place(&mut cfg.tts.vvm_file);
     normalize_optional_string(&mut cfg.tts.external_url);
+    normalize_optional_string(&mut cfg.tts.aivis.engine_dir);
     normalize_optional_string(&mut cfg.tts.cloud_base_url);
     normalize_optional_string(&mut cfg.tts.cloud_api_key);
     normalize_optional_string(&mut cfg.tts.cloud_model);
@@ -334,6 +335,11 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     }
     if let Some(url) = cfg.tts.external_url.as_deref() {
         validate_http_url("tts.externalUrl", url)?;
+    }
+    if cfg.tts.aivis.port == 0 {
+        return Err(CoreError::Config(
+            "tts.aivis.port must be greater than zero".into(),
+        ));
     }
     if cfg.tts.mode == TtsProviderMode::ExternalHttp && cfg.tts.external_url.is_none() {
         return Err(CoreError::Config(
@@ -793,6 +799,33 @@ mod tests {
         let cfg = default_config();
         assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
         validate(&cfg).expect("default config must validate");
+    }
+
+    #[test]
+    fn aivis_config_defaults_and_round_trips() {
+        let legacy = from_json_str(
+            r#"{"tts":{"mode":"externalHttp","externalUrl":"http://localhost:10101"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tts.aivis, crate::dto::AivisConfig::default());
+        let configured = from_json_str(
+            r#"{"tts":{"aivis":{"engineDir":" C:/AivisSpeech-Engine ","autoStart":true,"port":10102,"useGpu":true}}}"#,
+        ).unwrap();
+        assert_eq!(
+            configured.tts.aivis.engine_dir.as_deref(),
+            Some("C:/AivisSpeech-Engine")
+        );
+        assert!(configured.tts.aivis.auto_start);
+        assert_eq!(configured.tts.aivis.port, 10102);
+        assert!(configured.tts.aivis.use_gpu);
+        assert_eq!(
+            from_json_str(&serde_json::to_string(&configured).unwrap())
+                .unwrap()
+                .tts
+                .aivis,
+            configured.tts.aivis
+        );
+        assert!(from_json_str(r#"{"tts":{"aivis":{"port":0}}}"#).is_err());
     }
 
     #[test]

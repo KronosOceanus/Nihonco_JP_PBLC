@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize, type VoiceSampleProgress } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { aivisDefaultUrl, AivisSpeechPanel } from "./AivisSpeechPanel";
 import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
 import { AssetDownloadControls, type useVoiceAssets } from "./VoiceAssets";
@@ -295,14 +296,30 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
       </label>
       <p className="text-slate-600">把桌宠的文字回复读出声，可选本机配音、云端配音或已有的外部服务。</p>
       {external && (
-        <label className="grid gap-1">
-          外部配音服务地址
-          <input className={fieldStyle} type="url" required spellCheck={false} placeholder="http://127.0.0.1:50021"
-            value={tts.externalUrl ?? ""} onChange={(event) => {
+        <>
+          <label className="grid gap-1">
+            外部配音服务地址
+            <input className={fieldStyle} type="url" required spellCheck={false} placeholder="http://127.0.0.1:50021"
+              value={tts.externalUrl ?? ""} onChange={(event) => {
+                clearSpeakers();
+                onChange({ externalUrl: event.target.value });
+              }} />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={fieldStyle} onClick={() => {
               clearSpeakers();
-              onChange({ externalUrl: event.target.value });
-            }} />
-        </label>
+              onChange({ externalUrl: aivisDefaultUrl });
+            }}>填入 AivisSpeech (127.0.0.1:10101)</button>
+            <button type="button" className={fieldStyle} onClick={() => {
+              clearSpeakers();
+              onChange({ externalUrl: "http://127.0.0.1:50021" });
+            }}>填入 VOICEVOX (127.0.0.1:50021)</button>
+          </div>
+          <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} onChange={(patch) => {
+            if (patch.externalUrl !== undefined && patch.externalUrl !== tts.externalUrl) clearSpeakers();
+            onChange(patch);
+          }} refreshSpeakers={refreshSpeakers} />
+        </>
       )}
       {builtin && (
         <div className="grid gap-3 sm:grid-cols-2">

@@ -34,6 +34,14 @@ export const commands = {
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
 	beginBubbleDrag: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("begin_bubble_drag", undefined, options),
+	getAivisStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("get_aivis_status", undefined, options),
+	startAivisEngine: (config: AivisConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("start_aivis_engine", { config }, options),
+	stopAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("stop_aivis_engine", undefined, options),
+	pickAivisEngineDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_engine_directory", undefined, options),
+	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("import_aivmx", { externalUrl, path }, options),
+	downloadAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", undefined, options),
+	cancelAivisDownload: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_aivis_download", undefined, options),
+	openAivisWebsite: (releases: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_aivis_website", { releases }, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
 	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo_Serialize[]>("list_voice_personas", undefined, options),
 	fetchVoicePersonaSample: (speakerName: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceSampleResponse>("fetch_voice_persona_sample", { speakerName }, options),
@@ -97,6 +105,56 @@ export const commands = {
 };
 
 /* Types */
+export type AivisConfig = AivisConfig_Serialize | AivisConfig_Deserialize;
+
+export type AivisConfig_Deserialize = {
+	engineDir?: string | null,
+	autoStart?: boolean,
+	port?: number,
+	useGpu?: boolean,
+};
+
+export type AivisConfig_Serialize = {
+	engineDir: string | null,
+	autoStart: boolean,
+	port: number,
+	useGpu: boolean,
+};
+
+export type AivisDownloadPhase = "resolving" | "downloading" | "extracting";
+
+export type AivisDownloadProgress = AivisDownloadProgress_Serialize | AivisDownloadProgress_Deserialize;
+
+export type AivisDownloadProgress_Deserialize = {
+	phase: AivisDownloadPhase,
+	downloadedBytes: number | null,
+	totalBytes?: number | null,
+};
+
+export type AivisDownloadProgress_Serialize = {
+	phase: AivisDownloadPhase,
+	downloadedBytes: number | null,
+	totalBytes: number | null,
+};
+
+export type AivisPhase = "stopped" | "starting" | "running" | "failed";
+
+export type AivisStatus = AivisStatus_Serialize | AivisStatus_Deserialize;
+
+export type AivisStatus_Deserialize = {
+	phase: AivisPhase,
+	endpoint?: string | null,
+	version?: string | null,
+	message?: string | null,
+};
+
+export type AivisStatus_Serialize = {
+	phase: AivisPhase,
+	endpoint: string | null,
+	version: string | null,
+	message: string | null,
+};
+
 /**  Serializable error payload returned across IPC boundaries. */
 export type ApiError = {
 	code: string,
@@ -1133,6 +1191,7 @@ export type TtsConfig_Deserialize = {
 	preloadOnStartup?: boolean,
 	startupGreeting?: boolean,
 	externalUrl?: string | null,
+	aivis?: AivisConfig_Deserialize,
 	autoEmotionStyle?: boolean,
 	voiceRules?: VoiceRouteRule_Deserialize[],
 	cloudBaseUrl?: string | null,
@@ -1154,6 +1213,7 @@ export type TtsConfig_Serialize = {
 	preloadOnStartup: boolean,
 	startupGreeting: boolean,
 	externalUrl: string | null,
+	aivis: AivisConfig_Serialize,
 	autoEmotionStyle: boolean,
 	voiceRules: VoiceRouteRule_Serialize[],
 	cloudBaseUrl: string | null,
