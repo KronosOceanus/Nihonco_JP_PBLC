@@ -15,7 +15,7 @@ use url::Url;
 use crate::tts_cloud::extract_safe_error_detail;
 
 const CUSTOMIZATION_PATH: &str = "/api/v1/services/audio/tts/customization";
-const DEFAULT_TARGET_MODEL: &str = "qwen3-tts-vc-2026-01-22";
+const DEFAULT_TARGET_MODEL: &str = "qwen-audio-3.1-tts-flash";
 const MAX_AUDIO_BYTES: u32 = 7 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 

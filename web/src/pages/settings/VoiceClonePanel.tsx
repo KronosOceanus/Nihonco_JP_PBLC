@@ -3,7 +3,7 @@ import { commands, type ClonedVoiceDto, type LlmConfig_Serialize, type TtsConfig
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle, primaryButton } from "./PathPicker";
 
-const defaultTargetModel = "qwen3-tts-vc-2026-01-22";
+const defaultTargetModel = "qwen-audio-3.1-tts-flash";
 const preferredNamePattern = /^[A-Za-z0-9_]{1,16}$/;
 const buttonStyle = `${fieldStyle} bg-white disabled:opacity-40`;
 
