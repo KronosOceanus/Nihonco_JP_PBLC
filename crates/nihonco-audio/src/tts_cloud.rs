@@ -165,7 +165,18 @@ struct DashScopeSpeechAudio {
 
 impl CloudAiTtsEngine {
     pub fn new(config: CloudAiTtsConfig) -> CoreResult<Self> {
-        let trimmed_url = config.base_url.trim().trim_end_matches('/');
+        let origin;
+        let trimmed_url = if config
+            .model
+            .to_ascii_lowercase()
+            .starts_with("qwen3-tts-vc-")
+        {
+            // Enrollment and synthesis must use the same DashScope region.
+            origin = crate::voice_clone::dashscope_origin(&config.base_url);
+            origin.as_str().trim_end_matches('/')
+        } else {
+            config.base_url.trim().trim_end_matches('/')
+        };
         let parsed = Url::parse(trimmed_url)
             .map_err(|e| CoreError::Config(format!("云端语音 Base URL 格式无效：{e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
@@ -1077,6 +1088,51 @@ mod tests {
             json["input"],
             serde_json::json!({"text":"ごがつ","voice":"Cherry","language_type":"Japanese"})
         );
+    }
+
+    #[test]
+    fn cloned_qwen_voice_uses_japanese_multimodal_synthesis() {
+        let voice = "qwen-tts-vc-test-123";
+        for (base_url, origin) in [
+            ("", "https://dashscope.aliyuncs.com"),
+            (
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "https://dashscope-intl.aliyuncs.com",
+            ),
+            (
+                "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                "https://workspace.cn-beijing.maas.aliyuncs.com",
+            ),
+        ] {
+            let model = "qwen3-tts-vc-2026-01-22";
+            let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                base_url,
+                "test",
+                Some(model.into()),
+                Some(voice.into()),
+            ))
+            .unwrap();
+            assert!(engine.dashscope_mode);
+            assert_eq!(
+                engine.speech_url(),
+                format!("{origin}/api/v1/services/aigc/multimodal-generation/generation")
+            );
+            let req = dashscope_speech_request(
+                &engine.model,
+                "こんにちは",
+                &engine.default_voice,
+                JAPANESE_INSTRUCTION,
+                Some(1.0),
+                Some(1.0),
+            );
+            assert_eq!(
+                serde_json::to_value(req).unwrap(),
+                serde_json::json!({
+                    "model": model,
+                    "input": { "text": "こんにちは", "voice": voice, "language_type": "Japanese" }
+                })
+            );
+        }
     }
 
     #[test]

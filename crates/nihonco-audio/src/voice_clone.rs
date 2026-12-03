@@ -1,0 +1,638 @@
+//! DashScope Qwen voice enrollment using a local reference recording.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use nihonco_core::dto::{ClonedVoiceDto, VoiceCloneSampleDto};
+use nihonco_core::{CoreError, CoreResult};
+use reqwest::blocking::Client;
+use reqwest::{redirect::Policy, StatusCode};
+use serde_json::{json, Value};
+use url::Url;
+
+use crate::tts_cloud::extract_safe_error_detail;
+
+const CUSTOMIZATION_PATH: &str = "/api/v1/services/audio/tts/customization";
+const DEFAULT_TARGET_MODEL: &str = "qwen3-tts-vc-2026-01-22";
+const MAX_AUDIO_BYTES: u32 = 7 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+
+pub struct VoiceCloneClient {
+    client: Client,
+    endpoint: Url,
+    api_key: String,
+}
+
+impl VoiceCloneClient {
+    pub fn new(base_url: &str, api_key: &str) -> CoreResult<Self> {
+        Self::with_endpoint(customization_endpoint(base_url), api_key)
+    }
+
+    fn with_endpoint(endpoint: Url, api_key: &str) -> CoreResult<Self> {
+        let api_key = api_key.trim();
+        if api_key.is_empty() {
+            return Err(CoreError::Config("请先填写百炼 API Key".into()));
+        }
+
+        let mut builder = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(Policy::none());
+        if endpoint.host_str() == Some("127.0.0.1") {
+            builder = builder.no_proxy();
+        }
+        Ok(Self {
+            client: builder
+                .build()
+                .map_err(|_| CoreError::Tts("无法初始化百炼声音复刻客户端".into()))?,
+            endpoint,
+            api_key: api_key.into(),
+        })
+    }
+
+    pub fn create(
+        &self,
+        path: &Path,
+        preferred_name: &str,
+        target_model: Option<&str>,
+    ) -> CoreResult<ClonedVoiceDto> {
+        if !(1..=16).contains(&preferred_name.len())
+            || !preferred_name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(CoreError::InvalidInput(
+                "音色前缀须为 1–16 个英文字母、数字或下划线".into(),
+            ));
+        }
+
+        let target_model = target_model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(DEFAULT_TARGET_MODEL);
+        let (file, mime, _) = open_sample(path)?;
+        let mut bytes = Vec::new();
+        file.take(u64::from(MAX_AUDIO_BYTES) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CoreError::InvalidInput("无法读取参考音频".into()))?;
+        validate_sample_size(bytes.len() as u64)?;
+        validate_sample_magic(mime, &bytes)?;
+
+        let response = self.request(json!({
+            "action": "create",
+            "target_model": target_model,
+            "preferred_name": preferred_name,
+            "audio": { "data": audio_data_uri(mime, &bytes) }
+        }))?;
+        let mut voice = parse_voice(&response["output"])
+            .ok_or_else(|| CoreError::Tts("百炼未返回复刻音色 ID".into()))?;
+        voice
+            .target_model
+            .get_or_insert_with(|| target_model.into());
+        Ok(voice)
+    }
+
+    pub fn list(&self) -> CoreResult<Vec<ClonedVoiceDto>> {
+        let response = self.request(json!({
+            "action": "list",
+            "page_size": 50,
+            "page_index": 0
+        }))?;
+        let output = &response["output"];
+        Ok(output["voice_list"]
+            .as_array()
+            .or_else(|| output["voices"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(parse_voice)
+            .collect())
+    }
+
+    pub fn delete(&self, voice_id: &str) -> CoreResult<()> {
+        if voice_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput("音色 ID 不能为空".into()));
+        }
+        self.request(json!({ "action": "delete", "voice": voice_id }))?;
+        Ok(())
+    }
+
+    fn request(&self, input: Value) -> CoreResult<Value> {
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .bearer_auth(&self.api_key)
+            .header("Content-Type", "application/json")
+            .body(json!({ "model": "qwen-voice-enrollment", "input": input }).to_string())
+            .send()
+            .map_err(|error| {
+                CoreError::Tts(if error.is_timeout() {
+                    "百炼声音复刻请求超时，请稍后重试".into()
+                } else {
+                    "百炼声音复刻请求失败，请检查网络和服务地址".into()
+                })
+            })?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+
+        let mut body = Vec::new();
+        let read = response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut body);
+        if !status.is_success() {
+            let detail = extract_safe_error_detail(&body);
+            return Err(service_error(status, detail.as_deref()));
+        }
+        read.map_err(|_| CoreError::Tts("无法读取百炼声音复刻响应".into()))?;
+        if body.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CoreError::Tts("百炼声音复刻响应体积过大".into()));
+        }
+        let response: Value = serde_json::from_slice(&body)
+            .map_err(|_| CoreError::Tts("百炼声音复刻响应格式无效".into()))?;
+        if string_field(&response, "code").is_some_and(|code| !code.eq_ignore_ascii_case("success"))
+        {
+            let detail = extract_safe_error_detail(&body);
+            return Err(service_error(status, detail.as_deref()));
+        }
+        Ok(response)
+    }
+}
+
+pub fn inspect_sample(path: &Path) -> CoreResult<VoiceCloneSampleDto> {
+    let (file, mime, size_bytes) = open_sample(path)?;
+    let mut header = Vec::new();
+    file.take(12)
+        .read_to_end(&mut header)
+        .map_err(|_| CoreError::InvalidInput("无法读取参考音频".into()))?;
+    validate_sample_magic(mime, &header)?;
+    Ok(VoiceCloneSampleDto {
+        file_name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        size_bytes,
+    })
+}
+
+pub(crate) fn dashscope_origin(base_url: &str) -> Url {
+    if let Ok(url) = Url::parse(base_url.trim()) {
+        if matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| {
+                matches!(
+                    host,
+                    "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
+                ) || host.ends_with(".maas.aliyuncs.com")
+            })
+        {
+            // Strip the configured API path, credentials, query and fragment.
+            return Url::parse(&url.origin().ascii_serialization()).expect("HTTP origin is a URL");
+        }
+    }
+    Url::parse("https://dashscope.aliyuncs.com").expect("valid default DashScope origin")
+}
+
+fn customization_endpoint(base_url: &str) -> Url {
+    let mut endpoint = dashscope_origin(base_url);
+    endpoint.set_path(CUSTOMIZATION_PATH);
+    endpoint
+}
+
+fn open_sample(path: &Path) -> CoreResult<(File, &'static str, u32)> {
+    let mime = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("wav") => "audio/wav",
+        Some(ext) if ext.eq_ignore_ascii_case("mp3") => "audio/mpeg",
+        Some(ext) if ext.eq_ignore_ascii_case("m4a") => "audio/mp4",
+        _ => {
+            return Err(CoreError::InvalidInput(
+                "请选择 WAV、MP3 或 M4A 参考音频".into(),
+            ))
+        }
+    };
+    let file = File::open(path).map_err(|_| CoreError::InvalidInput("无法打开参考音频".into()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| CoreError::InvalidInput("无法读取参考音频大小".into()))?;
+    if !metadata.is_file() {
+        return Err(CoreError::InvalidInput("请选择本地音频文件".into()));
+    }
+    Ok((file, mime, validate_sample_size(metadata.len())?))
+}
+
+fn validate_sample_size(size: u64) -> CoreResult<u32> {
+    if size > u64::from(MAX_AUDIO_BYTES) {
+        return Err(CoreError::InvalidInput("参考音频不得超过 7 MiB".into()));
+    }
+    if size == 0 {
+        return Err(CoreError::InvalidInput("参考音频为空".into()));
+    }
+    Ok(size as u32)
+}
+
+fn validate_sample_magic(mime: &str, bytes: &[u8]) -> CoreResult<()> {
+    let matches = match mime {
+        "audio/wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "audio/mpeg" => {
+            bytes.starts_with(b"ID3")
+                || matches!(bytes, [0xff, header, bitrate, ..] if
+                    header & 0xe0 == 0xe0 && header & 0x18 != 0x08
+                    && header & 0x06 == 0x02 && bitrate & 0xf0 != 0xf0
+                    && bitrate & 0x0c != 0x0c)
+        }
+        "audio/mp4" => bytes.len() >= 12 && bytes.get(4..8) == Some(b"ftyp"),
+        _ => false,
+    };
+    if !matches {
+        return Err(CoreError::InvalidInput(
+            "音频文件内容与扩展名不符，请选择有效的 WAV、MP3 或 M4A".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn audio_data_uri(mime: &str, bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut uri = String::with_capacity(32 + bytes.len().div_ceil(3) * 4);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        uri.push(TABLE[(first >> 2) as usize] as char);
+        uri.push(TABLE[((first & 3) << 4 | second >> 4) as usize] as char);
+        uri.push(if chunk.len() >= 2 {
+            TABLE[((second & 15) << 2 | third >> 6) as usize] as char
+        } else {
+            '='
+        });
+        uri.push(if chunk.len() == 3 {
+            TABLE[(third & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    uri
+}
+
+fn string_field(value: &Value, field: &str) -> Option<String> {
+    value[field]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_voice(value: &Value) -> Option<ClonedVoiceDto> {
+    Some(ClonedVoiceDto {
+        voice_id: string_field(value, "voice").or_else(|| string_field(value, "voice_id"))?,
+        target_model: string_field(value, "target_model"),
+        created_at: string_field(value, "gmt_create").or_else(|| string_field(value, "created_at")),
+        preferred_name: string_field(value, "preferred_name"),
+        status: string_field(value, "status"),
+    })
+}
+
+fn service_error(status: StatusCode, detail: Option<&str>) -> CoreError {
+    // Use provider details only for classification. Error bodies can echo credentials or audio.
+    let detail = detail.unwrap_or_default().to_ascii_lowercase();
+    let hint = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        || ["apikey", "api key", "accessdenied", "unauthorized"]
+            .iter()
+            .any(|marker| detail.contains(marker))
+    {
+        "请检查百炼 API Key 是否有效，并确认业务空间和模型权限"
+    } else if ["quota", "voice limit", "maximum number", "配额"]
+        .iter()
+        .any(|marker| detail.contains(marker))
+    {
+        "音色配额不足，请检查百炼账号的自定义音色额度"
+    } else if ["too short", "tooshort", "duration", "时长", "过短"]
+        .iter()
+        .any(|marker| detail.contains(marker))
+    {
+        "参考音频时长不符合要求，请选择 5–20 秒的清晰录音"
+    } else {
+        match status {
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                "请检查目标模型、音色名称和参考音频，录音建议为 5–20 秒"
+            }
+            StatusCode::NOT_FOUND => "找不到模型、接口或音色，请检查业务空间和目标模型",
+            StatusCode::PAYLOAD_TOO_LARGE => "参考音频超过百炼上传大小限制",
+            StatusCode::TOO_MANY_REQUESTS => "请求过于频繁或音色配额不足，请稍后重试或检查额度",
+            _ if status.is_server_error() => "百炼服务暂时不可用，请稍后重试",
+            _ => "请检查百炼业务空间、目标模型和音色状态",
+        }
+    };
+    CoreError::Tts(format!(
+        "百炼声音复刻失败（HTTP {}），{hint}",
+        status.as_u16()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    const API_KEY: &str = "private-test-token";
+    const WAV_HEADER: &[u8] = b"RIFF\x24\0\0\0WAVE";
+    static SAMPLE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Sample(PathBuf);
+
+    impl Sample {
+        fn new(extension: &str, bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "nihonco-voice-clone-{}-{}.{}",
+                std::process::id(),
+                SAMPLE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                extension
+            ));
+            std::fs::write(&path, bytes).expect("write sample fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for Sample {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn mock_server(status: &str, response: Value) -> (VoiceCloneClient, JoinHandle<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let endpoint = Url::parse(&format!(
+            "http://{}{CUSTOMIZATION_PATH}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let status = status.to_owned();
+        let request = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept mock client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                format!("POST {CUSTOMIZATION_PATH} HTTP/1.1")
+            );
+            let mut content_length = None;
+            let mut authorized = false;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.trim_end().split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = Some(value.trim().parse::<usize>().unwrap());
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    authorized = value.trim() == format!("Bearer {API_KEY}");
+                }
+            }
+            assert!(authorized);
+            let mut body = vec![0; content_length.expect("mock request body size")];
+            reader.read_exact(&mut body).unwrap();
+            let result = serde_json::from_slice(&body).unwrap();
+            let body = if status.starts_with("204") {
+                String::new()
+            } else {
+                response.to_string()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            result
+        });
+        (
+            VoiceCloneClient::with_endpoint(endpoint, API_KEY).unwrap(),
+            request,
+        )
+    }
+
+    #[test]
+    fn create_uploads_a_wav_data_uri_with_default_model() {
+        let sample = Sample::new("WAV", WAV_HEADER);
+        let (client, request) = mock_server("200 OK", json!({"output": {"voice": "voice-a"}}));
+
+        let info = inspect_sample(&sample.0).unwrap();
+        assert!(info.file_name.ends_with(".WAV"));
+        assert_eq!(info.size_bytes, 12);
+        let voice = client.create(&sample.0, "Test_123", None).unwrap();
+
+        assert_eq!(voice.voice_id, "voice-a");
+        assert_eq!(voice.target_model.as_deref(), Some(DEFAULT_TARGET_MODEL));
+        assert_eq!(
+            request.join().unwrap(),
+            json!({
+                "model": "qwen-voice-enrollment",
+                "input": {
+                    "action": "create",
+                    "target_model": DEFAULT_TARGET_MODEL,
+                    "preferred_name": "Test_123",
+                    "audio": { "data": "data:audio/wav;base64,UklGRiQAAABXQVZF" }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn create_accepts_voice_id_and_model_override() {
+        let sample = Sample::new("mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00");
+        let (client, request) = mock_server("200 OK", json!({"output": {"voice_id": "voice-b"}}));
+        let model = "qwen3-tts-vc-other";
+        let voice = client.create(&sample.0, "voice", Some(model)).unwrap();
+        let sent = request.join().unwrap();
+
+        assert_eq!(voice.voice_id, "voice-b");
+        assert_eq!(voice.target_model.as_deref(), Some(model));
+        assert_eq!(sent["input"]["target_model"], model);
+        assert_eq!(
+            sent["input"]["audio"]["data"],
+            "data:audio/mpeg;base64,SUQzBAAAAAAAAA=="
+        );
+    }
+
+    #[test]
+    fn list_normalizes_aliases_and_incomplete_rows() {
+        let (client, request) = mock_server(
+            "200 OK",
+            json!({
+                "output": { "voice_list": [
+                    { "voice": "voice-a", "target_model": DEFAULT_TARGET_MODEL, "gmt_create": "2026-01-22", "preferred_name": "test", "status": "OK" },
+                    { "voice_id": "voice-b", "created_at": null },
+                    { "status": "OK" }
+                ] }
+            }),
+        );
+        let voices = client.list().unwrap();
+
+        assert_eq!(voices.len(), 2);
+        assert_eq!(
+            voices[0],
+            ClonedVoiceDto {
+                voice_id: "voice-a".into(),
+                target_model: Some(DEFAULT_TARGET_MODEL.into()),
+                created_at: Some("2026-01-22".into()),
+                preferred_name: Some("test".into()),
+                status: Some("OK".into()),
+            }
+        );
+        assert_eq!(voices[1].voice_id, "voice-b");
+        assert_eq!(voices[1].target_model, None);
+        assert_eq!(voices[1].created_at, None);
+        assert_eq!(
+            request.join().unwrap(),
+            json!({
+                "model": "qwen-voice-enrollment",
+                "input": { "action": "list", "page_size": 50, "page_index": 0 }
+            })
+        );
+    }
+
+    #[test]
+    fn delete_sends_voice_and_handles_no_content() {
+        let (client, request) = mock_server("204 No Content", Value::Null);
+        client.delete("voice-a").unwrap();
+
+        assert_eq!(
+            request.join().unwrap(),
+            json!({
+                "model": "qwen-voice-enrollment",
+                "input": { "action": "delete", "voice": "voice-a" }
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_prefix_size_and_audio_magic_before_sending() {
+        let client =
+            VoiceCloneClient::with_endpoint(Url::parse("http://127.0.0.1:1").unwrap(), API_KEY)
+                .unwrap();
+        let wav = Sample::new("wav", WAV_HEADER);
+        for name in ["", "has-hyphen", "声", "abcdefghijklmnopq", " a"] {
+            assert!(client
+                .create(&wav.0, name, None)
+                .unwrap_err()
+                .to_string()
+                .contains("音色前缀"));
+        }
+
+        let oversized = Sample::new("wav", WAV_HEADER);
+        File::options()
+            .write(true)
+            .open(&oversized.0)
+            .unwrap()
+            .set_len(u64::from(MAX_AUDIO_BYTES) + 1)
+            .unwrap();
+        assert!(inspect_sample(&oversized.0)
+            .unwrap_err()
+            .to_string()
+            .contains("7 MiB"));
+        assert!(client
+            .create(&oversized.0, "valid", None)
+            .unwrap_err()
+            .to_string()
+            .contains("7 MiB"));
+
+        let mislabeled = Sample::new("mp3", WAV_HEADER);
+        assert!(inspect_sample(&mislabeled.0)
+            .unwrap_err()
+            .to_string()
+            .contains("扩展名不符"));
+        let unsupported = Sample::new("ogg", WAV_HEADER);
+        assert!(inspect_sample(&unsupported.0)
+            .unwrap_err()
+            .to_string()
+            .contains("请选择 WAV"));
+
+        let m4a = Sample::new("m4a", b"\0\0\0\x18ftypM4A ");
+        assert!(inspect_sample(&m4a.0).is_ok());
+        assert_eq!(
+            audio_data_uri("audio/mp4", &[0xfb, 0xff]),
+            "data:audio/mp4;base64,+/8="
+        );
+        assert_eq!(
+            audio_data_uri("audio/mp4", &[0x00]),
+            "data:audio/mp4;base64,AA=="
+        );
+        assert!(
+            audio_data_uri("audio/mpeg", &vec![0; MAX_AUDIO_BYTES as usize]).len() < 10_000_000
+        );
+    }
+
+    #[test]
+    fn maps_http_and_provider_errors_without_echoing_secrets() {
+        for (status, code, message, expected) in [
+            (
+                "403 Forbidden",
+                "AccessDenied",
+                "Bearer sk-test-key",
+                "模型权限",
+            ),
+            ("400 Bad Request", "AudioTooShort", API_KEY, "时长不符合"),
+            (
+                "429 Too Many Requests",
+                "QuotaExceeded",
+                "data:audio/wav;base64,c2VjcmV0",
+                "音色配额",
+            ),
+            ("200 OK", "QuotaExceeded", API_KEY, "音色配额"),
+        ] {
+            let (client, request) =
+                mock_server(status, json!({ "code": code, "message": message }));
+            let error = client.list().unwrap_err().to_string();
+            request.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn derives_customization_endpoint_from_trusted_dashscope_origin() {
+        for (base, origin) in [
+            ("", "https://dashscope.aliyuncs.com"),
+            (
+                "https://api.openai.com/v1",
+                "https://dashscope.aliyuncs.com",
+            ),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "https://dashscope.aliyuncs.com",
+            ),
+            (
+                "https://dashscope-intl.aliyuncs.com/api/v1?test=1",
+                "https://dashscope-intl.aliyuncs.com",
+            ),
+            (
+                "http://workspace.cn-beijing.maas.aliyuncs.com:8080/compatible-mode/v1#api",
+                "http://workspace.cn-beijing.maas.aliyuncs.com:8080",
+            ),
+            (
+                "https://user:pass@workspace.maas.aliyuncs.com/compatible-mode/v1",
+                "https://workspace.maas.aliyuncs.com",
+            ),
+            (
+                "https://dashscope.aliyuncs.com.other.com/v1",
+                "https://dashscope.aliyuncs.com",
+            ),
+        ] {
+            assert_eq!(
+                customization_endpoint(base).as_str(),
+                format!("{origin}{CUSTOMIZATION_PATH}")
+            );
+        }
+    }
+}

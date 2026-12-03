@@ -43,6 +43,10 @@ export const commands = {
 	 *  using the unsaved draft settings so users can audition voice/style/prosody before saving.
 	 */
 	previewTts: (tts: TtsConfig_Deserialize, sampleText: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_tts", { tts, sampleText }, options),
+	inspectVoiceCloneSample: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCloneSampleDto>("inspect_voice_clone_sample", { path }, options),
+	createClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, path: string, preferredName: string, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize>("create_cloned_voice", { cloudBaseUrl, cloudApiKey, path, preferredName, targetModel }, options),
+	listClonedVoices: (cloudBaseUrl: string | null, cloudApiKey: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize[]>("list_cloned_voices", { cloudBaseUrl, cloudApiKey }, options),
+	deleteClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, voiceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_cloned_voice", { cloudBaseUrl, cloudApiKey, voiceId }, options),
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
@@ -501,6 +505,27 @@ export type ChatTurnResponse_Serialize = {
 	echoJp: string | null,
 	expression: string | null,
 	createdAtMs: number | null,
+};
+
+/**  A voice enrolled with DashScope, including the model it was created for. */
+export type ClonedVoiceDto = ClonedVoiceDto_Serialize | ClonedVoiceDto_Deserialize;
+
+/**  A voice enrolled with DashScope, including the model it was created for. */
+export type ClonedVoiceDto_Deserialize = {
+	voiceId: string,
+	targetModel?: string | null,
+	createdAt?: string | null,
+	preferredName?: string | null,
+	status?: string | null,
+};
+
+/**  A voice enrolled with DashScope, including the model it was created for. */
+export type ClonedVoiceDto_Serialize = {
+	voiceId: string,
+	targetModel: string | null,
+	createdAt: string | null,
+	preferredName: string | null,
+	status: string | null,
 };
 
 /**  High-level companion interaction stance that couples pet menu emphasis and LLM prompt rules. */
@@ -1403,6 +1428,12 @@ export type VocabSkill =
 "listen" | 
 /**  Stage 4: see Chinese meaning, speak/type Japanese. */
 "speak";
+
+/**  Metadata for a validated local reference recording. */
+export type VoiceCloneSampleDto = {
+	fileName: string,
+	sizeBytes: number,
+};
 
 /**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */
 export type VoicePersonaInfo = VoicePersonaInfo_Serialize | VoicePersonaInfo_Deserialize;
