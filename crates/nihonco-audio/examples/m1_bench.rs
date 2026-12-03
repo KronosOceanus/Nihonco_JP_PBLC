@@ -56,6 +56,7 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         text: "こんにちは！今日も日本語を話しましょう。".to_string(),
         speaker_id: 46,
         speed_scale: Some(1.0),
+        cloud_pitch_scale: None,
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
@@ -68,6 +69,7 @@ fn run_tts_and_tokenizer(dev_runtime: &Path, wav_out: &Path) {
         text: "こんにちは！".to_string(),
         speaker_id: 46,
         speed_scale: Some(1.0),
+        cloud_pitch_scale: None,
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
@@ -210,9 +212,7 @@ fn run_asr(dev_runtime: &Path, wav_path: &Path, backend: &str) {
 }
 
 fn arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == key)
-        .map(|w| w[1].as_str())
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
 }
 
 #[cfg(windows)]
@@ -249,9 +249,7 @@ fn format_process_mem() -> String {
         cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
         ..Default::default()
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok != 0 {
         let ws_mb = counters.working_set_size as f64 / (1024.0 * 1024.0);
         let priv_mb = counters.private_usage as f64 / (1024.0 * 1024.0);

@@ -191,6 +191,8 @@ pub struct TtsConfig {
     pub pitch_scale: f32,
     pub intonation_scale: f32,
     pub volume_scale: f32,
+    #[serde(default = "default_one_f32")]
+    pub cloud_pitch_scale: f32,
     pub idle_unload_secs: u32,
     #[serde(default = "default_true")]
     pub preload_on_startup: bool,
@@ -222,7 +224,8 @@ impl Default for TtsConfig {
             pitch_scale: 0.0,
             intonation_scale: 1.0,
             volume_scale: 1.0,
-            idle_unload_secs: 300,
+            cloud_pitch_scale: 1.0,
+            idle_unload_secs: 0,
             preload_on_startup: true,
             startup_greeting: true,
             external_url: None,
@@ -832,10 +835,40 @@ pub struct VoicePersonaInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
+pub struct VoiceSampleProgress {
+    pub speaker_name: String,
+    pub downloaded_bytes: u32,
+    pub total_bytes: u32,
+    pub stage: VoiceSampleStage,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceSampleStage {
+    Connecting,
+    Downloading,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSampleResponse {
+    pub mime: String,
+    pub data_base64: String,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
 pub struct TtsRequest {
     pub text: String,
     pub speaker_id: u32,
     pub speed_scale: Option<f32>,
+    pub cloud_pitch_scale: Option<f32>,
     pub pitch_scale: Option<f32>,
     pub intonation_scale: Option<f32>,
     pub volume_scale: Option<f32>,
@@ -1222,6 +1255,8 @@ pub struct VocabAnswerResult {
     /// Whether this submission settled SRS/stage progression.
     #[serde(default)]
     pub srs_settled: bool,
+    #[serde(default)]
+    pub allow_retry: bool,
     #[serde(default)]
     pub previous_stage: u32,
     #[serde(default)]

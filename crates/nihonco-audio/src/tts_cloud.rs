@@ -4,11 +4,13 @@
 //! compatible relay gateways, and Fish/Gemini OpenAI-compatible bridges with zero local
 //! model disk/RAM overhead.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::time::Duration;
 
 use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
 use nihonco_core::error::{CoreError, CoreResult};
+use nihonco_core::jp::reading_assist::ruby_for_excerpt;
 use nihonco_core::traits::TtsEngine;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
@@ -38,8 +40,23 @@ const BUILTIN_VOICES: &[(&str, &str)] = &[
     ("fable", "Fable（轻快故事感）"),
 ];
 
+const JAPANESE_INSTRUCTION: &str =
+    "Strictly speak in Japanese pronunciation only. Never read Japanese kanji in Mandarin Chinese.";
+
+const QWEN_TTS_VOICES: &[(&str, &str)] = &[
+    ("Cherry", "芊悦（阳光亲切女声）"),
+    ("Serena", "苏瑶（温柔女声）"),
+    ("Chelsie", "千雪（二次元虚拟女友）"),
+    ("Momo", "茉兔（活泼撒娇女声）"),
+    ("Vivian", "十三（个性女声）"),
+    ("Moon", "月白（率性男声）"),
+    ("Ethan", "晨煦（阳光男声）"),
+];
+
 const DASHSCOPE_VOICES: &[(&str, &str)] = &[
     ("longanlingxin", "龙安灵心（温柔知心女声）"),
+    ("longanhuan", "龙安欢（元气女声）"),
+    ("longanfengyue", "龙安风月（温润女声）"),
     ("longanlufeng", "龙安鲁风（明亮开朗男声）"),
 ];
 
@@ -111,8 +128,18 @@ struct DashScopeSpeechRequest<'a> {
 struct DashScopeSpeechInput<'a> {
     text: &'a str,
     voice: &'a str,
-    format: &'static str,
-    sample_rate: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_hints: Option<[&'static str; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pitch: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instruction: Option<&'a str>,
 }
@@ -182,15 +209,24 @@ impl CloudAiTtsEngine {
 
     fn speech_url(&self) -> String {
         if self.dashscope_mode {
-            if self.base_url.ends_with("/SpeechSynthesizer") {
+            let language_api = is_qwen_tts(&self.model);
+            if self.base_url.ends_with("/multimodal-generation/generation")
+                || (!language_api && self.base_url.ends_with("/SpeechSynthesizer"))
+            {
                 return self.base_url.clone();
             }
             if let Ok(parsed) = Url::parse(&self.base_url) {
-                let mut origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+                let mut origin =
+                    format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
                 if let Some(port) = parsed.port() {
                     origin.push_str(&format!(":{port}"));
                 }
-                return format!("{origin}/api/v1/services/audio/tts/SpeechSynthesizer");
+                let endpoint = if language_api {
+                    "aigc/multimodal-generation/generation"
+                } else {
+                    "audio/tts/SpeechSynthesizer"
+                };
+                return format!("{origin}/api/v1/services/{endpoint}");
             }
         }
         if self.base_url.ends_with("/audio/speech") {
@@ -207,7 +243,9 @@ impl CloudAiTtsEngine {
     }
 
     fn known_voices(&self) -> Vec<(&str, String)> {
-        let presets = if self.dashscope_mode {
+        let presets = if self.dashscope_mode && is_qwen_tts(&self.model) {
+            QWEN_TTS_VOICES
+        } else if self.dashscope_mode {
             DASHSCOPE_VOICES
         } else {
             BUILTIN_VOICES
@@ -241,7 +279,16 @@ impl CloudAiTtsEngine {
                 .unwrap_or(self.default_voice.as_str())
         };
         if self.dashscope_mode {
-            map_openai_voice_for_dashscope(raw)
+            let mapped = map_openai_voice_for_dashscope(raw);
+            if is_qwen_tts(&self.model) {
+                match mapped {
+                    DEFAULT_DASHSCOPE_FEMALE_VOICE => "Cherry",
+                    DEFAULT_DASHSCOPE_MALE_VOICE => "Ethan",
+                    _ => mapped,
+                }
+            } else {
+                mapped
+            }
         } else {
             raw
         }
@@ -251,18 +298,11 @@ impl CloudAiTtsEngine {
         &self,
         text: &str,
         voice: &str,
-        instructions: Option<&str>,
+        instructions: &str,
+        rate: Option<f32>,
+        pitch: Option<f32>,
     ) -> CoreResult<Vec<u8>> {
-        let payload = DashScopeSpeechRequest {
-            model: &self.model,
-            input: DashScopeSpeechInput {
-                text,
-                voice,
-                format: "wav",
-                sample_rate: 24_000,
-                instruction: instructions,
-            },
-        };
+        let payload = dashscope_speech_request(&self.model, text, voice, instructions, rate, pitch);
         let body = serde_json::to_vec(&payload)
             .map_err(|e| CoreError::Tts(format!("序列化百炼语音请求失败：{e}")))?;
 
@@ -295,7 +335,12 @@ impl CloudAiTtsEngine {
             .and_then(|o| o.audio)
             .ok_or_else(|| CoreError::Tts("百炼语音服务未返回音频对象".into()))?;
 
-        if let Some(url) = audio.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(url) = audio
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let audio_resp = self
                 .client
                 .get(url)
@@ -327,7 +372,9 @@ impl CloudAiTtsEngine {
                 .map_err(|e| CoreError::Tts(format!("解码百炼音频数据失败：{e}")));
         }
 
-        Err(CoreError::Tts("百炼语音服务未返回有效的音频地址或数据".into()))
+        Err(CoreError::Tts(
+            "百炼语音服务未返回有效的音频地址或数据".into(),
+        ))
     }
 }
 
@@ -354,32 +401,39 @@ impl TtsEngine for CloudAiTtsEngine {
     }
 
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>> {
-        let text = req.text.trim();
+        let text = japanese_speech_text(req);
         if text.is_empty() {
             return Err(CoreError::InvalidInput("TTS text cannot be empty".into()));
         }
 
         let voice = self.resolve_voice(req);
-        let speed = req
-            .speed_scale
-            .filter(|s| s.is_finite())
-            .map(|s| s.clamp(0.25, 4.0));
-        let instructions = req
+        let speed = cloud_scale(req.speed_scale);
+        let pitch = cloud_scale(req.cloud_pitch_scale);
+        let mut instructions = JAPANESE_INSTRUCTION.to_owned();
+        if let Some(hint) = req
             .emotion_hint
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-
+            .filter(|s| !s.is_empty())
+        {
+            instructions.push(' ');
+            instructions.push_str(hint);
+        }
         let wav = if self.dashscope_mode {
-            self.synthesize_dashscope(text, voice, instructions)?
+            self.synthesize_dashscope(&text, voice, &instructions, speed, pitch)?
         } else {
+            if let Some(pitch) = pitch.filter(|pitch| *pitch != 1.0) {
+                instructions.push_str(&format!(
+                    " Use a pitch ratio of {pitch:.2} relative to your natural pitch."
+                ));
+            }
             let payload = SpeechRequest {
                 model: &self.model,
-                input: text,
+                input: &text,
                 voice,
                 response_format: "wav",
                 speed,
-                instructions,
+                instructions: Some(&instructions),
             };
 
             let body = serde_json::to_vec(&payload)
@@ -432,13 +486,73 @@ impl TtsEngine for CloudAiTtsEngine {
     }
 }
 
+fn cloud_scale(value: Option<f32>) -> Option<f32> {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.5, 2.0))
+}
+
+fn is_qwen_tts(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("qwen3-tts") || model.starts_with("qwen-tts")
+}
+
+fn dashscope_speech_request<'a>(
+    model: &'a str,
+    text: &'a str,
+    voice: &'a str,
+    instructions: &'a str,
+    rate: Option<f32>,
+    pitch: Option<f32>,
+) -> DashScopeSpeechRequest<'a> {
+    let qwen_tts = is_qwen_tts(model);
+    DashScopeSpeechRequest {
+        model,
+        input: DashScopeSpeechInput {
+            text,
+            voice,
+            format: (!qwen_tts).then_some("wav"),
+            sample_rate: (!qwen_tts).then_some(24_000),
+            language_type: qwen_tts.then_some("Japanese"),
+            language_hints: (!qwen_tts).then_some(["ja"]),
+            instruction: (!qwen_tts).then_some(instructions),
+            rate: rate.filter(|value| !qwen_tts || *value != 1.0),
+            pitch: pitch.filter(|value| !qwen_tts || *value != 1.0),
+        },
+    }
+}
+
+fn japanese_speech_text(req: &TtsRequest) -> Cow<'_, str> {
+    let text = req.text.trim();
+    let is_kanji = |ch: char| ('㐀'..='鿿').contains(&ch) || ch == '々';
+    let has_kana = text.chars().any(|ch| ('ぁ'..='ヿ').contains(&ch));
+    if text.chars().any(is_kanji) && (!has_kana || text.chars().count() <= 12) {
+        if let Some(spans) = req
+            .expected_ruby
+            .as_deref()
+            .and_then(|spans| ruby_for_excerpt(spans, text))
+        {
+            let kana: String = spans
+                .iter()
+                .map(|span| span.reading.as_deref().unwrap_or(&span.text))
+                .collect();
+            if !kana.is_empty() && !kana.chars().any(is_kanji) {
+                return Cow::Owned(kana);
+            }
+        }
+    }
+    Cow::Borrowed(text)
+}
+
 fn is_dashscope_tts(url: &Url, model: &str) -> bool {
-    if url.path().ends_with("/SpeechSynthesizer") {
+    if url.path().ends_with("/SpeechSynthesizer")
+        || url.path().ends_with("/multimodal-generation/generation")
+    {
         return true;
     }
-    let is_aliyun = url
-        .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("aliyuncs.com") || h.to_ascii_lowercase().ends_with(".aliyuncs.com"));
+    let is_aliyun = url.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("aliyuncs.com") || h.to_ascii_lowercase().ends_with(".aliyuncs.com")
+    });
     if !is_aliyun {
         return false;
     }
@@ -469,7 +583,11 @@ pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
     }
     let extracted = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
         val.get("error")
-            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| e.as_str())
+            })
             .or_else(|| val.get("message").and_then(|m| m.as_str()))
             .or_else(|| val.get("detail").and_then(|m| m.as_str()))
             .map(str::to_string)
@@ -492,10 +610,7 @@ pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
 }
 
 fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !bytes.len().is_multiple_of(4) {
         return Err("base64 长度无效".into());
     }
@@ -556,7 +671,9 @@ fn format_http_status_error(status: StatusCode, detail: Option<&str>) -> String 
         }
         StatusCode::NOT_FOUND => match detail {
             Some(msg) => format!("云端语音接口不存在（HTTP 404：{msg}），请检查 Base URL 和模型名"),
-            None => "云端语音接口不存在（HTTP 404），请检查 Base URL（通常以 /v1 结尾）和模型名".into(),
+            None => {
+                "云端语音接口不存在（HTTP 404），请检查 Base URL（通常以 /v1 结尾）和模型名".into()
+            }
         },
         StatusCode::TOO_MANY_REQUESTS => match detail {
             Some(msg) => format!("云端语音请求触发限流（HTTP 429：{msg}），请稍后重试"),
@@ -626,9 +743,7 @@ mod tests {
             reader.read_exact(&mut body_bytes).unwrap();
             *body_slot.lock().unwrap() = String::from_utf8_lossy(&body_bytes).into_owned();
 
-            let pcm: Vec<f32> = (0..2400)
-                .map(|i| (i as f32 * 0.08).sin() * 0.25)
-                .collect();
+            let pcm: Vec<f32> = (0..2400).map(|i| (i as f32 * 0.08).sin() * 0.25).collect();
             let wav = encode_wav_pcm16(&pcm, 24_000);
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -654,12 +769,16 @@ mod tests {
                 text: "含み益で買い増しとか、マジで突っ込みすぎだよ〜".into(),
                 speaker_id: 0,
                 speed_scale: Some(1.15),
+                cloud_pitch_scale: None,
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
                 emotion_hint: Some("Playful teasing friend tone in natural Japanese".into()),
                 voice_override: Some("nova".into()),
-                expected_ruby: None,
+                expected_ruby: Some(vec![nihonco_core::dto::RubySpan {
+                    text: "五月".into(),
+                    reading: Some("ごがつ".into()),
+                }]),
                 use_cache: false,
             })
             .expect("cloud synthesize");
@@ -675,7 +794,7 @@ mod tests {
         assert_eq!(sent["response_format"], "wav");
         assert_eq!(
             sent["instructions"],
-            "Playful teasing friend tone in natural Japanese"
+            format!("{JAPANESE_INSTRUCTION} Playful teasing friend tone in natural Japanese")
         );
 
         let decoded = decode_wav(&wav).expect("valid returned wav");
@@ -725,6 +844,7 @@ mod tests {
                 text: "テスト".into(),
                 speaker_id: 0,
                 speed_scale: None,
+                cloud_pitch_scale: None,
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
@@ -783,6 +903,7 @@ mod tests {
                 text: "テスト".into(),
                 speaker_id: 0,
                 speed_scale: None,
+                cloud_pitch_scale: None,
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
@@ -825,9 +946,8 @@ mod tests {
                 reader.read_exact(&mut body_bytes).unwrap();
                 *body_slot.lock().unwrap() = String::from_utf8_lossy(&body_bytes).into_owned();
 
-                let json = format!(
-                    r#"{{"output":{{"audio":{{"url":"http://{addr}/result.wav"}}}}}}"#
-                );
+                let json =
+                    format!(r#"{{"output":{{"audio":{{"url":"http://{addr}/result.wav"}}}}}}"#);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     json.len(),
@@ -867,29 +987,66 @@ mod tests {
 
         let wav = engine
             .synthesize(&TtsRequest {
-                text: "こんにちは".into(),
+                text: "五月".into(),
                 speaker_id: 0,
-                speed_scale: None,
+                speed_scale: Some(3.0),
+                cloud_pitch_scale: Some(0.75),
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
                 emotion_hint: Some("明るく優しく".into()),
                 voice_override: Some("nova".into()),
-                expected_ruby: None,
+                expected_ruby: Some(vec![nihonco_core::dto::RubySpan {
+                    text: "五月".into(),
+                    reading: Some("ごがつ".into()),
+                }]),
                 use_cache: false,
             })
             .expect("dashscope synthesize");
         server.join().unwrap();
 
-        let sent: serde_json::Value =
-            serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
         assert_eq!(sent["model"], "qwen-audio-3.0-tts-plus");
         assert_eq!(sent["input"]["voice"], "longanlingxin");
         assert_eq!(sent["input"]["format"], "wav");
-        assert_eq!(sent["input"]["instruction"], "明るく優しく");
+        assert_eq!(sent["input"]["text"], "ごがつ");
+        assert_eq!(sent["input"]["rate"], 2.0);
+        assert_eq!(sent["input"]["pitch"], 0.75);
+        assert_eq!(
+            sent["input"]["instruction"],
+            format!("{JAPANESE_INSTRUCTION} 明るく優しく")
+        );
+        assert_eq!(sent["input"]["language_hints"], serde_json::json!(["ja"]));
 
         let decoded = decode_wav(&wav).expect("valid decoded wav");
         assert_eq!(decoded.sample_rate, 24_000);
+    }
+
+    #[test]
+    fn qwen_tts_uses_japanese_language_type_on_multimodal_endpoint() {
+        let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "test",
+            Some("qwen3-tts-flash".into()),
+            None,
+        ))
+        .unwrap();
+        assert!(engine
+            .speech_url()
+            .ends_with("/aigc/multimodal-generation/generation"));
+        let payload = dashscope_speech_request(
+            &engine.model,
+            "ごがつ",
+            "Cherry",
+            JAPANESE_INSTRUCTION,
+            Some(1.0),
+            Some(1.0),
+        );
+        let json = serde_json::to_value(payload).unwrap();
+        assert_eq!(
+            json["input"],
+            serde_json::json!({"text":"ごがつ","voice":"Cherry","language_type":"Japanese"})
+        );
     }
 
     #[test]

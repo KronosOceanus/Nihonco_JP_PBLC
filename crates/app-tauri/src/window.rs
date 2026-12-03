@@ -67,15 +67,25 @@ struct BubbleAnchorState {
     visible: AtomicBool,
     dragging: AtomicBool,
     geometry: Mutex<BubbleAnchorGeometry>,
+    toolbar_height_logical: Mutex<f64>,
     work_area_cache: Mutex<Option<CachedMonitorWorkArea>>,
 }
 
 impl BubbleAnchorState {
+    fn toolbar_clearance_phys(&self, dpi: f64) -> i32 {
+        let height = self
+            .toolbar_height_logical
+            .lock()
+            .map_or(96.0, |height| *height);
+        (height * dpi).round() as i32 + (4.0 * dpi).round() as i32
+    }
+
     fn new(cfg: &BubbleConfig) -> Self {
         Self {
             visible: AtomicBool::new(false),
             dragging: AtomicBool::new(false),
             geometry: Mutex::new(BubbleAnchorGeometry::from(cfg)),
+            toolbar_height_logical: Mutex::new(96.0),
             work_area_cache: Mutex::new(None),
         }
     }
@@ -230,9 +240,11 @@ pub fn get_pet_monitor_bounds(app: &AppHandle) -> tauri::Result<PetMonitorBounds
 
 pub fn set_pet_position(app: &AppHandle, x: f64, y: f64) -> tauri::Result<()> {
     if !x.is_finite() || !y.is_finite() {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidInput, "Invalid pet position coordinates").into(),
-        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid pet position coordinates",
+        )
+        .into());
     }
     let pet = get_window(app, "pet")?;
     let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
@@ -262,6 +274,17 @@ pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
     pet.set_always_on_top(next)?;
     if let Some(bubble) = app.get_webview_window("bubble") {
         let _ = bubble.set_always_on_top(next);
+    }
+    Ok(())
+}
+
+pub fn set_pet_toolbar_height(app: &AppHandle, height: f64) -> tauri::Result<()> {
+    if height.is_finite() && height >= 0.0 {
+        let state = app.state::<BubbleAnchorState>();
+        if let Ok(mut stored) = state.toolbar_height_logical.lock() {
+            *stored = height.min(1000.0);
+        }
+        sync_bubble_to_pet(app)?;
     }
     Ok(())
 }
@@ -378,7 +401,8 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         .lock()
         .map(|g| *g)
         .unwrap_or(BubbleAnchorGeometry::from(&BubbleConfig::default()));
-    let clamped = compute_clamped_bubble(raw.width, raw.height, raw.offset_y, raw.scale, wa_w, wa_h);
+    let clamped =
+        compute_clamped_bubble(raw.width, raw.height, raw.offset_y, raw.scale, wa_w, wa_h);
 
     let bubble_phys_size = PhysicalSize::new(
         (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
@@ -394,6 +418,7 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
             offset_y_phys,
             area_pos,
             area_size,
+            app.state::<BubbleAnchorState>().toolbar_clearance_phys(dpi),
         );
         #[cfg(windows)]
         {
@@ -450,13 +475,16 @@ pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         let head_overlap = (f64::from(pet_geom.size.height) * 0.05).round() as i32;
         let base_y = pet_geom.position.y + head_overlap - (bubble_phys_size.height as i32);
         let area_min_y = area_pos.y;
-        let area_max_y =
-            (area_pos.y + area_size.height.saturating_sub(bubble_phys_size.height) as i32)
-                .max(area_min_y);
+        let area_max_y = (area_pos.y
+            + area_size.height.saturating_sub(bubble_phys_size.height) as i32)
+            .max(area_min_y);
         let range_min_y = base_y + (f64::from(BUBBLE_OFFSET_Y_RANGE.0) * dpi).round() as i32;
         let range_max_y = base_y + (f64::from(BUBBLE_OFFSET_Y_RANGE.1) * dpi).round() as i32;
         let min_y = area_min_y.max(range_min_y);
-        let max_y = area_max_y.min(range_max_y).max(min_y);
+        let pet_menu_max_y = pet_geom.position.y + pet_geom.size.height as i32
+            - state.toolbar_clearance_phys(dpi)
+            - bubble_phys_size.height as i32;
+        let max_y = area_max_y.min(range_max_y).min(pet_menu_max_y).max(min_y);
 
         let bubble_outer = bubble.outer_position()?;
         let final_y = drag::follow_bubble_vertical(
@@ -588,6 +616,7 @@ fn compute_bubble_physical_position(
     offset_y_phys: i32,
     area_pos: PhysicalPosition<i32>,
     area_size: PhysicalSize<u32>,
+    toolbar_clearance_phys: i32,
 ) -> PhysicalPosition<i32> {
     let pet_center_x = pet_pos.x + (pet_size.width as i32) / 2;
     let raw_x = pet_center_x - (bubble_size.width as i32) / 2;
@@ -597,7 +626,9 @@ fn compute_bubble_physical_position(
     let head_overlap = (f64::from(pet_size.height) * 0.05).round() as i32;
     let raw_y = pet_pos.y + head_overlap - (bubble_size.height as i32) + offset_y_phys;
     let max_y = area_pos.y + area_size.height.saturating_sub(bubble_size.height) as i32;
-    let y = raw_y.clamp(area_pos.y, max_y.max(area_pos.y));
+    let pet_menu_max_y =
+        pet_pos.y + pet_size.height as i32 - toolbar_clearance_phys - bubble_size.height as i32;
+    let y = raw_y.clamp(area_pos.y, max_y.min(pet_menu_max_y).max(area_pos.y));
     PhysicalPosition::new(x, y)
 }
 
@@ -664,20 +695,18 @@ pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Resul
         pet.set_ignore_cursor_events(false)?;
         let outer = pet.outer_position()?;
         let inner = pet.inner_position()?;
-        let linked = app
-            .get_webview_window("bubble")
-            .and_then(|bubble| {
-                if !bubble.is_visible().ok()? {
-                    return None;
-                }
-                let bpos = bubble.outer_position().ok()?;
-                let hwnd = bubble.hwnd().ok()?.0 as isize;
-                Some(drag::LinkedWindow {
-                    hwnd,
-                    dx: bpos.x - outer.x,
-                    dy: bpos.y - outer.y,
-                })
-            });
+        let linked = app.get_webview_window("bubble").and_then(|bubble| {
+            if !bubble.is_visible().ok()? {
+                return None;
+            }
+            let bpos = bubble.outer_position().ok()?;
+            let hwnd = bubble.hwnd().ok()?.0 as isize;
+            Some(drag::LinkedWindow {
+                hwnd,
+                dx: bpos.x - outer.x,
+                dy: bpos.y - outer.y,
+            })
+        });
         let result = drag::follow_cursor(
             pet.hwnd()?.0 as isize,
             grab_x + f64::from(inner.x - outer.x),
@@ -690,7 +719,9 @@ pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Resul
         let app_for_sync = app.clone();
         let (send, receive) = mpsc::sync_channel(1);
         app.run_on_main_thread(move || {
-            app_for_sync.state::<BubbleAnchorState>().invalidate_work_area();
+            app_for_sync
+                .state::<BubbleAnchorState>()
+                .invalidate_work_area();
             let _ = sync_bubble_to_pet(&app_for_sync);
             if send.send(writer.flush(&pet)).is_err() {
                 eprintln!("Pet drag finished after its geometry receiver closed");
@@ -1009,7 +1040,9 @@ mod tests {
         let clamped = compute_clamped_bubble(1000, 600, 0.0, 1.5, 1920.0, 1040.0);
         assert!(clamped.width >= BUBBLE_MIN_WIDTH);
         assert!(clamped.height >= BUBBLE_MIN_HEIGHT);
-        assert!(u64::from(clamped.width) * u64::from(clamped.height) <= u64::from(clamped.max_area));
+        assert!(
+            u64::from(clamped.width) * u64::from(clamped.height) <= u64::from(clamped.max_area)
+        );
 
         let pos = compute_bubble_physical_position(
             PhysicalPosition::new(800, 500),
@@ -1018,6 +1051,7 @@ mod tests {
             0,
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(1920, 1040),
+            100,
         );
         // Pet center X = 800 + 210 = 1010 -> bubble X = 1010 - 180 = 830
         assert_eq!(pos.x, 830);

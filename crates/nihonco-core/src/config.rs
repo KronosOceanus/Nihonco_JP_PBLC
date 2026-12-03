@@ -22,7 +22,7 @@ use crate::error::{CoreError, CoreResult};
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
 /// Current `config.json` schema version understood by this build.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Allowed LLM sampling temperature range (OpenAI-compatible endpoints).
 pub const LLM_TEMPERATURE_RANGE: (f32, f32) = (0.0, 2.0);
@@ -41,7 +41,7 @@ pub const AVATAR_OFFSET_Y_RANGE: (f32, f32) = (-0.5, 0.9);
 /// Allowed timed microphone keep-alive release delay in seconds.
 pub const MIC_RELEASE_AFTER_SECS_RANGE: (u32, u32) = (5, 3600);
 /// Allowed pet speech bubble vertical offset range in logical pixels.
-pub const BUBBLE_OFFSET_Y_RANGE: (f32, f32) = (-360.0, 360.0);
+pub const BUBBLE_OFFSET_Y_RANGE: (f32, f32) = (-360.0, 900.0);
 /// Allowed pet speech bubble independent scale range.
 pub const BUBBLE_SCALE_RANGE: (f32, f32) = (0.55, 2.2);
 /// Allowed standalone bubble width range in logical pixels.
@@ -169,6 +169,12 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
             .retain(|keyword| !keyword.trim().eq_ignore_ascii_case("nihonco"));
         cfg.pet_ui.menu.show_scene_button = false;
     }
+    if raw_schema_version.unwrap_or(0) < 3 {
+        if cfg.tts.idle_unload_secs == 300 {
+            cfg.tts.idle_unload_secs = 0;
+        }
+        cfg.tts.preload_on_startup = true;
+    }
     normalize(&mut cfg);
     validate(&cfg)?;
     Ok(cfg)
@@ -263,6 +269,7 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
 
     validate_range_f32("tts.speedScale", cfg.tts.speed_scale, TTS_SPEED_SCALE_RANGE)?;
     validate_range_f32("tts.pitchScale", cfg.tts.pitch_scale, TTS_PITCH_SCALE_RANGE)?;
+    validate_range_f32("tts.cloudPitchScale", cfg.tts.cloud_pitch_scale, (0.5, 2.0))?;
     validate_range_f32(
         "tts.intonationScale",
         cfg.tts.intonation_scale,
@@ -533,9 +540,8 @@ fn validate_optional_hex_color(field: &str, value: Option<&str>) -> CoreResult<(
         return Ok(());
     };
     let bytes = raw.as_bytes();
-    let valid = bytes.len() == 7
-        && bytes[0] == b'#'
-        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
+    let valid =
+        bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
     if !valid {
         return Err(CoreError::Config(format!(
             "{field} must be a 6-digit hex color like #2f2622, got {raw:?}"

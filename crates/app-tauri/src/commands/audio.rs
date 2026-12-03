@@ -40,6 +40,28 @@ const PREVIEW_SAMPLE_JP: &str = "こんにちは！今日も一緒に日本語�
 
 #[tauri::command]
 #[specta::specta]
+pub async fn fetch_voice_persona_sample(
+    app: tauri::AppHandle,
+    speaker_name: String,
+) -> Result<nihonco_core::dto::VoiceSampleResponse, ApiError> {
+    use tauri::{Emitter, Manager};
+    audio_worker(move || {
+        let (bytes, cached) =
+            app.state::<AppState>()
+                .fetch_voice_sample(&speaker_name, |event| {
+                    let _ = app.emit("voice-sample-progress", event);
+                })?;
+        Ok(nihonco_core::dto::VoiceSampleResponse {
+            mime: "audio/wav".into(),
+            data_base64: encode_base64(&bytes),
+            cached,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn preview_cloud_tts(
     state: State<'_, AppState>,
     tts: TtsConfig,
@@ -51,6 +73,7 @@ pub async fn preview_cloud_tts(
             text: PREVIEW_SAMPLE_JP.into(),
             speaker_id: 0,
             speed_scale: Some(tts.speed_scale),
+            cloud_pitch_scale: Some(tts.cloud_pitch_scale),
             pitch_scale: None,
             intonation_scale: None,
             volume_scale: None,
@@ -88,6 +111,7 @@ pub async fn preview_tts(
                     text,
                     speaker_id: 0,
                     speed_scale: Some(tts.speed_scale),
+                    cloud_pitch_scale: Some(tts.cloud_pitch_scale),
                     pitch_scale: None,
                     intonation_scale: None,
                     volume_scale: None,
@@ -107,6 +131,7 @@ pub async fn preview_tts(
                     text,
                     speaker_id: tts.speaker_id,
                     speed_scale: Some(tts.speed_scale),
+                    cloud_pitch_scale: None,
                     pitch_scale: Some(tts.pitch_scale),
                     intonation_scale: Some(tts.intonation_scale),
                     volume_scale: Some(tts.volume_scale),
@@ -122,6 +147,7 @@ pub async fn preview_tts(
                     text,
                     speaker_id: tts.speaker_id,
                     speed_scale: Some(tts.speed_scale),
+                    cloud_pitch_scale: None,
                     pitch_scale: Some(tts.pitch_scale),
                     intonation_scale: Some(tts.intonation_scale),
                     volume_scale: Some(tts.volume_scale),
@@ -247,7 +273,8 @@ pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatu
     let warming = state.mic_warming_up.clone();
     audio_worker(move || {
         let is_warming = warming.load(std::sync::atomic::Ordering::Acquire);
-        mic.cancel_recording().map(|s| mic_status_dto(s, is_warming))
+        mic.cancel_recording()
+            .map(|s| mic_status_dto(s, is_warming))
     })
     .await
 }

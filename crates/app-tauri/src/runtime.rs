@@ -18,8 +18,8 @@ use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrConfig, AsrOptions,
     AsrProviderMode, AsrResult, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
-    AvatarConfig, LlmConfig, MicKeepAliveMode, SpeakerInfo, TtsConfig, TtsProviderMode,
-    TtsRequest, TtsSynthesisResponse,
+    AvatarConfig, LlmConfig, MicKeepAliveMode, SpeakerInfo, TtsConfig, TtsProviderMode, TtsRequest,
+    TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -56,6 +56,7 @@ pub struct AppState {
     avatar_frame_rates: Mutex<[u32; 2]>,
     tts_idle_secs: Arc<AtomicU32>,
     tts_cache: Mutex<HashMap<String, TtsSynthesisResponse>>,
+    voice_sample_cache: Mutex<()>,
     tokenizer_ready: bool,
 }
 
@@ -117,9 +118,7 @@ impl AppState {
                 }
             };
 
-        let mic_warming_up = Arc::new(AtomicBool::new(
-            cfg.mic.mode == MicKeepAliveMode::AlwaysOn,
-        ));
+        let mic_warming_up = Arc::new(AtomicBool::new(cfg.mic.mode == MicKeepAliveMode::AlwaysOn));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
@@ -149,6 +148,7 @@ impl AppState {
             avatar_frame_rates: Mutex::new(avatar_frame_rates),
             tts_idle_secs,
             tts_cache: Mutex::new(HashMap::new()),
+            voice_sample_cache: Mutex::new(()),
             tokenizer_ready,
         })
     }
@@ -297,6 +297,7 @@ impl AppState {
         if let Ok(mut cache) = self.tts_cache.lock() {
             cache.clear();
         }
+        let _samples = self.voice_sample_cache.lock().map_err(asset_lock_error)?;
         let tts_cache_dir = self.user_data.join("tts-cache");
         if tts_cache_dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&tts_cache_dir) {
@@ -308,13 +309,26 @@ impl AppState {
                 }
             }
         }
+        let sample_dir = tts_cache_dir.join("samples");
+        if let Ok(entries) = fs::read_dir(sample_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && fs::remove_file(entry.path()).is_ok()
+                {
+                    summary.partialFiles += 1.0;
+                }
+            }
+        }
         clear_partial_files(&self.user_data, &protected, &mut summary)?;
         Ok(summary)
     }
 
     /// Synthesizes TTS audio, transparently serving fixed phrases (such as the 13 touch reactions)
     /// from an in-memory + on-disk cache keyed by TTS engine configuration signature + text + parameters.
-    pub(crate) fn synthesize_tts_cached(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
+    pub(crate) fn synthesize_tts_cached(
+        &self,
+        req: &TtsRequest,
+    ) -> CoreResult<TtsSynthesisResponse> {
         if !req.use_cache {
             return self.core.synthesize_tts(req);
         }
@@ -491,6 +505,127 @@ impl AppState {
             }))
     }
 
+    pub(crate) fn fetch_voice_sample(
+        &self,
+        speaker: &str,
+        progress: impl FnMut(&nihonco_core::dto::VoiceSampleProgress),
+    ) -> CoreResult<(Vec<u8>, bool)> {
+        let _samples = self.voice_sample_cache.lock().map_err(asset_lock_error)?;
+        let network = self.core.get_config()?.network;
+        assets::fetch_voice_sample(
+            speaker,
+            assets::DownloadOptions {
+                destination_dir: self.user_data.join("tts-cache").join("samples"),
+                http_proxy: network.http_proxy,
+                github_proxy_prefix: network.github_proxy_prefix,
+                terms_accepted: false,
+            },
+            progress,
+        )
+    }
+
+    pub(crate) fn delete_voicevox_pack(
+        &self,
+        definition: &AssetDefinition,
+    ) -> CoreResult<AppConfig> {
+        let asset = &definition.manifest;
+        if asset.kind != AssetKind::VoicevoxVvm {
+            return Err(CoreError::InvalidInput(
+                "只能删除内置目录中的 VOICEVOX 语音包".into(),
+            ));
+        }
+        let name = asset
+            .local_path
+            .as_deref()
+            .ok_or_else(|| CoreError::Asset("语音包缺少文件名".into()))?;
+        let _operation = self.begin_asset_operation(asset.id.clone(), false)?;
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        let local_voice = cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin;
+        if local_voice {
+            self.core.unload_idle_tts()?;
+        }
+        let dir = self.asset_destination(AssetKind::VoicevoxVvm);
+        let pack = dir.join(name);
+        let staged = dir.join(format!("{name}.delete.part"));
+        remove_if_present(&dir.join(format!("{name}.part")))?;
+        remove_if_present(&dir.join(format!("{name}.import.part")))?;
+        if !pack.is_file() {
+            return Err(CoreError::NotFound(format!("语音包 {name} 尚未下载")));
+        }
+        if staged.exists() {
+            return Err(CoreError::Asset(format!(
+                "语音包 {name} 有未完成的删除操作"
+            )));
+        }
+        fs::rename(&pack, &staged)?;
+        let refresh = (|| {
+            if !local_voice {
+                return Ok(());
+            }
+            let opened = self.open_builtin_tts_engine();
+            let engine = match opened {
+                Ok(engine) => {
+                    let speakers = engine.list_speakers()?;
+                    cfg.tts.speaker_id = available_speaker(&speakers, cfg.tts.speaker_id)?;
+                    if let Some(persona) =
+                        assets::builtin_voice_personas()
+                            .into_iter()
+                            .find(|persona| {
+                                speakers.iter().any(|speaker| {
+                                    speaker.name == persona.speaker_name
+                                        && speaker
+                                            .styles
+                                            .iter()
+                                            .any(|style| style.id == cfg.tts.speaker_id)
+                                })
+                            })
+                    {
+                        cfg.tts.vvm_file = persona.vvm_file;
+                    }
+                    engine
+                }
+                Err(error) => {
+                    warn_mock("TTS", &error);
+                    cfg.tts.speaker_id = TtsConfig::default().speaker_id;
+                    cfg.tts.vvm_file = TtsConfig::default().vvm_file;
+                    Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
+                }
+            };
+            config::save(&self.config_path, &cfg)?;
+            self.core.update_config(cfg.clone())?;
+            self.core.set_tts_engine(engine)?;
+            Ok(())
+        })();
+        if let Err(error) = refresh {
+            fs::rename(&staged, &pack)?;
+            return Err(error);
+        }
+        fs::remove_file(staged)?;
+        if local_voice {
+            self.preload_builtin_voice(&cfg.tts);
+        }
+        Ok(cfg)
+    }
+
+    pub(crate) fn preload_builtin_voice(&self, tts: &TtsConfig) {
+        if tts.mode != TtsProviderMode::VoicevoxBuiltin {
+            return;
+        }
+        let core = self.core.clone();
+        let speaker_id = tts.speaker_id;
+        let _ = std::thread::Builder::new()
+            .name("voicevox-preload".into())
+            .spawn(move || {
+                if core.get_config().is_ok_and(|config| {
+                    config.tts.mode == TtsProviderMode::VoicevoxBuiltin
+                        && config.tts.speaker_id == speaker_id
+                }) {
+                    let _ = core.preload_tts(speaker_id);
+                }
+            });
+    }
+
     pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<()> {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
@@ -514,7 +649,9 @@ impl AppState {
                     config::save(&self.config_path, &cfg)?;
                     self.core.update_config(cfg)?;
                 }
-                self.core.set_tts_engine(engine)
+                self.core.set_tts_engine(engine)?;
+                self.preload_builtin_voice(&self.core.get_config()?.tts);
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -566,7 +703,7 @@ impl AppState {
     }
 
     pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
-        self.write_config(|current| match scope {
+        let config = self.write_config(|current| match scope {
             None => {
                 *current = next;
                 Ok(())
@@ -581,14 +718,20 @@ impl AppState {
                 current.avatar.offset_y = next.avatar.offset_y;
                 Ok(())
             }
+            Some("tts") => {
+                current.tts = next.tts;
+                Ok(())
+            }
             Some("voice") => {
                 current.tts.mode = next.tts.mode;
                 current.tts.external_url = next.tts.external_url;
                 current.tts.speaker_id = next.tts.speaker_id;
+                current.tts.vvm_file = next.tts.vvm_file;
                 current.tts.preload_on_startup = next.tts.preload_on_startup;
                 current.tts.startup_greeting = next.tts.startup_greeting;
                 current.tts.speed_scale = next.tts.speed_scale;
                 current.tts.pitch_scale = next.tts.pitch_scale;
+                current.tts.cloud_pitch_scale = next.tts.cloud_pitch_scale;
                 current.tts.intonation_scale = next.tts.intonation_scale;
                 current.tts.volume_scale = next.tts.volume_scale;
                 current.tts.auto_emotion_style = next.tts.auto_emotion_style;
@@ -634,7 +777,11 @@ impl AppState {
             Some(scope) => Err(CoreError::InvalidInput(format!(
                 "unknown config scope: {scope}"
             ))),
-        })
+        })?;
+        if scope == Some("tts") {
+            self.preload_builtin_voice(&config.tts);
+        }
+        Ok(config)
     }
 
     pub(crate) fn edit_avatar(
@@ -697,6 +844,12 @@ impl AppState {
         ) {
             self.mic.configure(config.mic.clone())?;
         }
+        if current.tts.mode != config.tts.mode
+            || current.tts.speaker_id != config.tts.speaker_id
+            || current.tts.vvm_file != config.tts.vvm_file
+        {
+            self.preload_builtin_voice(&config.tts);
+        }
         Ok(config)
     }
 
@@ -729,9 +882,7 @@ impl AppState {
             {
                 Arc::new(open_cloud_tts(next, llm)?)
             }
-            TtsProviderMode::VoicevoxBuiltin
-                if switching_mode || current.vvm_file != next.vvm_file =>
-            {
+            TtsProviderMode::VoicevoxBuiltin if switching_mode => {
                 match open_voicevox(
                     &self.runtime_root,
                     &self.user_data,
@@ -878,6 +1029,14 @@ fn clear_partial_files(
         }
     }
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> CoreResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn same_asset_path(left: &Path, right: &Path) -> bool {
@@ -1263,22 +1422,45 @@ fn tts_cache_key(cfg: &TtsConfig, req: &TtsRequest) -> String {
         TtsProviderMode::ExternalHttp => "http",
         TtsProviderMode::CloudAi => "cloud",
     };
-    feed(b"v2-tts-cache-1");
+    feed(b"v2-tts-cache-2");
     feed(mode_tag.as_bytes());
     feed(cfg.cloud_base_url.as_deref().unwrap_or("").as_bytes());
     feed(cfg.cloud_model.as_deref().unwrap_or("").as_bytes());
     feed(cfg.cloud_voice.as_deref().unwrap_or("").as_bytes());
     feed(cfg.external_url.as_deref().unwrap_or("").as_bytes());
     feed(&req.speaker_id.to_le_bytes());
-    feed(&req.speed_scale.unwrap_or(cfg.speed_scale).to_bits().to_le_bytes());
-    feed(&req.pitch_scale.unwrap_or(cfg.pitch_scale).to_bits().to_le_bytes());
+    feed(
+        &req.speed_scale
+            .unwrap_or(cfg.speed_scale)
+            .to_bits()
+            .to_le_bytes(),
+    );
+    feed(
+        &req.pitch_scale
+            .unwrap_or(cfg.pitch_scale)
+            .to_bits()
+            .to_le_bytes(),
+    );
+    if cfg.mode == TtsProviderMode::CloudAi {
+        feed(
+            &req.cloud_pitch_scale
+                .unwrap_or(cfg.cloud_pitch_scale)
+                .to_bits()
+                .to_le_bytes(),
+        );
+    }
     feed(
         &req.intonation_scale
             .unwrap_or(cfg.intonation_scale)
             .to_bits()
             .to_le_bytes(),
     );
-    feed(&req.volume_scale.unwrap_or(cfg.volume_scale).to_bits().to_le_bytes());
+    feed(
+        &req.volume_scale
+            .unwrap_or(cfg.volume_scale)
+            .to_bits()
+            .to_le_bytes(),
+    );
     feed(req.emotion_hint.as_deref().unwrap_or("").as_bytes());
     feed(req.voice_override.as_deref().unwrap_or("").as_bytes());
     feed(req.text.trim().as_bytes());

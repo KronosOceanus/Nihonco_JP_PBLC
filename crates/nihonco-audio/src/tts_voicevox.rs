@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use libloading::Library;
 use nihonco_core::dto::{RubySpan, SpeakerInfo, SpeakerStyle, TtsRequest};
+use nihonco_core::jp::reading_assist::ruby_for_excerpt;
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{CoreError, CoreResult};
 use serde::Deserialize;
@@ -427,6 +428,11 @@ impl VoicevoxCoreEngine {
         let Some(spans) = req.expected_ruby.as_deref() else {
             return Ok(initial_query);
         };
+        // Prove that the ruby covers this request before generating replacement text.
+        let Some(spans) = ruby_for_excerpt(spans, &req.text) else {
+            return Ok(initial_query);
+        };
+        let spans = spans.as_slice();
         if !spans.iter().any(|s| s.reading.is_some()) {
             return Ok(initial_query);
         }
@@ -435,7 +441,9 @@ impl VoicevoxCoreEngine {
         };
         let actual_norm = normalize_voicevox_kana(&actual_kana_raw);
         let expected_norm = expected_ruby_normalized_kana(spans);
-        if expected_norm.is_empty() || actual_norm == expected_norm {
+        let actual_len = actual_norm.chars().count();
+        let expected_len = expected_norm.chars().count();
+        if actual_len == 0 || expected_len == 0 || actual_norm == expected_norm {
             return Ok(initial_query);
         }
 
@@ -451,6 +459,10 @@ impl VoicevoxCoreEngine {
                     return Ok(retried_query);
                 }
                 // 2nd fallback: if a boundary compound still diverged, use all expected kana readings.
+                // If the readings diverge substantially, require the verified retry above.
+                if expected_len > actual_len.saturating_mul(2) {
+                    return Ok(initial_query);
+                }
                 let full_kana_text = ruby_to_kana_text(spans);
                 if !full_kana_text.trim().is_empty() && full_kana_text != patched_text {
                     if let Ok(full_query) =
@@ -724,17 +736,16 @@ fn normalize_voicevox_kana(raw: &str) -> String {
 
 fn kana_vowel(ch: char) -> Option<char> {
     match ch {
-        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま' | 'や'
-        | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
-        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み' | 'り' | 'ぃ' => {
-            Some('い')
-        }
-        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む' | 'ゆ' | 'る'
-        | 'ぅ' | 'ゅ' => Some('う'),
-        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め' | 'れ'
-        | 'ぇ' => Some('え'),
-        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も' | 'よ'
-        | 'ろ' | 'ぉ' | 'ょ' => Some('お'),
+        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま'
+        | 'や' | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
+        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み' | 'り'
+        | 'ぃ' => Some('い'),
+        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む' | 'ゆ'
+        | 'る' | 'ぅ' | 'ゅ' => Some('う'),
+        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め'
+        | 'れ' | 'ぇ' => Some('え'),
+        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も'
+        | 'よ' | 'ろ' | 'ぉ' | 'ょ' => Some('お'),
         _ => None,
     }
 }
@@ -841,9 +852,9 @@ fn ensure_exists(path: &Path, label: &str) -> CoreResult<()> {
 }
 
 fn path_to_cstring(path: &Path) -> CoreResult<CString> {
-    let s = path.to_str().ok_or_else(|| {
-        CoreError::Tts(format!("path is not valid UTF-8: {}", path.display()))
-    })?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| CoreError::Tts(format!("path is not valid UTF-8: {}", path.display())))?;
     CString::new(s)
         .map_err(|_| CoreError::Tts(format!("path contains interior NUL: {}", path.display())))
 }
@@ -862,7 +873,10 @@ mod tests {
         let root = dev_voicevox_root();
         let vvm15 = root.join("models/vvms/15.vvm");
         if !vvm15.is_file() {
-            eprintln!("skipping real voicevox test: {} not present", vvm15.display());
+            eprintln!(
+                "skipping real voicevox test: {} not present",
+                vvm15.display()
+            );
             return;
         }
 
@@ -871,7 +885,9 @@ mod tests {
         println!("voicevox_core version = {}", engine.core_version());
 
         // Lazy invariant: speakers are cataloged, 0 models loaded in RAM initially.
-        let speakers = engine.list_speakers().expect("list_speakers should succeed");
+        let speakers = engine
+            .list_speakers()
+            .expect("list_speakers should succeed");
         println!("indexed speakers: {speakers:?}");
         assert!(
             speakers
@@ -886,7 +902,9 @@ mod tests {
         engine.preload(46).expect("preload should load 15.vvm");
         assert_eq!(engine.loaded_model_count(), 1);
         assert!(engine.is_speaker_model_loaded(46));
-        engine.preload(46).expect("repeat preload should be idempotent");
+        engine
+            .preload(46)
+            .expect("repeat preload should be idempotent");
         assert_eq!(engine.loaded_model_count(), 1);
 
         // Unload before testing cold synthesis path too.
@@ -898,6 +916,7 @@ mod tests {
             text: "こんにちは、今日も一緒に日本語を勉強しましょう。".to_string(),
             speaker_id: 46,
             speed_scale: Some(1.05),
+            cloud_pitch_scale: None,
             pitch_scale: None,
             intonation_scale: None,
             volume_scale: None,
@@ -907,7 +926,9 @@ mod tests {
             use_cache: false,
         };
         let t0 = Instant::now();
-        let wav1 = engine.synthesize(&req).expect("cold synthesize should succeed");
+        let wav1 = engine
+            .synthesize(&req)
+            .expect("cold synthesize should succeed");
         let cold_ms = t0.elapsed().as_millis();
         assert_eq!(engine.loaded_model_count(), 1);
         assert!(engine.is_speaker_model_loaded(46));
@@ -918,7 +939,9 @@ mod tests {
 
         // 2nd synthesis (warm, model already loaded)
         let t1 = Instant::now();
-        let wav2 = engine.synthesize(&req).expect("warm synthesize should succeed");
+        let wav2 = engine
+            .synthesize(&req)
+            .expect("warm synthesize should succeed");
         let warm_ms = t1.elapsed().as_millis();
         assert!(!wav2.is_empty());
 
@@ -939,17 +962,50 @@ mod tests {
     #[test]
     fn surgical_ruby_patch_fixes_openjtalk_misreads_and_keeps_valid_kanji() {
         let spans = vec![
-            RubySpan { text: "「".into(), reading: None },
-            RubySpan { text: "人気".into(), reading: Some("にんき".into()) },
-            RubySpan { text: "」はふつう「にんき」。でも「".into(), reading: None },
-            RubySpan { text: "人".into(), reading: Some("ひと".into()) },
-            RubySpan { text: "がいない」って".into(), reading: None },
-            RubySpan { text: "意味".into(), reading: Some("いみ".into()) },
-            RubySpan { text: "の「".into(), reading: None },
-            RubySpan { text: "人気".into(), reading: Some("ひとけ".into()) },
-            RubySpan { text: "がない」は「ひとけがない」って".into(), reading: None },
-            RubySpan { text: "読".into(), reading: Some("よ".into()) },
-            RubySpan { text: "むよ。".into(), reading: None },
+            RubySpan {
+                text: "「".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "人気".into(),
+                reading: Some("にんき".into()),
+            },
+            RubySpan {
+                text: "」はふつう「にんき」。でも「".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "人".into(),
+                reading: Some("ひと".into()),
+            },
+            RubySpan {
+                text: "がいない」って".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "意味".into(),
+                reading: Some("いみ".into()),
+            },
+            RubySpan {
+                text: "の「".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "人気".into(),
+                reading: Some("ひとけ".into()),
+            },
+            RubySpan {
+                text: "がない」は「ひとけがない」って".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "読".into(),
+                reading: Some("よ".into()),
+            },
+            RubySpan {
+                text: "むよ。".into(),
+                reading: None,
+            },
         ];
         // Actual OpenJTalk misread reproduced from user screenshot:
         // `人がいない` -> `ジンガイナイ`, second `人気がない` -> `ニンキガナイ`
@@ -965,5 +1021,31 @@ mod tests {
         assert!(patched.contains("意味の"), "patched={patched}");
         assert!(patched.contains("「ひとけがない」は"), "patched={patched}");
         assert!(patched.contains("読むよ"), "patched={patched}");
+    }
+
+    #[test]
+    fn sentence_ruby_never_replaces_the_query_with_the_full_reply() {
+        let spans = vec![
+            RubySpan {
+                text: "五月".into(),
+                reading: Some("ごがつ".into()),
+            },
+            RubySpan {
+                text: "です。".into(),
+                reading: None,
+            },
+            RubySpan {
+                text: "図書館".into(),
+                reading: Some("としょかん".into()),
+            },
+            RubySpan {
+                text: "へ行きます。".into(),
+                reading: None,
+            },
+        ];
+        let sentence = ruby_for_excerpt(&spans, "五月です。").unwrap();
+        assert_eq!(ruby_to_kana_text(&sentence), "ごがつです。");
+        assert!(ruby_for_excerpt(&spans, "月です。").is_none());
+        assert!(ruby_for_excerpt(&spans, "違う文。").is_none());
     }
 }

@@ -311,3 +311,69 @@ pub fn builtin_voice_personas() -> Vec<VoicePersonaInfo> {
         },
     ]
 }
+
+// Normal-style samples from the official VOICEVOX website source. The pinned
+// revision and verified checksums keep the links and disk cache reproducible.
+pub(super) const VOICE_SAMPLE_REVISION: &str = "7160eb616468e38e0a9a00df5ec18bb4d699096b";
+pub(super) const VOICE_SAMPLES: &[(&str, &str, u32, &str)] = &[
+    (
+        "小夜/SAYO",
+        "sayo",
+        107086,
+        "139d227f9c90f9c17ad3332b49bc9dc11661578f9b2456b01c0d99c304648d93",
+    ),
+    (
+        "青山龍星",
+        "aoyama_ryusei",
+        135246,
+        "3a38c796745a14cc530b3c5523388027a821c2c49fbfed34edf55a3d41dc2c3c",
+    ),
+    (
+        "ずんだもん",
+        "zundamon",
+        150094,
+        "47d116ee6dc96b5fabc2d545287835258fbf4fec2becae5ccdf85c126193637e",
+    ),
+    (
+        "ナースロボ＿タイプＴ",
+        "nurserobo_typet",
+        152142,
+        "e0bb7a38f67772b477037301280c9463d75477ebec77e03f088fe9bcf110d045",
+    ),
+    (
+        "中部つるぎ",
+        "chubu_tsurugi",
+        122958,
+        "4dd659a0f639267afddc83ce00a3411cb33de196b23d35f94bb01c87e788a8c6",
+    ),
+    (
+        "暁記ミタマ",
+        "akatsuki_mitama",
+        142926,
+        "53ab3cb5223b1ee0e78178a06ed71c5f1d64456053cbf4308fa2149c82faf845",
+    ),
+    (
+        "四国めたん",
+        "shikoku_metan",
+        143950,
+        "e6abc62909c1d9d925d18d3195f98286f7a4a8f02f6cca862aaa434ef91aed21",
+    ),
+    (
+        "夜語トバリ",
+        "yogatari_tobari",
+        116814,
+        "7149845d5ebcd7c858ff8ca1488fd39fcaf3647b176d38e05777341174d151e0",
+    ),
+    (
+        "春日部つむぎ",
+        "kasukabe_tsumugi",
+        153388,
+        "7a6a56cb9d571cfb774ac2c3ca8b873e25f68624ede21d6bf2ff625b44245ab5",
+    ),
+    (
+        "雨晴はう",
+        "amehare_hau",
+        142124,
+        "f7007f9a832dd58df57768f58c14ecebf1b3f57c743d61fd33c6f11c2078f608",
+    ),
+];

@@ -227,7 +227,10 @@ pub fn diff_ruby_hints(baseline: &[RubySpan], full_ruby: &[RubySpan]) -> Vec<Rea
         };
         if differs {
             if let Some(hint) = ReadingHint::new(&span.text, reading) {
-                if !hints.iter().any(|existing: &ReadingHint| existing.surface == hint.surface) {
+                if !hints
+                    .iter()
+                    .any(|existing: &ReadingHint| existing.surface == hint.surface)
+                {
                     hints.push(hint);
                 }
             }
@@ -407,6 +410,191 @@ fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
 
 pub fn katakana_to_hiragana(input: &str) -> String {
     input.chars().map(to_hira_char).collect()
+}
+
+/// Selects the spans covering a verbatim excerpt. A furigana span is indivisible;
+/// plain spans may straddle a sentence boundary.
+pub fn ruby_for_excerpt(spans: &[RubySpan], excerpt: &str) -> Option<Vec<RubySpan>> {
+    let excerpt = excerpt.trim();
+    if excerpt.is_empty() {
+        return None;
+    }
+    let surface: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut matches = surface.match_indices(excerpt);
+    let (start, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let end = start + excerpt.len();
+    let mut offset = 0;
+    let mut selected = Vec::new();
+    for span in spans {
+        let span_end = offset + span.text.len();
+        let left = start.max(offset);
+        let right = end.min(span_end);
+        if left < right {
+            if span.reading.is_some() && (left != offset || right != span_end) {
+                return None;
+            }
+            selected.push(RubySpan {
+                text: span.text[left - offset..right - offset].to_owned(),
+                reading: span.reading.clone(),
+            });
+        }
+        offset = span_end;
+    }
+    Some(selected)
+}
+
+/// Expands common numeric spellings emitted by ASR before tokenization can split counters.
+pub fn expand_japanese_digits_to_kana(text: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "いち",
+        "に",
+        "さん",
+        "し",
+        "ご",
+        "ろく",
+        "しち",
+        "はち",
+        "く",
+        "じゅう",
+        "じゅういち",
+        "じゅうに",
+    ];
+    const DATES: [&str; 10] = [
+        "ついたち",
+        "ふつか",
+        "みっか",
+        "よっか",
+        "いつか",
+        "むいか",
+        "なのか",
+        "ようか",
+        "ここのか",
+        "とおか",
+    ];
+    const THINGS: [&str; 9] = [
+        "ひとつ",
+        "ふたつ",
+        "みっつ",
+        "よっつ",
+        "いつつ",
+        "むっつ",
+        "ななつ",
+        "やっつ",
+        "ここのつ",
+    ];
+    let digit = |ch: char| match ch {
+        '０'..='９' => char::from_u32(ch as u32 - '０' as u32 + '0' as u32),
+        '0'..='9' => Some(ch),
+        _ => None,
+    };
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    while let Some(ch) = chars.next() {
+        let Some(first) = digit(ch) else {
+            out.push(ch);
+            continue;
+        };
+        let mut digits = String::from(first);
+        while let Some(next) = chars.peek().copied().and_then(digit) {
+            digits.push(next);
+            chars.next();
+        }
+        let number = digits.parse::<usize>().unwrap_or(usize::MAX);
+        let counter = chars.peek().copied();
+        let special = match (counter, number) {
+            (Some('月'), 1..=12) => {
+                chars.next();
+                out.push_str(MONTHS[number - 1]);
+                out.push_str("がつ");
+                continue;
+            }
+            (Some('日'), 1..=10) => Some(DATES[number - 1]),
+            (Some('日'), 14) => Some("じゅうよっか"),
+            (Some('日'), 20) => Some("はつか"),
+            (Some('日'), 24) => Some("にじゅうよっか"),
+            (Some('つ'), 1..=9) => Some(THINGS[number - 1]),
+            (Some('人'), 1) => Some("ひとり"),
+            (Some('人'), 2) => Some("ふたり"),
+            _ => None,
+        };
+        if let Some(reading) = special {
+            chars.next();
+            out.push_str(reading);
+        } else if number < 100_000 {
+            push_number_kana(&mut out, number);
+            match counter {
+                Some('日') => {
+                    chars.next();
+                    out.push_str("にち");
+                }
+                Some('人') => {
+                    chars.next();
+                    out.push_str("にん");
+                }
+                _ => {}
+            }
+        } else {
+            out.push_str(&digits);
+        }
+    }
+    out
+}
+
+fn push_number_kana(out: &mut String, number: usize) {
+    const DIGITS: [&str; 10] = [
+        "ぜろ",
+        "いち",
+        "に",
+        "さん",
+        "よん",
+        "ご",
+        "ろく",
+        "なな",
+        "はち",
+        "きゅう",
+    ];
+    let thousands = number / 1000 % 10;
+    let hundreds = number / 100 % 10;
+    let tens = number / 10 % 10;
+    if number >= 10_000 {
+        out.push_str(DIGITS[number / 10_000]);
+        out.push_str("まん");
+    }
+    let thousands_reading = match thousands {
+        0 => "",
+        1 => "せん",
+        3 => "さんぜん",
+        8 => "はっせん",
+        n => {
+            out.push_str(DIGITS[n]);
+            "せん"
+        }
+    };
+    out.push_str(thousands_reading);
+    let hundreds_reading = match hundreds {
+        0 => "",
+        1 => "ひゃく",
+        3 => "さんびゃく",
+        6 => "ろっぴゃく",
+        8 => "はっぴゃく",
+        n => {
+            out.push_str(DIGITS[n]);
+            "ひゃく"
+        }
+    };
+    out.push_str(hundreds_reading);
+    if tens > 0 {
+        if tens > 1 {
+            out.push_str(DIGITS[tens]);
+        }
+        out.push_str("じゅう");
+    }
+    if !number.is_multiple_of(10) || number == 0 {
+        out.push_str(DIGITS[number % 10]);
+    }
 }
 
 /// Converts tokenized Japanese text into pure kana for study-mode voice input:
@@ -652,7 +840,9 @@ mod tests {
         assert_eq!(spans[5].text, "しかったよ。");
 
         // Hallucinated character change must fail verification and fall back.
-        assert!(parse_inline_ruby("今日[きょう]は嬉[うれ]しかった。", "今日は楽しかった。").is_none());
+        assert!(
+            parse_inline_ruby("今日[きょう]は嬉[うれ]しかった。", "今日は楽しかった。").is_none()
+        );
         assert!(parse_inline_ruby("今日[きょうは", "今日は").is_none());
     }
 
@@ -696,11 +886,17 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_speech_ja_override() {
-        let speech = build_assisted_speech_text(
-            "今日は本当にいい天気だね。",
-            &[],
-            Some("今天天气真好。"),
-        );
+        let speech =
+            build_assisted_speech_text("今日は本当にいい天気だね。", &[], Some("今天天气真好。"));
         assert_eq!(speech, "今日は本当にいい天気だね。");
     }
+}
+
+#[test]
+fn expands_asr_digits_before_japanese_counter_segmentation() {
+    assert_eq!(
+        expand_japanese_digits_to_kana("５月12日、14日、20日、24日、1つ、2人、10000"),
+        "ごがつじゅうににち、じゅうよっか、はつか、にじゅうよっか、ひとつ、ふたり、いちまん"
+    );
+    assert_eq!(expand_japanese_digits_to_kana("4月7日"), "しがつなのか");
 }

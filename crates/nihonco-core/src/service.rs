@@ -567,18 +567,7 @@ impl CoreService {
         match effective_opts.study_mode {
             AsrStudyMode::JpKana => {
                 effective_opts.language = "ja".to_string();
-                if effective_opts
-                    .initial_prompt
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    effective_opts.initial_prompt = Some(
-                        "日本語の単語や例文をそのまま自然な日本語（かな）で文字起こししてください。韓国語や中国語に翻訳しないでください。"
-                            .to_string(),
-                    );
-                }
+                effective_opts.initial_prompt = None;
             }
             AsrStudyMode::ZhMeaning => {
                 effective_opts.language = "zh".to_string();
@@ -607,12 +596,16 @@ impl CoreService {
                     .read()
                     .map_err(|e| CoreError::Tokenizer(e.to_string()))?
                     .clone();
-                if let Ok(tokens) = tokenizer.tokenize(trimmed) {
+                if let Ok(tokens) =
+                    tokenizer.tokenize(&reading_assist::expand_japanese_digits_to_kana(trimmed))
+                {
                     let kana = reading_assist::tokens_to_study_kana(&tokens);
                     if !kana.trim().is_empty() {
                         result.text = kana.clone();
                         for seg in &mut result.segments {
-                            if let Ok(seg_tokens) = tokenizer.tokenize(&seg.text) {
+                            if let Ok(seg_tokens) = tokenizer.tokenize(
+                                &reading_assist::expand_japanese_digits_to_kana(&seg.text),
+                            ) {
                                 let seg_kana = reading_assist::tokens_to_study_kana(&seg_tokens);
                                 if !seg_kana.trim().is_empty() {
                                     seg.text = seg_kana;
@@ -865,7 +858,8 @@ impl CoreService {
                     .as_deref()
                     .and_then(|ann| reading_assist::parse_inline_ruby(ann, &response.reply_jp))
                 {
-                    let mut diff_hints = reading_assist::diff_ruby_hints(&baseline_ruby, &full_ruby);
+                    let mut diff_hints =
+                        reading_assist::diff_ruby_hints(&baseline_ruby, &full_ruby);
                     for hint in assist.reading_hints {
                         if !diff_hints.iter().any(|h| h.surface == hint.surface) {
                             diff_hints.push(hint);
@@ -1140,7 +1134,12 @@ impl CoreService {
             .read()
             .map_err(|err| CoreError::Tokenizer(err.to_string()))?
             .clone();
-        daily.get(self.store.as_ref(), data.as_ref(), tokenizer.as_ref(), now_ms())
+        daily.get(
+            self.store.as_ref(),
+            data.as_ref(),
+            tokenizer.as_ref(),
+            now_ms(),
+        )
     }
 
     pub fn submit_pattern_answer(
@@ -1527,6 +1526,7 @@ mod tests {
                 text: "こんにちは".into(),
                 speaker_id: 46,
                 speed_scale: None,
+                cloud_pitch_scale: None,
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,

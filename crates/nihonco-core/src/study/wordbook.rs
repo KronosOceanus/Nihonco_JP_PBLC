@@ -64,7 +64,9 @@ fn is_space(c: char) -> bool {
 /// homophonous kana (`ぢ→じ`, `づ→ず`, `を→お`, `ゐ→い`, `ゑ→え`).
 /// When `spoken_tolerant` is true, also unifies `は→わ` to absorb particle/ASR ambiguity.
 pub fn normalize_kana_match(value: &str, spoken_tolerant: bool) -> String {
-    let base = normalize_answer(value);
+    let base = normalize_answer(&crate::jp::reading_assist::expand_japanese_digits_to_kana(
+        value,
+    ));
     let mut out = String::with_capacity(base.len());
     let mut prev_vowel: Option<char> = None;
     for ch in base.chars() {
@@ -88,16 +90,16 @@ pub fn normalize_kana_match(value: &str, spoken_tolerant: bool) -> String {
 
 fn hiragana_vowel(ch: char) -> Option<char> {
     match ch {
-        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま' | 'や'
-        | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
-        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み' | 'り'
-        | 'ゐ' | 'ぃ' => Some('い'),
-        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む' | 'ゆ'
-        | 'る' | 'ぅ' | 'ゅ' => Some('う'),
-        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め' | 'れ'
-        | 'ゑ' | 'ぇ' => Some('え'),
-        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も' | 'よ'
-        | 'ろ' | 'を' | 'ぉ' | 'ょ' => Some('お'),
+        'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ' | 'ま'
+        | 'や' | 'ら' | 'わ' | 'ぁ' | 'ゃ' => Some('あ'),
+        'い' | 'き' | 'ぎ' | 'し' | 'じ' | 'ち' | 'ぢ' | 'に' | 'ひ' | 'び' | 'ぴ' | 'み'
+        | 'り' | 'ゐ' | 'ぃ' => Some('い'),
+        'う' | 'く' | 'ぐ' | 'す' | 'ず' | 'つ' | 'づ' | 'ぬ' | 'ふ' | 'ぶ' | 'ぷ' | 'む'
+        | 'ゆ' | 'る' | 'ぅ' | 'ゅ' => Some('う'),
+        'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め'
+        | 'れ' | 'ゑ' | 'ぇ' => Some('え'),
+        'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も'
+        | 'よ' | 'ろ' | 'を' | 'ぉ' | 'ょ' => Some('お'),
         _ => None,
     }
 }
@@ -228,6 +230,9 @@ pub fn check_skill_answer(
             }
             if !word.word.trim().is_empty() {
                 targets.push(normalize_kana_match(&word.word, spoken));
+            }
+            if matches!(word.word.as_str(), "1日" | "１日" | "一日") {
+                targets.extend(["ついたち".into(), "いちにち".into()]);
             }
             for alt in &word.alts {
                 let norm = normalize_kana_match(alt, spoken);

@@ -84,6 +84,7 @@ pub(crate) fn resolve_tts_request(
         text: req.text.clone(),
         speaker_id,
         speed_scale: Some(rule.and_then(|rule| rule.speed_scale).unwrap_or(speed)),
+        cloud_pitch_scale: (cfg.mode == TtsProviderMode::CloudAi).then_some(cfg.cloud_pitch_scale),
         pitch_scale: Some(
             rule.and_then(|rule| rule.pitch_scale)
                 .unwrap_or(cfg.pitch_scale),
@@ -177,7 +178,14 @@ impl Emotion {
         match self {
             Happy => &["喜び", "あまあま", "楽々", "ルンルン", "楽しい", "happy"],
             Excited => &["熱血", "喜び", "ルンルン", "楽々", "あまあま", "excited"],
-            Playful => &["ツンツン", "あまあま", "楽々", "喜び", "ルンルン", "playful"],
+            Playful => &[
+                "ツンツン",
+                "あまあま",
+                "楽々",
+                "喜び",
+                "ルンルン",
+                "playful",
+            ],
             Angry => &["怒り", "不機嫌", "ツンツン", "angry"],
             Sad => &["かなしみ", "哀しみ", "悲しみ", "絶望と敗北", "sad"],
             Despair => &["絶望と敗北", "かなしみ", "哀しみ", "悲しみ"],

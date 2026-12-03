@@ -40,11 +40,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::get_pet_monitor_bounds,
             commands::app::set_pet_position,
             commands::app::set_bubble_visible,
+            commands::app::set_pet_toolbar_height,
             commands::app::set_bubble_geometry,
             commands::app::get_bubble_geometry,
             commands::app::begin_bubble_drag,
             commands::audio::list_tts_speakers,
             commands::audio::list_voice_personas,
+            commands::audio::fetch_voice_persona_sample,
             commands::audio::preview_cloud_tts,
             commands::audio::preview_tts,
             commands::audio::resolve_tts_request,
@@ -81,6 +83,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::study::list_pattern_progress,
             commands::assets::list_asset_manifest,
             commands::assets::download_asset,
+            commands::assets::delete_voicevox_pack,
             commands::assets::cancel_asset_download,
             commands::assets::import_local_asset,
             commands::assets::import_dropped_resources,
@@ -98,6 +101,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::live2d::delete_live2d_model,
         ])
         .typ::<nihonco_core::dto::DownloadProgressEvent>()
+        .typ::<nihonco_core::dto::VoiceSampleProgress>()
 }
 
 pub fn export_typescript_bindings_to(output_path: &PathBuf) -> Result<(), String> {
@@ -140,7 +144,8 @@ pub fn run() {
             shortcuts::Shortcuts::init(app.handle())?;
             builder.mount_events(app);
             window::init_windows(app)?;
-            app.state::<AppState>().start_mic_warmup(app.handle().clone());
+            app.state::<AppState>()
+                .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
             Ok(())
         })

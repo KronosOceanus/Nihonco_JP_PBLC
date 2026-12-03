@@ -16,6 +16,7 @@ use std::time::Instant;
 use libloading::Library;
 use nihonco_core::dto::{
     AsrBackendInfo, AsrBackendKind, AsrBackendPreference, AsrOptions, AsrResult, AsrSegment,
+    AsrStudyMode,
 };
 use nihonco_core::traits::AsrEngine;
 use nihonco_core::{CoreError, CoreResult};
@@ -335,14 +336,13 @@ impl WhisperDynamicEngine {
             ))
         })?;
 
-        let ggml_path =
-            find_first_existing(&config.runtime_dir, &["ggml-whisper.dll", "ggml.dll"])
-                .ok_or_else(|| {
-                    CoreError::Asr(format!(
-                        "missing ggml DLL in '{}'",
-                        config.runtime_dir.display()
-                    ))
-                })?;
+        let ggml_path = find_first_existing(&config.runtime_dir, &["ggml-whisper.dll", "ggml.dll"])
+            .ok_or_else(|| {
+                CoreError::Asr(format!(
+                    "missing ggml DLL in '{}'",
+                    config.runtime_dir.display()
+                ))
+            })?;
 
         let whisper_path = config.runtime_dir.join("whisper.dll");
         if !whisper_path.is_file() {
@@ -469,6 +469,13 @@ impl AsrEngine for WhisperDynamicEngine {
             ));
         }
 
+        let study_word = opts.study_mode == AsrStudyMode::JpKana;
+        let pcm_16k = if study_word {
+            trim_study_silence(pcm_16k)
+        } else {
+            pcm_16k
+        };
+
         // Fast silence / ultra-short guard to avoid Whisper hallucinations on silent clips.
         if is_silence_or_too_short(pcm_16k) {
             return Ok(AsrResult {
@@ -480,12 +487,12 @@ impl AsrEngine for WhisperDynamicEngine {
         }
 
         let started = Instant::now();
-        let default_hotwords = self
-            .hotwords
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let merged_prompt = build_initial_prompt(opts.initial_prompt.as_deref(), &default_hotwords);
+        let default_hotwords = self.hotwords.lock().map(|g| g.clone()).unwrap_or_default();
+        let merged_prompt = if study_word {
+            None
+        } else {
+            build_initial_prompt(opts.initial_prompt.as_deref(), &default_hotwords)
+        };
 
         let guard = self
             .ctx
@@ -521,7 +528,7 @@ impl AsrEngine for WhisperDynamicEngine {
         params.n_threads = self.n_threads;
         params.translate = opts.translate;
         params.no_context = true;
-        params.single_segment = false;
+        params.single_segment = study_word;
         params.print_special = false;
         params.print_progress = false;
         params.print_realtime = false;
@@ -534,16 +541,20 @@ impl AsrEngine for WhisperDynamicEngine {
             params.initial_prompt = p.as_ptr();
         }
 
-        let n_samples = i32::try_from(pcm_16k.len())
-            .map_err(|_| CoreError::InvalidInput("audio buffer too large for whisper_full".into()))?;
+        let n_samples = i32::try_from(pcm_16k.len()).map_err(|_| {
+            CoreError::InvalidInput("audio buffer too large for whisper_full".into())
+        })?;
 
-        let rc = unsafe { (self.syms.whisper_full)(guard.ctx, params, pcm_16k.as_ptr(), n_samples) };
+        let rc =
+            unsafe { (self.syms.whisper_full)(guard.ctx, params, pcm_16k.as_ptr(), n_samples) };
         // Keep `lang_c` and `prompt_c` alive across the `whisper_full` call.
         drop(prompt_c);
         drop(lang_c);
 
         if rc != 0 {
-            return Err(CoreError::Asr(format!("whisper_full failed with code {rc}")));
+            return Err(CoreError::Asr(format!(
+                "whisper_full failed with code {rc}"
+            )));
         }
 
         let n_segments = unsafe { (self.syms.full_n_segments)(guard.ctx) }.max(0);
@@ -555,11 +566,18 @@ impl AsrEngine for WhisperDynamicEngine {
             let seg_text = if text_ptr.is_null() {
                 String::new()
             } else {
-                unsafe { CStr::from_ptr(text_ptr).to_string_lossy().trim().to_string() }
+                unsafe {
+                    CStr::from_ptr(text_ptr)
+                        .to_string_lossy()
+                        .trim()
+                        .to_string()
+                }
             };
             // whisper_full_get_segment_t0/t1 return centiseconds (10ms units).
-            let t0_ms = (unsafe { (self.syms.full_get_segment_t0)(guard.ctx, i) }.max(0) * 10) as u32;
-            let t1_ms = (unsafe { (self.syms.full_get_segment_t1)(guard.ctx, i) }.max(0) * 10) as u32;
+            let t0_ms =
+                (unsafe { (self.syms.full_get_segment_t0)(guard.ctx, i) }.max(0) * 10) as u32;
+            let t1_ms =
+                (unsafe { (self.syms.full_get_segment_t1)(guard.ctx, i) }.max(0) * 10) as u32;
             if !seg_text.is_empty() {
                 full_text.push_str(&seg_text);
                 segments.push(AsrSegment {
@@ -588,15 +606,13 @@ fn preload_cuda_runtime_deps(runtime_dir: &Path) -> Vec<Library> {
     let mut dlls: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    let lower = n.to_ascii_lowercase();
-                    lower.ends_with(".dll")
-                        && (lower.starts_with("cudart")
-                            || lower.starts_with("cublaslt")
-                            || lower.starts_with("cublas"))
-                })
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.ends_with(".dll")
+                    && (lower.starts_with("cudart")
+                        || lower.starts_with("cublaslt")
+                        || lower.starts_with("cublas"))
+            })
         })
         .collect();
     // Load in dependency order: cudart -> cublasLt -> cublas
@@ -910,6 +926,25 @@ pub fn is_silence_or_too_short(pcm_16k: &[f32]) -> bool {
     rms < MIN_SPEECH_RMS
 }
 
+/// Keeps an 80 ms margin around speech, using frame RMS so single clicks do not anchor it.
+fn trim_study_silence(samples: &[f32]) -> &[f32] {
+    const FRAME: usize = 160;
+    const MARGIN: usize = 8 * FRAME;
+    let voiced = |frame: &[f32]| {
+        frame.iter().map(|s| s * s).sum::<f32>() >= MIN_SPEECH_RMS.powi(2) * frame.len() as f32
+    };
+    let mut frames = samples.chunks(FRAME).enumerate();
+    let Some((first, frame)) = frames.find(|(_, frame)| voiced(frame)) else {
+        return &[];
+    };
+    let end = frames
+        .rfind(|(_, frame)| voiced(frame))
+        .map_or(first * FRAME + frame.len(), |(index, frame)| {
+            index * FRAME + frame.len()
+        });
+    &samples[(first * FRAME).saturating_sub(MARGIN)..(end + MARGIN).min(samples.len())]
+}
+
 /// Combines an optional per-call `initial_prompt` with deduplicated hotwords into a single
 /// compact Japanese biasing prompt for Whisper.
 pub fn build_initial_prompt(base_prompt: Option<&str>, hotwords: &[String]) -> Option<String> {
@@ -943,9 +978,9 @@ fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
 }
 
 fn path_to_cstring(path: &Path) -> CoreResult<CString> {
-    let s = path.to_str().ok_or_else(|| {
-        CoreError::Asr(format!("path is not valid UTF-8: {}", path.display()))
-    })?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| CoreError::Asr(format!("path is not valid UTF-8: {}", path.display())))?;
     CString::new(s)
         .map_err(|_| CoreError::Asr(format!("path contains interior NUL: {}", path.display())))
 }
@@ -985,7 +1020,10 @@ mod tests {
 
         let (use_gpu, idx, info) = select_backend(&devices, AsrBackendPreference::Vulkan);
         assert!(use_gpu);
-        assert_eq!(idx, 1, "must pick RTX 4060 at gpu_device=1, NOT Intel UHD at 0");
+        assert_eq!(
+            idx, 1,
+            "must pick RTX 4060 at gpu_device=1, NOT Intel UHD at 0"
+        );
         assert!(info.is_discrete_gpu);
         assert!(info.device_name.contains("RTX 4060"));
         assert!(info.fallback_reason.is_none());
@@ -1016,12 +1054,7 @@ mod tests {
         assert_eq!(
             build_initial_prompt(
                 Some("日本語会話"),
-                &[
-                    "小夜".into(),
-                    "  ".into(),
-                    "Nihonco".into(),
-                    "小夜".into()
-                ]
+                &["小夜".into(), "  ".into(), "Nihonco".into(), "小夜".into()]
             ),
             Some("日本語会話。小夜、Nihonco".into())
         );

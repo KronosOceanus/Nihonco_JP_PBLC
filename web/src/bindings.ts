@@ -30,11 +30,13 @@ export const commands = {
 	getPetMonitorBounds: (options?: InvokeOptions) => __TAURI_INVOKE<PetMonitorBoundsDto>("get_pet_monitor_bounds", undefined, options),
 	setPetPosition: (x: number | null, y: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_position", { x, y }, options),
 	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
+	setPetToolbarHeight: (height: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_toolbar_height", { height }, options),
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
 	beginBubbleDrag: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("begin_bubble_drag", undefined, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
 	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo_Serialize[]>("list_voice_personas", undefined, options),
+	fetchVoicePersonaSample: (speakerName: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceSampleResponse>("fetch_voice_persona_sample", { speakerName }, options),
 	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
 	/**
 	 *  Unified TTS preview for all three modes (built-in VOICEVOX, External HTTP, Cloud AI)
@@ -75,6 +77,7 @@ export const commands = {
 	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry_Serialize[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
+	deleteVoicevoxPack: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_voicevox_pack", { assetId }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
 	importDroppedResources: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<DroppedImportReport_Serialize>("import_dropped_resources", { paths }, options),
@@ -1112,6 +1115,7 @@ export type TtsConfig_Deserialize = {
 	pitchScale: number | null,
 	intonationScale: number | null,
 	volumeScale: number | null,
+	cloudPitchScale?: number | null,
 	idleUnloadSecs: number,
 	preloadOnStartup?: boolean,
 	startupGreeting?: boolean,
@@ -1132,6 +1136,7 @@ export type TtsConfig_Serialize = {
 	pitchScale: number | null,
 	intonationScale: number | null,
 	volumeScale: number | null,
+	cloudPitchScale: number | null,
 	idleUnloadSecs: number,
 	preloadOnStartup: boolean,
 	startupGreeting: boolean,
@@ -1152,6 +1157,7 @@ export type TtsRequest_Deserialize = {
 	text: string,
 	speakerId: number,
 	speedScale?: number | null,
+	cloudPitchScale?: number | null,
 	pitchScale?: number | null,
 	intonationScale?: number | null,
 	volumeScale?: number | null,
@@ -1173,6 +1179,7 @@ export type TtsRequest_Serialize = {
 	text: string,
 	speakerId: number,
 	speedScale: number | null,
+	cloudPitchScale: number | null,
 	pitchScale: number | null,
 	intonationScale: number | null,
 	volumeScale: number | null,
@@ -1289,6 +1296,7 @@ export type VocabAnswerResult_Deserialize = {
 	updated: WordProgress_Deserialize,
 	/**  Whether this submission settled SRS/stage progression. */
 	srsSettled?: boolean,
+	allowRetry?: boolean,
 	previousStage?: number,
 	nextStage?: number,
 	/**  Whether the UI should display the full review card (kanji + kana + zh). */
@@ -1306,6 +1314,7 @@ export type VocabAnswerResult_Serialize = {
 	updated: WordProgress_Serialize,
 	/**  Whether this submission settled SRS/stage progression. */
 	srsSettled: boolean,
+	allowRetry: boolean,
 	previousStage: number,
 	nextStage: number,
 	/**  Whether the UI should display the full review card (kanji + kana + zh). */
@@ -1412,6 +1421,21 @@ export type VoiceRouteRule_Serialize = {
 	pitchScale: number | null,
 	intonationScale: number | null,
 };
+
+export type VoiceSampleProgress = {
+	speakerName: string,
+	downloadedBytes: number,
+	totalBytes: number,
+	stage: VoiceSampleStage,
+};
+
+export type VoiceSampleResponse = {
+	mime: string,
+	dataBase64: string,
+	cached: boolean,
+};
+
+export type VoiceSampleStage = "connecting" | "downloading" | "ready" | "error";
 
 /**  Chinese label mapping for a VOICEVOX speaker style name. */
 export type VoiceStyleLabel = {

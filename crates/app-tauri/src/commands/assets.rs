@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::dto::{
-    AssetKind, AssetManifestItem, AssetPathsDto, AvatarMode, DroppedImportItem,
+    AppConfig, AssetKind, AssetManifestItem, AssetPathsDto, AvatarMode, DroppedImportItem,
     DroppedImportReport, DroppedResourceKind, LogEntry, V1ImportRequest, V1ImportSummary,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -81,6 +81,19 @@ pub async fn import_local_asset(
         let destination = state.asset_destination(kind);
         assets::import_local_asset(source_path, &definition, destination)?;
         Ok(reload_engine(&app, kind))
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_voicevox_pack(app: AppHandle, asset_id: String) -> Result<AppConfig, ApiError> {
+    asset_worker(move || {
+        let definition = asset_definition(&asset_id)?;
+        let config = app.state::<AppState>().delete_voicevox_pack(&definition)?;
+        let _ = app.emit("voicevox-catalog-updated", ());
+        let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
+        Ok(config)
     })
     .await
 }
@@ -302,10 +315,20 @@ fn import_single_dropped_path(
         return do_import_live2d_models(state, path, updated_live2d);
     }
     if lower_name.ends_with(".vvm") {
-        return vec![do_import_voicevox_vvm(state, path, file_name, need_reload_tts)];
+        return vec![do_import_voicevox_vvm(
+            state,
+            path,
+            file_name,
+            need_reload_tts,
+        )];
     }
     if lower_name.ends_with(".bin") {
-        return vec![do_import_whisper_bin(state, path, file_name, need_reload_asr)];
+        return vec![do_import_whisper_bin(
+            state,
+            path,
+            file_name,
+            need_reload_asr,
+        )];
     }
     if lower_name.ends_with(".zip") {
         return import_dropped_zip(
@@ -496,7 +519,8 @@ fn import_dropped_zip(
         ));
         if fs::create_dir_all(&temp_dir).is_ok() {
             for (idx, fname) in vvm_entries {
-                if let Some(extracted) = extract_zip_entry_to(&mut archive, idx, &temp_dir, &fname) {
+                if let Some(extracted) = extract_zip_entry_to(&mut archive, idx, &temp_dir, &fname)
+                {
                     out.push(do_import_voicevox_vvm(
                         state,
                         &extracted,
@@ -506,7 +530,8 @@ fn import_dropped_zip(
                 }
             }
             for (idx, fname) in bin_entries {
-                if let Some(extracted) = extract_zip_entry_to(&mut archive, idx, &temp_dir, &fname) {
+                if let Some(extracted) = extract_zip_entry_to(&mut archive, idx, &temp_dir, &fname)
+                {
                     out.push(do_import_whisper_bin(
                         state,
                         &extracted,
@@ -526,7 +551,9 @@ fn import_dropped_zip(
             label,
             target_path: None,
             ok: false,
-            message: "该 ZIP 中未找到 live2dcubismcore.min.js、.model3.json、.vvm 或 Whisper .bin 文件".into(),
+            message:
+                "该 ZIP 中未找到 live2dcubismcore.min.js、.model3.json、.vvm 或 Whisper .bin 文件"
+                    .into(),
         });
     }
     out

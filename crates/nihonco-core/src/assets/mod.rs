@@ -7,7 +7,9 @@
 mod manifest;
 pub use manifest::{builtin_asset_definitions, builtin_voice_personas};
 
-use crate::dto::{AssetManifestItem, AssetStatus, DownloadProgressEvent};
+use crate::dto::{
+    AssetManifestItem, AssetStatus, DownloadProgressEvent, VoiceSampleProgress, VoiceSampleStage,
+};
 use crate::error::{CoreError, CoreResult};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
@@ -180,7 +182,7 @@ where
     let _lock = AssetLock::acquire(&target)?;
     let part = suffixed(&target, ".part");
     reject_symlink(&part)?;
-    let client = build_client(options, &definition.sources)?;
+    let client = build_client(options, &definition.sources, Duration::from_secs(1800))?;
     let mut last_error = asset_error("asset has no download sources");
     for (index, source) in definition.sources.iter().enumerate() {
         check_cancelled(cancelled)?;
@@ -221,7 +223,10 @@ fn reject_symlink(path: &Path) -> CoreResult<()> {
 
 fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> {
     let parsed = url::Url::parse(source).map_err(|e| asset_error(e.to_string()))?;
-    if parsed.host_str() == Some("github.com") {
+    if matches!(
+        parsed.host_str(),
+        Some("github.com" | "raw.githubusercontent.com")
+    ) {
         if let Some(prefix) = prefix.filter(|value| !value.is_empty()) {
             let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
             if !matches!(proxy.scheme(), "http" | "https") {
@@ -233,10 +238,14 @@ fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> 
     Ok(source.to_owned())
 }
 
-fn build_client(options: &DownloadOptions, sources: &[String]) -> CoreResult<Client> {
+fn build_client(
+    options: &DownloadOptions,
+    sources: &[String],
+    timeout: Duration,
+) -> CoreResult<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(1800))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(10));
     // Loopback mocks and local servers must not travel through environment proxies.
     if sources.iter().all(|source| {
@@ -249,6 +258,93 @@ fn build_client(options: &DownloadOptions, sources: &[String]) -> CoreResult<Cli
             builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| asset_error(e.to_string()))?);
     }
     builder.build().map_err(|e| asset_error(e.to_string()))
+}
+
+/// Fetches one official voice sample, verifying it before publishing the cache file.
+pub fn fetch_voice_sample(
+    speaker: &str,
+    mut options: DownloadOptions,
+    mut progress: impl FnMut(&VoiceSampleProgress),
+) -> CoreResult<(Vec<u8>, bool)> {
+    let Some(&(_, key, size, hash)) = manifest::VOICE_SAMPLES
+        .iter()
+        .find(|entry| entry.0 == speaker)
+    else {
+        return Err(asset_error("该角色暂无官方试听"));
+    };
+    let source = format!("https://raw.githubusercontent.com/VOICEVOX/voicevox_blog/{}/src/assets/talk-audios/{key}-normal-001.wav", manifest::VOICE_SAMPLE_REVISION);
+    let target = options.destination_dir.join(format!("{key}.wav"));
+    let valid =
+        |bytes: &[u8]| bytes.len() == size as usize && hex::encode(Sha256::digest(bytes)) == hash;
+    let mut report = |stage, downloaded_bytes| {
+        progress(&VoiceSampleProgress {
+            speaker_name: speaker.into(),
+            downloaded_bytes,
+            total_bytes: size,
+            stage,
+        })
+    };
+    let mut downloaded = 0;
+    let fetch = (|| {
+        fs::create_dir_all(&options.destination_dir)?;
+        let _lock = AssetLock::acquire(&target)?;
+        reject_symlink(&target)?;
+        if let Ok(file) = File::open(&target) {
+            let mut bytes = Vec::new();
+            file.take(u64::from(size) + 1).read_to_end(&mut bytes)?;
+            if valid(&bytes) {
+                report(VoiceSampleStage::Ready, size);
+                return Ok((bytes, true));
+            }
+        }
+        report(VoiceSampleStage::Connecting, 0);
+        let source = apply_github_proxy(&source, options.github_proxy_prefix.take().as_deref())?;
+        let client = build_client(
+            &options,
+            std::slice::from_ref(&source),
+            Duration::from_secs(25),
+        )?;
+        let mut response = client
+            .get(source)
+            .send()
+            .and_then(Response::error_for_status)
+            .map_err(|error| {
+                asset_error(format!(
+                    "无法拉取 VOICEVOX 官方试听：{}",
+                    error.without_url()
+                ))
+            })?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let count = response.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            if bytes.len() + count > size as usize {
+                return Err(asset_error("官方试听的响应大小不符"));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            downloaded = bytes.len() as u32;
+            report(VoiceSampleStage::Downloading, downloaded);
+        }
+        if !valid(&bytes) {
+            return Err(asset_error("官方试听的校验值不符"));
+        }
+        let part = suffixed(&target, ".part");
+        reject_symlink(&part)?;
+        fs::write(&part, &bytes)?;
+        if let Err(error) = fs::rename(&part, &target) {
+            let _ = fs::remove_file(&part);
+            return Err(error.into());
+        }
+        report(VoiceSampleStage::Ready, size);
+        Ok((bytes, false))
+    })();
+    if fetch.is_err() {
+        report(VoiceSampleStage::Error, downloaded);
+    }
+    fetch
 }
 
 fn expected_size(definition: &AssetDefinition) -> Option<u64> {

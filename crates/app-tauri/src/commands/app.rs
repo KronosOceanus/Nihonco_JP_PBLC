@@ -109,7 +109,9 @@ pub fn set_pet_click_through(app: AppHandle, ignore: bool) -> Result<(), ApiErro
 #[specta::specta]
 pub async fn set_pet_hover_ptt_active(app: AppHandle, active: bool) -> Result<(), ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<Shortcuts>().set_hover(&app, active).map_err(ApiError::from)
+        app.state::<Shortcuts>()
+            .set_hover(&app, active)
+            .map_err(ApiError::from)
     })
     .await
     .map_err(|error| CoreError::Config(format!("hover shortcut worker failed: {error}")))?
@@ -182,6 +184,12 @@ pub fn get_pet_monitor_bounds(app: AppHandle) -> Result<PetMonitorBoundsDto, Api
 #[specta::specta]
 pub fn set_pet_position(app: AppHandle, x: f64, y: f64) -> Result<(), ApiError> {
     window::set_pet_position(&app, x, y).map_err(window_error)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_pet_toolbar_height(app: AppHandle, height: f64) -> Result<(), ApiError> {
+    window::set_pet_toolbar_height(&app, height).map_err(window_error)
 }
 
 #[tauri::command]

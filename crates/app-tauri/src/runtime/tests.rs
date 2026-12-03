@@ -53,6 +53,7 @@ fn app_state(dir: &Path) -> AppState {
         avatar_frame_rates: Mutex::new(DEFAULT_AVATAR_FRAME_RATES),
         tts_idle_secs: Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs)),
         tts_cache: Mutex::new(HashMap::new()),
+        voice_sample_cache: Mutex::new(()),
         screen_peek: Default::default(),
         tokenizer_ready: false,
     }
@@ -108,7 +109,9 @@ fn scene_selection_round_trips_and_rejects_unknown_ids() {
     let state = app_state(&dir.0);
     assert!(state.core.active_scene().is_none());
     assert_eq!(state.core.list_scenes().len(), 3);
-    assert!(select_scene(&state.core, Some("daily".into())).unwrap().is_none());
+    assert!(select_scene(&state.core, Some("daily".into()))
+        .unwrap()
+        .is_none());
     assert_eq!(
         select_scene(&state.core, Some("cafe".into()))
             .unwrap()

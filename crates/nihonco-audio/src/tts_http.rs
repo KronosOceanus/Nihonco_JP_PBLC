@@ -124,9 +124,8 @@ impl TtsEngine for ExternalHttpTtsEngine {
         let body = resp
             .text()
             .map_err(|e| CoreError::Tts(format!("failed reading /speakers body: {e}")))?;
-        let raw: Vec<RawSpeaker> = serde_json::from_str(&body).map_err(|e| {
-            CoreError::Tts(format!("failed parsing /speakers JSON response: {e}"))
-        })?;
+        let raw: Vec<RawSpeaker> = serde_json::from_str(&body)
+            .map_err(|e| CoreError::Tts(format!("failed parsing /speakers JSON response: {e}")))?;
 
         Ok(raw
             .into_iter()
@@ -158,11 +157,10 @@ impl TtsEngine for ExternalHttpTtsEngine {
             .append_pair("text", text)
             .append_pair("speaker", &req.speaker_id.to_string());
 
-        let q_resp = self
-            .client
-            .post(query_url)
-            .send()
-            .map_err(|e| CoreError::Tts(format!("external TTS POST /audio_query failed: {e}")))?;
+        let q_resp =
+            self.client.post(query_url).send().map_err(|e| {
+                CoreError::Tts(format!("external TTS POST /audio_query failed: {e}"))
+            })?;
         let q_status = q_resp.status();
         let q_body = q_resp
             .text()
@@ -352,15 +350,19 @@ mod tests {
                     let wav = sample_wav();
                     write_http_response(&mut stream, "200 OK", "audio/wav", &wav);
                 } else {
-                    write_http_response(&mut stream, "500 Internal Server Error", "text/plain", b"boom");
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "text/plain",
+                        b"boom",
+                    );
                 }
             }
         });
 
-        let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(format!(
-            "http://{addr}/"
-        )))
-        .expect("engine should construct");
+        let engine =
+            ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(format!("http://{addr}/")))
+                .expect("engine should construct");
         assert_eq!(engine.engine_id(), "voicevox-http");
 
         let speakers = engine.list_speakers().expect("list_speakers");
@@ -373,6 +375,7 @@ mod tests {
                 text: "こんにちは！".into(),
                 speaker_id: 888,
                 speed_scale: Some(1.15),
+                cloud_pitch_scale: None,
                 pitch_scale: Some(0.05),
                 intonation_scale: None,
                 volume_scale: Some(0.9),
@@ -398,6 +401,7 @@ mod tests {
                 text: "fail".into(),
                 speaker_id: 999,
                 speed_scale: None,
+                cloud_pitch_scale: None,
                 pitch_scale: None,
                 intonation_scale: None,
                 volume_scale: None,
