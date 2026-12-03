@@ -16,6 +16,7 @@ pub mod tokenizer;
 pub mod tts_cloud;
 pub mod tts_http;
 pub mod tts_voicevox;
+pub mod voice_clone;
 pub mod wav;
 
 pub use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};

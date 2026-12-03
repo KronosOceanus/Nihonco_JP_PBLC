@@ -811,6 +811,27 @@ pub struct SpeakerStyle {
     pub name: String,
 }
 
+/// A voice enrolled with DashScope, including the model it was created for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ClonedVoiceDto {
+    pub voice_id: String,
+    pub target_model: Option<String>,
+    pub created_at: Option<String>,
+    pub preferred_name: Option<String>,
+    pub status: Option<String>,
+}
+
+/// Metadata for a validated local reference recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCloneSampleDto {
+    pub file_name: String,
+    pub size_bytes: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]

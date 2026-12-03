@@ -6,6 +6,7 @@ import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
 import { AssetDownloadControls, type useVoiceAssets } from "./VoiceAssets";
+import { VoiceClonePanel } from "./VoiceClonePanel";
 
 const routingProsody = [
   { key: "speedScale", label: "语速", min: 0.5, max: 2, defaultValue: 1 },
@@ -465,6 +466,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               龙安系列主要标注普通话和英语，日语场景建议优先切换为 qwen3-tts-flash 系列音色。
             </p>}
           </div>}
+          {showQwenVoices && <VoiceClonePanel tts={tts} llm={llm} onChange={onChange} />}
         </div>
       )}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
