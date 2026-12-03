@@ -1,8 +1,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use nihonco_audio::asr_reazon;
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::dto::{
     AppConfig, AssetKind, AssetManifestItem, AssetPathsDto, AvatarMode, DroppedImportItem,
@@ -47,7 +49,7 @@ pub async fn download_asset(
             definition.sources.reverse();
         }
         let mut last_progress = None::<Instant>;
-        assets::download_asset(&definition, &options, &download.cancelled, |event| {
+        let archive = assets::download_asset(&definition, &options, &download.cancelled, |event| {
             if event.stage != "downloading"
                 || last_progress.is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
             {
@@ -55,6 +57,7 @@ pub async fn download_asset(
                 let _ = app.emit(ASSET_DOWNLOAD_PROGRESS, event);
             }
         })?;
+        install_asr_archive(kind, &archive, &download.cancelled)?;
         Ok(reload_engine(&app, kind))
     })
     .await
@@ -79,7 +82,8 @@ pub async fn import_local_asset(
         let state = app.state::<AppState>();
         let _import = state.begin_asset_import(asset_id)?;
         let destination = state.asset_destination(kind);
-        assets::import_local_asset(source_path, &definition, destination)?;
+        let archive = assets::import_local_asset(source_path, &definition, destination)?;
+        install_asr_archive(kind, &archive, &AtomicBool::new(false))?;
         Ok(reload_engine(&app, kind))
     })
     .await
@@ -101,8 +105,17 @@ pub async fn delete_voicevox_pack(app: AppHandle, asset_id: String) -> Result<Ap
 fn asset_definition(id: &str) -> CoreResult<AssetDefinition> {
     assets::builtin_asset_definitions()
         .into_iter()
+        .chain(assets::asr_archive_definitions())
         .find(|definition| definition.manifest.id == id)
         .ok_or_else(|| CoreError::Asset(format!("未知资源：{id}")))
+}
+
+fn install_asr_archive(kind: AssetKind, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+    if assets::asr_archive_dir(kind).is_some() {
+        asr_reazon::install_archive(kind, archive, cancelled)?;
+        let _ = fs::remove_file(archive);
+    }
+    Ok(())
 }
 
 fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
@@ -112,7 +125,7 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
             if kind == AssetKind::VoicevoxVvm {
                 let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
             }
-            if kind == AssetKind::WhisperModel {
+            if kind == AssetKind::WhisperModel || assets::asr_archive_dir(kind).is_some() {
                 let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
                 let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
             }

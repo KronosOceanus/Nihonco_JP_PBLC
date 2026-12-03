@@ -10,6 +10,7 @@
 //! - `wav`: PCM16 peak normalization, 10ms fade-in/out, and 16kHz resampling.
 
 pub mod asr_cloud;
+pub mod asr_reazon;
 pub mod asr_whisper;
 pub mod mic;
 pub mod tokenizer;

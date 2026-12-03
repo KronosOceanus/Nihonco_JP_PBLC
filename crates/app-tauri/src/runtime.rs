@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nihonco_audio::asr_cloud::{CloudAiAsrConfig, CloudAiAsrEngine};
+use nihonco_audio::asr_reazon::ReazonSpeechEngine;
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_audio::tokenizer::LinderaTokenizer;
@@ -106,7 +107,7 @@ impl AppState {
             Ok(engine) => engine,
             Err(error) => {
                 warn_mock("ASR", &error);
-                Arc::new(UnavailableAsr(error.to_string()))
+                Arc::new(UnavailableAsr::new(cfg.asr.provider_mode, error))
             }
         };
         let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) =
@@ -422,7 +423,9 @@ impl AppState {
 
     pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
         match kind {
-            AssetKind::WhisperModel => self.user_data.join("models"),
+            AssetKind::WhisperModel | AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime => {
+                self.user_data.join("models")
+            }
             AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
             AssetKind::CudaPack | AssetKind::LinderaDict => self.user_data.join("assets"),
         }
@@ -430,7 +433,11 @@ impl AppState {
 
     pub fn scan_asset_manifest(&self) -> CoreResult<Vec<AssetManifestItem>> {
         let archives = assets::scan_assets(self.user_data.join("assets"))?;
-        assets::builtin_asset_definitions()
+        let mut items = assets::scan_definitions(
+            self.user_data.join("models"),
+            &assets::asr_archive_definitions(),
+        )?;
+        let existing = assets::builtin_asset_definitions()
             .into_iter()
             .zip(archives)
             .map(|(definition, archive)| {
@@ -468,9 +475,12 @@ impl AppState {
                         }
                         Ok(item)
                     }
+                    AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime => Ok(archive),
                 }
             })
-            .collect()
+            .collect::<CoreResult<Vec<_>>>()?;
+        items.extend(existing);
+        Ok(items)
     }
 
     pub fn begin_download(&self, id: String) -> CoreResult<AssetDownload> {
@@ -631,6 +641,21 @@ impl AppState {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {
+            AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime
+                if cfg.asr.provider_mode == AsrProviderMode::ReazonSpeechLocal =>
+            {
+                let (model, runtime) = reazon_dirs(&self.user_data);
+                if !assets::asr_archive_is_installed(AssetKind::ReazonSpeechModel, &model)
+                    || !assets::asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, &runtime)
+                {
+                    return self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
+                        cfg.asr.provider_mode,
+                        reazon_assets_required(),
+                    )));
+                }
+                self.core
+                    .set_asr_engine(Arc::new(ReazonSpeechEngine::new(&model, &runtime)?))
+            }
             AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
                 self.core.set_asr_engine(Arc::new(open_whisper(
                     &self.runtime_root,
@@ -940,9 +965,15 @@ impl AppState {
                     Ok(engine) => Arc::new(engine),
                     Err(error) if switching_mode => {
                         warn_mock("ASR", &error);
-                        Arc::new(UnavailableAsr(error.to_string()))
+                        Arc::new(UnavailableAsr::new(next.provider_mode, error))
                     }
                     Err(error) => return Err(error),
+                }
+            }
+            AsrProviderMode::ReazonSpeechLocal if switching_mode => {
+                match open_asr(&self.runtime_root, &self.user_data, next, llm) {
+                    Ok(engine) => engine,
+                    Err(error) => Arc::new(UnavailableAsr::new(next.provider_mode, error)),
                 }
             }
             _ => return Ok(None),
@@ -1189,16 +1220,32 @@ fn warn_mock(engine: &str, error: &CoreError) {
     eprintln!("Warning: {engine} initialization failed; using Mock {engine}: {error}");
 }
 
-struct UnavailableAsr(String);
+struct UnavailableAsr {
+    reason: String,
+    mode: AsrProviderMode,
+}
+
+impl UnavailableAsr {
+    fn new(mode: AsrProviderMode, error: CoreError) -> Self {
+        let reason = match error {
+            CoreError::Asr(reason) => reason,
+            error => error.to_string(),
+        };
+        Self { reason, mode }
+    }
+}
 
 impl AsrEngine for UnavailableAsr {
     fn active_backend(&self) -> AsrBackendInfo {
         let mut backend = MockAsrEngine.active_backend();
-        backend.fallback_reason = Some(self.0.clone());
+        backend.fallback_reason = Some(self.reason.clone());
         backend
     }
 
     fn transcribe(&self, pcm_16k: &[f32], options: &AsrOptions) -> CoreResult<AsrResult> {
+        if self.mode == AsrProviderMode::ReazonSpeechLocal {
+            return Err(CoreError::Asr(self.reason.clone()));
+        }
         let mut result = MockAsrEngine.transcribe(pcm_16k, options)?;
         result.backend = self.active_backend();
         Ok(result)
@@ -1236,6 +1283,18 @@ fn open_asr(
     llm: &LlmConfig,
 ) -> CoreResult<Arc<dyn AsrEngine>> {
     match asr.provider_mode {
+        AsrProviderMode::ReazonSpeechLocal => {
+            if !cfg!(all(windows, target_arch = "x86_64")) {
+                return Err(CoreError::Asr("ReazonSpeech 本地运行库适用于 Windows x64。".into()));
+            }
+            let (model, runtime) = reazon_dirs(data_dir);
+            if !assets::asr_archive_is_installed(AssetKind::ReazonSpeechModel, &model)
+                || !assets::asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, &runtime)
+            {
+                return Err(reazon_assets_required());
+            }
+            Ok(Arc::new(ReazonSpeechEngine::new(&model, &runtime)?))
+        }
         AsrProviderMode::CloudAi => Ok(Arc::new(open_cloud_asr(asr, llm)?)),
         AsrProviderMode::LocalWhisper => Ok(Arc::new(open_whisper(
             root,
@@ -1243,6 +1302,18 @@ fn open_asr(
             asr.backend_preference,
         )?)),
     }
+}
+
+fn reazon_dirs(data_dir: &Path) -> (PathBuf, PathBuf) {
+    let models = data_dir.join("models");
+    (
+        models.join(assets::REAZON_MODEL_DIR),
+        models.join(assets::SHERPA_RUNTIME_DIR),
+    )
+}
+
+fn reazon_assets_required() -> CoreError {
+    CoreError::Asr("请在设置的资源中心安装 ReazonSpeech 日语模型和 sherpa-onnx 运行库。".into())
 }
 
 pub fn open_external_tts(url: &str) -> CoreResult<ExternalHttpTtsEngine> {

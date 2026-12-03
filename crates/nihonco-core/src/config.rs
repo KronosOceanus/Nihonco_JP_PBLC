@@ -148,6 +148,27 @@ pub fn from_json_str(raw: &str) -> CoreResult<AppConfig> {
     from_json_value(value)
 }
 
+#[cfg(test)]
+#[test]
+fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
+    use crate::dto::AsrProviderMode;
+
+    assert_eq!(default_config().asr.provider_mode, AsrProviderMode::ReazonSpeechLocal);
+    assert_eq!(
+        from_json_str(r#"{"asr":{"language":"ja"}}"#).unwrap().asr.provider_mode,
+        AsrProviderMode::ReazonSpeechLocal
+    );
+    for (serialized, mode) in [
+        ("reazonSpeechLocal", AsrProviderMode::ReazonSpeechLocal),
+        ("localWhisper", AsrProviderMode::LocalWhisper),
+        ("cloudAi", AsrProviderMode::CloudAi),
+    ] {
+        let config = from_json_value(serde_json::json!({"asr": {"providerMode": serialized}})).unwrap();
+        assert_eq!(config.asr.provider_mode, mode);
+        assert_eq!(serde_json::to_value(config).unwrap()["asr"]["providerMode"], serialized);
+    }
+}
+
 /// Parses an already-decoded JSON value into a complete, normalized and validated [`AppConfig`].
 pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
     if !value.is_object() {

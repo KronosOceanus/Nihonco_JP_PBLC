@@ -244,6 +244,7 @@ impl Default for TtsConfig {
 #[serde(rename_all = "camelCase")]
 pub enum AsrProviderMode {
     #[default]
+    ReazonSpeechLocal,
     LocalWhisper,
     CloudAi,
 }
@@ -280,7 +281,7 @@ pub struct AsrConfig {
 impl Default for AsrConfig {
     fn default() -> Self {
         Self {
-            provider_mode: AsrProviderMode::LocalWhisper,
+            provider_mode: AsrProviderMode::default(),
             backend_preference: AsrBackendPreference::Auto,
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
@@ -1399,6 +1400,8 @@ pub struct MemoryEpisode {
 #[serde(rename_all = "camelCase")]
 pub enum AssetKind {
     WhisperModel,
+    ReazonSpeechModel,
+    SherpaOnnxRuntime,
     VoicevoxVvm,
     CudaPack,
     LinderaDict,

@@ -5,10 +5,14 @@
 //! published checksums support local import only until the catalog is configured.
 
 mod manifest;
-pub use manifest::{builtin_asset_definitions, builtin_voice_personas};
+pub use manifest::{
+    asr_archive_definitions, builtin_asset_definitions, builtin_voice_personas, REAZON_MODEL_DIR,
+    SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
+};
 
 use crate::dto::{
-    AssetManifestItem, AssetStatus, DownloadProgressEvent, VoiceSampleProgress, VoiceSampleStage,
+    AssetKind, AssetManifestItem, AssetStatus, DownloadProgressEvent, VoiceSampleProgress,
+    VoiceSampleStage,
 };
 use crate::error::{CoreError, CoreResult};
 use reqwest::blocking::{Client, Response};
@@ -97,6 +101,57 @@ pub fn scan_assets(root: impl AsRef<Path>) -> CoreResult<Vec<AssetManifestItem>>
     scan_definitions(root, &builtin_asset_definitions())
 }
 
+pub fn asr_archive_dir(kind: AssetKind) -> Option<&'static str> {
+    match kind {
+        AssetKind::ReazonSpeechModel => Some(REAZON_MODEL_DIR),
+        AssetKind::SherpaOnnxRuntime => Some(SHERPA_RUNTIME_DIR),
+        _ => None,
+    }
+}
+
+fn regular_nonempty_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
+}
+
+/// Returns encoder, decoder, joiner and tokens, preferring int8 for each ONNX component.
+pub fn reazon_model_files(dir: &Path) -> CoreResult<[PathBuf; 4]> {
+    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    let find = |prefix: &str| {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                if !name.starts_with(prefix) || !name.ends_with(".onnx") {
+                    return None;
+                }
+                let path = entry.path();
+                regular_nonempty_file(&path).then_some((!name.ends_with("int8.onnx"), path))
+            })
+            .min()
+            .map(|(_, path)| path)
+            .ok_or_else(|| asset_error(format!("ReazonSpeech 模型缺少 {prefix}*.onnx")))
+    };
+    let tokens = dir.join("tokens.txt");
+    if !regular_nonempty_file(&tokens) {
+        return Err(asset_error("ReazonSpeech 模型缺少 tokens.txt"));
+    }
+    Ok([find("encoder")?, find("decoder")?, find("joiner")?, tokens])
+}
+
+pub fn asr_archive_is_installed(kind: AssetKind, dir: &Path) -> bool {
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        return false;
+    }
+    match kind {
+        AssetKind::ReazonSpeechModel => reazon_model_files(dir).is_ok(),
+        AssetKind::SherpaOnnxRuntime => ["sherpa-onnx-c-api.dll", "onnxruntime.dll"]
+            .iter()
+            .all(|name| regular_nonempty_file(&dir.join(name))),
+        _ => false,
+    }
+}
+
 /// Existing files are streamed through the same size/hash validation as imports.
 pub fn scan_definitions(
     root: impl AsRef<Path>,
@@ -106,6 +161,19 @@ pub fn scan_definitions(
         .iter()
         .map(|definition| {
             let mut item = definition.manifest.clone();
+            if let Some(dir) = asr_archive_dir(item.kind) {
+                let path = root.as_ref().join(dir);
+                item.status = match fs::symlink_metadata(&path) {
+                    Ok(_) if asr_archive_is_installed(item.kind, &path) => AssetStatus::Installed,
+                    Ok(_) => AssetStatus::Error,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        AssetStatus::NotInstalled
+                    }
+                    Err(_) => AssetStatus::Error,
+                };
+                item.local_path = Some(path.to_string_lossy().into_owned());
+                return Ok(item);
+            }
             let path = target_path(root.as_ref(), definition)?;
             item.local_path = Some(path.to_string_lossy().into_owned());
             item.status = match fs::symlink_metadata(&path) {
@@ -180,6 +248,14 @@ where
     fs::create_dir_all(&options.destination_dir)?;
     let target = target_path(&options.destination_dir, definition)?;
     let _lock = AssetLock::acquire(&target)?;
+    if asr_archive_dir(definition.manifest.kind).is_some() {
+        reject_symlink(&target)?;
+        if validate_file(&target, definition, true, cancelled).is_ok() {
+            let size = definition.manifest.size_bytes;
+            emit(progress, &definition.manifest.id, size, Some(size), "complete", None);
+            return Ok(target);
+        }
+    }
     let part = suffixed(&target, ".part");
     reject_symlink(&part)?;
     let client = build_client(options, &definition.sources, Duration::from_secs(1800))?;

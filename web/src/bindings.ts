@@ -219,7 +219,7 @@ export type AsrOptions_Serialize = {
 	studyMode: AsrStudyMode,
 };
 
-export type AsrProviderMode = "localWhisper" | "cloudAi";
+export type AsrProviderMode = "reazonSpeechLocal" | "localWhisper" | "cloudAi";
 
 export type AsrResult = AsrResult_Serialize | AsrResult_Deserialize;
 
@@ -279,7 +279,7 @@ export type AsrTranscribeRequest_Serialize = {
 	options: AsrOptions_Serialize,
 };
 
-export type AssetKind = "whisperModel" | "voicevoxVvm" | "cudaPack" | "linderaDict";
+export type AssetKind = "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "voicevoxVvm" | "cudaPack" | "linderaDict";
 
 export type AssetManifestItem = AssetManifestItem_Serialize | AssetManifestItem_Deserialize;
 

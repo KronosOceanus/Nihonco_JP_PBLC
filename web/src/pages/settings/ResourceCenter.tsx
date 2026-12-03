@@ -130,7 +130,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport }: {
     </div>
     {(pathsError || openError) && <p role="status" className="mb-2 text-sm text-red-800">{pathsError || openError}</p>}
     {resources.scanStatus && <p role="status" className="mb-2 text-sm">{resources.scanStatus}</p>}
-    <ul className="space-y-2 text-sm">{rows("whisperModel")}</ul>
+    <ul className="space-y-2 text-sm">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("whisperModel")}</ul>
     <details className="mt-3 rounded-lg border border-slate-200 p-3 text-sm">
       <summary className="cursor-pointer font-medium">角色语音包（VOICEVOX）</summary>
       <button type="button" className={`${actionStyle} my-2`} onClick={() => void openDirectory("vvms")}>一键打开语音包目录</button>

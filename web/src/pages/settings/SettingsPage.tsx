@@ -671,23 +671,40 @@ export function SettingsPage() {
             <label className="grid gap-1">
               识别方式
               <select className={fieldStyle} value={asrDraft.providerMode}
-                onChange={(event) => patchAsr({ providerMode: event.target.value as AsrConfig_Serialize["providerMode"] })}>
-                <option value="localWhisper">本地 Whisper</option>
+                onChange={(event) => {
+                  const providerMode = event.target.value as AsrConfig_Serialize["providerMode"];
+                  patchAsr(providerMode === "reazonSpeechLocal" ? { providerMode, language: "ja" } : { providerMode });
+                }}>
+                <option value="reazonSpeechLocal">本地日语极速识别（ReazonSpeech · 推荐）</option>
+                <option value="localWhisper">本地通用识别（Whisper · 备选对比）</option>
                 <option value="cloudAi">云端 AI</option>
               </select>
             </label>
-            <label className="grid gap-1">
+            {asrDraft.providerMode === "reazonSpeechLocal" ? <div className="grid content-start gap-1">
+              <span>识别语言</span>
+              <span>日语</span>
+            </div> : <label className="grid gap-1">
               识别语言
               <select className={fieldStyle} value={asrDraft.language} onChange={(event) => patchAsr({ language: event.target.value })}>
                 {asrDraft.language !== "ja" && asrDraft.language !== "zh" && <option value={asrDraft.language}>{asrDraft.language}</option>}
                 <option value="ja">日语</option>
                 <option value="zh">中文</option>
               </select>
-            </label>
+            </label>}
             <p role="status" className="text-slate-600 sm:col-span-2">
-              当前引擎 · {health ? asrEngines[health.asr.kind] : healthError ? "读取失败" : "读取中…"}
+              当前引擎 · {health
+                ? (health.asr.kind === "cpu" && config?.asr.providerMode === "reazonSpeechLocal"
+                  ? health.asr.deviceName : asrEngines[health.asr.kind])
+                : healthError ? "读取失败" : "读取中…"}
               {health?.asr.fallbackReason && ` · ${health.asr.fallbackReason}`}
             </p>
+            {asrDraft.providerMode === "reazonSpeechLocal" && (
+              !["reazonSpeechModel", "sherpaOnnxRuntime"].every((kind) =>
+                resources.assets.some((item) => item.kind === kind && item.status === "installed"))
+            ) && <p className="text-slate-600 sm:col-span-2">
+              使用 ReazonSpeech 前，请在<a className="font-medium text-teal-800 underline" href="#resources"
+                onClick={followSectionLink}>资源中心</a>安装日语模型和 Windows x64 运行库。
+            </p>}
             {asrDraft.providerMode === "cloudAi" && <>
               <div className="sm:col-span-2">
                 <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">

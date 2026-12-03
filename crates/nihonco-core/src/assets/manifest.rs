@@ -18,7 +18,76 @@
 use super::AssetDefinition;
 use crate::dto::{AssetKind, AssetManifestItem, AssetStatus, VoicePersonaInfo, VoiceStyleLabel};
 
-/// Return the built-in catalog in download-source preference order.
+pub const REAZON_MODEL_DIR: &str = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01";
+pub const SHERPA_ONNX_VERSION: &str = "1.12.29";
+pub const SHERPA_RUNTIME_DIR: &str = "sherpa-onnx-v1.12.29-win-x64-shared-MT-Release-no-tts";
+
+/// Archives that the desktop installer expands into managed directories.
+pub fn asr_archive_definitions() -> Vec<AssetDefinition> {
+    let mut definitions = vec![
+        AssetDefinition {
+            manifest: AssetManifestItem {
+                id: "reazonspeech-ja-int8".into(),
+                kind: AssetKind::ReazonSpeechModel,
+                name: "ReazonSpeech v2.1 日语识别模型（int8）".into(),
+                version: "2.1".into(),
+                size_bytes: 713_097_333,
+                sha256: "e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d".into(),
+                terms_url: None,
+                requires_terms_accept: false,
+                status: AssetStatus::NotInstalled,
+                local_path: Some(format!("{REAZON_MODEL_DIR}.tar.bz2")),
+            },
+            sources: vec![format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{REAZON_MODEL_DIR}.tar.bz2")],
+        },
+    ];
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        definitions.push(AssetDefinition {
+            manifest: AssetManifestItem {
+                id: "sherpa-onnx-win-x64".into(),
+                kind: AssetKind::SherpaOnnxRuntime,
+                name: "sherpa-onnx 识别运行库（Windows x64）".into(),
+                version: SHERPA_ONNX_VERSION.into(),
+                size_bytes: 19_023_935,
+                sha256: "d3611fea7c9d54ad44e36a0a0c2c7177b0d2e511bc8ad60a6bd8754da640a25b".into(),
+                terms_url: None,
+                requires_terms_accept: false,
+                status: AssetStatus::NotInstalled,
+                local_path: Some(format!("{SHERPA_RUNTIME_DIR}.tar.bz2")),
+            },
+            sources: vec![format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA_ONNX_VERSION}/{SHERPA_RUNTIME_DIR}.tar.bz2")],
+        });
+    }
+    definitions
+}
+
+#[cfg(test)]
+#[test]
+fn reazon_archives_pin_official_release_files() {
+    let definitions = asr_archive_definitions();
+    let model = &definitions[0];
+    assert_eq!(model.manifest.kind, AssetKind::ReazonSpeechModel);
+    assert_eq!(model.manifest.size_bytes, 713_097_333);
+    assert_eq!(
+        model.sources,
+        ["https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01.tar.bz2"]
+    );
+    for definition in &definitions {
+        assert_eq!(hex::decode(&definition.manifest.sha256).unwrap().len(), 32);
+        assert!(definition.sources[0].ends_with(definition.manifest.local_path.as_deref().unwrap()));
+    }
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        let runtime = &definitions[1];
+        assert_eq!(runtime.manifest.kind, AssetKind::SherpaOnnxRuntime);
+        assert_eq!(runtime.manifest.version, SHERPA_ONNX_VERSION);
+        assert_eq!(runtime.manifest.size_bytes, 19_023_935);
+        assert_eq!(runtime.sources, ["https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.29/sherpa-onnx-v1.12.29-win-x64-shared-MT-Release-no-tts.tar.bz2"]);
+    } else {
+        assert_eq!(definitions.len(), 1);
+    }
+}
+
+/// Return the built-in file catalog in download-source preference order.
 ///
 /// Each `local_path` is the destination filename relative to the asset directory.
 pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
