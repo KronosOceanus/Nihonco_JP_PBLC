@@ -359,8 +359,9 @@ export function BubblePage() {
   const [lookup, setLookup] = useState<Lookup>();
   const [error, setError] = useState("");
   const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
-  const renderedContent = preview && content.kind === "empty" ? previewContent : content;
-  const showReplay = !preview && content.canReplay && content.kind !== "status" && content.kind !== "empty";
+  const isPreviewSample = Boolean(preview && content.kind === "empty");
+  const renderedContent = isPreviewSample ? previewContent : content;
+  const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
   const compact = !lookup && !error && (renderedContent.kind === "touch" ||
     (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
 

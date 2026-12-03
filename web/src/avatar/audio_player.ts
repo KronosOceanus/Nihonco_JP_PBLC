@@ -167,7 +167,10 @@ export class AvatarAudioPlayer {
       const start = Math.max(playback.nextStart, context.currentTime);
       const offset = index === 0 ? startOffset(buffer) : 0;
       source.start(start, offset);
-      playback.nextStart = start + buffer.duration - offset;
+      // Leave a natural breath pause between sentences so cloud/neural TTS clips never rush together.
+      const hasMore = index + 1 < sentences.length;
+      const pauseSec = !hasMore ? 0 : /[。！？!?…]+["」』）)]*$/u.test(sentence.trim()) ? 0.26 : 0.15;
+      playback.nextStart = start + buffer.duration - offset + pauseSec;
       const wasPlaying = this.playing;
       playback.sources.add(source);
       finished.push(new Promise<void>((resolve) => {

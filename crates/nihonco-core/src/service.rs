@@ -615,6 +615,10 @@ impl CoreService {
                     }
                 }
             }
+        } else if effective_opts.study_mode == AsrStudyMode::None
+            && effective_opts.language.eq_ignore_ascii_case("ja")
+        {
+            punctuate_ja_asr_result(&mut result);
         }
         Ok(result)
     }
@@ -853,11 +857,13 @@ impl CoreService {
                 );
             }
             JpReadingAssistMode::Full => {
-                if let Some(full_ruby) = assist
+                if let Some(parsed_ruby) = assist
                     .inline_ruby_ja
                     .as_deref()
                     .and_then(|ann| reading_assist::parse_inline_ruby(ann, &response.reply_jp))
                 {
+                    let full_ruby =
+                        reading_assist::backfill_missing_kanji_ruby(parsed_ruby, &baseline_ruby);
                     let mut diff_hints =
                         reading_assist::diff_ruby_hints(&baseline_ruby, &full_ruby);
                     for hint in assist.reading_hints {
@@ -884,8 +890,9 @@ impl CoreService {
                 }
             }
         }
+        response.ruby = reading_assist::sanitize_laugh_ruby(response.ruby);
         if let Some(card) = &mut response.correction {
-            card.ruby = tokenizer.furigana(&card.corrected)?;
+            card.ruby = reading_assist::sanitize_laugh_ruby(tokenizer.furigana(&card.corrected)?);
         }
         self.history
             .write()
@@ -1115,6 +1122,29 @@ impl CoreService {
         daily.submit(self.store.as_ref(), data.as_ref(), req, now_ms())
     }
 
+    pub fn advance_vocab_day(
+        &self,
+        drill_mode: Option<VocabDrillMode>,
+        no_speaking_mode: Option<bool>,
+    ) -> CoreResult<VocabDailyBatch> {
+        let mut daily = self
+            .vocab_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.vocab_data()?;
+        let effective_no_speaking = match no_speaking_mode {
+            Some(v) => v,
+            None => self.get_config()?.pet_ui.vocab_no_speaking_mode,
+        };
+        daily.advance_day(
+            self.store.as_ref(),
+            data.as_ref(),
+            drill_mode.unwrap_or(VocabDrillMode::SmartCycle),
+            effective_no_speaking,
+            now_ms(),
+        )
+    }
+
     fn pattern_data(&self) -> CoreResult<Arc<StaticData>> {
         self.data
             .read()
@@ -1316,6 +1346,39 @@ fn inspect_wav_header(wav: &[u8]) -> (u32, u32) {
     }
 }
 
+fn punctuate_ja_asr_result(result: &mut AsrResult) {
+    if result.segments.len() <= 1 {
+        return;
+    }
+    let mut joined = String::with_capacity(result.text.len() + result.segments.len() * 3);
+    let mut prev_end_ms: Option<u32> = None;
+    for seg in &result.segments {
+        let piece = seg.text.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if let Some(prev_end) = prev_end_ms {
+            let gap_ms = seg.start_ms.saturating_sub(prev_end);
+            let ends_punct = joined
+                .chars()
+                .next_back()
+                .is_some_and(|ch| "。！？!?、,…".contains(ch));
+            if !ends_punct {
+                if gap_ms >= 650 {
+                    joined.push('。');
+                } else if gap_ms >= 260 {
+                    joined.push('、');
+                }
+            }
+        }
+        joined.push_str(piece);
+        prev_end_ms = Some(seg.end_ms);
+    }
+    if !joined.is_empty() {
+        result.text = joined;
+    }
+}
+
 fn decode_wav_or_pcm16_to_f32(raw: &[u8]) -> CoreResult<Vec<f32>> {
     let pcm_bytes = if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
         // Locate "data" subchunk safely (handles optional LIST/JUNK headers).
@@ -1481,7 +1544,7 @@ mod tests {
         assert!(svc.submit_vocab_answer(&req).unwrap().correct);
         let next = svc.get_vocab_daily_batch().unwrap();
         assert_eq!(next.date_key, batch.date_key);
-        assert_eq!(next.items[0].word, word);
+        assert_eq!(next.daily_slots[0].word, word);
         assert_eq!(next.completed_count, 1);
         let saved = store.get_word(&word).unwrap().unwrap();
         assert_eq!(saved.alts, ["newanswer"]);
@@ -1559,5 +1622,21 @@ mod tests {
         let probe = svc.test_llm_connection().expect("returns a diagnostic");
         assert!(!probe.ok);
         assert!(probe.message.contains("API Key 未配置"));
+    }
+
+    #[test]
+    fn punctuates_japanese_asr_segments_by_pause_gap() {
+        let mut res = AsrResult {
+            text: "おはよう今日は暑いねまた明日".into(),
+            backend: MockAsrEngine.active_backend(),
+            elapsed_ms: 100,
+            segments: vec![
+                AsrSegment { text: "おはよう".into(), start_ms: 0, end_ms: 600 },
+                AsrSegment { text: "今日は暑いね".into(), start_ms: 950, end_ms: 1800 },
+                AsrSegment { text: "また明日".into(), start_ms: 2600, end_ms: 3200 },
+            ],
+        };
+        punctuate_ja_asr_result(&mut res);
+        assert_eq!(res.text, "おはよう、今日は暑いね。また明日");
     }
 }

@@ -145,8 +145,6 @@ export class Live2dAvatar implements AvatarController {
   private offsetY = 0;
   private baseX = 0;
   private baseY = 0;
-  private edgePeek: AvatarEdgePeekSide = null;
-  private peekProgress = 0;
   private zoom = 1;
   private fitScale = 1;
   private visibleBounds: DOMRectReadOnly | null = null;
@@ -235,22 +233,17 @@ export class Live2dAvatar implements AvatarController {
 
       let gazeX = 0;
       let gazeY = 0;
-      // Cubism restores saved motion parameters each frame. Apply gaze & edge-peek lean during its focus pass.
+      // Cubism restores saved motion parameters each frame. Apply gaze & touch impulse during its focus pass.
       internal.updateFocus = () => {
         const blend = 1 - Math.exp(-app.ticker.deltaMS / 130);
         gazeX += (this.lookTarget.x - gazeX) * blend;
         gazeY += (this.lookTarget.y - gazeY) * blend;
-        const targetPeek = this.edgePeek === "left" ? 1 : this.edgePeek === "right" ? -1 : 0;
-        this.peekProgress += (targetPeek - this.peekProgress) * blend;
-        if (Math.abs(targetPeek - this.peekProgress) < 0.001) this.peekProgress = targetPeek;
-        this.applyPosition();
-        const peekBlend = this.peekProgress;
         const core = internal.coreModel;
-        let addAngleX = gazeX * 30 + peekBlend * 14;
+        let addAngleX = gazeX * 30;
         let addAngleY = gazeY * 30;
-        let addAngleZ = peekBlend * 16;
-        let addBodyX = gazeX * 10 + peekBlend * 6;
-        let addBodyZ = peekBlend * 9;
+        let addAngleZ = 0;
+        let addBodyX = gazeX * 10;
+        let addBodyZ = 0;
         if (this.impulse) {
           const elapsed = performance.now() - this.impulse.startedAt;
           if (elapsed >= this.impulse.durationMs) {
@@ -291,7 +284,7 @@ export class Live2dAvatar implements AvatarController {
         core.addParameterValueById("ParamAngleX", addAngleX);
         core.addParameterValueById("ParamAngleY", addAngleY);
         core.addParameterValueById("ParamAngleZ", addAngleZ);
-        core.addParameterValueById("ParamEyeBallX", Math.max(-1, Math.min(1, gazeX + peekBlend * 0.35)));
+        core.addParameterValueById("ParamEyeBallX", Math.max(-1, Math.min(1, gazeX)));
         core.addParameterValueById("ParamEyeBallY", gazeY);
         core.addParameterValueById("ParamBodyAngleX", addBodyX);
         core.addParameterValueById("ParamBodyAngleZ", addBodyZ);
@@ -367,9 +360,8 @@ export class Live2dAvatar implements AvatarController {
     this.applyPosition();
   }
 
-  setEdgePeek(side: AvatarEdgePeekSide): void {
-    this.edgePeek = side;
-    this.applyPosition();
+  setEdgePeek(_side: AvatarEdgePeekSide): void {
+    // Edge peek mode has been removed.
   }
 
   setZoom(scale: number): void {
@@ -391,18 +383,12 @@ export class Live2dAvatar implements AvatarController {
   }
 
   private applyPosition(): void {
-    const { model, renderer, visibleBounds: vis, peekProgress: peek } = this;
+    const { model, renderer, visibleBounds: vis } = this;
     if (!model || !renderer || !vis) return;
-    const { width, height } = renderer.screen;
-    const pivotX = vis.x + vis.width * (0.5 - Math.sign(peek) * 0.28);
-    const pivotY = vis.y + vis.height;
-    const shiftX = width * 0.05 * peek;
-    model.pivot.set(pivotX, pivotY);
-    model.rotation = peek * 25 * Math.PI / 180;
-    model.position.set(
-      this.baseX + pivotX * model.scale.x + shiftX,
-      this.baseY + pivotY * model.scale.y + height * this.offsetY,
-    );
+    const { height } = renderer.screen;
+    model.pivot.set(0, 0);
+    model.rotation = 0;
+    model.position.set(this.baseX, this.baseY + height * this.offsetY);
   }
 
   private clientBounds(bounds: DOMRectReadOnly | null): DOMRectReadOnly | null {

@@ -204,6 +204,118 @@ pub fn build_assisted_speech_text(
     out
 }
 
+/// Strips leaked inline ruby notation (`知[し]らない`, `名前[なまえ]`) from plain Japanese text.
+/// Returns `(clean_plain_text, Some(original_annotated))` when valid ruby annotations were stripped,
+/// or `(original, None)` if no ruby brackets were present.
+pub fn strip_leaked_inline_ruby(text: &str) -> (String, Option<String>) {
+    if !text.contains('[') || !text.contains(']') {
+        return (text.to_owned(), None);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut stripped_any = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let prev_is_kanji = out.chars().next_back().is_some_and(is_kanji);
+            let mut inside = String::new();
+            let mut closed = false;
+            let mut nested = false;
+            let mut look = chars.clone();
+            for next in look.by_ref() {
+                if next == ']' {
+                    closed = true;
+                    break;
+                }
+                if next == '[' {
+                    nested = true;
+                    break;
+                }
+                inside.push(next);
+            }
+            if closed && !nested && prev_is_kanji {
+                let reading = katakana_to_hiragana(inside.trim());
+                if is_valid_kana_reading(&reading) {
+                    chars = look;
+                    stripped_any = true;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+
+    if stripped_any {
+        (out, Some(text.to_owned()))
+    } else {
+        (text.to_owned(), None)
+    }
+}
+
+/// Fills any kanji-containing span that was left unannotated by LLM full-ruby output
+/// (e.g. `人気者` when the model forgot `[にんきもの]`) using local Lindera `baseline`.
+pub fn backfill_missing_kanji_ruby(
+    full_ruby: Vec<RubySpan>,
+    baseline: &[RubySpan],
+) -> Vec<RubySpan> {
+    if full_ruby.is_empty() || baseline.is_empty() {
+        return full_ruby;
+    }
+    let needs_backfill = full_ruby
+        .iter()
+        .any(|s| s.reading.is_none() && s.text.chars().any(is_kanji));
+    if !needs_backfill {
+        return full_ruby;
+    }
+    let full_text: String = full_ruby.iter().map(|s| s.text.as_str()).collect();
+    let mut base_text = String::new();
+    let mut base_bounds: Vec<(usize, usize, &RubySpan)> = Vec::with_capacity(baseline.len());
+    for span in baseline {
+        let start = base_text.len();
+        base_text.push_str(&span.text);
+        let end = base_text.len();
+        base_bounds.push((start, end, span));
+    }
+    if full_text != base_text {
+        return full_ruby;
+    }
+
+    let mut out = Vec::with_capacity(full_ruby.len() + 4);
+    let mut offset = 0usize;
+    for span in full_ruby {
+        let next = offset + span.text.len();
+        if span.reading.is_none() && span.text.chars().any(is_kanji) {
+            push_original_slice(&base_text, &base_bounds, offset, next, &mut out);
+        } else {
+            out.push(span);
+        }
+        offset = next;
+    }
+    merge_plain_spans(out)
+}
+
+/// Clears misleading dictionary furigana on internet laughter markers like `（笑）` / `(笑)`
+/// where IPADIC assigns `えみ`.
+pub fn sanitize_laugh_ruby(mut spans: Vec<RubySpan>) -> Vec<RubySpan> {
+    if spans.is_empty() {
+        return spans;
+    }
+    let full: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let mut offset = 0usize;
+    for span in &mut spans {
+        let next = offset + span.text.len();
+        if span.text == "笑" && span.reading.is_some() {
+            let prev = full[..offset].chars().next_back();
+            let after = full[next..].chars().next();
+            if matches!(prev, Some('（' | '(')) && matches!(after, Some('）' | ')')) {
+                span.reading = None;
+            }
+        }
+        offset = next;
+    }
+    merge_plain_spans(spans)
+}
+
 /// Extracts reading hints for spans where an LLM full-ruby result disagrees with local Lindera
 /// so TTS gets corrected without turning the entire sentence into flat hiragana.
 pub fn diff_ruby_hints(baseline: &[RubySpan], full_ruby: &[RubySpan]) -> Vec<ReadingHint> {
@@ -899,4 +1011,29 @@ fn expands_asr_digits_before_japanese_counter_segmentation() {
         "ごがつじゅうににち、じゅうよっか、はつか、にじゅうよっか、ひとつ、ふたり、いちまん"
     );
     assert_eq!(expand_japanese_digits_to_kana("4月7日"), "しがつなのか");
+}
+
+#[test]
+fn strips_leaked_inline_ruby_and_backfills_missing_kanji_and_sanitizes_laugh() {
+    let leaked = "知[し]らないってば（笑）。まだ名前[なまえ]しか知[し]らないよ。";
+    let (plain, salvaged) = strip_leaked_inline_ruby(leaked);
+    assert_eq!(plain, "知らないってば（笑）。まだ名前しか知らないよ。");
+    assert_eq!(salvaged.as_deref(), Some(leaked));
+
+    let full = parse_inline_ruby("彼[かれ]は人気者だよ（笑）", "彼は人気者だよ（笑）").unwrap();
+    let baseline = vec![
+        RubySpan { text: "彼".into(), reading: Some("かれ".into()) },
+        RubySpan { text: "は".into(), reading: None },
+        RubySpan { text: "人気者".into(), reading: Some("にんきもの".into()) },
+        RubySpan { text: "だよ（".into(), reading: None },
+        RubySpan { text: "笑".into(), reading: Some("えみ".into()) },
+        RubySpan { text: "）".into(), reading: None },
+    ];
+    let merged = sanitize_laugh_ruby(backfill_missing_kanji_ruby(full, &baseline));
+    assert!(merged
+        .iter()
+        .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの")));
+    assert!(!merged
+        .iter()
+        .any(|s| s.text == "笑" && s.reading.is_some()));
 }

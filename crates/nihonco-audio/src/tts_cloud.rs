@@ -526,7 +526,16 @@ fn japanese_speech_text(req: &TtsRequest) -> Cow<'_, str> {
     let text = req.text.trim();
     let is_kanji = |ch: char| ('㐀'..='鿿').contains(&ch) || ch == '々';
     let has_kana = text.chars().any(|ch| ('ぁ'..='ヿ').contains(&ch));
-    if text.chars().any(is_kanji) && (!has_kana || text.chars().count() <= 12) {
+    let has_punct_or_space = text
+        .chars()
+        .any(|ch| ch.is_whitespace() || "、。！？!?…「」『』（）()・,.;:".contains(ch));
+    // Only convert isolated pure-kanji words (e.g. 五月, 図書館) into kana so cloud TTS
+    // never reads them in Mandarin; normal Japanese sentences keep kanji & punctuation.
+    if text.chars().any(is_kanji)
+        && !has_kana
+        && !has_punct_or_space
+        && text.chars().count() <= 8
+    {
         if let Some(spans) = req
             .expected_ruby
             .as_deref()
@@ -1062,5 +1071,50 @@ mod tests {
             engine.speech_url(),
             "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
         );
+    }
+
+    #[test]
+    fn cloud_tts_only_converts_isolated_pure_kanji_words_to_kana() {
+        let word_req = TtsRequest {
+            text: "図書館".into(),
+            speaker_id: 0,
+            speed_scale: None,
+            cloud_pitch_scale: None,
+            pitch_scale: None,
+            intonation_scale: None,
+            volume_scale: None,
+            emotion_hint: None,
+            voice_override: None,
+            expected_ruby: Some(vec![nihonco_core::dto::RubySpan {
+                text: "図書館".into(),
+                reading: Some("としょかん".into()),
+            }]),
+            use_cache: false,
+        };
+        assert_eq!(japanese_speech_text(&word_req), "としょかん");
+
+        let sentence_req = TtsRequest {
+            text: "今日はいい天気。".into(),
+            expected_ruby: Some(vec![
+                nihonco_core::dto::RubySpan {
+                    text: "今日".into(),
+                    reading: Some("きょう".into()),
+                },
+                nihonco_core::dto::RubySpan {
+                    text: "はいい".into(),
+                    reading: None,
+                },
+                nihonco_core::dto::RubySpan {
+                    text: "天気".into(),
+                    reading: Some("てんき".into()),
+                },
+                nihonco_core::dto::RubySpan {
+                    text: "。".into(),
+                    reading: None,
+                },
+            ]),
+            ..word_req
+        };
+        assert_eq!(japanese_speech_text(&sentence_req), "今日はいい天気。");
     }
 }

@@ -274,6 +274,20 @@ input, textarea, [contenteditable="true"] {
 }
 .pet .pet-study button.pet-study-stop:hover:not(:disabled) { background: #7d182b; }
 .pet .pet-study button { touch-action: manipulation; }
+.pet-study-word-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pet .pet-study .pet-study-word-pills button {
+  padding: 2px 7px;
+  font-size: 12px;
+}
+.pet .pet-study button.pet-study-pill-active {
+  background: var(--study-tint);
+  border-color: var(--study-muted);
+  font-weight: 700;
+}
 .pet .pet-study :is(button, input, select):focus-visible { outline: 2px solid var(--study-muted); }
 
 .pet-study-badge,

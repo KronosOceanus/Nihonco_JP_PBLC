@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::dto::{AppMode, ChatTurnResponse, CorrectionCard};
 use crate::error::{CoreError, CoreResult};
-use crate::jp::reading_assist::ReadingHint;
+use crate::jp::reading_assist::{self, ReadingHint};
 use crate::jp::speech_text::normalize_speech_text;
 
 const REPLY_JP: &[&str] = &["reply_ja", "reply_jp", "replyJp", "replyJa"];
@@ -89,8 +89,22 @@ pub fn build_chat_turn_with_assist(
         )));
     }
     let mut turn = parse_turn(raw)?;
-    turn.reply_jp = normalize_laugh(&turn.reply_jp);
-    turn.next_jp = normalize_laugh(&turn.next_jp);
+    // Defensively strip leaked inline ruby markup (`知[し]らない`) if the LLM mistakenly
+    // emitted it inside `reply_ja` / `next_question_ja`, salvaging the annotation if needed.
+    let (clean_reply, salvaged_reply_ruby) = reading_assist::strip_leaked_inline_ruby(&turn.reply_jp);
+    turn.reply_jp = normalize_laugh(&clean_reply);
+    if turn.reply_ruby_ja.is_empty() {
+        if let Some(salvaged) = salvaged_reply_ruby {
+            turn.reply_ruby_ja = salvaged;
+        }
+    }
+    let (clean_next, salvaged_next_ruby) = reading_assist::strip_leaked_inline_ruby(&turn.next_jp);
+    turn.next_jp = normalize_laugh(&clean_next);
+    if turn.next_ruby_ja.is_empty() {
+        if let Some(salvaged) = salvaged_next_ruby {
+            turn.next_ruby_ja = salvaged;
+        }
+    }
     normalize_follow_up(&mut turn);
     let reply_jp = join_reply(turn.reply_jp, &turn.next_jp);
     let reply_zh = join_reply(turn.reply_zh, &turn.next_zh);

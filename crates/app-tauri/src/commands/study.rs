@@ -33,6 +33,17 @@ pub async fn submit_vocab_answer(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn advance_vocab_day(
+    state: State<'_, AppState>,
+    drill_mode: Option<VocabDrillMode>,
+    no_speaking_mode: Option<bool>,
+) -> Result<VocabDailyBatch, ApiError> {
+    let core = state.core.clone();
+    study_worker(move || core.advance_vocab_day(drill_mode, no_speaking_mode)).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_pattern_daily_batch(
     state: State<'_, AppState>,
 ) -> Result<PatternDailyBatch, ApiError> {

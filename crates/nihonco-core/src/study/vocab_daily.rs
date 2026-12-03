@@ -1,11 +1,16 @@
-//! Daily vocabulary selection & 4-step SRS loop ("读 → 写 → 听 → 说 → 长期复习").
+//! Daily vocabulary selection & 5-word × 4-skill ("读 / 写 / 听 / 说") SRS loop.
+//!
+//! Each study day fixes up to 5 target words; all 4 skills share those exact 5 words
+//! (5 × 4 = 20 daily slots). Completing a single skill caps at 5/5 without pulling a 6th word
+//! or unlocking "advance to next day". Only once all 20/20 slots are completed can the learner
+//! explicitly advance to the next day's 5 words.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::data::{StaticData, WordEntry};
 use crate::dto::{
-    VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VocabDrillMode, VocabSkill,
-    WordProgress, WordStage,
+    VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VocabDailySlot, VocabDrillMode,
+    VocabSkill, WordProgress, WordStage,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::traits::StudyStore;
@@ -13,7 +18,14 @@ use crate::traits::StudyStore;
 use super::srs::{self, Grade};
 use super::wordbook;
 
-const TOTAL_TARGET: usize = 20;
+const DAILY_WORDS: usize = 5;
+const SKILLS_PER_WORD: usize = 4;
+const ALL_SKILLS: [VocabSkill; SKILLS_PER_WORD] = [
+    VocabSkill::Read,
+    VocabSkill::Write,
+    VocabSkill::Listen,
+    VocabSkill::Speak,
+];
 const PAGE_SIZE: u32 = 256;
 const DEFAULT_LEVEL: &str = "N4";
 
@@ -43,11 +55,11 @@ pub fn effective_mastery_stage(word: &WordProgress) -> u32 {
     }
 }
 
-/// Selects the active skill for a word given its mastery stage, drill mode, and deterministic tie-breaker.
+/// Selects the active skill for a word given its mastery stage and drill mode.
 pub fn resolve_active_skill(
     word: &WordProgress,
     drill_mode: VocabDrillMode,
-    no_speaking_mode: bool,
+    _no_speaking_mode: bool,
     seed: u64,
 ) -> VocabSkill {
     match drill_mode {
@@ -59,17 +71,8 @@ pub fn resolve_active_skill(
             1 => VocabSkill::Read,
             2 => VocabSkill::Write,
             3 => VocabSkill::Listen,
-            4 if no_speaking_mode => {
-                if practice_hash(word, seed).is_multiple_of(2) {
-                    VocabSkill::Listen
-                } else {
-                    VocabSkill::Write
-                }
-            }
             4 => VocabSkill::Speak,
-            _ if no_speaking_mode => VocabSkill::Listen,
             _ => {
-                // Stage 5 long-term review alternates randomly/deterministically between Listen and Speak.
                 if practice_hash(word, seed).is_multiple_of(2) {
                     VocabSkill::Listen
                 } else {
@@ -86,17 +89,6 @@ fn practice_hash(word: &WordProgress, seed: u64) -> u64 {
         .fold(seed.wrapping_add(u64::from(word.streak)), |acc, byte| {
             acc.wrapping_mul(131).wrapping_add(u64::from(byte))
         })
-}
-
-fn skill_matches_stage(mastery_stage: u32, skill: VocabSkill) -> bool {
-    match mastery_stage {
-        1 => skill == VocabSkill::Read,
-        2 => skill == VocabSkill::Write,
-        3 => skill == VocabSkill::Listen,
-        4 => skill == VocabSkill::Speak,
-        5 => matches!(skill, VocabSkill::Listen | VocabSkill::Speak),
-        _ => false,
-    }
 }
 
 fn sync_legacy_stage(word: &mut WordProgress) {
@@ -129,9 +121,22 @@ fn increment_skill_stat(word: &mut WordProgress, skill: VocabSkill) {
     }
 }
 
+/// Filters out ultra-short pure-kana interjections (`うん`, `あ`, `え`, `お`, etc.)
+/// that are not meaningful vocabulary targets for Listening / Speaking drills.
+fn is_excluded_study_word(entry: &WordEntry) -> bool {
+    let pos = entry.pos.trim();
+    let is_interjection = pos == "感" || pos == "感動詞";
+    let is_short_kana = entry.ja.chars().count() <= 2
+        && entry
+            .ja
+            .chars()
+            .all(|c| matches!(c, '\u{3041}'..='\u{309f}' | '\u{30a1}'..='\u{30ff}'));
+    is_interjection && is_short_kana
+}
+
 /// Per-service batch state (the locked `StudyStore` cannot expose its batch table).
-/// Answer/SRS state is durable through `StudyStore`; batch order, consolidation queue, and completion
-/// are kept here for the lifetime of the service. The lock lives in `CoreService`.
+/// Answer/SRS state is durable through `StudyStore`; today's 5-word batch, per-skill slot
+/// completion, consolidation queue, and manual day advances are kept here for the session.
 #[derive(Default)]
 pub(crate) struct VocabDaily {
     active: Option<ActiveBatch>,
@@ -140,15 +145,117 @@ pub(crate) struct VocabDaily {
 struct ActiveBatch {
     date: String,
     level: String,
+    day_round: u32,
     drill_mode: VocabDrillMode,
     no_speaking_mode: bool,
-    items: Vec<WordProgress>,
-    answered: HashSet<String>,
-    /// Tracks words whose SRS progression has already been settled once in this batch.
-    settled: HashSet<String>,
+    /// Fixed set of up to 5 words for the current study day.
+    words: Vec<WordProgress>,
+    /// Completed `(word, skill_discriminant)` slots among `words`.
+    completed_slots: HashSet<(String, u8)>,
+    /// Tracks whether the learner has used their 1 free retry on a spoken card.
     speak_failures: HashSet<(String, bool)>,
-    /// Tracks `(word, skill)` consolidation cards already queued at the tail of this batch.
+    /// Queued same-skill consolidation retries `(word, skill)` at the end of the mode's cards.
+    consolidations: Vec<(String, VocabSkill)>,
     queued_consolidations: HashSet<(String, u8)>,
+    /// Words already completed in earlier day rounds on the same calendar date.
+    completed_day_words: HashSet<String>,
+}
+
+impl ActiveBatch {
+    fn total_target(&self) -> u32 {
+        (self.words.len() * SKILLS_PER_WORD) as u32
+    }
+
+    fn completed_count(&self) -> u32 {
+        self.completed_slots.len() as u32
+    }
+
+    fn can_advance_day(&self) -> bool {
+        !self.words.is_empty() && self.completed_slots.len() >= self.words.len() * SKILLS_PER_WORD
+    }
+
+    fn is_slot_done(&self, word: &str, skill: VocabSkill) -> bool {
+        self.completed_slots
+            .contains(&(word.to_owned(), skill_discriminant(skill)))
+    }
+
+    fn all_four_done(&self, word: &str) -> bool {
+        ALL_SKILLS.iter().all(|&skill| self.is_slot_done(word, skill))
+    }
+
+    fn daily_slots(&self) -> Vec<VocabDailySlot> {
+        self.words
+            .iter()
+            .map(|word| VocabDailySlot {
+                word: word.word.clone(),
+                reading: word.reading.clone(),
+                gloss_zh: word.gloss_zh.clone(),
+                read_done: self.is_slot_done(&word.word, VocabSkill::Read),
+                write_done: self.is_slot_done(&word.word, VocabSkill::Write),
+                listen_done: self.is_slot_done(&word.word, VocabSkill::Listen),
+                speak_done: self.is_slot_done(&word.word, VocabSkill::Speak),
+            })
+            .collect()
+    }
+
+    fn build_batch(&self) -> VocabDailyBatch {
+        let mode_skill = drill_mode_skill(self.drill_mode);
+        let skills_order: &[VocabSkill] = match mode_skill {
+            Some(VocabSkill::Read) => &[VocabSkill::Read],
+            Some(VocabSkill::Write) => &[VocabSkill::Write],
+            Some(VocabSkill::Listen) => &[VocabSkill::Listen],
+            Some(VocabSkill::Speak) => &[VocabSkill::Speak],
+            None => &ALL_SKILLS,
+        };
+
+        let mut items = Vec::new();
+        for &skill in skills_order {
+            for word in &self.words {
+                if !self.is_slot_done(&word.word, skill) {
+                    let mut card = word.clone();
+                    card.active_skill = skill;
+                    card.is_consolidation = false;
+                    items.push(card);
+                }
+            }
+        }
+        for (word_key, skill) in &self.consolidations {
+            if mode_skill.is_none_or(|target| target == *skill) {
+                if let Some(word) = self.words.iter().find(|w| &w.word == word_key) {
+                    let mut card = word.clone();
+                    card.active_skill = *skill;
+                    card.is_consolidation = true;
+                    items.push(card);
+                }
+            }
+        }
+
+        let (skill_completed_count, skill_target) = match mode_skill {
+            Some(skill) => {
+                let done = self
+                    .words
+                    .iter()
+                    .filter(|w| self.is_slot_done(&w.word, skill))
+                    .count() as u32;
+                (done, self.words.len() as u32)
+            }
+            None => (self.completed_count(), self.total_target()),
+        };
+
+        VocabDailyBatch {
+            date_key: self.date.clone(),
+            total_target: self.total_target(),
+            completed_count: self.completed_count(),
+            items,
+            daily_slots: self.daily_slots(),
+            skill_completed_count,
+            skill_target,
+            can_advance_day: self.can_advance_day(),
+            day_round: self.day_round,
+            drill_mode: self.drill_mode,
+            no_speaking_mode: self.no_speaking_mode,
+        }
+    }
 }
 
 impl VocabDaily {
@@ -174,30 +281,59 @@ impl VocabDaily {
         no_speaking_mode: bool,
         now_ms: i64,
     ) -> CoreResult<VocabDailyBatch> {
-        if no_speaking_mode && drill_mode == VocabDrillMode::SpeakOnly {
-            return Ok(VocabDailyBatch {
-                date_key: date_key(now_ms)?,
-                total_target: 0,
-                completed_count: 0,
-                items: Vec::new(),
-                drill_mode,
-                no_speaking_mode,
-            });
-        }
         let active = self.ensure(store, data, drill_mode, no_speaking_mode, now_ms)?;
-        Ok(VocabDailyBatch {
-            date_key: active.date.clone(),
-            total_target: TOTAL_TARGET as u32,
-            completed_count: active.answered.len() as u32,
-            items: active
-                .items
-                .iter()
-                .filter(|item| !no_speaking_mode || item.active_skill != VocabSkill::Speak)
-                .cloned()
-                .collect(),
-            drill_mode: active.drill_mode,
-            no_speaking_mode: active.no_speaking_mode,
-        })
+        Ok(active.build_batch())
+    }
+
+    pub(crate) fn advance_day(
+        &mut self,
+        store: &dyn StudyStore,
+        data: &StaticData,
+        drill_mode: VocabDrillMode,
+        no_speaking_mode: bool,
+        now_ms: i64,
+    ) -> CoreResult<VocabDailyBatch> {
+        let active = self.ensure(store, data, drill_mode, no_speaking_mode, now_ms)?;
+        if !active.can_advance_day() {
+            return Err(CoreError::InvalidInput(format!(
+                "请先完成今日全部 {} 题（{} 词 × 听说读写）后再推进到下一天",
+                active.total_target(),
+                active.words.len()
+            )));
+        }
+        for word in &active.words {
+            active.completed_day_words.insert(word.word.clone());
+        }
+        let excluded = active.completed_day_words.clone();
+        let next_round = active.day_round.saturating_add(1);
+        let level = active.level.clone();
+        let date = active.date.clone();
+        let mut next_words =
+            select_items_excluding(data, &level, list_words(store)?, now_ms, &excluded);
+        if next_words.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "当前级别词库已全部学完，可在设置中调整目标 JLPT 级别".into(),
+            ));
+        }
+        for item in &mut next_words {
+            item.mastery_stage = effective_mastery_stage(item);
+            item.active_skill = resolve_active_skill(item, drill_mode, no_speaking_mode, u64::from(next_round));
+            item.is_consolidation = false;
+        }
+        self.active = Some(ActiveBatch {
+            date,
+            level,
+            day_round: next_round,
+            drill_mode,
+            no_speaking_mode,
+            words: next_words,
+            completed_slots: HashSet::new(),
+            speak_failures: HashSet::new(),
+            consolidations: Vec::new(),
+            queued_consolidations: HashSet::new(),
+            completed_day_words: excluded,
+        });
+        Ok(self.active.as_ref().expect("advanced batch").build_batch())
     }
 
     pub(crate) fn submit(
@@ -211,27 +347,17 @@ impl VocabDaily {
         if key.is_empty() {
             return Err(CoreError::InvalidInput("单词不能为空".into()));
         }
-        if req.no_speaking_mode && req.skill == Some(VocabSkill::Speak) {
-            return Err(CoreError::InvalidInput(
-                "免开口模式下无法使用「说」练习".into(),
-            ));
-        }
         let active = self.ensure(store, data, req.drill_mode, req.no_speaking_mode, now_ms)?;
 
-        // Legacy compatibility path when caller does not specify a 4-step skill.
         if req.skill.is_none() {
             return self.submit_legacy(store, data, req, now_ms);
         }
 
         let skill = req.skill.unwrap();
-        let index = active
-            .items
-            .iter()
-            .position(|item| item.word == key && item.is_consolidation == req.is_consolidation)
-            .or_else(|| active.items.iter().position(|item| item.word == key));
+        let word_idx = active.words.iter().position(|item| item.word == key);
         let stored = list_words(store)?.into_iter().find(|item| item.word == key);
         let mut updated = stored
-            .or_else(|| index.map(|idx| active.items[idx].clone()))
+            .or_else(|| word_idx.map(|idx| active.words[idx].clone()))
             .or_else(|| {
                 data.word_by_ja(key)
                     .map(|entry| fresh(entry, &active.level, data))
@@ -262,11 +388,9 @@ impl VocabDaily {
             });
         }
 
-        // Evaluate answer accuracy for the current skill.
         let (is_correct, fuzzy_accepted) = if req.give_up {
             (false, false)
         } else if req.force_accept {
-            // Remember user-confirmed Chinese synonym / alternate answer for Listen/Speak.
             let normalized = wordbook::normalize_answer(&req.user_answer);
             if !normalized.is_empty()
                 && ![&updated.word, &updated.reading, &updated.gloss_zh]
@@ -288,8 +412,10 @@ impl VocabDaily {
             (check.grade == Grade::Ok, check.fuzzy_accepted)
         };
 
+        // Spoken Speak mode (not in no-speaking typing mode) allows 1 free retry on the 1st miss.
         let card = (updated.word.clone(), req.is_consolidation);
         if skill == VocabSkill::Speak
+            && !req.no_speaking_mode
             && !is_correct
             && !req.give_up
             && active.speak_failures.insert(card)
@@ -312,38 +438,17 @@ impl VocabDaily {
             });
         }
 
-        if req.no_speaking_mode && req.drill_mode == VocabDrillMode::SmartCycle && prev_stage == 4 {
-            if is_correct {
-                increment_skill_stat(&mut updated, skill);
-                store.upsert_word(&updated)?;
-            }
-            if let Some(idx) = index {
-                active.items[idx] = updated.clone();
-            }
-            active.answered.insert(updated.word.clone());
-            return Ok(VocabAnswerResult {
-                word: updated.word.clone(),
-                correct: is_correct,
-                feedback_zh: "免开口模式下暂留第 4 阶，开启语音完成“说”后即可进入长期复习".into(),
-                updated,
-                srs_settled: false,
-                allow_retry: false,
-                previous_stage: prev_stage,
-                next_stage: prev_stage,
-                show_review_card: !is_correct,
-                queued_consolidation: false,
-                fuzzy_accepted,
-            });
-        }
-
         // Case 1: End-of-session consolidation retry (pure consolidation — never promotes or re-demotes).
         if req.is_consolidation {
             if is_correct {
                 increment_skill_stat(&mut updated, skill);
                 store.upsert_word(&updated)?;
-                if let Some(idx) = index {
-                    active.items[idx] = updated.clone();
+                if let Some(idx) = word_idx {
+                    active.words[idx] = updated.clone();
                 }
+                active
+                    .consolidations
+                    .retain(|(w, s)| !(w == &updated.word && *s == skill));
             }
             let feedback_zh = if is_correct {
                 if fuzzy_accepted {
@@ -372,67 +477,8 @@ impl VocabDaily {
             });
         }
 
-        // Determine whether this answer is eligible to settle SRS progression:
-        // - Must not have already settled once in this batch (one answer settles at most once).
-        // - In SmartCycle: always eligible.
-        // - In dedicated drills (ReadOnly/WriteOnly/ListenOnly/SpeakOnly): ONLY eligible if the word
-        //   is due (or untouched) AND the drill skill matches the word's current stage (no skipping).
-        let already_settled = active.settled.contains(&updated.word);
-        let is_due_or_new = untouched(&updated) || srs::is_due(&updated, now_ms);
-        let srs_eligible = !already_settled
-            && match req.drill_mode {
-                VocabDrillMode::SmartCycle => true,
-                VocabDrillMode::ReadOnly
-                | VocabDrillMode::WriteOnly
-                | VocabDrillMode::ListenOnly
-                | VocabDrillMode::SpeakOnly => {
-                    is_due_or_new && skill_matches_stage(prev_stage, skill)
-                }
-            };
-
-        // Case 2: Off-stage dedicated drill (or already settled once) -> record practice stats only.
-        if !srs_eligible {
-            if is_correct {
-                increment_skill_stat(&mut updated, skill);
-                store.upsert_word(&updated)?;
-                if let Some(idx) = index {
-                    active.items[idx] = updated.clone();
-                }
-                active.answered.insert(updated.word.clone());
-            }
-            let feedback_zh = if is_correct {
-                if already_settled {
-                    "本词本轮已结算过进度，本次仅计练习巩固".into()
-                } else {
-                    format!(
-                        "专项练习通过（当前阶段为第 {} 阶，专项不跳级、不影响原复习计划）",
-                        prev_stage
-                    )
-                }
-            } else {
-                format!(
-                    "专项练习未答对，参考答案：{}（{}）— {}",
-                    updated.word, updated.reading, updated.gloss_zh
-                )
-            };
-            return Ok(VocabAnswerResult {
-                word: updated.word.clone(),
-                correct: is_correct,
-                feedback_zh,
-                updated,
-                srs_settled: false,
-                allow_retry: false,
-                previous_stage: prev_stage,
-                next_stage: prev_stage,
-                show_review_card: !is_correct,
-                queued_consolidation: false,
-                fuzzy_accepted,
-            });
-        }
-
-        // Case 3: SRS-eligible settlement!
-        // Stage 1 (Read) wrong without give_up: allow unlimited retries without recording wrong/settling.
-        if !is_correct && !req.give_up && prev_stage == 1 && skill == VocabSkill::Read {
+        // Read wrong without give_up: allow unlimited retries without recording wrong/settling.
+        if !is_correct && !req.give_up && skill == VocabSkill::Read {
             return Ok(VocabAnswerResult {
                 word: updated.word.clone(),
                 correct: false,
@@ -451,71 +497,101 @@ impl VocabDaily {
             });
         }
 
+        let slot_key = (updated.word.clone(), skill_discriminant(skill));
+        let in_today_batch = word_idx.is_some();
+        let already_done_today = active.completed_slots.contains(&slot_key);
+
+        // Re-practicing an already-completed slot from today's 5-word list (e.g. Read word picker):
+        // allow freely practicing without double-counting progress or mutating SRS again.
+        if already_done_today {
+            if is_correct {
+                increment_skill_stat(&mut updated, skill);
+                store.upsert_word(&updated)?;
+                if let Some(idx) = word_idx {
+                    active.words[idx] = updated.clone();
+                }
+            }
+            let feedback_zh = if is_correct {
+                format!("「{}」今日「{}」已打卡，本次记作巩固复习！", updated.word, skill_label(skill))
+            } else {
+                format!(
+                    "复习未答对，参考答案：{}（{}）— {}",
+                    updated.word, updated.reading, updated.gloss_zh
+                )
+            };
+            return Ok(VocabAnswerResult {
+                word: updated.word.clone(),
+                correct: is_correct,
+                feedback_zh,
+                updated,
+                srs_settled: false,
+                allow_retry: false,
+                previous_stage: prev_stage,
+                next_stage: prev_stage,
+                show_review_card: !is_correct,
+                queued_consolidation: false,
+                fuzzy_accepted,
+            });
+        }
+
         let mut queued_consolidation = false;
         let show_review_card: bool;
         let next_stage: u32;
         let feedback_zh: String;
 
+        if in_today_batch {
+            active.completed_slots.insert(slot_key);
+        }
+
         if is_correct {
             increment_skill_stat(&mut updated, skill);
             show_review_card = false;
+            let completed_all_four = in_today_batch && active.all_four_done(&updated.word);
             if req.used_hint {
-                // Used hint -> hold current stage and schedule sooner (1 day).
                 next_stage = prev_stage;
                 updated.mastery_stage = next_stage;
                 updated.interval_days = 1.0;
                 updated.due_at_ms = now_ms.saturating_add(srs::DAY_MS);
                 sync_legacy_stage(&mut updated);
-                feedback_zh = format!("借助提示答对，保留第 {next_stage} 阶并提前安排复习");
-            } else if prev_stage < 5 {
-                // Unassisted correct -> promote 1 stage (4 -> 5 graduates into long-term review).
-                next_stage = prev_stage + 1;
+                feedback_zh = format!("借助提示答对，本项已记录并保留第 {next_stage} 阶");
+            } else if completed_all_four {
+                // Completing all 4 skills of a word today promotes/graduates its SRS review schedule.
+                next_stage = (prev_stage + 1).min(5);
                 updated.mastery_stage = next_stage;
                 updated.streak = updated.streak.saturating_add(1);
                 if next_stage >= 5 {
                     srs::schedule_review(&mut updated, Grade::Ok, now_ms);
                     feedback_zh = if fuzzy_accepted {
-                        "近音容错通过！四步全部独立通关，正式进入长期复习池".into()
+                        "近音容错通过！本词今日听说读写 4 项全部通关，进入长期复习池".into()
                     } else {
-                        "四步全部独立通关！正式进入长期复习池".into()
+                        "本词今日听说读写 4 项全部通关，正式进入长期复习池！".into()
                     };
                 } else {
                     updated.interval_days = 1.0;
                     updated.due_at_ms = now_ms.saturating_add(srs::DAY_MS);
                     feedback_zh = if fuzzy_accepted {
-                        format!(
-                            "近音容错通过！升至第 {next_stage} 阶（{}）",
-                            stage_label(next_stage)
-                        )
+                        format!("近音容错通过！本词今日 4 项全部完成，升至第 {next_stage} 阶")
                     } else {
-                        format!(
-                            "独立答对！升至第 {next_stage} 阶（{}）",
-                            stage_label(next_stage)
-                        )
+                        format!("本词今日听说读写 4 项全部完成，升至第 {next_stage} 阶！")
                     };
                 }
                 sync_legacy_stage(&mut updated);
             } else {
-                // Already in Stage 5 long-term review -> advance SRS interval.
-                next_stage = 5;
-                updated.mastery_stage = 5;
-                updated.streak = updated.streak.saturating_add(1);
-                srs::schedule_review(&mut updated, Grade::Ok, now_ms);
+                // Single skill passed; advance stage smoothly up to 4 as skills accumulate,
+                // while keeping the word in today's 5-word batch for the remaining skills.
+                let min_stage = skill_discriminant(skill) as u32;
+                next_stage = prev_stage.max(min_stage).min(4);
+                updated.mastery_stage = next_stage;
+                updated.due_at_ms = now_ms.saturating_add(srs::DAY_MS);
                 sync_legacy_stage(&mut updated);
                 feedback_zh = if fuzzy_accepted {
-                    format!(
-                        "长期复习近音通过！下次复习间隔 {} 天",
-                        updated.interval_days.round() as u32
-                    )
+                    format!("近音容错通过！「{}」已完成", skill_label(skill))
                 } else {
-                    format!(
-                        "长期复习通过！下次复习间隔 {} 天",
-                        updated.interval_days.round() as u32
-                    )
+                    format!("答对了！本词「{}」已完成", skill_label(skill))
                 };
             }
         } else {
-            // Wrong or give-up -> demote 1 stage (floor 1), show full review card, queue same-skill consolidation at end of session.
+            // Wrong or give-up -> demote 1 stage (floor 1), show full review card, queue same-skill consolidation.
             next_stage = prev_stage.saturating_sub(1).max(1);
             updated.mastery_stage = next_stage;
             updated.streak = 0;
@@ -525,14 +601,12 @@ impl VocabDaily {
             show_review_card = true;
 
             let skill_tag = skill_discriminant(skill);
-            if active
-                .queued_consolidations
-                .insert((updated.word.clone(), skill_tag))
+            if in_today_batch
+                && active
+                    .queued_consolidations
+                    .insert((updated.word.clone(), skill_tag))
             {
-                let mut retry_card = updated.clone();
-                retry_card.active_skill = skill;
-                retry_card.is_consolidation = true;
-                active.items.push(retry_card);
+                active.consolidations.push((updated.word.clone(), skill));
                 queued_consolidation = true;
             }
             feedback_zh = if req.give_up {
@@ -549,10 +623,8 @@ impl VocabDaily {
         }
 
         store.upsert_word(&updated)?;
-        active.settled.insert(updated.word.clone());
-        active.answered.insert(updated.word.clone());
-        if let Some(idx) = index {
-            active.items[idx] = updated.clone();
+        if let Some(idx) = word_idx {
+            active.words[idx] = updated.clone();
         }
 
         Ok(VocabAnswerResult {
@@ -579,10 +651,10 @@ impl VocabDaily {
     ) -> CoreResult<VocabAnswerResult> {
         let key = req.word.trim();
         let active = self.active.as_mut().expect("daily batch initialized");
-        let index = active.items.iter().position(|item| item.word == key);
+        let index = active.words.iter().position(|item| item.word == key);
         let stored = list_words(store)?.into_iter().find(|item| item.word == key);
         let mut updated = stored
-            .or_else(|| index.map(|idx| active.items[idx].clone()))
+            .or_else(|| index.map(|idx| active.words[idx].clone()))
             .or_else(|| {
                 data.word_by_ja(key)
                     .map(|entry| fresh(entry, &active.level, data))
@@ -597,8 +669,10 @@ impl VocabDaily {
         updated.mastery_stage = effective_mastery_stage(&updated);
         store.upsert_word(&updated)?;
         if let Some(idx) = index {
-            active.items[idx] = updated.clone();
-            active.answered.insert(updated.word.clone());
+            active.words[idx] = updated.clone();
+            active
+                .completed_slots
+                .insert((updated.word.clone(), skill_discriminant(VocabSkill::Read)));
         }
         let feedback_zh = match grade {
             Grade::Ok => "回答正确".into(),
@@ -629,11 +703,6 @@ impl VocabDaily {
         no_speaking_mode: bool,
         now_ms: i64,
     ) -> CoreResult<&mut ActiveBatch> {
-        if no_speaking_mode && drill_mode == VocabDrillMode::SpeakOnly {
-            return Err(CoreError::InvalidInput(
-                "免开口模式下无法使用「说」练习".into(),
-            ));
-        }
         let date = date_key(now_ms)?;
         let profile = store.get_memory_profile()?;
         let level = match profile.jlpt_target.as_deref().map(str::trim) {
@@ -648,49 +717,52 @@ impl VocabDaily {
         };
         let seed = (now_ms.div_euclid(srs::DAY_MS)) as u64;
         if self.active.as_ref().is_none_or(|active| {
-            active.date != date || active.level != level || active.items.is_empty()
+            active.date != date || active.level != level || active.words.is_empty()
         }) {
-            let mut items = select_items(data, &level, list_words(store)?, now_ms);
-            for item in &mut items {
+            let empty = HashSet::new();
+            let mut words = select_items_excluding(data, &level, list_words(store)?, now_ms, &empty);
+            for item in &mut words {
                 item.mastery_stage = effective_mastery_stage(item);
                 item.active_skill = resolve_active_skill(item, drill_mode, no_speaking_mode, seed);
                 item.is_consolidation = false;
             }
             self.active = Some(ActiveBatch {
-                items,
+                words,
                 date,
                 level,
+                day_round: 1,
                 drill_mode,
                 no_speaking_mode,
-                answered: HashSet::new(),
-                settled: HashSet::new(),
+                completed_slots: HashSet::new(),
                 speak_failures: HashSet::new(),
+                consolidations: Vec::new(),
                 queued_consolidations: HashSet::new(),
+                completed_day_words: HashSet::new(),
             });
         } else if let Some(active) = self.active.as_mut() {
-            if active.drill_mode != drill_mode || active.no_speaking_mode != no_speaking_mode {
-                active.no_speaking_mode = no_speaking_mode;
-                active.drill_mode = drill_mode;
-                for item in &mut active.items {
-                    if !item.is_consolidation {
-                        item.mastery_stage = effective_mastery_stage(item);
-                        item.active_skill =
-                            resolve_active_skill(item, drill_mode, no_speaking_mode, seed);
-                    }
-                }
-            }
+            active.no_speaking_mode = no_speaking_mode;
+            active.drill_mode = drill_mode;
         }
         Ok(self.active.as_mut().expect("daily batch initialized"))
     }
 }
 
-fn stage_label(stage: u32) -> &'static str {
-    match stage {
-        1 => "读",
-        2 => "写",
-        3 => "听",
-        4 => "说",
-        _ => "长期复习",
+fn drill_mode_skill(drill_mode: VocabDrillMode) -> Option<VocabSkill> {
+    match drill_mode {
+        VocabDrillMode::SmartCycle => None,
+        VocabDrillMode::ReadOnly => Some(VocabSkill::Read),
+        VocabDrillMode::WriteOnly => Some(VocabSkill::Write),
+        VocabDrillMode::ListenOnly => Some(VocabSkill::Listen),
+        VocabDrillMode::SpeakOnly => Some(VocabSkill::Speak),
+    }
+}
+
+fn skill_label(skill: VocabSkill) -> &'static str {
+    match skill {
+        VocabSkill::Read => "读",
+        VocabSkill::Write => "写",
+        VocabSkill::Listen => "听",
+        VocabSkill::Speak => "说",
     }
 }
 
@@ -719,11 +791,22 @@ fn list_words(store: &dyn StudyStore) -> CoreResult<Vec<WordProgress>> {
     }
 }
 
+#[cfg(test)]
 fn select_items(
     data: &StaticData,
     level: &str,
     words: Vec<WordProgress>,
     now_ms: i64,
+) -> Vec<WordProgress> {
+    select_items_excluding(data, level, words, now_ms, &HashSet::new())
+}
+
+fn select_items_excluding(
+    data: &StaticData,
+    level: &str,
+    words: Vec<WordProgress>,
+    now_ms: i64,
+    excluded: &HashSet<String>,
 ) -> Vec<WordProgress> {
     let known: HashMap<_, _> = words
         .into_iter()
@@ -731,13 +814,18 @@ fn select_items(
         .collect();
     let curriculum: HashMap<_, _> = data
         .study_words(level)
+        .filter(|entry| !is_excluded_study_word(entry))
         .map(|entry| (entry.ja.as_str(), entry))
         .collect();
     let mut due: Vec<_> = known
         .values()
         .filter(|word| {
-            !untouched(word)
+            !excluded.contains(&word.word)
+                && !untouched(word)
                 && srs::is_due(word, now_ms)
+                && data
+                    .word_by_ja(&word.word)
+                    .is_none_or(|entry| !is_excluded_study_word(entry))
                 && (curriculum.contains_key(word.word.as_str())
                     || word
                         .jlpt_level
@@ -757,7 +845,7 @@ fn select_items(
     });
     let mut items: Vec<_> = due
         .into_iter()
-        .take(TOTAL_TARGET)
+        .take(DAILY_WORDS)
         .map(|word| {
             let mut word = word.clone();
             if let Some(entry) = curriculum
@@ -772,6 +860,7 @@ fn select_items(
         .collect();
     let fresh_words = data
         .study_words(level)
+        .filter(|entry| !is_excluded_study_word(entry) && !excluded.contains(&entry.ja))
         .filter_map(|entry| match known.get(&entry.ja) {
             Some(word) if !untouched(word) => None,
             Some(word) => {
@@ -782,7 +871,7 @@ fn select_items(
             }
             None => Some(fresh(entry, level, data)),
         });
-    items.extend(fresh_words.take(TOTAL_TARGET - items.len()));
+    items.extend(fresh_words.take(DAILY_WORDS - items.len()));
     items
 }
 
@@ -904,7 +993,11 @@ mod tests {
     #[test]
     fn overdue_and_legacy_reviews_are_followed_by_new_words_in_curriculum_order() {
         let data = StaticData::bundled_vocab().unwrap();
-        let first = &data.study_words("N4").next().unwrap().ja;
+        let first = &data
+            .study_words("N4")
+            .find(|e| !is_excluded_study_word(e))
+            .unwrap()
+            .ja;
         let items = select_items(
             &data,
             "N4",
@@ -916,26 +1009,163 @@ mod tests {
             ],
             TODAY,
         );
-        assert_eq!(items.len(), TOTAL_TARGET);
+        assert_eq!(items.len(), DAILY_WORDS);
         assert_eq!(items[0].word, "legacy");
         assert_eq!(items[1].word, "overdue");
         assert!(items[2..].iter().map(|item| &item.word).eq(data
             .study_words("N4")
+            .filter(|e| !is_excluded_study_word(e))
             .skip(1)
-            .take(18)
+            .take(DAILY_WORDS - 2)
             .map(|entry| &entry.ja)));
     }
 
     #[test]
-    fn completion_counts_distinct_attempts_and_resets_on_a_new_date_or_level() {
+    fn filters_out_short_interjections_like_un() {
+        let data = StaticData::bundled_vocab().unwrap();
+        let un = data.word_by_ja("うん").expect("うん exists in jlpt.json");
+        assert!(is_excluded_study_word(un));
+        let luck = data.word_by_ja("運").expect("運 exists in jlpt.json");
+        assert!(!is_excluded_study_word(luck));
+    }
+
+    #[test]
+    fn five_words_shared_across_four_skills_and_advance_requires_all_twenty() {
+        let data = StaticData::bundled_vocab().unwrap();
+        let store = InMemoryStudyStore::default();
+        let mut daily = VocabDaily::default();
+
+        let read_batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::ReadOnly, false, TODAY)
+            .unwrap();
+        assert_eq!(read_batch.daily_slots.len(), 5);
+        assert_eq!(read_batch.total_target, 20);
+        assert_eq!(read_batch.skill_target, 5);
+        assert_eq!(read_batch.items.len(), 5);
+        assert!(!read_batch.can_advance_day);
+
+        let first_word = read_batch.items[0].clone();
+        // Complete all 5 Read cards.
+        for card in &read_batch.items {
+            let mut req = skill_req(&card.word, &card.reading, VocabSkill::Read);
+            req.drill_mode = VocabDrillMode::ReadOnly;
+            let res = daily.submit(&store, &data, &req, TODAY).unwrap();
+            assert!(res.correct);
+        }
+
+        // Read is now capped at 5/5 (0 unfinished read cards), and advancing day is STILL forbidden!
+        let read_after = daily
+            .get_with_options(&store, &data, VocabDrillMode::ReadOnly, false, TODAY)
+            .unwrap();
+        assert_eq!(read_after.skill_completed_count, 5);
+        assert_eq!(read_after.completed_count, 5);
+        assert!(read_after.items.is_empty());
+        assert!(!read_after.can_advance_day);
+        assert!(daily
+            .advance_day(&store, &data, VocabDrillMode::ReadOnly, false, TODAY)
+            .is_err());
+
+        // Switching to Write shows the EXACT SAME 5 words (starting with `first_word`)!
+        let write_batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::WriteOnly, false, TODAY)
+            .unwrap();
+        assert_eq!(write_batch.items.len(), 5);
+        assert_eq!(write_batch.items[0].word, first_word.word);
+
+        // Complete Write, Listen, and Speak for all 5 words (using no_speaking_mode typing for Speak!).
+        for card in &write_batch.items {
+            let mut req = skill_req(&card.word, &card.reading, VocabSkill::Write);
+            req.drill_mode = VocabDrillMode::WriteOnly;
+            assert!(daily.submit(&store, &data, &req, TODAY).unwrap().correct);
+        }
+        let listen_batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::ListenOnly, false, TODAY)
+            .unwrap();
+        for card in &listen_batch.items {
+            let mut req = skill_req(&card.word, &card.gloss_zh, VocabSkill::Listen);
+            req.drill_mode = VocabDrillMode::ListenOnly;
+            assert!(daily.submit(&store, &data, &req, TODAY).unwrap().correct);
+        }
+        let speak_batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::SpeakOnly, true, TODAY)
+            .unwrap();
+        assert_eq!(speak_batch.items.len(), 5);
+        for card in &speak_batch.items {
+            let mut req = skill_req(&card.word, &card.reading, VocabSkill::Speak);
+            req.drill_mode = VocabDrillMode::SpeakOnly;
+            req.no_speaking_mode = true;
+            assert!(daily.submit(&store, &data, &req, TODAY).unwrap().correct);
+        }
+
+        // Now all 20/20 are done -> can_advance_day becomes true!
+        let done_batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::SmartCycle, true, TODAY)
+            .unwrap();
+        assert_eq!(done_batch.completed_count, 20);
+        assert!(done_batch.can_advance_day);
+
+        let next_day = daily
+            .advance_day(&store, &data, VocabDrillMode::SmartCycle, true, TODAY)
+            .unwrap();
+        assert_eq!(next_day.day_round, 2);
+        assert_eq!(next_day.completed_count, 0);
+        assert_eq!(next_day.daily_slots.len(), 5);
+        assert!(!next_day.can_advance_day);
+        assert!(next_day
+            .daily_slots
+            .iter()
+            .all(|slot| slot.word != first_word.word));
+    }
+
+    #[test]
+    fn spoken_mode_allows_one_retry_and_skip_settles_immediately() {
+        let data = StaticData::bundled_vocab().unwrap();
+        let store = InMemoryStudyStore::default();
+        let mut daily = VocabDaily::default();
+        let batch = daily
+            .get_with_options(&store, &data, VocabDrillMode::SpeakOnly, false, TODAY)
+            .unwrap();
+        let item = batch.items[0].clone();
+
+        // 1st spoken miss grants 1 free retry.
+        let first_miss = daily
+            .submit(
+                &store,
+                &data,
+                &skill_req(&item.word, "まちがい", VocabSkill::Speak),
+                TODAY,
+            )
+            .unwrap();
+        assert!(first_miss.allow_retry && !first_miss.srs_settled && !first_miss.show_review_card);
+
+        // 2nd miss settles with review card + consolidation.
+        let second_miss = daily
+            .submit(
+                &store,
+                &data,
+                &skill_req(&item.word, "まちがい", VocabSkill::Speak),
+                TODAY,
+            )
+            .unwrap();
+        assert!(!second_miss.allow_retry && second_miss.srs_settled);
+        assert!(second_miss.show_review_card && second_miss.queued_consolidation);
+
+        // Skip on a different word settles immediately without retry.
+        let item2 = batch.items[1].clone();
+        let mut skip = skill_req(&item2.word, "", VocabSkill::Speak);
+        skip.give_up = true;
+        let res = daily.submit(&store, &data, &skip, TODAY).unwrap();
+        assert!(res.srs_settled && res.show_review_card && res.queued_consolidation);
+        assert!(!res.allow_retry);
+    }
+
+    #[test]
+    fn completion_resets_on_new_date_or_level() {
         let data = StaticData::bundled_vocab().unwrap();
         let store = InMemoryStudyStore::default();
         let mut daily = VocabDaily::default();
         let first = daily.get(&store, &data, TODAY).unwrap();
-        assert_eq!(
-            first.items.first().unwrap().jlpt_level.as_deref(),
-            Some("N4")
-        );
+        assert_eq!(first.daily_slots.len(), 5);
         let req = VocabAnswerRequest {
             word: first.items[0].word.clone(),
             user_answer: String::new(),
@@ -958,248 +1188,12 @@ mod tests {
         profile.jlpt_target = Some(" n3 ".into());
         store.save_memory_profile(&profile).unwrap();
         let n3 = daily.get(&store, &data, TODAY + srs::DAY_MS).unwrap();
-        assert_eq!(n3.items[0].word, data.study_words("N3").next().unwrap().ja);
-    }
-
-    #[test]
-    fn four_step_cycle_promotes_gradually_and_demotes_with_non_promoting_consolidation() {
-        let data = StaticData::bundled_vocab().unwrap();
-        let store = InMemoryStudyStore::default();
-        let mut daily = VocabDaily::default();
-        let batch = daily.get(&store, &data, TODAY).unwrap();
-        let item = batch.items[0].clone();
-        assert_eq!(item.mastery_stage, 1);
-        assert_eq!(item.active_skill, VocabSkill::Read);
-
-        // Stage 1 (Read): empty voice never counts as wrong.
-        let empty = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, "", VocabSkill::Read),
-                TODAY,
-            )
-            .unwrap();
-        assert!(!empty.correct && !empty.srs_settled);
-
-        // Stage 1 -> 2 on unassisted Read.
-        let r1 = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, &item.reading, VocabSkill::Read),
-                TODAY,
-            )
-            .unwrap();
-        assert!(r1.correct && r1.srs_settled && r1.next_stage == 2);
-
-        // Duplicate submit in same batch does NOT double-promote.
-        let dup = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, &item.reading, VocabSkill::Write),
-                TODAY,
-            )
-            .unwrap();
-        assert!(dup.correct && !dup.srs_settled && dup.next_stage == 2);
-
-        // Day 2: Stage 2 (Write) with hint holds at Stage 2.
-        let day2 = TODAY + srs::DAY_MS;
-        let mut hinted = skill_req(&item.word, &item.reading, VocabSkill::Write);
-        hinted.used_hint = true;
-        let r2_hint = daily.submit(&store, &data, &hinted, day2).unwrap();
-        assert!(r2_hint.correct && r2_hint.srs_settled && r2_hint.next_stage == 2);
-
-        // Day 3: Stage 2 -> 3 unassisted.
-        let day3 = day2 + srs::DAY_MS;
-        let r2 = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, &item.reading, VocabSkill::Write),
-                day3,
-            )
-            .unwrap();
-        assert!(r2.correct && r2.next_stage == 3);
-
-        // Day 4: Stage 3 (Listen) -> 4 unassisted (not graduated yet!).
-        let day4 = day3 + srs::DAY_MS;
-        let r3 = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, &item.gloss_zh, VocabSkill::Listen),
-                day4,
-            )
-            .unwrap();
-        assert!(r3.correct && r3.next_stage == 4);
-        assert_ne!(r3.updated.stage, WordStage::Mastered);
-
-        // The first spoken miss leaves the card open. The second one settles SRS.
-        let day5 = day4 + srs::DAY_MS;
-        let first_miss = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, "まちがい", VocabSkill::Speak),
-                day5,
-            )
-            .unwrap();
-        assert!(first_miss.allow_retry && !first_miss.srs_settled && !first_miss.show_review_card);
-        assert_eq!(first_miss.next_stage, 4);
-        let r4_fail = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, "まちがい", VocabSkill::Speak),
-                day5,
-            )
-            .unwrap();
-        assert!(!r4_fail.correct && r4_fail.srs_settled);
-        assert_eq!(r4_fail.previous_stage, 4);
-        assert_eq!(r4_fail.next_stage, 3);
-        assert!(r4_fail.show_review_card && r4_fail.queued_consolidation);
-
-        // End-of-session consolidation passes Speak, but MUST NOT promote stage back to 4!
-        let mut consol = skill_req(&item.word, &item.reading, VocabSkill::Speak);
-        consol.is_consolidation = true;
-        consol.user_answer = "まちがい".into();
-        assert!(
-            daily
-                .submit(&store, &data, &consol, day5)
-                .unwrap()
-                .allow_retry
-        );
-        consol.user_answer.clone_from(&item.reading);
-        let rc = daily.submit(&store, &data, &consol, day5).unwrap();
-        assert!(rc.correct && !rc.srs_settled && rc.next_stage == 3);
-        assert_eq!(store.list_words(10, 0).unwrap()[0].mastery_stage, 3);
-    }
-
-    #[test]
-    fn dedicated_drill_never_skips_stages_and_only_settles_matching_due_stage() {
-        let data = StaticData::bundled_vocab().unwrap();
-        let store = InMemoryStudyStore::default();
-        let mut daily = VocabDaily::default();
-        let batch = daily
-            .get_with_options(&store, &data, VocabDrillMode::ListenOnly, false, TODAY)
-            .unwrap();
-        let item = batch.items[0].clone();
-        assert_eq!(item.mastery_stage, 1);
-        assert_eq!(item.active_skill, VocabSkill::Listen);
-
-        // Word is Stage 1, practicing ListenOnly -> records listen_ok but MUST NOT skip to Stage 2/4!
-        let mut req = skill_req(&item.word, &item.gloss_zh, VocabSkill::Listen);
-        req.drill_mode = VocabDrillMode::ListenOnly;
-        let res = daily.submit(&store, &data, &req, TODAY).unwrap();
-        assert!(res.correct && !res.srs_settled);
-        assert_eq!(res.next_stage, 1);
-        assert_eq!(res.updated.listen_ok, 1);
-        assert_eq!(res.updated.due_at_ms, 0);
-
-        // Now practice ReadOnly on the same Stage 1 due word -> DOES settle SRS to Stage 2!
-        let mut req_read = skill_req(&item.word, &item.reading, VocabSkill::Read);
-        req_read.drill_mode = VocabDrillMode::ReadOnly;
-        let res_read = daily.submit(&store, &data, &req_read, TODAY).unwrap();
-        assert!(res_read.correct && res_read.srs_settled);
-        assert_eq!(res_read.next_stage, 2);
-    }
-
-    #[test]
-    fn silent_smart_cycle_shares_progress_and_holds_at_stage_four() {
-        let data = StaticData::bundled_vocab().unwrap();
-        let store = InMemoryStudyStore::default();
-        let mut daily = VocabDaily::default();
-        let item = daily.get(&store, &data, TODAY).unwrap().items[0].clone();
-        assert!(daily
-            .get_with_options(&store, &data, VocabDrillMode::SpeakOnly, true, TODAY)
-            .unwrap()
-            .items
-            .is_empty());
-
-        for (day, skill, answer, next) in [
-            (0, VocabSkill::Read, item.reading.as_str(), 2),
-            (1, VocabSkill::Write, item.reading.as_str(), 3),
-            (2, VocabSkill::Listen, item.gloss_zh.as_str(), 4),
-        ] {
-            let mut req = skill_req(&item.word, answer, skill);
-            req.no_speaking_mode = true;
-            let result = daily
-                .submit(&store, &data, &req, TODAY + day * srs::DAY_MS)
-                .unwrap();
-            assert!(result.correct && result.srs_settled);
-            assert_eq!(result.next_stage, next);
-        }
-
-        let day = TODAY + 3 * srs::DAY_MS;
-        let silent = daily
-            .get_with_options(&store, &data, VocabDrillMode::SmartCycle, true, day)
-            .unwrap();
-        let card = silent
-            .items
-            .iter()
-            .find(|card| card.word == item.word)
-            .unwrap();
-        assert!(matches!(
-            card.active_skill,
-            VocabSkill::Write | VocabSkill::Listen
-        ));
-        let mut req = skill_req(
-            &item.word,
-            if card.active_skill == VocabSkill::Listen {
-                &item.gloss_zh
-            } else {
-                &item.reading
-            },
-            card.active_skill,
-        );
-        req.no_speaking_mode = true;
-        let hold = daily.submit(&store, &data, &req, day).unwrap();
-        assert!(hold.correct && !hold.srs_settled);
-        assert_eq!(hold.next_stage, 4);
-
-        let voiced = daily
-            .get_with_options(&store, &data, VocabDrillMode::SmartCycle, false, day)
-            .unwrap();
         assert_eq!(
-            voiced
-                .items
-                .iter()
-                .find(|card| card.word == item.word)
+            n3.daily_slots[0].word,
+            data.study_words("N3")
+                .find(|e| !is_excluded_study_word(e))
                 .unwrap()
-                .active_skill,
-            VocabSkill::Speak
+                .ja
         );
-        let spoken = daily
-            .submit(
-                &store,
-                &data,
-                &skill_req(&item.word, &item.reading, VocabSkill::Speak),
-                day,
-            )
-            .unwrap();
-        assert!(spoken.correct && spoken.srs_settled);
-        assert_eq!(spoken.next_stage, 5);
-        assert_eq!(
-            resolve_active_skill(&spoken.updated, VocabDrillMode::SmartCycle, true, 7),
-            VocabSkill::Listen
-        );
-    }
-
-    #[test]
-    fn spoken_skip_settles_without_using_retry() {
-        let data = StaticData::bundled_vocab().unwrap();
-        let store = InMemoryStudyStore::default();
-        let mut daily = VocabDaily::default();
-        let mut item = daily.get(&store, &data, TODAY).unwrap().items[0].clone();
-        item.mastery_stage = 4;
-        store.upsert_word(&item).unwrap();
-        let mut req = skill_req(&item.word, "", VocabSkill::Speak);
-        req.give_up = true;
-        let result = daily.submit(&store, &data, &req, TODAY).unwrap();
-        assert!(result.srs_settled && result.show_review_card && result.queued_consolidation);
-        assert!(!result.allow_retry);
-        assert_eq!(result.next_stage, 3);
     }
 }

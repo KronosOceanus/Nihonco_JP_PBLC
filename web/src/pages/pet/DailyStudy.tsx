@@ -9,6 +9,7 @@ import {
   type VocabAnswerRequest_Serialize,
   type VocabAnswerResult_Serialize,
   type VocabDailyBatch_Serialize,
+  type VocabDailySlot,
   type VocabDrillMode,
   type VocabSkill,
   type WordProgress_Serialize,
@@ -32,7 +33,6 @@ type VocabFeedback = {
 };
 type Feedback = VocabFeedback | { mode: "pattern"; result: PatternAnswerResult_Serialize };
 type StudyAction = "answer" | "skip" | "accept" | "confirm";
-type VocabResume = Pick<VocabDailyBatch_Serialize, "dateKey" | "items" | "completedCount">;
 
 const drillModes = {
   smartCycle: "智能四步", readOnly: "仅练读", writeOnly: "仅练写", listenOnly: "仅练听", speakOnly: "仅练说",
@@ -40,29 +40,54 @@ const drillModes = {
 const skillLabels = {
   read: "读", write: "写", listen: "听", speak: "说",
 } satisfies Record<VocabSkill, string>;
+const skillToDrillMode: Record<VocabSkill, VocabDrillMode> = {
+  read: "readOnly", write: "writeOnly", listen: "listenOnly", speak: "speakOnly",
+};
+const drillModeSkill: Partial<Record<VocabDrillMode, VocabSkill>> = {
+  readOnly: "read", writeOnly: "write", listenOnly: "listen", speakOnly: "speak",
+};
 const skillsByStage: readonly VocabSkill[] = ["read", "write", "listen", "speak"];
 
-function sameVocabCard(a: WordProgress_Serialize, b: WordProgress_Serialize | undefined) {
-  return b && a.word === b.word && a.isConsolidation === b.isConsolidation &&
-    (!a.isConsolidation || a.activeSkill === b.activeSkill);
+function slotDone(slot: VocabDailySlot, skill: VocabSkill) {
+  if (skill === "read") return slot.readDone;
+  if (skill === "write") return slot.writeDone;
+  if (skill === "listen") return slot.listenDone;
+  return slot.speakDone;
 }
 
-function resumeVocabBatch(batch: VocabDailyBatch_Serialize, local: VocabResume | undefined) {
-  // The backend count excludes consolidation and some dedicated-drill attempts.
-  const sameSession = local?.dateKey === batch.dateKey &&
-    local.items.slice(0, local.completedCount).every((card, i) => sameVocabCard(card, batch.items[i]));
-  const completedCount = Math.max(batch.completedCount, sameSession ? local.completedCount : 0);
-  return { ...batch, completedCount: Math.min(batch.items.length, completedCount) };
+function slotToReadCard(slot: VocabDailySlot, existing?: WordProgress_Serialize): WordProgress_Serialize {
+  if (existing) return { ...existing, activeSkill: "read", isConsolidation: false };
+  return {
+    word: slot.word,
+    reading: slot.reading,
+    glossZh: slot.glossZh,
+    jlptLevel: null,
+    stage: "learning",
+    streak: 0,
+    intervalDays: 0,
+    dueAtMs: 0,
+    alts: [],
+    masteryStage: 1,
+    readOk: slot.readDone ? 1 : 0,
+    writeOk: slot.writeDone ? 1 : 0,
+    listenOk: slot.listenDone ? 1 : 0,
+    speakOk: slot.speakDone ? 1 : 0,
+    activeSkill: "read",
+    posHint: null,
+    isConsolidation: false,
+  };
 }
 
 export function useDailyStudy(mode: StudyMode | null) {
   const [batch, setBatch] = useState<Batch>();
   const [index, setIndex] = useState(0);
+  const [pickedReadWord, setPickedReadWord] = useState<string | null>(null);
   const [answer, setAnswer] = useState("");
   const [feedback, setFeedback] = useState<Feedback>();
   const [failure, setFailure] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [advancingDay, setAdvancingDay] = useState(false);
   const [reload, setReload] = useState(0);
   const [drillMode, setDrillMode] = useState<VocabDrillMode>("smartCycle");
   const [noSpeakingPreference, setNoSpeakingPreference] = useState<boolean | null>(null);
@@ -71,7 +96,6 @@ export function useDailyStudy(mode: StudyMode | null) {
   const pending = useRef(false);
   const preferencePending = useRef(false);
   const revision = useRef(0);
-  const vocabResume = useRef<VocabResume>(undefined);
   const requestedDrill = mode === "vocab" ? drillMode : null;
   const requestedNoSpeaking = mode === "vocab" ? noSpeakingPreference : null;
 
@@ -82,6 +106,8 @@ export function useDailyStudy(mode: StudyMode | null) {
   useLayoutEffect(() => {
     const request = ++revision.current;
     setBatch(undefined);
+    setIndex(0);
+    setPickedReadWord(null);
     setAnswer("");
     setFeedback(undefined);
     setFailure("");
@@ -93,10 +119,8 @@ export function useDailyStudy(mode: StudyMode | null) {
     void load.then((loaded) => {
       if (request !== revision.current) return;
       if (loaded.mode === "vocab") {
-        const data = resumeVocabBatch(loaded.data, vocabResume.current);
-        vocabResume.current = data;
-        setIndex(data.completedCount);
-        setBatch({ mode: "vocab", data });
+        setIndex(0);
+        setBatch(loaded);
       } else {
         setIndex(loaded.data.completedCount);
         setBatch(loaded);
@@ -110,16 +134,37 @@ export function useDailyStudy(mode: StudyMode | null) {
   }, [mode, reload, requestedDrill, requestedNoSpeaking]);
 
   const current = batch?.mode === mode ? batch : undefined;
-  const word = current?.mode === "vocab" ? current.data.items[index] : undefined;
+  const vocabBatch = current?.mode === "vocab" ? current.data : undefined;
+  const pickedSlot = vocabBatch && drillMode === "readOnly" && pickedReadWord
+    ? vocabBatch.dailySlots.find((s) => s.word === pickedReadWord)
+    : undefined;
+  const word = vocabBatch
+    ? (pickedSlot
+      ? slotToReadCard(pickedSlot, vocabBatch.items.find((item) => item.word === pickedSlot.word))
+      : vocabBatch.items[index])
+    : undefined;
   const pattern = current?.mode === "pattern" ? current.data.items[index] : undefined;
-  const cardKey = word ? JSON.stringify([current?.data.dateKey, index, word.word, word.isConsolidation]) : undefined;
+  const cardKey = word
+    ? JSON.stringify([vocabBatch?.dateKey, vocabBatch?.dayRound, drillMode, index, pickedReadWord, word.word, word.activeSkill, word.isConsolidation])
+    : undefined;
   const usedHint = cardKey !== undefined && cardKey === hintedCard;
   const answerRetry = word && feedback?.mode === "vocab" && feedback.retryAnswer ? feedback : undefined;
   const attempted = (word || pattern) && !answerRetry ? feedback : undefined;
-  const noSpeakingMode = noSpeakingPreference ?? (current?.mode === "vocab" && current.data.noSpeakingMode);
+  const noSpeakingMode = noSpeakingPreference ?? (vocabBatch?.noSpeakingMode ?? false);
 
   function changeDrillMode(value: VocabDrillMode) {
-    if (mode === "vocab" && !pending.current && !preferencePending.current) setDrillMode(value);
+    if (mode === "vocab" && !pending.current && !preferencePending.current) {
+      setPickedReadWord(null);
+      setDrillMode(value);
+    }
+  }
+
+  function selectReadWord(targetWord: string) {
+    if (mode !== "vocab" || drillMode !== "readOnly" || pending.current) return;
+    setPickedReadWord(targetWord);
+    setAnswer("");
+    setFeedback(undefined);
+    setFailure("");
   }
 
   async function changeNoSpeakingMode(value: boolean) {
@@ -143,6 +188,28 @@ export function useDailyStudy(mode: StudyMode | null) {
     }
   }
 
+  async function advanceDay() {
+    if (current?.mode !== "vocab" || !current.data.canAdvanceDay || pending.current || preferencePending.current) return;
+    const request = revision.current;
+    pending.current = true;
+    setAdvancingDay(true);
+    setFailure("");
+    try {
+      const nextBatch = await commands.advanceVocabDay(drillMode, noSpeakingMode);
+      if (request !== revision.current) return;
+      setPickedReadWord(null);
+      setIndex(0);
+      setAnswer("");
+      setFeedback(undefined);
+      setBatch({ mode: "vocab", data: nextBatch });
+    } catch (error) {
+      if (request === revision.current) setFailure(errorMessage(error));
+    } finally {
+      pending.current = false;
+      setAdvancingDay(false);
+    }
+  }
+
   async function submit(action: StudyAction, input?: { text: string; fromVoice: boolean }) {
     if (pending.current || preferencePending.current || !current) return;
     const forceAccept = action === "accept";
@@ -153,7 +220,7 @@ export function useDailyStudy(mode: StudyMode | null) {
     if (forceAccept ? word?.activeSkill !== "listen" || !accepted?.submitted || accepted.result.correct : attempted) return;
     if ((giveUp && !word) || (confirm && !silentReading)) return;
     if (word && action === "answer") {
-      const voiceOnly = word.activeSkill === "speak" || (word.activeSkill === "read" && !silentReading);
+      const voiceOnly = !noSpeakingMode && (word.activeSkill === "speak" || word.activeSkill === "read");
       if (voiceOnly !== Boolean(input?.fromVoice)) return;
     }
     const text = giveUp ? "" : confirm ? "__confirm__" : (accepted?.submitted ?? input?.text ?? answer).trim();
@@ -165,28 +232,34 @@ export function useDailyStudy(mode: StudyMode | null) {
     setSubmitting(true);
     setFailure("");
     try {
-      const completedCount = Math.max(current.data.completedCount, index + 1);
       if (current.mode === "vocab" && word) {
         const fromVoice = accepted?.fromVoice ?? input?.fromVoice ?? false;
         const answerRequest: VocabAnswerRequest_Serialize = {
           word: word.word, userAnswer: text, forceAccept, skill: word.activeSkill,
           drillMode: current.data.drillMode, usedHint, giveUp, isConsolidation: word.isConsolidation,
-          noSpeakingMode: current.data.noSpeakingMode, fromVoice,
+          noSpeakingMode, fromVoice,
         };
         const result = await commands.submitVocabAnswer(answerRequest);
         const retryAnswer = result.allowRetry ||
           (word.activeSkill === "read" && !giveUp && !result.correct && !result.srsSettled && !result.showReviewCard);
-        const retryCard = { ...result.updated, isConsolidation: true, activeSkill: word.activeSkill,
-          posHint: result.updated.posHint ?? word.posHint };
-        const items = result.queuedConsolidation && !current.data.items.some((card) => sameVocabCard(retryCard, card))
-          ? [...current.data.items, retryCard] : current.data.items;
-        const data = { ...current.data, completedCount: retryAnswer ? current.data.completedCount : completedCount, items };
-        vocabResume.current = data;
         if (request !== revision.current) return;
         setFeedback({ mode: "vocab", result, submitted: text, fromVoice, retryAnswer,
           queuedConsolidation: result.queuedConsolidation || !!accepted?.queuedConsolidation });
-        setBatch({ mode: "vocab", data });
+        // Refresh backend counters & dailySlots while keeping the current card visible until "下一题".
+        if (!retryAnswer) {
+          const refreshed = await commands.getVocabDailyBatch(drillMode, noSpeakingMode);
+          if (request !== revision.current) return;
+          setBatch({
+            mode: "vocab",
+            data: {
+              ...refreshed,
+              // Keep the current card mounted while showing feedback; `next()` advances to the refreshed queue.
+              items: current.data.items,
+            },
+          });
+        }
       } else if (current.mode === "pattern" && pattern) {
+        const completedCount = Math.max(current.data.completedCount, index + 1);
         const result = await commands.submitPatternAnswer({ patternId: pattern.id, userSentenceJp: text });
         if (request !== revision.current) return;
         setFeedback({ mode: "pattern", result });
@@ -200,18 +273,40 @@ export function useDailyStudy(mode: StudyMode | null) {
     }
   }
 
+  async function next() {
+    if (!attempted || pending.current) return;
+    if (current?.mode === "vocab") {
+      const request = revision.current;
+      pending.current = true;
+      setFailure("");
+      try {
+        const refreshed = await commands.getVocabDailyBatch(drillMode, noSpeakingMode);
+        if (request !== revision.current) return;
+        setPickedReadWord(null);
+        setIndex(0);
+        setAnswer("");
+        setFeedback(undefined);
+        setBatch({ mode: "vocab", data: refreshed });
+      } catch (error) {
+        if (request === revision.current) setFailure(errorMessage(error));
+      } finally {
+        pending.current = false;
+      }
+      return;
+    }
+    setIndex(index + 1);
+    setAnswer("");
+    setFeedback(undefined);
+    setFailure("");
+  }
+
   return {
-    mode, batch: current?.data, word, pattern, answer, setAnswer, feedback: attempted, answerRetry, failure, loading, submitting, submit,
+    mode, batch: current?.data, vocabBatch, word, pattern, answer, setAnswer, feedback: attempted, answerRetry,
+    failure, loading, submitting, advancingDay, submit, advanceDay, selectReadWord, pickedReadWord,
     cardKey, usedHint, revealHint: () => setHintedCard(cardKey), drillMode, changeDrillMode,
     noSpeakingMode, changeNoSpeakingMode, savingPreference,
     retry: () => setReload((value) => value + 1),
-    next: () => {
-      if (!attempted || pending.current) return;
-      setIndex(index + 1);
-      setAnswer("");
-      setFeedback(undefined);
-      setFailure("");
-    },
+    next: () => { void next(); },
   };
 }
 
@@ -342,19 +437,28 @@ function StudyVoiceControls({ props, mode, label, disabled }: {
 
 function VocabStudyCard(props: StudyCardProps) {
   const { study, blocked, speak, speaking = false, studyVoiceState } = props;
-  const { batch, word, answerRetry, noSpeakingMode, usedHint, submitting, savingPreference } = study;
+  const { vocabBatch: batch, word, answerRetry, noSpeakingMode, usedHint, submitting, savingPreference, advancingDay } = study;
   const feedback = study.feedback?.mode === "vocab" ? study.feedback : undefined;
-  const busy = blocked || studyVoiceState !== "idle" || submitting || savingPreference;
+  const busy = blocked || studyVoiceState !== "idle" || submitting || savingPreference || advancingDay;
   const skill = word?.activeSkill;
   const silentReading = skill === "read" && noSpeakingMode;
   const canUseVoice = !noSpeakingMode && (skill === "read" || skill === "speak");
-  const canType = silentReading || skill === "listen" || skill === "write";
-  const silentSpeakOnly = noSpeakingMode && study.drillMode === "speakOnly";
+  const canType = noSpeakingMode || skill === "listen" || skill === "write";
+  const activeModeSkill = drillModeSkill[study.drillMode];
+  const remainingSkills: VocabSkill[] = batch
+    ? (["read", "write", "listen", "speak"] as const).filter(
+      (s) => batch.dailySlots.some((slot) => !slotDone(slot, s)),
+    )
+    : [];
 
   const visibleFeedback = feedback ?? answerRetry;
   return <>
     <div className="pet-study-actions pet-study-toolbar">
-      {batch && <p className="pet-card-label">今日进度 {batch.completedCount} / {batch.items.length}</p>}
+      {batch && <p className="pet-card-label">
+        今日进度 {batch.completedCount} / {batch.totalTarget}
+        {activeModeSkill && ` · 本项 ${batch.skillCompletedCount} / ${batch.skillTarget}`}
+        {batch.dayRound > 1 && ` · 第${batch.dayRound}天`}
+      </p>}
       <select aria-label="专项模式" value={study.drillMode} disabled={busy || study.loading}
         onChange={(event) => study.changeDrillMode(event.target.value as VocabDrillMode)}>
         {Object.entries(drillModes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
@@ -365,11 +469,28 @@ function VocabStudyCard(props: StudyCardProps) {
         免开口模式
       </label>
     </div>
-    {silentSpeakOnly && <p className="pet-study-error" role="status">免开口模式下无法使用“说”练习，请关闭免开口模式或切换其他练习</p>}
-    {!silentSpeakOnly && word && skill && <>
+
+    {batch && study.drillMode === "readOnly" && batch.dailySlots.length > 0 && (
+      <div className="pet-study-word-pills" role="group" aria-label="本日单词列表">
+        {batch.dailySlots.map((slot) => {
+          const active = word?.word === slot.word;
+          return (
+            <button key={slot.word} type="button"
+              className={active ? "pet-study-pill-active" : undefined}
+              disabled={busy}
+              aria-pressed={active}
+              title={`${slot.word}（${slot.reading}）— ${slot.glossZh}`}
+              onClick={() => study.selectReadWord(slot.word)}>
+              <span lang="ja">{slot.word}</span>{slot.readDone ? " ✓" : ""}
+            </button>
+          );
+        })}
+      </div>
+    )}
+
+    {word && skill ? <>
       <div className="pet-study-actions">
-        <span className="pet-study-badge">{stageName(word.masteryStage)}{skillsByStage[word.masteryStage - 1] !== skill
-          && ` · 本题${skillLabels[skill]}`}</span>
+        <span className="pet-study-badge">{skillLabels[skill]}练习 · {stageName(word.masteryStage)}</span>
         {word.isConsolidation && <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>}
       </div>
       {(skill === "read" || skill === "write") && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
@@ -405,21 +526,51 @@ function VocabStudyCard(props: StudyCardProps) {
           event.preventDefault();
           if (!busy) void study.submit("answer");
         }}>
-          <input className="pet-study-answer" type="text" aria-label={skill === "listen" ? "中文意思" : "假名答案"}
-            placeholder={skill === "listen" ? "输入中文意思" : "输入假名"} lang={skill === "listen" ? "zh" : "ja"}
+          <input className="pet-study-answer" type="text"
+            aria-label={skill === "listen" ? "中文意思" : "假名答案"}
+            placeholder={skill === "listen" ? "输入中文意思" : skill === "speak" ? "免开口模式：输入日语假名" : "输入假名"}
+            lang={skill === "listen" ? "zh" : "ja"}
             value={study.answer} disabled={busy} onChange={(event) => study.setAnswer(event.target.value)} />
           <button type="submit" disabled={busy || !study.answer.trim()}>提交</button>
           {skill === "write" && !usedHint && (
             <button type="button" disabled={busy} onClick={study.revealHint}>看提示</button>
           )}
           {silentReading && <button type="button" disabled={busy}
-            onClick={() => void study.submit("confirm")}>已记住，进入下一阶</button>}
+            onClick={() => void study.submit("confirm")}>已记住</button>}
         </form>}
         <div className="pet-study-actions">
           <button type="button" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>
         </div>
       </>}
-    </>}
+    </> : batch && (
+      <div className="pet-study-feedback" role="status">
+        {batch.canAdvanceDay ? <>
+          <p><strong>今日全部 {batch.completedCount} / {batch.totalTarget} 已完成！</strong></p>
+          <p className="pet-study-muted">今日 5 个单词的听说读写已全部达标，可以推进到下一天继续学习 5 个新词。</p>
+          <div className="pet-study-actions">
+            <button type="button" className="pet-study-primary" disabled={busy}
+              onClick={() => void study.advanceDay()}>
+              {advancingDay ? "正在准备下一天…" : "推进到下一天（新 5 词）"}
+            </button>
+          </div>
+        </> : activeModeSkill ? <>
+          <p><strong>今日「{skillLabels[activeModeSkill]}」已达上限（{batch.skillCompletedCount} / {batch.skillTarget}）</strong></p>
+          <p className="pet-study-muted">
+            {activeModeSkill === "read"
+              ? "可点击上方本日单词列表随时复读，或切换其他项完成今日全部 20 题。"
+              : "今日总进度尚未完成，请切换到其余未完成项继续练习这 5 个词。"}
+          </p>
+          {remainingSkills.length > 0 && <div className="pet-study-actions">
+            {remainingSkills.map((nextSkill) => (
+              <button key={nextSkill} type="button" disabled={busy}
+                onClick={() => study.changeDrillMode(skillToDrillMode[nextSkill])}>
+                切到「{skillLabels[nextSkill]}」
+              </button>
+            ))}
+          </div>}
+        </> : <p>{batch.dailySlots.length ? "本批练习已完成。" : "今天没有待练题目。"}</p>}
+      </div>
+    )}
   </>;
 }
 
@@ -469,7 +620,7 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
 
 export function DailyStudyCard(props: StudyCardProps) {
   const { study, themeStyle } = props;
-  const { mode, batch, word, pattern, failure, loading, submitting } = study;
+  const { mode, batch, pattern, failure, loading, submitting } = study;
   return (
     <section className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
       {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
@@ -479,7 +630,7 @@ export function DailyStudyCard(props: StudyCardProps) {
       {failure && <p className="pet-study-error" role="alert">{failure}</p>}
       {loading && <p role="status">正在加载每日练习…</p>}
       {!loading && !batch && failure && <button type="button" onClick={study.retry}>重试</button>}
-      {batch && !word && !pattern && !(study.noSpeakingMode && study.drillMode === "speakOnly") && <p>{batch.items.length ? "本批练习已完成。" : "今天没有待练题目。"}</p>}
+      {mode === "pattern" && batch && !pattern && <p>{batch.items.length ? "今日句型练习已完成。" : "今天没有待练句型。"}</p>}
     </section>
   );
 }

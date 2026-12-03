@@ -66,6 +66,7 @@ export const commands = {
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<void>("clear_chat_history", undefined, options),
 	getVocabDailyBatch: (drillMode: VocabDrillMode | null, noSpeakingMode: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", { drillMode, noSpeakingMode }, options),
 	submitVocabAnswer: (req: VocabAnswerRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
+	advanceVocabDay: (drillMode: VocabDrillMode | null, noSpeakingMode: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("advance_vocab_day", { drillMode, noSpeakingMode }, options),
 	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch_Serialize>("get_pattern_daily_batch", undefined, options),
 	submitPatternAnswer: (req: PatternAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<PatternAnswerResult_Serialize>("submit_pattern_answer", { req }, options),
 	getMemoryProfile: (options?: InvokeOptions) => __TAURI_INVOKE<MemoryProfile_Serialize>("get_memory_profile", undefined, options),
@@ -1332,6 +1333,11 @@ export type VocabDailyBatch_Deserialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Deserialize[],
+	dailySlots?: VocabDailySlot_Deserialize[],
+	skillCompletedCount?: number,
+	skillTarget?: number,
+	canAdvanceDay?: boolean,
+	dayRound?: number,
 	drillMode?: VocabDrillMode,
 	noSpeakingMode?: boolean,
 };
@@ -1341,8 +1347,35 @@ export type VocabDailyBatch_Serialize = {
 	totalTarget: number,
 	completedCount: number,
 	items: WordProgress_Serialize[],
+	dailySlots: VocabDailySlot_Serialize[],
+	skillCompletedCount: number,
+	skillTarget: number,
+	canAdvanceDay: boolean,
+	dayRound: number,
 	drillMode: VocabDrillMode,
 	noSpeakingMode: boolean,
+};
+
+export type VocabDailySlot = VocabDailySlot_Serialize | VocabDailySlot_Deserialize;
+
+export type VocabDailySlot_Deserialize = {
+	word: string,
+	reading: string,
+	glossZh: string,
+	readDone?: boolean,
+	writeDone?: boolean,
+	listenDone?: boolean,
+	speakDone?: boolean,
+};
+
+export type VocabDailySlot_Serialize = {
+	word: string,
+	reading: string,
+	glossZh: string,
+	readDone: boolean,
+	writeDone: boolean,
+	listenDone: boolean,
+	speakDone: boolean,
 };
 
 export type VocabDrillMode = 

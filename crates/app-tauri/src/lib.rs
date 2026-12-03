@@ -72,6 +72,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::chat::clear_chat_history,
             commands::study::get_vocab_daily_batch,
             commands::study::submit_vocab_answer,
+            commands::study::advance_vocab_day,
             commands::study::get_pattern_daily_batch,
             commands::study::submit_pattern_answer,
             commands::study::get_memory_profile,

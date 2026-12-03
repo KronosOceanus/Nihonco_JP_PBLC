@@ -49,7 +49,6 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   const bubbleEditsRef = useRef(bubbleEdits);
   const [timingEdits, setTimingEdits] = useState<TimingEdits>({});
   const [touchEdit, setTouchEdit] = useState<boolean>();
-  const [edgePeekEdit, setEdgePeekEdit] = useState<boolean>();
   const [noSpeakingEdit, setNoSpeakingEdit] = useState<boolean>();
   const [readingAssistEdit, setReadingAssistEdit] = useState<JpReadingAssistMode>();
   const [savingAppearance, setSavingAppearance] = useState(false);
@@ -156,7 +155,6 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         petUi: {
           ...latest.petUi,
           touchInteractionEnabled: touchEdit ?? latest.petUi.touchInteractionEnabled,
-          edgePeekEnabled: edgePeekEdit ?? latest.petUi.edgePeekEnabled,
           vocabNoSpeakingMode: noSpeakingEdit ?? latest.petUi.vocabNoSpeakingMode,
           touchCooldownSecs: Number(timingEdits.touchCooldownSecs ?? latest.petUi.touchCooldownSecs),
           jpReadingAssistMode: readingAssistEdit ?? latest.petUi.jpReadingAssistMode,
@@ -175,7 +173,6 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         updateBubbleEdits({});
         setTimingEdits({});
         setTouchEdit(undefined);
-        setEdgePeekEdit(undefined);
         setNoSpeakingEdit(undefined);
         setReadingAssistEdit(undefined);
       }
@@ -206,19 +203,11 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
       </label>
       <div className="grid gap-1">
         <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={edgePeekEdit ?? config.petUi.edgePeekEnabled} disabled={disabled}
-            aria-describedby="edge-peek-description" onChange={(event) => setEdgePeekEdit(event.target.checked)} />
-          贴边自动隐藏菜单与偷窥
-        </label>
-        <p id="edge-peek-description" className="text-slate-600">将桌宠拖到屏幕左／右边缘松手后，自动收起菜单并探头偷窥。</p>
-      </div>
-      <div className="grid gap-1">
-        <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
           <input type="checkbox" checked={noSpeakingEdit ?? config.petUi.vocabNoSpeakingMode} disabled={disabled}
             aria-describedby="vocab-no-speaking-description" onChange={(event) => setNoSpeakingEdit(event.target.checked)} />
           单词免开口模式
         </label>
-        <p id="vocab-no-speaking-description" className="text-slate-600">单词练习时可用确认或文字作答。</p>
+        <p id="vocab-no-speaking-description" className="text-slate-600">开启后，“读”和“说”模式改为手写输入假名完成，适合不方便开口的环境。</p>
       </div>
       <label className="grid gap-1">
         触摸互动播完冷却（秒）

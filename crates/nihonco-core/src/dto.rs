@@ -1203,15 +1203,46 @@ pub struct WordProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
+pub struct VocabDailySlot {
+    pub word: String,
+    pub reading: String,
+    pub gloss_zh: String,
+    #[serde(default)]
+    pub read_done: bool,
+    #[serde(default)]
+    pub write_done: bool,
+    #[serde(default)]
+    pub listen_done: bool,
+    #[serde(default)]
+    pub speak_done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
 pub struct VocabDailyBatch {
     pub date_key: String,
     pub total_target: u32,
     pub completed_count: u32,
     pub items: Vec<WordProgress>,
     #[serde(default)]
+    pub daily_slots: Vec<VocabDailySlot>,
+    #[serde(default)]
+    pub skill_completed_count: u32,
+    #[serde(default)]
+    pub skill_target: u32,
+    #[serde(default)]
+    pub can_advance_day: bool,
+    #[serde(default = "default_one_u32")]
+    pub day_round: u32,
+    #[serde(default)]
     pub drill_mode: VocabDrillMode,
     #[serde(default)]
     pub no_speaking_mode: bool,
+}
+
+fn default_one_u32() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

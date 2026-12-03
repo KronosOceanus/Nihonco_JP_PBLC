@@ -1,7 +1,7 @@
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent, type ReactNode } from "react";
 import { AvatarAudioPlayer, speechRuby, splitSpeech } from "../../avatar/audio_player";
-import type { AvatarController, AvatarEdgePeekSide, AvatarFrameRates, AvatarReactionKind } from "../../avatar/controller";
+import type { AvatarController, AvatarFrameRates, AvatarReactionKind } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
@@ -135,8 +135,26 @@ const touchReactionPools: Record<AvatarReactionKind, readonly Omit<TouchReaction
   ],
 };
 
-function bubbleAudioKey(source: SpeechMode | "touch", text: string) {
-  return JSON.stringify([source, text]);
+function voiceSignature(tts: AppConfig_Serialize["tts"] | undefined) {
+  if (!tts) return "";
+  return JSON.stringify([
+    tts.mode,
+    tts.speakerId,
+    tts.vvmFile,
+    tts.externalUrl,
+    tts.cloudBaseUrl,
+    tts.cloudModel,
+    tts.cloudVoice,
+    tts.speedScale,
+    tts.pitchScale,
+    tts.cloudPitchScale,
+    tts.intonationScale,
+    tts.volumeScale,
+  ]);
+}
+
+function bubbleAudioKey(tts: AppConfig_Serialize["tts"] | undefined, source: SpeechMode | "touch", text: string) {
+  return JSON.stringify([voiceSignature(tts), source, text]);
 }
 
 function pickTouchReaction(kind: AvatarReactionKind): TouchReaction {
@@ -246,7 +264,6 @@ export function PetPage() {
   const speakFromBubble = useRef<(text: string) => void>(() => undefined);
   const replayFromBubble = useRef<() => void>(() => undefined);
   const triggerTouch = useRef<(kind: AvatarReactionKind) => void>(() => undefined);
-  const wakeFromEdgePeekRef = useRef<() => void>(() => undefined);
   const latestBubblePayload = useRef<BubbleContentPayload>({ kind: "empty" });
   const prevBubbleActive = useRef(false);
   const bubbleSyncQueue = useRef(Promise.resolve());
@@ -269,9 +286,9 @@ export function PetPage() {
   const autoPeekGenerationRef = useRef(0);
   const lastInteractionEndedAt = useRef(0);
   const bubbleInteractingRef = useRef(false);
-  const edgePeekSideRef = useRef<AvatarEdgePeekSide>(null);
-  const edgePeekHoverTimer = useRef(0);
   const auxItemRefs = useRef<Record<string, HTMLElement | null>>({});
+  const dialogEl = useRef<HTMLDivElement>(null);
+  const dialogDrag = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null);
   const patTracker = useRef<{ lastX: number; lastDir: number; reversals: number; travel: number; startedAt: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [micWarmingUp, setMicWarmingUp] = useState(false);
@@ -279,7 +296,7 @@ export function PetPage() {
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [touchTtsBusy, setTouchTtsBusy] = useState(false);
   const [bubbleInteracting, setBubbleInteracting] = useState(false);
-  const [edgePeekSide, setEdgePeekSide] = useState<AvatarEdgePeekSide>(null);
+  const [dialogOffset, setDialogOffset] = useState({ x: 0, y: 0 });
   const [menuMaxWidth, setMenuMaxWidth] = useState<number>(360);
   const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
@@ -617,7 +634,6 @@ export function PetPage() {
         }
         if (runtime.turn?.stage === "recording") avatar.setExpression("listening");
         avatar.setOffsetY(runtime.offsetY);
-        avatar.setEdgePeek(edgePeekSideRef.current);
         avatar.setZoom(runtime.zoomScale);
         fallback.dispose();
         runtime.avatar = avatar;
@@ -668,7 +684,11 @@ export function PetPage() {
       try {
         const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
+        const prevVoice = voiceSignature(runtime.config?.tts);
         runtime.config = config;
+        if (prevVoice && prevVoice !== voiceSignature(config.tts)) {
+          lastBubbleAudioRef.current = undefined;
+        }
         setConfig(config);
         setAutoPeekInterval(config.screenPeek.autoEnabled ? config.screenPeek.autoIntervalMins : undefined);
         if (config.llm.apiKey.trim()) setShowLlmSetup(false);
@@ -680,9 +700,6 @@ export function PetPage() {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);
         }
         if (!config.tts.startupGreeting) runtime.greetingWav = undefined;
-        if (config.petUi.edgePeekEnabled === false && edgePeekSideRef.current !== null) {
-          wakeFromEdgePeekRef.current();
-        }
         const { mode, cubismCorePath, live2dModelPath, scale } = config.avatar;
         const nextAvatar = JSON.stringify([mode, cubismCorePath, live2dModelPath, scale]);
         if (nextAvatar !== avatarKey) {
@@ -792,20 +809,6 @@ export function PetPage() {
           const onAvatar = !control && x >= 0 && y >= 0 && hitAvatar(runtime, container, x, y);
           setHover(!document.hidden && !menuOpen.current && onAvatar);
 
-          if (edgePeekSideRef.current !== null) {
-            if (onAvatar && !avatarGesture.current && !nativeDrag.current && !document.hidden) {
-              if (!edgePeekHoverTimer.current) {
-                edgePeekHoverTimer.current = window.setTimeout(() => {
-                  edgePeekHoverTimer.current = 0;
-                  wakeFromEdgePeekRef.current();
-                }, 220);
-              }
-            } else if (edgePeekHoverTimer.current) {
-              window.clearTimeout(edgePeekHoverTimer.current);
-              edgePeekHoverTimer.current = 0;
-            }
-          }
-
           // Gentle left-right stroke over the head triggers a headpat reaction ("摸头杀").
           const touchEnabled = runtime.config?.petUi.touchInteractionEnabled ?? true;
           if (touchEnabled && onAvatar && !avatarGesture.current && !menuOpen.current && !document.hidden) {
@@ -869,8 +872,6 @@ export function PetPage() {
       runtime.alive = false;
       session.current = null;
       clearTimeout(timer);
-      clearTimeout(edgePeekHoverTimer.current);
-      edgePeekHoverTimer.current = 0;
       dialogObserver.disconnect();
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
@@ -951,7 +952,7 @@ export function PetPage() {
         }
         const wavs = [speech.wavBase64];
         if (await runtime.player.playSequence(wavs, async (wav) => wav)) {
-          lastBubbleAudioRef.current = { key: bubbleAudioKey("touch", reaction.jp), wavs };
+          lastBubbleAudioRef.current = { key: bubbleAudioKey(runtime.config?.tts, "touch", reaction.jp), wavs };
         }
       } catch {
         // Best-effort touch voice; bubble text remains visible even if TTS fails.
@@ -1218,7 +1219,7 @@ export function PetPage() {
     runtime.avatar.playMotion("greet");
     await playSpeech(runtime, turn, response.speechText, response.expression, {
       expectedRuby: response.ruby,
-      bubbleKey: bubbleAudioKey(chatMode, response.speechText),
+      bubbleKey: bubbleAudioKey(runtime.config?.tts, chatMode, response.speechText),
     });
   }
 
@@ -1277,7 +1278,7 @@ export function PetPage() {
           try {
             await playSpeech(runtime, playTurn, response.speechText, response.expression, {
               expectedRuby: response.ruby,
-              bubbleKey: bubbleAudioKey("screenPeek", response.speechText),
+              bubbleKey: bubbleAudioKey(runtime.config?.tts, "screenPeek", response.speechText),
             });
           } catch {
             // Silent auto-peek speech failure leaves bubble visible without intrusive errors.
@@ -1317,7 +1318,7 @@ export function PetPage() {
         if (isCurrent(runtime, turn)) {
           await playSpeech(runtime, turn, response.speechText, response.expression, {
             expectedRuby: response.ruby,
-            bubbleKey: bubbleAudioKey("screenPeek", response.speechText),
+            bubbleKey: bubbleAudioKey(runtime.config?.tts, "screenPeek", response.speechText),
           });
         }
       }
@@ -1349,20 +1350,20 @@ export function PetPage() {
       await speakWord(screenReply.speechText, "screenPeek", {
         expression: screenReply.expression,
         expectedRuby: screenReply.ruby,
-        bubbleKey: bubbleAudioKey("screenPeek", screenReply.speechText),
+        bubbleKey: bubbleAudioKey(runtime.config.tts, "screenPeek", screenReply.speechText),
       });
     } else if (reply?.response.speechText.trim()) {
       await speakWord(reply.response.speechText, reply.mode, {
         expression: reply.response.expression,
         expectedRuby: reply.response.ruby,
-        bubbleKey: bubbleAudioKey(reply.mode, reply.response.speechText),
+        bubbleKey: bubbleAudioKey(runtime.config.tts, reply.mode, reply.response.speechText),
       });
     } else if (touchReaction?.jp.trim()) {
       await speakWord(touchReaction.jp, "chat", {
         expression: touchReaction.expression,
         useCache: true,
         preserveTouchBubble: true,
-        bubbleKey: bubbleAudioKey("touch", touchReaction.jp),
+        bubbleKey: bubbleAudioKey(runtime.config.tts, "touch", touchReaction.jp),
       });
     }
   }
@@ -1372,7 +1373,6 @@ export function PetPage() {
     speakFromBubble.current = (text) => void speakWord(text, "screenPeek");
     replayFromBubble.current = () => void replayCurrentBubble();
     triggerTouch.current = (kind) => handleTouchReaction(kind);
-    wakeFromEdgePeekRef.current = () => void restoreFromEdgePeek();
   });
 
   async function speakWord(
@@ -1558,66 +1558,46 @@ export function PetPage() {
     }
   }
 
-  function setEdgePeekState(side: AvatarEdgePeekSide) {
-    edgePeekSideRef.current = side;
-    setEdgePeekSide(side);
-    session.current?.avatar.setEdgePeek?.(side);
-    if (side === null && edgePeekHoverTimer.current) {
-      window.clearTimeout(edgePeekHoverTimer.current);
-      edgePeekHoverTimer.current = 0;
-    }
+  function clampDialogOffset(nextX: number, nextY: number) {
+    const viewport = host.current?.parentElement;
+    const panel = dialogEl.current;
+    if (!viewport || !panel) return { x: nextX, y: nextY };
+    const maxX = Math.max(0, (viewport.clientWidth - panel.offsetWidth) / 2 - 4);
+    const maxY = Math.max(0, viewport.clientHeight - panel.offsetHeight - 8);
+    return { x: clamp(nextX, -maxX, maxX), y: clamp(nextY, 0, maxY) };
   }
 
-  async function evaluateEdgePeekAfterDrag() {
-    const runtime = session.current;
-    if (!runtime?.alive) return;
-    const enabled = runtime.config?.petUi.edgePeekEnabled ?? true;
-    if (!enabled) {
-      setEdgePeekState(null);
-      return;
-    }
-    try {
-      const bounds = await commands.getPetMonitorBounds();
-      if (!runtime.alive) return;
-      const { workX, workWidth, petX, petY, petWidth } = bounds;
-      if (workX === null || workWidth === null || petX === null || petY === null || petWidth === null) return;
-      const leftOverhang = workX - petX;
-      const rightOverhang = (petX + petWidth) - (workX + workWidth);
-      const threshold = petWidth * 0.22;
-      if (leftOverhang >= threshold) {
-        const snapX = workX - petWidth * 0.61;
-        await commands.setPetPosition(snapX, petY);
-        if (runtime.alive) setEdgePeekState("left");
-      } else if (rightOverhang >= threshold) {
-        const snapX = workX + workWidth - petWidth * 0.39;
-        await commands.setPetPosition(snapX, petY);
-        if (runtime.alive) setEdgePeekState("right");
-      } else if (edgePeekSideRef.current !== null) {
-        setEdgePeekState(null);
-      }
-    } catch {
-      // Best-effort edge peek; ignore transient monitor query failures.
-    }
+  function onDialogPointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (event.button !== 2) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dialogDrag.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: dialogOffset.x,
+      originY: dialogOffset.y,
+    };
   }
 
-  async function restoreFromEdgePeek() {
-    const side = edgePeekSideRef.current;
-    const runtime = session.current;
-    if (!side || !runtime?.alive) return;
-    setEdgePeekState(null);
-    try {
-      const bounds = await commands.getPetMonitorBounds();
-      if (!runtime.alive) return;
-      const { workX, workWidth, petY, petWidth } = bounds;
-      if (workX === null || workWidth === null || petY === null || petWidth === null) return;
-      const restoreX = side === "left"
-        ? workX + 8
-        : workX + workWidth - petWidth - 8;
-      await commands.setPetPosition(restoreX, petY);
-      wakeAvatar(runtime);
-      runtime.avatar.playMotion("greet");
-    } catch {
-      // Best-effort restore.
+  function onDialogPointerMove(event: PointerEvent<HTMLDivElement>) {
+    const drag = dialogDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    setDialogOffset(clampDialogOffset(
+      drag.originX + (event.clientX - drag.startX),
+      drag.originY + (event.clientY - drag.startY),
+    ));
+  }
+
+  function onDialogPointerEnd(event: PointerEvent<HTMLDivElement>) {
+    const drag = dialogDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    dialogDrag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
     }
   }
 
@@ -1630,10 +1610,6 @@ export function PetPage() {
     if (gesture.button === 0) {
       avatarGesture.current = null;
       nativeDrag.current = true;
-      if (edgePeekHoverTimer.current) {
-        window.clearTimeout(edgePeekHoverTimer.current);
-        edgePeekHoverTimer.current = 0;
-      }
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
@@ -1641,7 +1617,6 @@ export function PetPage() {
         .catch((failure) => setError(errorMessage(failure)))
         .finally(() => {
           nativeDrag.current = false;
-          void evaluateEdgePeekAfterDrag();
         });
     } else if (session.current) {
       setAvatarOffset(session.current, gesture.startOffset + dy / gesture.viewportHeight);
@@ -1665,10 +1640,6 @@ export function PetPage() {
       if (gesture.dragging) void saveAvatarOffset(runtime);
       else void showAvatarMenu();
     } else if (!gesture.dragging) {
-      if (edgePeekSideRef.current !== null) {
-        void restoreFromEdgePeek();
-        return;
-      }
       if (runtime.config?.petUi.touchInteractionEnabled ?? true) {
         const now = performance.now();
         pokeTimestamps.current = pokeTimestamps.current.filter((at) => now - at < POKE_WINDOW_MS);
@@ -1816,11 +1787,13 @@ export function PetPage() {
           disabled={!canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>,
       });
     }
-    if (!studyMode && menu.showTextInputButton) {
+    if (menu.showTextInputButton) {
       auxItems.push({
         id: "textInput",
         fallbackWidth: 74,
-        node: <button key="textInput" ref={bindRef("textInput")} type="button" data-pet-control aria-expanded={textOpen}
+        node: <button key="textInput" ref={bindRef("textInput")} type="button" data-pet-control
+          disabled={!!studyMode} aria-expanded={!studyMode && textOpen}
+          title={studyMode ? "练习模式下请直接使用上方卡片内输入框" : "展开或收起文字对话框"}
           onClick={() => setTextOpen(!textOpen)}>文字输入</button>,
       });
     }
@@ -1869,7 +1842,6 @@ export function PetPage() {
           )}
         </div>
   );
-  if (expanded) auxItems.push({ id: "record", fallbackWidth: 90, node: recordControls });
 
   const auxIdsKey = auxItems.map((item) => item.id).join(",");
   useLayoutEffect(() => {
@@ -1950,10 +1922,20 @@ export function PetPage() {
     >
       <div className="pet-portrait">
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键轻点互动或拖窗，轻抚头部摸头，右键上下移动立绘，滚轮缩放" />
-        <div className="pet-dialog" data-pet-control
+        <div
+          ref={dialogEl}
+          className="pet-dialog"
+          data-pet-control
+          title={studyMode ? "右键拖动可移动练习卡片位置" : undefined}
+          onPointerDown={onDialogPointerDown}
+          onPointerMove={onDialogPointerMove}
+          onPointerUp={onDialogPointerEnd}
+          onPointerCancel={onDialogPointerEnd}
+          onLostPointerCapture={onDialogPointerEnd}
           style={{
             ...studyThemeStyle,
             "--bubble-opacity": clamp(config?.petUi.bubble.opacity ?? 0.94, 0.35, 1),
+            transform: `translate(calc(-50% + ${dialogOffset.x}px), ${dialogOffset.y}px)`,
           } as CSSProperties}>
           {resourceHint && <div role="status">
             <p>{resourceHint.message}</p>
@@ -1985,7 +1967,7 @@ export function PetPage() {
           )}
         </div>
       </div>
-      {!studyMode && expanded && menu.showTextInputButton && textOpen && edgePeekSide === null && (
+      {!studyMode && expanded && menu.showTextInputButton && textOpen && (
         <form className="pet-chat-input" data-pet-control style={{ maxWidth: `${menuMaxWidth}px` }} onSubmit={(event) => void submitText(event)}>
           <label className="pet-furigana">
             <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
@@ -2001,7 +1983,6 @@ export function PetPage() {
         className="pet-toolbar"
         aria-label="桌宠菜单"
         data-study={config?.companionMode === "studyOnly"}
-        data-edge-peek={edgePeekSide !== null}
         style={{ maxWidth: `${menuMaxWidth}px` }}
       >
         {expanded && balancedAuxRows.length > 0 && (
@@ -2013,7 +1994,7 @@ export function PetPage() {
             ))}
           </div>
         )}
-        {!expanded && recordControls}
+        {recordControls}
       </div>
     </main>
   );
