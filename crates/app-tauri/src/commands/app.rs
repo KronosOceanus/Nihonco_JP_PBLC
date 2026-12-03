@@ -158,7 +158,7 @@ pub fn move_pet_with_cursor(app: AppHandle, grab_x: f64, grab_y: f64) -> Result<
 
 #[tauri::command]
 #[specta::specta]
-pub fn zoom_pet_window(app: AppHandle, factor: f64) -> Result<(), ApiError> {
+pub fn zoom_pet_window(app: AppHandle, factor: f64) -> Result<f64, ApiError> {
     window::zoom_pet(&app, factor).map_err(window_error)
 }
 

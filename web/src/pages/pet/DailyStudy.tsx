@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import {
   commands,
   type AppMode,
@@ -27,7 +27,7 @@ type VocabFeedback = {
   result: VocabAnswerResult_Serialize;
   submitted: string;
   fromVoice: boolean;
-  retryReading: boolean;
+  retryAnswer: boolean;
   queuedConsolidation: boolean;
 };
 type Feedback = VocabFeedback | { mode: "pattern"; result: PatternAnswerResult_Serialize };
@@ -114,8 +114,8 @@ export function useDailyStudy(mode: StudyMode | null) {
   const pattern = current?.mode === "pattern" ? current.data.items[index] : undefined;
   const cardKey = word ? JSON.stringify([current?.data.dateKey, index, word.word, word.isConsolidation]) : undefined;
   const usedHint = cardKey !== undefined && cardKey === hintedCard;
-  const readRetry = word && feedback?.mode === "vocab" && feedback.retryReading ? feedback : undefined;
-  const attempted = (word || pattern) && !readRetry ? feedback : undefined;
+  const answerRetry = word && feedback?.mode === "vocab" && feedback.retryAnswer ? feedback : undefined;
+  const attempted = (word || pattern) && !answerRetry ? feedback : undefined;
   const noSpeakingMode = noSpeakingPreference ?? (current?.mode === "vocab" && current.data.noSpeakingMode);
 
   function changeDrillMode(value: VocabDrillMode) {
@@ -151,7 +151,11 @@ export function useDailyStudy(mode: StudyMode | null) {
     const silentReading = word?.activeSkill === "read" && noSpeakingMode;
     const accepted = forceAccept && attempted?.mode === "vocab" ? attempted : undefined;
     if (forceAccept ? word?.activeSkill !== "listen" || !accepted?.submitted || accepted.result.correct : attempted) return;
-    if ((giveUp && !word) || (confirm && !silentReading) || (silentReading && action === "answer")) return;
+    if ((giveUp && !word) || (confirm && !silentReading)) return;
+    if (word && action === "answer") {
+      const voiceOnly = word.activeSkill === "speak" || (word.activeSkill === "read" && !silentReading);
+      if (voiceOnly !== Boolean(input?.fromVoice)) return;
+    }
     const text = giveUp ? "" : confirm ? "__confirm__" : (accepted?.submitted ?? input?.text ?? answer).trim();
     if (!text && !giveUp) return;
     if (!word && !pattern) return;
@@ -170,15 +174,16 @@ export function useDailyStudy(mode: StudyMode | null) {
           noSpeakingMode: current.data.noSpeakingMode, fromVoice,
         };
         const result = await commands.submitVocabAnswer(answerRequest);
-        const retryReading = word.activeSkill === "read" && !giveUp && !result.correct && !result.srsSettled;
+        const retryAnswer = result.allowRetry ||
+          (word.activeSkill === "read" && !giveUp && !result.correct && !result.srsSettled && !result.showReviewCard);
         const retryCard = { ...result.updated, isConsolidation: true, activeSkill: word.activeSkill,
           posHint: result.updated.posHint ?? word.posHint };
         const items = result.queuedConsolidation && !current.data.items.some((card) => sameVocabCard(retryCard, card))
           ? [...current.data.items, retryCard] : current.data.items;
-        const data = { ...current.data, completedCount: retryReading ? current.data.completedCount : completedCount, items };
+        const data = { ...current.data, completedCount: retryAnswer ? current.data.completedCount : completedCount, items };
         vocabResume.current = data;
         if (request !== revision.current) return;
-        setFeedback({ mode: "vocab", result, submitted: text, fromVoice, retryReading,
+        setFeedback({ mode: "vocab", result, submitted: text, fromVoice, retryAnswer,
           queuedConsolidation: result.queuedConsolidation || !!accepted?.queuedConsolidation });
         setBatch({ mode: "vocab", data });
       } else if (current.mode === "pattern" && pattern) {
@@ -196,7 +201,7 @@ export function useDailyStudy(mode: StudyMode | null) {
   }
 
   return {
-    mode, batch: current?.data, word, pattern, answer, setAnswer, feedback: attempted, readRetry, failure, loading, submitting, submit,
+    mode, batch: current?.data, word, pattern, answer, setAnswer, feedback: attempted, answerRetry, failure, loading, submitting, submit,
     cardKey, usedHint, revealHint: () => setHintedCard(cardKey), drillMode, changeDrillMode,
     noSpeakingMode, changeNoSpeakingMode, savingPreference,
     retry: () => setReload((value) => value + 1),
@@ -211,7 +216,8 @@ export function useDailyStudy(mode: StudyMode | null) {
 }
 
 export type StudySpeechOptions = { mode?: StudyMode; instructionOverride?: string; expectedRuby?: RubySpan[]; speedScale?: number };
-export type StudyVoiceMode = "jpKana" | "zhMeaning";
+export type StudyVoiceMode = "jpKana" | "jpSentence";
+export type StudyVoiceState = "idle" | "starting" | "recording" | "processing";
 
 type StudyCardProps = {
   study: ReturnType<typeof useDailyStudy>;
@@ -220,8 +226,10 @@ type StudyCardProps = {
   speaking?: boolean;
   furigana?: boolean;
   themeStyle?: CSSProperties;
-  onVoiceStudyAnswer?: (studyMode: StudyVoiceMode) => Promise<string | null>;
-  voiceBusy?: boolean;
+  studyVoiceState: StudyVoiceState;
+  onStartStudyVoice: (mode: StudyVoiceMode) => Promise<string | null>;
+  onStopStudyVoice: () => void;
+  onCancelStudyVoice: () => void;
 };
 
 function stageName(stage: number) {
@@ -258,48 +266,92 @@ async function spokenKana(text: string) {
   return isKana(reading) ? reading : "";
 }
 
-function VocabStudyCard({ study, blocked, speak, speaking = false, onVoiceStudyAnswer, voiceBusy = false }: StudyCardProps) {
-  const { batch, word, readRetry, noSpeakingMode, usedHint, submitting, savingPreference } = study;
-  const feedback = study.feedback?.mode === "vocab" ? study.feedback : undefined;
-  const [capturing, setCapturing] = useState(false);
-  const [voiceStatus, setVoiceStatus] = useState("");
+function StudyVoiceControls({ props, mode, label, disabled }: {
+  props: StudyCardProps; mode: StudyVoiceMode; label: string; disabled: boolean;
+}) {
+  const { study, studyVoiceState, onStartStudyVoice, onStopStudyVoice, onCancelStudyVoice } = props;
+  const [status, setStatus] = useState("");
   const active = useRef(false);
-  const pendingVoice = useRef(false);
+  const pending = useRef(false);
+  const cancelled = useRef(false);
+  const gesture = useRef<{ pointerId: number; started: boolean; time: number } | null>(null);
   useLayoutEffect(() => {
     active.current = true;
     return () => { active.current = false; };
   }, []);
 
-  const busy = blocked || voiceBusy || capturing || submitting || savingPreference;
-  const skill = word?.activeSkill;
-  const silentReading = skill === "read" && noSpeakingMode;
-  const canUseVoice = !!onVoiceStudyAnswer && (skill === "listen" || (!noSpeakingMode && (skill === "read" || skill === "speak")));
-
-  async function capture(voiceMode: StudyVoiceMode) {
-    if (!onVoiceStudyAnswer || pendingVoice.current || busy || speaking) return;
-    pendingVoice.current = true;
-    setCapturing(true);
-    setVoiceStatus("");
+  const recording = studyVoiceState === "recording" || studyVoiceState === "starting";
+  const processing = studyVoiceState === "processing";
+  async function start() {
+    if (pending.current || disabled) return;
+    pending.current = true;
+    cancelled.current = false;
+    setStatus("");
     try {
-      const recorded = (await onVoiceStudyAnswer(voiceMode))?.trim();
-      if (!active.current) return;
-      const text = recorded && voiceMode === "jpKana" ? await spokenKana(recorded) : recorded;
-      if (!active.current) return;
-      if (!text) {
-        setVoiceStatus("没有识别到有效答案，请重试或手动输入。本次不计错。");
-        return;
+      const recorded = (await onStartStudyVoice(mode))?.trim();
+      if (!active.current || cancelled.current) return;
+      const text = recorded && mode === "jpKana" ? await spokenKana(recorded) : recorded;
+      if (!active.current || cancelled.current) return;
+      if (text) {
+        study.setAnswer(text);
+        await study.submit("answer", { text, fromVoice: true });
+      } else {
+        setStatus("没有识别到有效答案，本次不计错。");
       }
-      study.setAnswer(text);
-      await study.submit("answer", { text, fromVoice: true });
-    } catch (error) {
-      if (active.current) setVoiceStatus(`收音或识别失败，本次不计错。${errorMessage(error)}`);
+    } catch (failure) {
+      if (active.current && !cancelled.current) setStatus("收音或识别失败，本次不计错。" + errorMessage(failure));
     } finally {
-      pendingVoice.current = false;
-      if (active.current) setCapturing(false);
+      pending.current = false;
     }
   }
+  function cancel() {
+    cancelled.current = true;
+    onCancelStudyVoice();
+  }
+  function pointerDown(event: PointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0 || gesture.current) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    gesture.current = { pointerId: event.pointerId, started: !recording, time: event.timeStamp };
+    if (!recording) void start();
+  }
+  function pointerEnd(event: PointerEvent<HTMLButtonElement>) {
+    const press = gesture.current;
+    if (!press || event.pointerId !== press.pointerId) return;
+    gesture.current = null;
+    if (event.type !== "pointerup") cancel();
+    else if (!press.started || event.timeStamp - press.time >= 240) onStopStudyVoice();
+  }
 
-  const visibleFeedback = feedback ?? readRetry;
+  return <>
+    <div className="pet-study-actions">
+      <button type="button" className={recording ? "pet-study-stop" : "pet-study-primary"}
+        disabled={processing || (!recording && disabled)}
+        onPointerDown={pointerDown} onPointerUp={pointerEnd} onPointerCancel={pointerEnd} onLostPointerCapture={pointerEnd}
+        onClick={(event) => {
+          if (event.detail !== 0) return;
+          if (recording) onStopStudyVoice();
+          else void start();
+        }}>
+        {processing ? "识别中…" : recording ? "⏹ 结束录音" : "🎤 " + label}
+      </button>
+      {recording && <button type="button" onClick={cancel}>取消</button>}
+    </div>
+    {status && <p role="status">{status}</p>}
+  </>;
+}
+
+function VocabStudyCard(props: StudyCardProps) {
+  const { study, blocked, speak, speaking = false, studyVoiceState } = props;
+  const { batch, word, answerRetry, noSpeakingMode, usedHint, submitting, savingPreference } = study;
+  const feedback = study.feedback?.mode === "vocab" ? study.feedback : undefined;
+  const busy = blocked || studyVoiceState !== "idle" || submitting || savingPreference;
+  const skill = word?.activeSkill;
+  const silentReading = skill === "read" && noSpeakingMode;
+  const canUseVoice = !noSpeakingMode && (skill === "read" || skill === "speak");
+  const canType = silentReading || skill === "listen" || skill === "write";
+  const silentSpeakOnly = noSpeakingMode && study.drillMode === "speakOnly";
+
+  const visibleFeedback = feedback ?? answerRetry;
   return <>
     <div className="pet-study-actions pet-study-toolbar">
       {batch && <p className="pet-card-label">今日进度 {batch.completedCount} / {batch.items.length}</p>}
@@ -313,15 +365,16 @@ function VocabStudyCard({ study, blocked, speak, speaking = false, onVoiceStudyA
         免开口模式
       </label>
     </div>
-    {word && skill && <>
+    {silentSpeakOnly && <p className="pet-study-error" role="status">免开口模式下无法使用“说”练习，请关闭免开口模式或切换其他练习</p>}
+    {!silentSpeakOnly && word && skill && <>
       <div className="pet-study-actions">
         <span className="pet-study-badge">{stageName(word.masteryStage)}{skillsByStage[word.masteryStage - 1] !== skill
           && ` · 本题${skillLabels[skill]}`}</span>
         {word.isConsolidation && <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>}
       </div>
       {(skill === "read" || skill === "write") && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
-      {(skill === "read" || (usedHint && (skill === "write" || skill === "speak"))) && (
-        <p className="pet-study-muted" lang="ja">{skill === "speak" ? `${word.word}（${word.reading}）` : word.reading}</p>
+      {(skill === "read" || (usedHint && skill === "write")) && (
+        <p className="pet-study-muted" lang="ja">{word.reading}</p>
       )}
       {(skill === "read" || skill === "speak") && <p className="pet-translation">{word.glossZh}</p>}
       {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
@@ -346,35 +399,33 @@ function VocabStudyCard({ study, blocked, speak, speaking = false, onVoiceStudyA
         )}
         <button type="button" disabled={busy} onClick={study.next}>下一题</button>
       </div> : <>
-        {skill === "read" && <p className="pet-study-muted">{silentReading ? "听示范音，跟着默读后确认。" : "跟读示范音，或手动输入假名。"}</p>}
-        {skill === "speak" && <p className="pet-study-muted">{noSpeakingMode ? "请手写日语假名。" : "用日语说出答案，也可手动输入假名。"}</p>}
-        {silentReading ? <div className="pet-study-actions">
-          <button type="button" disabled={busy} onClick={() => void study.submit("confirm")}>已记住，进入下一阶</button>
-        </div> : <form className="pet-study-actions" onSubmit={(event) => {
+        {canUseVoice && <StudyVoiceControls props={props} mode="jpKana"
+          label={skill === "read" ? "语音跟读" : "语音说出日语"} disabled={busy || speaking} />}
+        {canType && <form className="pet-study-actions" onSubmit={(event) => {
           event.preventDefault();
-          if (!busy) { setVoiceStatus(""); void study.submit("answer"); }
+          if (!busy) void study.submit("answer");
         }}>
           <input className="pet-study-answer" type="text" aria-label={skill === "listen" ? "中文意思" : "假名答案"}
             placeholder={skill === "listen" ? "输入中文意思" : "输入假名"} lang={skill === "listen" ? "zh" : "ja"}
-            value={study.answer} disabled={busy} onChange={(event) => { setVoiceStatus(""); study.setAnswer(event.target.value); }} />
+            value={study.answer} disabled={busy} onChange={(event) => study.setAnswer(event.target.value)} />
           <button type="submit" disabled={busy || !study.answer.trim()}>提交</button>
-          {canUseVoice && <button type="button" className={skill !== "listen" ? "pet-study-primary" : undefined} disabled={busy || speaking}
-            onClick={() => void capture(skill === "listen" ? "zhMeaning" : "jpKana")}>
-            {skill === "listen" ? "语音答中文" : skill === "read" ? "语音跟读" : "语音答日语"}
-          </button>}
-          {(skill === "write" || skill === "speak") && !usedHint && (
+          {skill === "write" && !usedHint && (
             <button type="button" disabled={busy} onClick={study.revealHint}>看提示</button>
           )}
+          {silentReading && <button type="button" disabled={busy}
+            onClick={() => void study.submit("confirm")}>已记住，进入下一阶</button>}
         </form>}
-        <div className="pet-study-actions"><button type="button" disabled={busy}
-          onClick={() => { setVoiceStatus(""); void study.submit("skip"); }}>跳过</button></div>
-        {(voiceStatus || capturing) && <p role="status">{capturing ? "正在等待语音答案…" : voiceStatus}</p>}
+        <div className="pet-study-actions">
+          <button type="button" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>
+        </div>
       </>}
     </>}
   </>;
 }
 
-function PatternStudyCard({ pattern, furigana, study, blocked, speaking = false, speak }: StudyCardProps & { pattern: PatternEntry }) {
+function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
+  const { pattern, furigana, study, blocked, speaking = false, speak, studyVoiceState } = props;
+  const busy = blocked || study.submitting || studyVoiceState !== "idle";
   const label = pattern.pattern.match(/^(.+?)\s*([（(][^（）()]+[）)])$/u);
   const feedback = study.feedback?.mode === "pattern" ? study.feedback.result : undefined;
   const corrected = feedback?.correctedJp;
@@ -395,6 +446,14 @@ function PatternStudyCard({ pattern, furigana, study, blocked, speaking = false,
         onClick={() => speak(pattern.exampleJp, { mode: "pattern", expectedRuby: pattern.exampleRuby })}>朗读例句</button>
     </div>}
     {pattern.exampleZh && <p className="pet-translation">{pattern.exampleZh}</p>}
+    {!feedback && <>
+      <StudyVoiceControls props={props} mode="jpSentence" label="语音造句" disabled={busy || speaking} />
+      <form className="pet-study-actions" onSubmit={(event) => { event.preventDefault(); if (!busy) void study.submit("answer"); }}>
+        <input className="pet-study-answer" type="text" lang="ja" aria-label="日语造句" placeholder="用这个句型造句"
+          value={study.answer} disabled={busy} onChange={(event) => study.setAnswer(event.target.value)} />
+        <button type="submit" disabled={busy || !study.answer.trim()}>提交</button>
+      </form>
+    </>}
     {feedback && <div className="pet-study-feedback">
       <div role="status">
         <p><strong>{feedback.passed ? "通过" : "未通过"}</strong> · {feedback.feedbackZh}</p>
@@ -415,12 +474,12 @@ export function DailyStudyCard(props: StudyCardProps) {
     <section className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
       {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
       {mode === "pattern" && batch && <p className="pet-card-label">今日进度 {batch.completedCount} / {batch.totalTarget}</p>}
-      {pattern && <PatternStudyCard {...props} pattern={pattern} />}
+      {pattern && <PatternStudyCard key={pattern.id} {...props} pattern={pattern} />}
       {submitting && <p role="status">{pattern ? "判分中…" : "保存答案中…"}</p>}
       {failure && <p className="pet-study-error" role="alert">{failure}</p>}
       {loading && <p role="status">正在加载每日练习…</p>}
       {!loading && !batch && failure && <button type="button" onClick={study.retry}>重试</button>}
-      {batch && !word && !pattern && <p>{batch.items.length ? "本批练习已完成。" : "今天没有待练题目。"}</p>}
+      {batch && !word && !pattern && !(study.noSpeakingMode && study.drillMode === "speakOnly") && <p>{batch.items.length ? "本批练习已完成。" : "今天没有待练题目。"}</p>}
     </section>
   );
 }

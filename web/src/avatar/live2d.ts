@@ -146,6 +146,9 @@ export class Live2dAvatar implements AvatarController {
   private baseX = 0;
   private baseY = 0;
   private edgePeek: AvatarEdgePeekSide = null;
+  private peekProgress = 0;
+  private zoom = 1;
+  private fitScale = 1;
   private visibleBounds: DOMRectReadOnly | null = null;
   private headBounds: DOMRectReadOnly | null = null;
   private motionGroups: string[] = [];
@@ -232,20 +235,22 @@ export class Live2dAvatar implements AvatarController {
 
       let gazeX = 0;
       let gazeY = 0;
-      let peekBlend = 0;
       // Cubism restores saved motion parameters each frame. Apply gaze & edge-peek lean during its focus pass.
       internal.updateFocus = () => {
         const blend = 1 - Math.exp(-app.ticker.deltaMS / 130);
         gazeX += (this.lookTarget.x - gazeX) * blend;
         gazeY += (this.lookTarget.y - gazeY) * blend;
         const targetPeek = this.edgePeek === "left" ? 1 : this.edgePeek === "right" ? -1 : 0;
-        peekBlend += (targetPeek - peekBlend) * blend;
+        this.peekProgress += (targetPeek - this.peekProgress) * blend;
+        if (Math.abs(targetPeek - this.peekProgress) < 0.001) this.peekProgress = targetPeek;
+        this.applyPosition();
+        const peekBlend = this.peekProgress;
         const core = internal.coreModel;
         let addAngleX = gazeX * 30 + peekBlend * 14;
         let addAngleY = gazeY * 30;
-        let addAngleZ = peekBlend * 12;
+        let addAngleZ = peekBlend * 16;
         let addBodyX = gazeX * 10 + peekBlend * 6;
-        let addBodyZ = peekBlend * 6;
+        let addBodyZ = peekBlend * 9;
         if (this.impulse) {
           const elapsed = performance.now() - this.impulse.startedAt;
           if (elapsed >= this.impulse.durationMs) {
@@ -308,12 +313,8 @@ export class Live2dAvatar implements AvatarController {
         // Scale against visible silhouette bounds so models with large transparent canvas margins
         // (such as Hiyori) can grow to the same visual size as full-bleed models.
         const vis = this.visibleBounds ?? new DOMRect(0, 0, internal.width, internal.height);
-        const fitScale = Math.min((width * 0.96) / Math.max(1, vis.width), (height * 0.96) / Math.max(1, vis.height));
-        const scale = fitScale * (this.options.scale ?? 1);
-        model.scale.set(scale);
-        this.baseX = width / 2 - (vis.x + vis.width / 2) * scale;
-        this.baseY = height - (vis.y + vis.height) * scale;
-        this.applyPosition();
+        this.fitScale = Math.min((width * 0.99) / vis.width, (height * 0.99) / vis.height);
+        this.updateScale();
       };
       this.observer = new ResizeObserver(resize);
       this.observer.observe(container);
@@ -371,36 +372,60 @@ export class Live2dAvatar implements AvatarController {
     this.applyPosition();
   }
 
+  setZoom(scale: number): void {
+    this.zoom = scale;
+    this.updateScale();
+  }
+
+  private updateScale(): void {
+    const { model, renderer, visibleBounds: vis } = this;
+    if (!model || !renderer || !vis) return;
+    const scale = this.fitScale * (this.options.scale ?? 1);
+    const zoomed = scale * this.zoom;
+    model.scale.set(zoomed);
+    const upperBody = vis.y + vis.height * 0.32;
+    this.baseX = renderer.screen.width / 2 - (vis.x + vis.width / 2) * zoomed;
+    this.baseY = renderer.screen.height - (vis.y + vis.height) * scale
+      - upperBody * (zoomed - scale);
+    this.applyPosition();
+  }
+
   private applyPosition(): void {
-    if (!this.model || !this.renderer) return;
-    const width = this.renderer.screen.width;
-    const height = this.renderer.screen.height;
-    const peekShiftX = this.edgePeek === "left" ? -width * 0.08 : this.edgePeek === "right" ? width * 0.08 : 0;
-    this.model.position.set(this.baseX + peekShiftX, this.baseY + height * this.offsetY);
+    const { model, renderer, visibleBounds: vis, peekProgress: peek } = this;
+    if (!model || !renderer || !vis) return;
+    const { width, height } = renderer.screen;
+    const pivotX = vis.x + vis.width * (0.5 - Math.sign(peek) * 0.28);
+    const pivotY = vis.y + vis.height;
+    const shiftX = width * 0.05 * peek;
+    model.pivot.set(pivotX, pivotY);
+    model.rotation = peek * 25 * Math.PI / 180;
+    model.position.set(
+      this.baseX + pivotX * model.scale.x + shiftX,
+      this.baseY + pivotY * model.scale.y + height * this.offsetY,
+    );
+  }
+
+  private clientBounds(bounds: DOMRectReadOnly | null): DOMRectReadOnly | null {
+    const { model, renderer } = this;
+    if (!model || !renderer || !bounds) return null;
+    const canvas = renderer.view.getBoundingClientRect();
+    const corners = [
+      { x: bounds.left, y: bounds.top }, { x: bounds.right, y: bounds.top },
+      { x: bounds.left, y: bounds.bottom }, { x: bounds.right, y: bounds.bottom },
+    ].map((point) => model.toGlobal(point));
+    const left = Math.min(...corners.map((point) => point.x));
+    const right = Math.max(...corners.map((point) => point.x));
+    const top = Math.min(...corners.map((point) => point.y));
+    const bottom = Math.max(...corners.map((point) => point.y));
+    return new DOMRect(canvas.left + left, canvas.top + top, right - left, bottom - top);
   }
 
   getHeadBounds(): DOMRectReadOnly | null {
-    const { model, renderer, headBounds } = this;
-    if (!model || !renderer || !headBounds) return null;
-    const canvas = renderer.view.getBoundingClientRect();
-    return new DOMRect(
-      canvas.left + model.x + headBounds.x * model.scale.x,
-      canvas.top + model.y + headBounds.y * model.scale.y,
-      headBounds.width * model.scale.x,
-      headBounds.height * model.scale.y,
-    );
+    return this.clientBounds(this.headBounds);
   }
 
   getVisibleBounds(): DOMRectReadOnly | null {
-    const { model, renderer, visibleBounds } = this;
-    if (!model || !renderer || !visibleBounds) return null;
-    const canvas = renderer.view.getBoundingClientRect();
-    return new DOMRect(
-      canvas.left + model.x + visibleBounds.x * model.scale.x,
-      canvas.top + model.y + visibleBounds.y * model.scale.y,
-      visibleBounds.width * model.scale.x,
-      visibleBounds.height * model.scale.y,
-    );
+    return this.clientBounds(this.visibleBounds);
   }
 
   hitZone(clientX: number, clientY: number): AvatarZone {

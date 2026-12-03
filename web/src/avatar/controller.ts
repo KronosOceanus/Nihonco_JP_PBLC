@@ -14,6 +14,7 @@ export interface AvatarController {
   setFrameRates?(rates: AvatarFrameRates): void;
   setLookTarget(clientX: number, clientY: number): void;
   setOffsetY(offsetY: number): void;
+  setZoom?(scale: number): void;
   setEdgePeek?(side: AvatarEdgePeekSide): void;
   getHeadBounds(): DOMRectReadOnly | null;
   getVisibleBounds?(): DOMRectReadOnly | null;

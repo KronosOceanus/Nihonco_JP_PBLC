@@ -628,13 +628,13 @@ export function BubblePage() {
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
     <header className="bubble-controls">
-      {showReplay && <button type="button" className="bubble-replay" aria-label="重播语音" aria-busy={Boolean(content.replaying)}
-        disabled={Boolean(content.replaying)} title={content.replaying ? "正在朗读…" : "重播语音"}
+      {showReplay && <button type="button" className="bubble-replay" data-playing={Boolean(content.replaying)} title={content.replaying ? "停止语音" : "重播语音"}
         onPointerDown={(event) => event.stopPropagation()} onClick={replay}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
           strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M3 9v6h4l5 4V5L7 9H3Zm13 0a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12" />
         </svg>
+        <span>{content.replaying ? "停止" : "重播"}</span>
       </button>}
       <button type="button" className="bubble-close" aria-label="关闭气泡" onClick={() => closeWindow.current()}>×</button>
     </header>

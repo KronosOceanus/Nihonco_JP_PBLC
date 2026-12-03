@@ -37,7 +37,7 @@ input, textarea, [contenteditable="true"] {
 
 .pet-avatar {
   position: absolute;
-  inset: clamp(60px, 23%, 160px) 0 0;
+  inset: 0;
   overflow: hidden;
   cursor: grab;
   touch-action: none;
@@ -49,12 +49,14 @@ input, textarea, [contenteditable="true"] {
 
 .pet-dialog {
   position: absolute;
-  top: 0;
-  left: 0;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 1;
   display: grid;
   width: max-content;
-  max-width: 100%;
+  max-width: min(360px, calc(100% - 8px));
+  max-height: calc(100% - 8px);
   overflow: auto;
   gap: calc(6px * var(--bubble-scale, 1));
   scrollbar-width: thin;
@@ -264,6 +266,14 @@ input, textarea, [contenteditable="true"] {
 .pet .pet-study button.pet-study-primary { background: var(--study-tint); }
 
 .pet-study-primary { font-weight: 650; }
+.pet .pet-study button.pet-study-stop {
+  color: #fff;
+  background: #a12038;
+  border-color: #751628;
+  font-weight: 700;
+}
+.pet .pet-study button.pet-study-stop:hover:not(:disabled) { background: #7d182b; }
+.pet .pet-study button { touch-action: manipulation; }
 .pet .pet-study :is(button, input, select):focus-visible { outline: 2px solid var(--study-muted); }
 
 .pet-study-badge,
@@ -692,12 +702,15 @@ body.bubble-route #root {
 }
 
 .bubble-window button.bubble-replay {
-  display: grid;
-  place-items: center;
-  padding: 0 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-weight: 700;
 }
+.bubble-window button.bubble-replay:hover { outline: 1px solid var(--bubble-focus); }
 
-.bubble-window button.bubble-replay[aria-busy="true"] {
+.bubble-window button.bubble-replay[data-playing="true"] {
   background: var(--bubble-playing-bg, var(--bubble-hover-bg, #e5f2ec));
   color: var(--bubble-playing-ink, var(--bubble-ink));
 }

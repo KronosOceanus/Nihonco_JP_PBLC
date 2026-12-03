@@ -44,6 +44,7 @@ const artwork = `
 export class FallbackSpriteAvatar implements AvatarController {
   private svg: SVGSVGElement | null = null;
   private offsetY = 0;
+  private zoom = 1;
   private edgePeek: AvatarEdgePeekSide = null;
   private expression = "neutral";
   private tapTimer = 0;
@@ -91,16 +92,17 @@ export class FallbackSpriteAvatar implements AvatarController {
     this.applyTransform();
   }
 
+  setZoom(scale: number): void {
+    this.zoom = scale;
+    this.applyTransform();
+  }
+
   private applyTransform(): void {
     if (!this.svg) return;
     this.svg.style.transition = "transform 220ms ease-out";
-    if (this.edgePeek === "left") {
-      this.svg.style.transform = `translateY(${this.offsetY * 100}%) translateX(-10%) rotate(11deg)`;
-    } else if (this.edgePeek === "right") {
-      this.svg.style.transform = `translateY(${this.offsetY * 100}%) translateX(10%) rotate(-11deg)`;
-    } else {
-      this.svg.style.transform = `translateY(${this.offsetY * 100}%)`;
-    }
+    const side = this.edgePeek === "left" ? 1 : this.edgePeek === "right" ? -1 : 0;
+    this.svg.style.transformOrigin = side === 0 ? "50% 32%" : side > 0 ? "22% bottom" : "78% bottom";
+    this.svg.style.transform = `translate(${side * 5}%, ${this.offsetY * 100}%) rotate(${side * 25}deg) scale(${this.zoom})`;
   }
 
   getHeadBounds(): DOMRectReadOnly | null {

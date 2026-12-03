@@ -765,21 +765,21 @@ pub fn move_pet_with_cursor(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri:
     Ok(())
 }
 
-pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<()> {
+pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<f64> {
     if !factor.is_finite() || factor <= 0.0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid zoom factor").into());
     }
 
     let pet = get_window(app, "pet")?;
     let Some(geometry) = Geometry::capture(&pet)? else {
-        return Ok(());
+        return Ok(1.0);
     };
     let cursor = pet.cursor_position()?;
     let monitor = pet
         .monitor_from_point(cursor.x, cursor.y)?
         .or(pet.current_monitor()?);
     let Some(monitor) = monitor else {
-        return Ok(());
+        return Ok(1.0);
     };
     let area = monitor.work_area();
     let dpi = pet.scale_factor()?;
@@ -795,7 +795,7 @@ pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<()> {
         (height * factor).round() as u32,
     );
     if size == geometry.size {
-        return Ok(());
+        return Ok(1.0);
     }
 
     // Keep the pointer over the same relative spot while zooming successive wheel ticks.
@@ -820,7 +820,7 @@ pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<()> {
     pet.set_size(size)?;
     pet.set_position(position)?;
     let _ = sync_bubble_to_pet(app);
-    Ok(())
+    Ok(factor)
 }
 
 fn zoom_origin(cursor: f64, origin: i32, old_size: f64, size: u32, edge: i32, extent: u32) -> i32 {

@@ -1,3 +1,5 @@
+import type { RubySpan } from "../bindings";
+
 interface Playback {
   sources: Set<AudioBufferSourceNode>;
   nextStart: number;
@@ -20,6 +22,34 @@ export function splitSpeech(text: string): string[] {
     else if (/[\p{L}\p{N}]/u.test(pending)) chunks.push(pending.trim());
   }
   return chunks;
+}
+
+export function speechRuby(text: string, sentences: readonly string[], ruby?: RubySpan[]): (RubySpan[] | null)[] {
+  if (!ruby?.length) return sentences.map(() => null);
+  const surface = ruby.map((span) => span.text).join("");
+  if (surface.trim() !== text.trim()) return sentences.map(() => null);
+  const ranges = ruby.map((span) => ({ span, start: 0, end: 0 }));
+  let offset = 0;
+  for (const range of ranges) {
+    range.start = offset;
+    offset += range.span.text.length;
+    range.end = offset;
+  }
+  let cursor = 0;
+  return sentences.map((sentence) => {
+    const start = surface.indexOf(sentence, cursor);
+    if (start < 0) return null;
+    const end = cursor = start + sentence.length;
+    const spans: RubySpan[] = [];
+    for (const range of ranges) {
+      const from = Math.max(start, range.start) - range.start;
+      const to = Math.min(end, range.end) - range.start;
+      if (from >= to) continue;
+      if (range.span.reading && (from !== 0 || to !== range.span.text.length)) return null;
+      spans.push({ ...range.span, text: range.span.text.slice(from, to) });
+    }
+    return spans;
+  });
 }
 
 function startOffset(buffer: AudioBuffer): number {
@@ -92,21 +122,21 @@ export class AvatarAudioPlayer {
   }
 
   playWavBase64(wavBase64: string): Promise<void> {
-    return this.playSequence([wavBase64], async (wav) => wav);
+    return this.playSequence([wavBase64], async (wav) => wav).then(() => undefined);
   }
 
   async playSequence(
     sentences: readonly string[],
     synthesize: (sentence: string, index: number) => Promise<string>,
-  ): Promise<void> {
-    if (!sentences.length) return;
+  ): Promise<boolean> {
+    if (!sentences.length) return false;
     this.stop();
     let cancel!: () => void;
     const stopped = new Promise<void>((resolve) => { cancel = resolve; });
     const playback: Playback = { stopped, cancel, nextStart: 0, sources: new Set() };
     this.playback = playback;
     try {
-      await Promise.race([this.schedule(playback, sentences, synthesize), stopped]);
+      return await Promise.race([this.schedule(playback, sentences, synthesize), stopped.then(() => false)]);
     } finally {
       if (this.playback === playback) this.stop();
     }
@@ -116,20 +146,20 @@ export class AvatarAudioPlayer {
     playback: Playback,
     sentences: readonly string[],
     synthesize: (sentence: string, index: number) => Promise<string>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     await this.unlock();
     const finished: Promise<void>[] = [];
     for (const [index, sentence] of sentences.entries()) {
       // Keep two clips ahead of the current clip without filling the native worker queue.
       if (finished.length === 3) await Promise.race([finished.shift()!, playback.stopped]);
-      if (this.playback !== playback) return;
+      if (this.playback !== playback) return false;
       const wav = await synthesize(sentence, index);
-      if (this.playback !== playback) return;
+      if (this.playback !== playback) return false;
       const context = this.context!;
       const analyser = this.analyser!;
       const bytes = Uint8Array.from(atob(wav), (character) => character.charCodeAt(0));
       const buffer = await context.decodeAudioData(bytes.buffer);
-      if (this.playback !== playback) return;
+      if (this.playback !== playback) return false;
 
       const source = context.createBufferSource();
       source.buffer = buffer;
@@ -154,6 +184,7 @@ export class AvatarAudioPlayer {
       }
     }
     await Promise.race([Promise.all(finished), playback.stopped]);
+    return this.playback === playback;
   }
 
   private measureMouth(analyser: AnalyserNode): void {
