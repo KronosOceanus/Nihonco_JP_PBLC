@@ -3,6 +3,7 @@
 //! Architectural rule: commands must remain thin adapters delegating business logic to
 //! `nihonco_core::CoreService`.
 
+pub(crate) mod aivis;
 pub mod app;
 pub mod assets;
 pub mod audio;

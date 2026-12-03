@@ -18,8 +18,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+hex = "0.4"
 nihonco-audio = { path = "../nihonco-audio" }
 nihonco-core = { path = "../nihonco-core", features = ["specta"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2 = { version = "0.27", default-features = false }
+sha2 = "0.11"
 specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
 specta-typescript.workspace = true
 tauri.workspace = true
@@ -27,4 +33,9 @@ tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-global-shortcut = "=2.4.1"
 tauri-plugin-opener = "=2.7.3"
 tauri-specta.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "sync"] }
 zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

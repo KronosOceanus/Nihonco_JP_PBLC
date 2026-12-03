@@ -1,5 +1,6 @@
 //! `app-tauri` (Track C): Tauri v2 desktop shell, dual-window manager, tray, and thin IPC commands.
 
+mod aivis_runtime;
 pub mod commands;
 mod live2d;
 mod runtime;
@@ -44,6 +45,14 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::set_bubble_geometry,
             commands::app::get_bubble_geometry,
             commands::app::begin_bubble_drag,
+            commands::aivis::get_aivis_status,
+            commands::aivis::start_aivis_engine,
+            commands::aivis::stop_aivis_engine,
+            commands::aivis::pick_aivis_engine_directory,
+            commands::aivis::import_aivmx,
+            commands::aivis::download_aivis_engine,
+            commands::aivis::cancel_aivis_download,
+            commands::aivis::open_aivis_website,
             commands::audio::list_tts_speakers,
             commands::audio::list_voice_personas,
             commands::audio::fetch_voice_persona_sample,
@@ -107,6 +116,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         ])
         .typ::<nihonco_core::dto::DownloadProgressEvent>()
         .typ::<nihonco_core::dto::VoiceSampleProgress>()
+        .typ::<aivis_runtime::AivisDownloadProgress>()
 }
 
 pub fn export_typescript_bindings_to(output_path: &PathBuf) -> Result<(), String> {
@@ -152,10 +162,17 @@ pub fn run() {
             app.state::<AppState>()
                 .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
+            let state = app.state::<AppState>();
+            state.aivis.reconcile(None, &state.core.get_config()?.tts);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Nihonco V2 Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Nihonco V2 Tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().aivis.shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

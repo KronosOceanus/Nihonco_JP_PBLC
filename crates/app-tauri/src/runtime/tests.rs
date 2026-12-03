@@ -55,6 +55,7 @@ fn app_state(dir: &Path) -> AppState {
         tts_cache: Mutex::new(HashMap::new()),
         voice_sample_cache: Mutex::new(()),
         screen_peek: Default::default(),
+        aivis: Arc::default(),
         tokenizer_ready: false,
     }
 }

@@ -199,6 +199,8 @@ pub struct TtsConfig {
     #[serde(default = "default_true")]
     pub startup_greeting: bool,
     pub external_url: Option<String>,
+    #[serde(default)]
+    pub aivis: AivisConfig,
     #[serde(default = "default_true")]
     pub auto_emotion_style: bool,
     #[serde(default)]
@@ -229,12 +231,34 @@ impl Default for TtsConfig {
             preload_on_startup: true,
             startup_greeting: true,
             external_url: None,
+            aivis: AivisConfig::default(),
             auto_emotion_style: true,
             voice_rules: Vec::new(),
             cloud_base_url: None,
             cloud_api_key: None,
             cloud_model: None,
             cloud_voice: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct AivisConfig {
+    pub engine_dir: Option<String>,
+    pub auto_start: bool,
+    pub port: u16,
+    pub use_gpu: bool,
+}
+
+impl Default for AivisConfig {
+    fn default() -> Self {
+        Self {
+            engine_dir: None,
+            auto_start: false,
+            port: 10101,
+            use_gpu: false,
         }
     }
 }

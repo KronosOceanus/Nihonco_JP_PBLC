@@ -15,6 +15,7 @@ import {
   type TtsConfig_Serialize,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { AivisSpeechResources, aivisModelDropId, isAivmxPath } from "./AivisSpeechPanel";
 import { AvatarLibrary } from "./AvatarLibrary";
 import { DataTools, RecentLogs } from "./DataTools";
 import { MemorySettings } from "./MemorySettings";
@@ -308,13 +309,23 @@ export function SettingsPage() {
     }
 
     async function listenForDrops() {
+      let draggingResources = false;
+      const resourcePaths = (paths: string[]) => document.getElementById(aivisModelDropId)
+        ? paths.filter((path) => !isAivmxPath(path)) : paths;
       return getCurrentWebview().onDragDropEvent(({ payload }) => {
         if (!active) return;
-        if (payload.type === "enter" || payload.type === "over") {
-          setDropDragging(true);
+        if (payload.type === "enter") {
+          draggingResources = resourcePaths(payload.paths).length > 0;
+          setDropDragging(draggingResources);
+        } else if (payload.type === "over") {
+          setDropDragging(draggingResources);
         } else {
+          draggingResources = false;
           setDropDragging(false);
-          if (payload.type === "drop" && payload.paths.length > 0 && !importing) void importDropped(payload.paths);
+          if (payload.type === "drop" && !importing) {
+            const paths = resourcePaths(payload.paths);
+            if (paths.length) void importDropped(paths);
+          }
         }
       });
     }
@@ -843,6 +854,8 @@ export function SettingsPage() {
       {/* Leave enough space for the last anchor to reach the sticky navigation. */}
       <div className="min-h-[calc(100dvh-5.5rem)] [&>#resources]:scroll-mt-16">
         <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport} />
+        {ttsDraft && <AivisSpeechResources directory={ttsDraft.aivis.engineDir}
+          onDirectory={(engineDir) => setTtsDraft((draft) => draft && { ...draft, aivis: { ...draft.aivis, engineDir } })} />}
       </div>
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
