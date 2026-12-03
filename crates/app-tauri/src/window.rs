@@ -99,19 +99,18 @@ impl BubbleAnchorState {
 
 pub fn init_windows(app: &App) -> tauri::Result<()> {
     app.manage(PetDragState::default());
-    // Build WebView windows only after `app.manage(AppState)` has run so embedded frontend
-    // scripts can never race IPC commands (`get_config`, `get_app_health`) during startup.
-    let pet = ensure_window(app, "pet")?;
-    let settings = ensure_window(app, "settings")?;
-    let bubble = ensure_window(app, "bubble")?;
-    let path = app.path().app_config_dir()?.join("pet-window.state");
-
     let config = app
         .state::<AppState>()
         .core
         .get_config()
         .map_err(io::Error::other)?;
     app.manage(BubbleAnchorState::new(&config.pet_ui.bubble));
+    // Build WebView windows only after `AppState` and `BubbleAnchorState` are managed so
+    // embedded frontend mount hooks (`get_config`, `set_pet_toolbar_height`) can never race IPC.
+    let pet = ensure_window(app, "pet")?;
+    let settings = ensure_window(app, "settings")?;
+    let bubble = ensure_window(app, "bubble")?;
+    let path = app.path().app_config_dir()?.join("pet-window.state");
 
     if let Some(geometry) = Geometry::load(&path)? {
         geometry.restore(&pet)?;
@@ -280,11 +279,13 @@ pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn set_pet_toolbar_height(app: &AppHandle, height: f64) -> tauri::Result<()> {
     if height.is_finite() && height >= 0.0 {
-        let state = app.state::<BubbleAnchorState>();
+        let Some(state) = app.try_state::<BubbleAnchorState>() else {
+            return Ok(());
+        };
         if let Ok(mut stored) = state.toolbar_height_logical.lock() {
             *stored = height.min(1000.0);
         }
-        sync_bubble_to_pet(app)?;
+        let _ = sync_bubble_to_pet(app);
     }
     Ok(())
 }
