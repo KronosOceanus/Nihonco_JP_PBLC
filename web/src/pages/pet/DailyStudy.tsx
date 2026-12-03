@@ -326,11 +326,18 @@ function VocabStudyCard({ study, blocked, speak, speaking = false, onVoiceStudyA
       {(skill === "read" || skill === "speak") && <p className="pet-translation">{word.glossZh}</p>}
       {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
       {(skill === "read" || skill === "listen") && <div className="pet-study-actions">
-        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, { mode: "vocab" })}>
+        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
+          mode: "vocab",
+          expectedRuby: word.reading && word.reading !== word.word ? [{ text: word.word, reading: word.reading }] : undefined,
+        })}>
           {skill === "read" ? "播放示范音" : "播放题目"}
         </button>
         {skill === "listen" && <button type="button" disabled={busy || speaking}
-          onClick={() => speak(word.word, { mode: "vocab", speedScale: 0.75 })}>0.75× 慢速重播</button>}
+          onClick={() => speak(word.word, {
+            mode: "vocab",
+            speedScale: 0.75,
+            expectedRuby: word.reading && word.reading !== word.word ? [{ text: word.word, reading: word.reading }] : undefined,
+          })}>0.75× 慢速重播</button>}
       </div>}
       {visibleFeedback && <VocabFeedbackCard feedback={visibleFeedback} />}
       {feedback ? <div className="pet-study-actions">

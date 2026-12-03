@@ -1,31 +1,35 @@
 import { emitTo, listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type PointerEvent, type ReactNode } from "react";
 import { AvatarAudioPlayer, splitSpeech } from "../../avatar/audio_player";
-import type { AvatarController, AvatarFrameRates, AvatarReactionKind } from "../../avatar/controller";
+import type { AvatarController, AvatarEdgePeekSide, AvatarFrameRates, AvatarReactionKind } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
   commands,
   type AppConfig_Serialize,
   type AppMode,
+  type AsrStudyMode,
   type ChatTurnResponse_Serialize,
   type MicStatusDto,
   type PetUiConfig_Serialize,
+  type RubySpan,
   type ScenePresetDto,
   type ScreenPeekResponse,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { resolveBubbleThemeVars } from "../../theme/bubbleTheme";
 import {
   BUBBLE_CLOSED_EVENT,
   BUBBLE_CONTENT_EVENT,
   BUBBLE_INTERACTION_EVENT,
   BUBBLE_READY_EVENT,
+  BUBBLE_REPLAY_EVENT,
   BUBBLE_SPEAK_EVENT,
   type BubbleContentPayload,
   type BubbleInteractionPayload,
 } from "../bubble/bubbleProtocol";
-import { clamp, positionPetDialog } from "./dialogLayout";
-import { DailyStudyCard, useDailyStudy } from "./DailyStudy";
+import { clamp, computeBalancedMenuRows, positionPetDialog } from "./dialogLayout";
+import { DailyStudyCard, useDailyStudy, type StudySpeechOptions, type StudyVoiceMode } from "./DailyStudy";
 
 type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
 type ChatMode = Extract<AppMode, "chat" | "explain">;
@@ -36,6 +40,9 @@ interface Turn {
   mode: SpeechMode;
   requestedEnd: "submit" | "cancel" | null;
   micStart?: Promise<MicStatusDto>;
+  studyVoiceMode?: StudyVoiceMode;
+  studyResolve?: (text: string | null) => void;
+  studyReject?: (error: unknown) => void;
 }
 
 interface AvatarHit {
@@ -232,7 +239,9 @@ export function PetPage() {
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
   const autoPeek = useRef<() => void>(() => undefined);
   const speakFromBubble = useRef<(text: string) => void>(() => undefined);
+  const replayFromBubble = useRef<() => void>(() => undefined);
   const triggerTouch = useRef<(kind: AvatarReactionKind) => void>(() => undefined);
+  const wakeFromEdgePeekRef = useRef<() => void>(() => undefined);
   const latestBubblePayload = useRef<BubbleContentPayload>({ kind: "empty" });
   const prevBubbleActive = useRef(false);
   const bubbleSyncQueue = useRef(Promise.resolve());
@@ -249,8 +258,13 @@ export function PetPage() {
   const touchBusyRef = useRef(false);
   const touchCooldownUntilRef = useRef(0);
   const speakLockRef = useRef(false);
+  const autoPeekInFlightRef = useRef(false);
+  const autoPeekGenerationRef = useRef(0);
   const lastInteractionEndedAt = useRef(0);
   const bubbleInteractingRef = useRef(false);
+  const edgePeekSideRef = useRef<AvatarEdgePeekSide>(null);
+  const edgePeekHoverTimer = useRef(0);
+  const auxItemRefs = useRef<Record<string, HTMLElement | null>>({});
   const patTracker = useRef<{ lastX: number; lastDir: number; reversals: number; travel: number; startedAt: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [micWarmingUp, setMicWarmingUp] = useState(false);
@@ -258,6 +272,9 @@ export function PetPage() {
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [touchTtsBusy, setTouchTtsBusy] = useState(false);
   const [bubbleInteracting, setBubbleInteracting] = useState(false);
+  const [edgePeekSide, setEdgePeekSide] = useState<AvatarEdgePeekSide>(null);
+  const [menuMaxWidth, setMenuMaxWidth] = useState<number>(360);
+  const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
@@ -319,11 +336,17 @@ export function PetPage() {
     if (dialogFrame.current) return;
     dialogFrame.current = requestAnimationFrame(() => {
       dialogFrame.current = 0;
-      const panel = dialog.current;
       const viewport = host.current?.parentElement;
-      if (!panel?.childElementCount || !viewport) return;
+      if (!viewport) return;
       const bounds = viewport.getBoundingClientRect();
       const runtime = session.current;
+      const visible = runtime?.avatar.getVisibleBounds?.() ?? runtime?.avatar.getHeadBounds() ?? bounds;
+      if (bounds.width > 20) {
+        const capped = Math.round(Math.min(bounds.width - 10, Math.max(124, visible.width * 2.5)));
+        setMenuMaxWidth((prev) => (Math.abs(prev - capped) >= 2 ? capped : prev));
+      }
+      const panel = dialog.current;
+      if (!panel?.childElementCount) return;
       const head = runtime?.avatar.getHeadBounds() ?? bounds;
       panel.style.fontSize = "14px";
       panel.style.setProperty("--bubble-scale", "1");
@@ -338,6 +361,8 @@ export function PetPage() {
   }, [scheduleDialog]);
 
   useLayoutEffect(scheduleDialog, [config, resourceHint, showLlmSetup, mode, study.word, study.pattern, study.feedback, scheduleDialog]);
+
+  const bubbleReplaying = stage === "playing" || audioPlaying || touchTtsBusy;
 
   const bubblePayload = useMemo<BubbleContentPayload>(() => {
     if (studyMode) return { kind: "empty" };
@@ -355,6 +380,8 @@ export function PetPage() {
         ruby: furigana ? screenReply.ruby : undefined,
         vocabPicks: screenReply.vocabPicks.slice(0, 2),
         badge: "主动看屏",
+        canReplay: !!screenReply.speechText.trim(),
+        replaying: bubbleReplaying,
       };
     }
     if (reply) {
@@ -368,6 +395,8 @@ export function PetPage() {
         correction: reply.response.correction,
         showCorrection,
         badge: transcript ? `「${transcript}」` : undefined,
+        canReplay: !!reply.response.speechText.trim(),
+        replaying: bubbleReplaying,
       };
     }
     if (transcript) {
@@ -378,10 +407,12 @@ export function PetPage() {
         kind: "touch",
         replyJp: touchReaction.jp,
         replyZh: touchReaction.zh,
+        canReplay: !!touchReaction.jp.trim(),
+        replaying: bubbleReplaying,
       };
     }
     return { kind: "empty" };
-  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, config?.companionMode, furigana, transcript, touchReaction]);
+  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, config?.companionMode, furigana, transcript, touchReaction, bubbleReplaying]);
 
   useEffect(() => {
     latestBubblePayload.current = bubblePayload;
@@ -462,6 +493,9 @@ export function PetPage() {
       listen<{ text?: string }>(BUBBLE_SPEAK_EVENT, ({ payload }) => {
         const text = payload?.text?.trim();
         if (active && text) speakFromBubble.current(text);
+      }),
+      listen(BUBBLE_REPLAY_EVENT, () => {
+        if (active) replayFromBubble.current();
       }),
       listen("mic-warmup-ready", () => {
         if (active) setMicWarmingUp(false);
@@ -567,6 +601,7 @@ export function PetPage() {
         }
         if (runtime.turn?.stage === "recording") avatar.setExpression("listening");
         avatar.setOffsetY(runtime.offsetY);
+        avatar.setEdgePeek(edgePeekSideRef.current);
         fallback.dispose();
         runtime.avatar = avatar;
         avatar.setActive(runtime.player.playing || nativeDrag.current || !!avatarGesture.current ||
@@ -628,6 +663,9 @@ export function PetPage() {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);
         }
         if (!config.tts.startupGreeting) runtime.greetingWav = undefined;
+        if (config.petUi.edgePeekEnabled === false && edgePeekSideRef.current !== null) {
+          wakeFromEdgePeekRef.current();
+        }
         const { mode, cubismCorePath, live2dModelPath, scale } = config.avatar;
         const nextAvatar = JSON.stringify([mode, cubismCorePath, live2dModelPath, scale]);
         if (nextAvatar !== avatarKey) {
@@ -723,6 +761,20 @@ export function PetPage() {
           const onAvatar = !control && x >= 0 && y >= 0 && hitAvatar(runtime, container, x, y);
           setHover(!document.hidden && !menuOpen.current && onAvatar);
 
+          if (edgePeekSideRef.current !== null) {
+            if (onAvatar && !avatarGesture.current && !nativeDrag.current && !document.hidden) {
+              if (!edgePeekHoverTimer.current) {
+                edgePeekHoverTimer.current = window.setTimeout(() => {
+                  edgePeekHoverTimer.current = 0;
+                  wakeFromEdgePeekRef.current();
+                }, 220);
+              }
+            } else if (edgePeekHoverTimer.current) {
+              window.clearTimeout(edgePeekHoverTimer.current);
+              edgePeekHoverTimer.current = 0;
+            }
+          }
+
           // Gentle left-right stroke over the head triggers a headpat reaction ("摸头杀").
           const touchEnabled = runtime.config?.petUi.touchInteractionEnabled ?? true;
           if (touchEnabled && onAvatar && !avatarGesture.current && !menuOpen.current && !document.hidden) {
@@ -786,6 +838,8 @@ export function PetPage() {
       runtime.alive = false;
       session.current = null;
       clearTimeout(timer);
+      clearTimeout(edgePeekHoverTimer.current);
+      edgePeekHoverTimer.current = 0;
       dialogObserver.disconnect();
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
@@ -824,6 +878,8 @@ export function PetPage() {
 
     // Do not interrupt an active recording/chat turn or overwrite a study card.
     if (runtime.turn || studyMode) return;
+    // Cancel any silent background auto-peek in flight so it cannot overwrite touch interaction.
+    autoPeekGenerationRef.current++;
 
     // State-driven lock: while synthesizing or playing previous touch voice, or within
     // the short post-playback quiet cooldown, keep current bubble & audio intact.
@@ -850,6 +906,7 @@ export function PetPage() {
           mode: "chat",
           sceneId: null,
           expression: reaction.expression,
+          useCache: true,
         });
         const speech = await commands.synthesizeTts(req);
         if (
@@ -911,7 +968,10 @@ export function PetPage() {
         try {
           if (runtime.player.unlocked || await runtime.player.tryStartupUnlock()) {
             if (isCurrent(runtime, turn)) {
-              await playSpeech(runtime, turn, preset.openingJa, "happy", preset.id);
+              await playSpeech(runtime, turn, preset.openingJa, "happy", {
+                sceneIdOverride: preset.id,
+                expectedRuby: ruby,
+              });
             }
           }
         } catch (failure) {
@@ -928,6 +988,7 @@ export function PetPage() {
   }
 
   function beginTurn(runtime: Session, turn: Turn, text = "") {
+    autoPeekGenerationRef.current++;
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
     setResourceHint(undefined);
@@ -957,10 +1018,20 @@ export function PetPage() {
     });
   }
 
-  async function startRecording(): Promise<void> {
+  async function startRecording(studyCapture?: {
+    voiceMode: StudyVoiceMode;
+    resolve: (text: string | null) => void;
+    reject: (error: unknown) => void;
+  }): Promise<void> {
     const runtime = session.current;
-    if (!runtime?.config || micWarmingUp || runtime.clearing || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) return;
-    if (studyMode && !canRecordStudy) return;
+    if (!runtime?.config || micWarmingUp || runtime.clearing || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
+      studyCapture?.resolve(null);
+      return;
+    }
+    if (studyMode && !canRecordStudy) {
+      studyCapture?.resolve(null);
+      return;
+    }
     const isCloudAsr = runtime.config.asr.providerMode === "cloudAi";
     const voiceReady = isCloudAsr
       ? Promise.resolve()
@@ -970,18 +1041,36 @@ export function PetPage() {
     if (!studyMode && !runtime.config.llm.apiKey.trim()) {
       setShowLlmSetup(true);
       void voiceReady.catch((failure) => { if (runtime.alive) reportVoiceFailure(failure); });
+      studyCapture?.resolve(null);
       return;
     }
     const unlock = runtime.player.unlock();
     const micStart = voiceReady.then(() =>
       withTimeout(commands.startMicRecording(), MIC_START_TIMEOUT_MS, "连接麦克风超时，请检查录音设备后重试"),
     );
-    const turn: Turn = { stage: "starting", mode, requestedEnd: null, micStart };
+    const inferredStudyVoiceMode: StudyVoiceMode | undefined = studyCapture?.voiceMode
+      ?? (mode === "pattern"
+        ? "jpKana"
+        : mode === "vocab"
+          ? (study.word?.activeSkill === "listen" ? "zhMeaning" : "jpKana")
+          : undefined);
+    const turn: Turn = {
+      stage: "starting",
+      mode,
+      requestedEnd: null,
+      micStart,
+      studyVoiceMode: inferredStudyVoiceMode,
+      studyResolve: studyCapture?.resolve,
+      studyReject: studyCapture?.reject,
+    };
     beginTurn(runtime, turn);
     runtime.avatar.setExpression("listening");
     try {
       await Promise.all([unlock, micStart]);
-      if (!isCurrent(runtime, turn)) return;
+      if (!isCurrent(runtime, turn)) {
+        turn.studyResolve?.(null);
+        return;
+      }
       setTurnStage(turn, "recording");
       if (turn.requestedEnd) void finishRecording(turn.requestedEnd);
     } catch (failure) {
@@ -989,10 +1078,20 @@ export function PetPage() {
         if (isCurrent(runtime, turn)) return commands.cancelMicRecording();
       }, () => undefined).catch(console.error);
       if (!isCurrent(runtime, turn)) return;
-      reportVoiceFailure(failure);
+      if (turn.studyReject) {
+        turn.studyReject(failure);
+      } else {
+        reportVoiceFailure(failure);
+      }
       runtime.avatar.setExpression("neutral");
       endTurn(runtime);
     }
+  }
+
+  function captureStudyVoice(voiceMode: StudyVoiceMode): Promise<string | null> {
+    return new Promise<string | null>((resolve, reject) => {
+      void startRecording({ voiceMode, resolve, reject });
+    });
   }
 
   async function finishRecording(action: "submit" | "cancel" = "submit"): Promise<void> {
@@ -1005,6 +1104,7 @@ export function PetPage() {
         setTurnStage(turn, "processing");
         await completeTurn(runtime, turn, async () => {
           await commands.cancelMicRecording().catch(() => undefined);
+          turn.studyResolve?.(null);
           if (isCurrent(runtime, turn)) runtime.avatar.setExpression("neutral");
         });
         return;
@@ -1017,24 +1117,52 @@ export function PetPage() {
     await completeTurn(runtime, turn, async () => {
       if (action === "cancel") {
         await commands.cancelMicRecording();
+        turn.studyResolve?.(null);
         if (isCurrent(runtime, turn)) runtime.avatar.setExpression("neutral");
         return;
       }
+      const studyModeOption: AsrStudyMode = turn.studyVoiceMode
+        ?? (turn.mode === "pattern"
+          ? "jpKana"
+          : turn.mode === "vocab"
+            ? (study.word?.activeSkill === "listen" ? "zhMeaning" : "jpKana")
+            : "none");
+      const language = studyModeOption === "zhMeaning"
+        ? "zh"
+        : studyModeOption === "jpKana"
+          ? "ja"
+          : config.asr.language;
       const recording = await withTimeout(
         commands.stopMicAndTranscribe({
-          language: turn.mode === "vocab" ? "zh" : turn.mode === "pattern" ? "ja" : config.asr.language,
+          language,
           translate: false,
+          studyMode: studyModeOption,
         }),
         TRANSCRIBE_TIMEOUT_MS,
         "语音转写超时，请稍后重试或检查语音识别设置",
       );
-      if (!isCurrent(runtime, turn)) return;
+      if (!isCurrent(runtime, turn)) {
+        turn.studyResolve?.(null);
+        return;
+      }
       const { asr } = recording;
       if (asr.backend.kind === "mock") await reportUnavailableVoice("whisperModel");
       whisperWarmed.current = true;
-      if (!asr.text.trim()) throw new Error("没有识别到内容，请再试一次");
-      if (turn.mode === "vocab" || turn.mode === "pattern") {
-        study.setAnswer(asr.text.trim());
+      const trimmed = asr.text.trim();
+      if (turn.studyResolve) {
+        runtime.avatar.setExpression("neutral");
+        turn.studyResolve(trimmed || null);
+        return;
+      }
+      if (!trimmed) throw new Error("没有识别到内容，请再试一次");
+      if (turn.mode === "vocab") {
+        study.setAnswer(trimmed);
+        runtime.avatar.setExpression("neutral");
+        if (study.word && (study.word.activeSkill === "read" || study.word.activeSkill === "speak")) {
+          void study.submit("answer", { text: trimmed, fromVoice: true });
+        }
+      } else if (turn.mode === "pattern") {
+        study.setAnswer(trimmed);
         runtime.avatar.setExpression("neutral");
       } else {
         setAsrElapsedMs(asr.elapsedMs);
@@ -1074,7 +1202,9 @@ export function PetPage() {
     wakeAvatar(runtime);
     runtime.avatar.setExpression(response.expression ?? "neutral");
     runtime.avatar.playMotion("greet");
-    await playSpeech(runtime, turn, response.speechText, response.expression);
+    await playSpeech(runtime, turn, response.speechText, response.expression, {
+      expectedRuby: response.ruby,
+    });
   }
 
   async function peekScreen(auto: boolean) {
@@ -1088,6 +1218,7 @@ export function PetPage() {
       touchBusyRef.current ||
       study.submitting ||
       (auto && (
+        autoPeekInFlightRef.current ||
         studyMode ||
         bubbleInteractingRef.current ||
         performance.now() - lastInteractionEndedAt.current < AUTO_PEEK_QUIET_MS
@@ -1095,17 +1226,68 @@ export function PetPage() {
     ) {
       return;
     }
+
+    // Automatic screen peek runs silently in the background without locking controls,
+    // without showing a "正在看屏幕…" bubble, and without turning the voice button into "思考中…".
+    if (auto) {
+      const gen = ++autoPeekGenerationRef.current;
+      autoPeekInFlightRef.current = true;
+      try {
+        const response = await commands.captureAndPeekScreen(null, true);
+        if (
+          !runtime.alive ||
+          !response ||
+          autoPeekGenerationRef.current !== gen ||
+          runtime.turn ||
+          runtime.clearing ||
+          touchBusyRef.current ||
+          runtime.player.playing ||
+          studyMode ||
+          bubbleInteractingRef.current
+        ) {
+          return;
+        }
+        setTranscript("");
+        setReply(undefined);
+        setTouchReaction(undefined);
+        setScreenReply(response);
+        wakeAvatar(runtime);
+        runtime.avatar.setExpression(response.expression ?? "neutral");
+        runtime.avatar.playMotion("greet");
+        if (runtime.player.unlocked || await runtime.player.tryStartupUnlock().catch(() => false)) {
+          if (!runtime.alive || runtime.turn || autoPeekGenerationRef.current !== gen) return;
+          const playTurn: Turn = { stage: "playing", mode: "screenPeek", requestedEnd: null };
+          runtime.turn = playTurn;
+          setStage("playing");
+          try {
+            await playSpeech(runtime, playTurn, response.speechText, response.expression, {
+              expectedRuby: response.ruby,
+            });
+          } catch {
+            // Silent auto-peek speech failure leaves bubble visible without intrusive errors.
+          } finally {
+            if (isCurrent(runtime, playTurn)) endTurn(runtime);
+          }
+        }
+      } catch {
+        // Silent auto-peek discards background errors.
+      } finally {
+        autoPeekInFlightRef.current = false;
+      }
+      return;
+    }
+
+    // Manual screen peek shows the "正在看屏幕…" feedback bubble and occupies the active turn.
+    autoPeekGenerationRef.current++;
     const turn: Turn = { stage: "processing", mode: "screenPeek", requestedEnd: null };
     runtime.turn = turn;
     setStage(turn.stage);
-    const audioReady = auto ? undefined : runtime.player.tryStartupUnlock().catch(() => false);
+    const audioReady = runtime.player.tryStartupUnlock().catch(() => false);
     try {
-      if (!auto) {
-        setError("");
-        setPeeking(true);
-      }
+      setError("");
+      setPeeking(true);
       if (!isCurrent(runtime, turn)) return;
-      const response = await commands.captureAndPeekScreen(null, auto);
+      const response = await commands.captureAndPeekScreen(null, false);
       if (!isCurrent(runtime, turn) || !response) return;
       setPeeking(false);
       setTranscript("");
@@ -1115,11 +1297,15 @@ export function PetPage() {
       wakeAvatar(runtime);
       runtime.avatar.setExpression(response.expression ?? "neutral");
       runtime.avatar.playMotion("greet");
-      if (runtime.player.unlocked || await (audioReady ?? runtime.player.tryStartupUnlock())) {
-        if (isCurrent(runtime, turn)) await playSpeech(runtime, turn, response.speechText, response.expression);
+      if (runtime.player.unlocked || await audioReady) {
+        if (isCurrent(runtime, turn)) {
+          await playSpeech(runtime, turn, response.speechText, response.expression, {
+            expectedRuby: response.ruby,
+          });
+        }
       }
     } catch (failure) {
-      if (!auto && isCurrent(runtime, turn)) reportVoiceFailure(failure);
+      if (isCurrent(runtime, turn)) reportVoiceFailure(failure);
     } finally {
       if (isCurrent(runtime, turn)) {
         setPeeking(false);
@@ -1128,16 +1314,55 @@ export function PetPage() {
     }
   }
 
+  async function replayCurrentBubble() {
+    const runtime = session.current;
+    if (
+      !runtime?.config ||
+      !ready ||
+      stage !== "idle" ||
+      audioPlaying ||
+      touchTtsBusy ||
+      speakLockRef.current ||
+      runtime.turn ||
+      studyMode
+    ) {
+      return;
+    }
+    if (screenReply && screenReply.speechText.trim()) {
+      await speakWord(screenReply.speechText, "screenPeek", {
+        expression: screenReply.expression,
+        expectedRuby: screenReply.ruby,
+      });
+    } else if (reply && reply.response.speechText.trim()) {
+      await speakWord(reply.response.speechText, reply.mode, {
+        expression: reply.response.expression,
+        expectedRuby: reply.response.ruby,
+      });
+    } else if (touchReaction && touchReaction.jp.trim()) {
+      await speakWord(touchReaction.jp, "chat", {
+        expression: touchReaction.expression,
+        useCache: true,
+        preserveTouchBubble: true,
+      });
+    }
+  }
+
   useLayoutEffect(() => {
     autoPeek.current = () => void peekScreen(true);
     speakFromBubble.current = (text) => void speakWord(text, "screenPeek");
+    replayFromBubble.current = () => void replayCurrentBubble();
     triggerTouch.current = (kind) => handleTouchReaction(kind);
+    wakeFromEdgePeekRef.current = () => void restoreFromEdgePeek();
   });
 
   async function speakWord(
     text: string,
     speechMode: SpeechMode,
-    options?: { instructionOverride?: string },
+    options?: StudySpeechOptions & {
+      expression?: string | null;
+      useCache?: boolean;
+      preserveTouchBubble?: boolean;
+    },
   ) {
     const runtime = session.current;
     if (
@@ -1152,13 +1377,26 @@ export function PetPage() {
     speakLockRef.current = true;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null };
-    beginTurn(runtime, turn);
-    runtime.avatar.setExpression("neutral");
+    if (options?.preserveTouchBubble) {
+      autoPeekGenerationRef.current++;
+      runtime.turn = turn;
+      runtime.player.stop();
+      wakeAvatar(runtime);
+      setStage("playing");
+    } else {
+      beginTurn(runtime, turn);
+    }
+    runtime.avatar.setExpression(options?.expression ?? "neutral");
     try {
       await completeTurn(runtime, turn, async () => {
         await unlock;
         if (isCurrent(runtime, turn)) {
-          await playSpeech(runtime, turn, text, null, undefined, options?.instructionOverride);
+          await playSpeech(runtime, turn, text, options?.expression ?? null, {
+            instructionOverride: options?.instructionOverride,
+            expectedRuby: options?.expectedRuby,
+            speedScale: options?.speedScale,
+            useCache: options?.useCache,
+          });
         }
       });
     } finally {
@@ -1171,12 +1409,17 @@ export function PetPage() {
     turn: Turn,
     text: string,
     expression: string | null = null,
-    sceneIdOverride?: string | null,
-    instructionOverride?: string,
+    options?: {
+      sceneIdOverride?: string | null;
+      instructionOverride?: string;
+      expectedRuby?: RubySpan[];
+      speedScale?: number;
+      useCache?: boolean;
+    },
   ) {
     const sentences = splitSpeech(text);
     if (!sentences.length) return;
-    const sceneId = sceneIdOverride !== undefined ? sceneIdOverride : activeScene;
+    const sceneId = options?.sceneIdOverride !== undefined ? options.sceneIdOverride : activeScene;
 
     setTurnStage(turn, "playing");
     await runtime.player.playSequence(sentences, async (sentence) => {
@@ -1185,8 +1428,15 @@ export function PetPage() {
         mode: turn.mode,
         sceneId,
         expression,
-        instructionOverride: instructionOverride ?? null,
+        instructionOverride: options?.instructionOverride ?? null,
+        // Always forward authoritative expectedRuby regardless of UI furigana visibility toggle.
+        expectedRuby: options?.expectedRuby && options.expectedRuby.length > 0 ? options.expectedRuby : null,
+        useCache: options?.useCache ?? false,
       });
+      if (options?.speedScale !== undefined && Number.isFinite(options.speedScale)) {
+        const baseSpeed = request.speedScale ?? runtime.config?.tts.speedScale ?? 1.0;
+        request.speedScale = clamp(baseSpeed * options.speedScale, 0.5, 2.0);
+      }
       return synthesizeSpeech(runtime, request);
     });
   }
@@ -1196,7 +1446,11 @@ export function PetPage() {
       await work();
     } catch (failure) {
       if (!isCurrent(runtime, turn)) return;
-      reportVoiceFailure(failure);
+      if (turn.studyReject) {
+        turn.studyReject(failure);
+      } else {
+        reportVoiceFailure(failure);
+      }
       runtime.avatar.setExpression("neutral");
     } finally {
       if (isCurrent(runtime, turn)) endTurn(runtime);
@@ -1272,6 +1526,69 @@ export function PetPage() {
     }
   }
 
+  function setEdgePeekState(side: AvatarEdgePeekSide) {
+    edgePeekSideRef.current = side;
+    setEdgePeekSide(side);
+    session.current?.avatar.setEdgePeek?.(side);
+    if (side === null && edgePeekHoverTimer.current) {
+      window.clearTimeout(edgePeekHoverTimer.current);
+      edgePeekHoverTimer.current = 0;
+    }
+  }
+
+  async function evaluateEdgePeekAfterDrag() {
+    const runtime = session.current;
+    if (!runtime?.alive) return;
+    const enabled = runtime.config?.petUi.edgePeekEnabled ?? true;
+    if (!enabled) {
+      setEdgePeekState(null);
+      return;
+    }
+    try {
+      const bounds = await commands.getPetMonitorBounds();
+      if (!runtime.alive) return;
+      const { workX, workWidth, petX, petY, petWidth } = bounds;
+      if (workX === null || workWidth === null || petX === null || petY === null || petWidth === null) return;
+      const leftOverhang = workX - petX;
+      const rightOverhang = (petX + petWidth) - (workX + workWidth);
+      const threshold = petWidth * 0.22;
+      if (leftOverhang >= threshold) {
+        const snapX = workX - petWidth * 0.45;
+        await commands.setPetPosition(snapX, petY);
+        if (runtime.alive) setEdgePeekState("left");
+      } else if (rightOverhang >= threshold) {
+        const snapX = workX + workWidth - petWidth * 0.55;
+        await commands.setPetPosition(snapX, petY);
+        if (runtime.alive) setEdgePeekState("right");
+      } else if (edgePeekSideRef.current !== null) {
+        setEdgePeekState(null);
+      }
+    } catch {
+      // Best-effort edge peek; ignore transient monitor query failures.
+    }
+  }
+
+  async function restoreFromEdgePeek() {
+    const side = edgePeekSideRef.current;
+    const runtime = session.current;
+    if (!side || !runtime?.alive) return;
+    setEdgePeekState(null);
+    try {
+      const bounds = await commands.getPetMonitorBounds();
+      if (!runtime.alive) return;
+      const { workX, workWidth, petY, petWidth } = bounds;
+      if (workX === null || workWidth === null || petY === null || petWidth === null) return;
+      const restoreX = side === "left"
+        ? workX + 8
+        : workX + workWidth - petWidth - 8;
+      await commands.setPetPosition(restoreX, petY);
+      wakeAvatar(runtime);
+      runtime.avatar.playMotion("greet");
+    } catch {
+      // Best-effort restore.
+    }
+  }
+
   function onAvatarMove(event: PointerEvent<HTMLElement>) {
     const gesture = avatarGesture.current;
     if (gesture?.pointerId !== event.pointerId) return;
@@ -1281,12 +1598,19 @@ export function PetPage() {
     if (gesture.button === 0) {
       avatarGesture.current = null;
       nativeDrag.current = true;
+      if (edgePeekHoverTimer.current) {
+        window.clearTimeout(edgePeekHoverTimer.current);
+        edgePeekHoverTimer.current = 0;
+      }
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
       void commands.beginPetDrag(gesture.x * gesture.ratio, gesture.y * gesture.ratio)
         .catch((failure) => setError(errorMessage(failure)))
-        .finally(() => { nativeDrag.current = false; });
+        .finally(() => {
+          nativeDrag.current = false;
+          void evaluateEdgePeekAfterDrag();
+        });
     } else if (session.current) {
       setAvatarOffset(session.current, gesture.startOffset + dy / gesture.viewportHeight);
     }
@@ -1309,6 +1633,10 @@ export function PetPage() {
       if (gesture.dragging) void saveAvatarOffset(runtime);
       else void showAvatarMenu();
     } else if (!gesture.dragging) {
+      if (edgePeekSideRef.current !== null) {
+        void restoreFromEdgePeek();
+        return;
+      }
       if (runtime.config?.petUi.touchInteractionEnabled ?? true) {
         const now = performance.now();
         pokeTimestamps.current = pokeTimestamps.current.filter((at) => now - at < POKE_WINDOW_MS);
@@ -1391,6 +1719,113 @@ export function PetPage() {
   const answer = studyMode ? study.answer : input;
   const canSubmit = canStartTurn && !!answer.trim() && (!studyMode || canRecordStudy);
   const grammarActive = mode === "explain" || config?.companionMode === "studyOnly";
+  const studyThemeStyle = useMemo(
+    () => resolveBubbleThemeVars(config?.petUi.bubble ?? {}) as CSSProperties,
+    [config?.petUi.bubble],
+  );
+
+  // Build visible auxiliary menu items in visual order so balanced multi-row partitioning matches
+  // the actual rendered order (including studyOnly priority) with fresh click handlers every render.
+  const auxItems: Array<{ id: string; fallbackWidth: number; learning?: boolean; node: ReactNode }> = [];
+  if (expanded && menu) {
+    const bindRef = (id: string) => (el: HTMLElement | null) => {
+      auxItemRefs.current[id] = el;
+    };
+    if (!chatOnly && menu.showModeToggle) {
+      auxItems.push({
+        id: "modeToggle",
+        fallbackWidth: 74,
+        node: <button key="modeToggle" ref={bindRef("modeToggle")} type="button" data-pet-control
+          disabled={modeLocked || config?.companionMode === "studyOnly"}
+          aria-label="语法纠错开关" aria-pressed={grammarActive}
+          title="开启后会自动指出日语语法/助词问题并弹出纠错卡片"
+          onClick={() => chooseMode(mode === "explain" ? "chat" : "explain")}>
+          语法纠错
+        </button>,
+      });
+    }
+    if (menu.showSceneButton) {
+      auxItems.push({
+        id: "scene",
+        fallbackWidth: 92,
+        node: <select key="scene" ref={bindRef("scene")} className="pet-scene" data-pet-control aria-label="对话场景"
+          title={scene ? `${scene.titleJa} · ${scene.descriptionZh}` : "对话场景"}
+          value={activeScene ?? ""} disabled={!canStartTurn || !scenes.length}
+          onChange={(event) => void changeScene(event.target.value)}>
+          <option value="">自由对话</option>
+          {scenes.map((preset) => <option key={preset.id} value={preset.id}>{preset.titleZh}</option>)}
+        </select>,
+      });
+    }
+    if (!chatOnly && menu.showVocabButton) {
+      auxItems.push({
+        id: "vocab",
+        fallbackWidth: 50,
+        learning: true,
+        node: <button key="vocab" ref={bindRef("vocab")} type="button" className="pet-learning" data-pet-control
+          disabled={modeLocked} aria-pressed={mode === "vocab"}
+          onClick={() => chooseMode(mode === "vocab" ? "chat" : "vocab")}>单词</button>,
+      });
+    }
+    if (!chatOnly && menu.showPatternButton) {
+      auxItems.push({
+        id: "pattern",
+        fallbackWidth: 50,
+        learning: true,
+        node: <button key="pattern" ref={bindRef("pattern")} type="button" className="pet-learning" data-pet-control
+          disabled={modeLocked} aria-pressed={mode === "pattern"}
+          onClick={() => chooseMode(mode === "pattern" ? "chat" : "pattern")}>句型</button>,
+      });
+    }
+    if (menu.showScreenPeekButton) {
+      auxItems.push({
+        id: "screenPeek",
+        fallbackWidth: 50,
+        node: <button key="screenPeek" ref={bindRef("screenPeek")} type="button" data-pet-control title="看一眼屏幕"
+          disabled={!canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>,
+      });
+    }
+    if (menu.showTextInputButton) {
+      auxItems.push({
+        id: "textInput",
+        fallbackWidth: 74,
+        node: <button key="textInput" ref={bindRef("textInput")} type="button" data-pet-control aria-expanded={textOpen}
+          onClick={() => setTextOpen(!textOpen)}>文字输入</button>,
+      });
+    }
+    if (menu.showSettingsButton) {
+      auxItems.push({
+        id: "settings",
+        fallbackWidth: 50,
+        node: <button key="settings" ref={bindRef("settings")} type="button" data-pet-control onClick={() =>
+          void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)))}>设置</button>,
+      });
+    }
+    if (config?.companionMode === "studyOnly") {
+      auxItems.sort((a, b) => Number(!!b.learning) - Number(!!a.learning));
+    }
+  }
+
+  const auxIdsKey = auxItems.map((item) => item.id).join(",");
+  useLayoutEffect(() => {
+    if (!auxItems.length) return;
+    const measured: Record<string, number> = {};
+    let changed = false;
+    for (const item of auxItems) {
+      const el = auxItemRefs.current[item.id];
+      const w = el ? Math.ceil(el.scrollWidth) : item.fallbackWidth;
+      measured[item.id] = Math.max(36, w);
+      if (Math.abs((auxWidths[item.id] ?? 0) - measured[item.id]) >= 2) changed = true;
+    }
+    if (changed) setAuxWidths(measured);
+  }, [auxIdsKey, activeScene, menuMaxWidth]);
+
+  const balancedRowIndices = useMemo(() => {
+    if (!auxItems.length) return [] as number[][];
+    const widths = auxItems.map((item) => auxWidths[item.id] ?? item.fallbackWidth);
+    return computeBalancedMenuRows(widths, menuMaxWidth, 4);
+  }, [auxIdsKey, auxWidths, menuMaxWidth]);
+  const balancedAuxRows = balancedRowIndices.map((indices) => indices.map((idx) => auxItems[idx]).filter(Boolean));
 
   useLayoutEffect(() => {
     onPushToTalk.current = (pressed) => {
@@ -1452,6 +1887,7 @@ export function PetPage() {
         <div ref={host} className="pet-avatar" aria-label="桌宠立绘，左键轻点互动或拖窗，轻抚头部摸头，右键上下移动立绘，滚轮缩放" />
         <div ref={dialog} className="pet-dialog" data-pet-control
           style={{
+            ...studyThemeStyle,
             "--bubble-opacity": clamp(config?.petUi.bubble.opacity ?? 0.94, 0.35, 1),
           } as CSSProperties}>
           {resourceHint && <div role="status">
@@ -1473,19 +1909,23 @@ export function PetPage() {
               study={study}
               blocked={!canStartTurn}
               speaking={stage === "playing" || audioPlaying || touchTtsBusy}
+              furigana={furigana}
+              themeStyle={studyThemeStyle}
+              onVoiceStudyAnswer={captureStudyVoice}
+              voiceBusy={stage === "starting" || stage === "recording" || stage === "processing"}
               speak={(text, options) => void speakWord(text, options?.mode ?? studyMode, options)}
             />
           )}
         </div>
       </div>
-      {expanded && menu.showTextInputButton && textOpen && (
-        <form className="pet-chat-input" data-pet-control onSubmit={(event) => void submitText(event)}>
+      {expanded && menu.showTextInputButton && textOpen && edgePeekSide === null && (
+        <form className="pet-chat-input" data-pet-control style={{ maxWidth: `${menuMaxWidth}px` }} onSubmit={(event) => void submitText(event)}>
           <label className="pet-furigana">
             <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
           </label>
           {!studyMode && <button type="button" disabled={!canStartTurn} onClick={() => void clearHistory()}>清空上下文</button>}
           <input autoFocus aria-label={studyMode ? "练习答案" : "对话输入"}
-            placeholder={studyMode === "vocab" ? "中文释义" : studyMode === "pattern" ? "用这个句型造句" : "日语或中文"}
+            placeholder={studyMode === "vocab" ? "中文释义或假名" : studyMode === "pattern" ? "用这个句型造句" : "日语或中文"}
             value={answer} disabled={!!studyMode && !canRecordStudy}
             onChange={(event) => studyMode ? study.setAnswer(event.target.value) : setInput(event.target.value)} />
           <button type="submit" disabled={!canSubmit}>{studyMode ? "提交" : "发送"}</button>
@@ -1493,35 +1933,22 @@ export function PetPage() {
             onClick={() => void study.submit("skip")}>跳过</button>}
         </form>
       )}
-      <div className="pet-toolbar" aria-label="桌宠菜单" data-study={config?.companionMode === "studyOnly"}>
-        {expanded && <div className="pet-toolbar-aux">
-          {!chatOnly && menu.showModeToggle && <button type="button" data-pet-control
-            disabled={modeLocked || config?.companionMode === "studyOnly"}
-            aria-label="语法纠错开关" aria-pressed={grammarActive}
-            title="开启后会自动指出日语语法/助词问题并弹出纠错卡片"
-            onClick={() => chooseMode(mode === "explain" ? "chat" : "explain")}>
-            语法纠错
-          </button>}
-          {menu.showSceneButton && <select className="pet-scene" data-pet-control aria-label="对话场景"
-            title={scene ? `${scene.titleJa} · ${scene.descriptionZh}` : "对话场景"}
-            value={activeScene ?? ""} disabled={!canStartTurn || !scenes.length}
-            onChange={(event) => void changeScene(event.target.value)}>
-            <option value="">自由对话</option>
-            {scenes.map((preset) => <option key={preset.id} value={preset.id}>{preset.titleZh}</option>)}
-          </select>}
-          {!chatOnly && menu.showVocabButton && <button type="button" className="pet-learning" data-pet-control
-            disabled={modeLocked} aria-pressed={mode === "vocab"}
-            onClick={() => chooseMode(mode === "vocab" ? "chat" : "vocab")}>单词</button>}
-          {!chatOnly && menu.showPatternButton && <button type="button" className="pet-learning" data-pet-control
-            disabled={modeLocked} aria-pressed={mode === "pattern"}
-            onClick={() => chooseMode(mode === "pattern" ? "chat" : "pattern")}>句型</button>}
-          {menu.showScreenPeekButton && <button type="button" data-pet-control title="看一眼屏幕"
-            disabled={!canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>}
-          {menu.showTextInputButton && <button type="button" data-pet-control aria-expanded={textOpen}
-            onClick={() => setTextOpen(!textOpen)}>文字输入</button>}
-          {menu.showSettingsButton && <button type="button" data-pet-control onClick={() =>
-            void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)))}>设置</button>}
-        </div>}
+      <div
+        className="pet-toolbar"
+        aria-label="桌宠菜单"
+        data-study={config?.companionMode === "studyOnly"}
+        data-edge-peek={edgePeekSide !== null}
+        style={{ maxWidth: `${menuMaxWidth}px` }}
+      >
+        {expanded && balancedAuxRows.length > 0 && (
+          <div className="pet-toolbar-aux">
+            {balancedAuxRows.map((row, rowIndex) => (
+              <div key={rowIndex} className="pet-toolbar-aux-row">
+                {row.map((item) => item.node)}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="pet-toolbar-main">
           <button
             type="button"

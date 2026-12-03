@@ -1,4 +1,4 @@
-import type { AvatarController, AvatarReactionKind, AvatarZone } from "./controller";
+import type { AvatarController, AvatarEdgePeekSide, AvatarReactionKind, AvatarZone } from "./controller";
 
 // Original, project-owned vector art. The face layers share a single painted silhouette.
 const artwork = `
@@ -44,6 +44,7 @@ const artwork = `
 export class FallbackSpriteAvatar implements AvatarController {
   private svg: SVGSVGElement | null = null;
   private offsetY = 0;
+  private edgePeek: AvatarEdgePeekSide = null;
   private expression = "neutral";
   private tapTimer = 0;
   private sway: Animation | undefined;
@@ -82,11 +83,32 @@ export class FallbackSpriteAvatar implements AvatarController {
 
   setOffsetY(offsetY: number): void {
     this.offsetY = offsetY;
-    if (this.svg) this.svg.style.transform = `translateY(${offsetY * 100}%)`;
+    this.applyTransform();
+  }
+
+  setEdgePeek(side: AvatarEdgePeekSide): void {
+    this.edgePeek = side;
+    this.applyTransform();
+  }
+
+  private applyTransform(): void {
+    if (!this.svg) return;
+    this.svg.style.transition = "transform 220ms ease-out";
+    if (this.edgePeek === "left") {
+      this.svg.style.transform = `translateY(${this.offsetY * 100}%) translateX(-10%) rotate(11deg)`;
+    } else if (this.edgePeek === "right") {
+      this.svg.style.transform = `translateY(${this.offsetY * 100}%) translateX(10%) rotate(-11deg)`;
+    } else {
+      this.svg.style.transform = `translateY(${this.offsetY * 100}%)`;
+    }
   }
 
   getHeadBounds(): DOMRectReadOnly | null {
     return this.svg?.querySelector("[data-head-bounds]")?.getBoundingClientRect() ?? null;
+  }
+
+  getVisibleBounds(): DOMRectReadOnly | null {
+    return this.svg?.firstElementChild?.getBoundingClientRect() ?? this.svg?.getBoundingClientRect() ?? null;
   }
 
   hitZone(clientX: number, clientY: number): AvatarZone {

@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Application, Rectangle, Renderer } from "pixi.js";
 import type { Live2DModel } from "pixi-live2d-display/cubism4";
-import type { AvatarController, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
+import type { AvatarController, AvatarEdgePeekSide, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
 
 interface TouchImpulse {
   kind: AvatarReactionKind;
@@ -143,7 +143,10 @@ export class Live2dAvatar implements AvatarController {
   private pixel = new Uint8Array(4);
   private lookTarget = { x: 0, y: 0 };
   private offsetY = 0;
+  private baseX = 0;
   private baseY = 0;
+  private edgePeek: AvatarEdgePeekSide = null;
+  private visibleBounds: DOMRectReadOnly | null = null;
   private headBounds: DOMRectReadOnly | null = null;
   private motionGroups: string[] = [];
   private expressionNames: string[] = [];
@@ -201,11 +204,16 @@ export class Live2dAvatar implements AvatarController {
       });
       const artwork = silhouette ?? new pixi.Rectangle(0, 0, internal.originalWidth, internal.originalHeight);
       const layout = internal.localTransform;
+      const visX = layout.tx + artwork.x * layout.a;
+      const visY = layout.ty + artwork.y * layout.d;
+      const visW = Math.max(1, artwork.width * layout.a);
+      const visH = Math.max(1, artwork.height * layout.d);
+      this.visibleBounds = new DOMRect(visX, visY, visW, visH);
       this.headBounds = new DOMRect(
-        layout.tx + (artwork.x + artwork.width * 0.1) * layout.a,
-        layout.ty + artwork.y * layout.d,
-        artwork.width * 0.8 * layout.a,
-        artwork.height * 0.28 * layout.d,
+        visX + visW * 0.1,
+        visY,
+        visW * 0.8,
+        visH * 0.28,
       );
       const app = new pixi.Application({
         autoStart: false,
@@ -224,17 +232,20 @@ export class Live2dAvatar implements AvatarController {
 
       let gazeX = 0;
       let gazeY = 0;
-      // Cubism restores saved motion parameters each frame. Apply gaze during its focus pass.
+      let peekBlend = 0;
+      // Cubism restores saved motion parameters each frame. Apply gaze & edge-peek lean during its focus pass.
       internal.updateFocus = () => {
         const blend = 1 - Math.exp(-app.ticker.deltaMS / 130);
         gazeX += (this.lookTarget.x - gazeX) * blend;
         gazeY += (this.lookTarget.y - gazeY) * blend;
+        const targetPeek = this.edgePeek === "left" ? 1 : this.edgePeek === "right" ? -1 : 0;
+        peekBlend += (targetPeek - peekBlend) * blend;
         const core = internal.coreModel;
-        let addAngleX = gazeX * 30;
+        let addAngleX = gazeX * 30 + peekBlend * 14;
         let addAngleY = gazeY * 30;
-        let addAngleZ = 0;
-        let addBodyX = gazeX * 10;
-        let addBodyZ = 0;
+        let addAngleZ = peekBlend * 12;
+        let addBodyX = gazeX * 10 + peekBlend * 6;
+        let addBodyZ = peekBlend * 6;
         if (this.impulse) {
           const elapsed = performance.now() - this.impulse.startedAt;
           if (elapsed >= this.impulse.durationMs) {
@@ -275,7 +286,7 @@ export class Live2dAvatar implements AvatarController {
         core.addParameterValueById("ParamAngleX", addAngleX);
         core.addParameterValueById("ParamAngleY", addAngleY);
         core.addParameterValueById("ParamAngleZ", addAngleZ);
-        core.addParameterValueById("ParamEyeBallX", gazeX);
+        core.addParameterValueById("ParamEyeBallX", Math.max(-1, Math.min(1, gazeX + peekBlend * 0.35)));
         core.addParameterValueById("ParamEyeBallY", gazeY);
         core.addParameterValueById("ParamBodyAngleX", addBodyX);
         core.addParameterValueById("ParamBodyAngleZ", addBodyZ);
@@ -294,10 +305,15 @@ export class Live2dAvatar implements AvatarController {
         if (width < 1 || height < 1) return;
         renderer.resolution = window.devicePixelRatio;
         renderer.resize(width, height);
-        const scale = Math.min(width / internal.width, height / internal.height) * (this.options.scale ?? 1);
+        // Scale against visible silhouette bounds so models with large transparent canvas margins
+        // (such as Hiyori) can grow to the same visual size as full-bleed models.
+        const vis = this.visibleBounds ?? new DOMRect(0, 0, internal.width, internal.height);
+        const fitScale = Math.min((width * 0.96) / Math.max(1, vis.width), (height * 0.96) / Math.max(1, vis.height));
+        const scale = fitScale * (this.options.scale ?? 1);
         model.scale.set(scale);
-        this.baseY = height - internal.height * scale;
-        model.position.set((width - internal.width * scale) / 2, this.baseY + height * this.offsetY);
+        this.baseX = width / 2 - (vis.x + vis.width / 2) * scale;
+        this.baseY = height - (vis.y + vis.height) * scale;
+        this.applyPosition();
       };
       this.observer = new ResizeObserver(resize);
       this.observer.observe(container);
@@ -347,9 +363,20 @@ export class Live2dAvatar implements AvatarController {
 
   setOffsetY(offsetY: number): void {
     this.offsetY = offsetY;
-    if (this.model && this.renderer) {
-      this.model.y = this.baseY + this.renderer.screen.height * offsetY;
-    }
+    this.applyPosition();
+  }
+
+  setEdgePeek(side: AvatarEdgePeekSide): void {
+    this.edgePeek = side;
+    this.applyPosition();
+  }
+
+  private applyPosition(): void {
+    if (!this.model || !this.renderer) return;
+    const width = this.renderer.screen.width;
+    const height = this.renderer.screen.height;
+    const peekShiftX = this.edgePeek === "left" ? -width * 0.08 : this.edgePeek === "right" ? width * 0.08 : 0;
+    this.model.position.set(this.baseX + peekShiftX, this.baseY + height * this.offsetY);
   }
 
   getHeadBounds(): DOMRectReadOnly | null {
@@ -361,6 +388,18 @@ export class Live2dAvatar implements AvatarController {
       canvas.top + model.y + headBounds.y * model.scale.y,
       headBounds.width * model.scale.x,
       headBounds.height * model.scale.y,
+    );
+  }
+
+  getVisibleBounds(): DOMRectReadOnly | null {
+    const { model, renderer, visibleBounds } = this;
+    if (!model || !renderer || !visibleBounds) return null;
+    const canvas = renderer.view.getBoundingClientRect();
+    return new DOMRect(
+      canvas.left + model.x + visibleBounds.x * model.scale.x,
+      canvas.top + model.y + visibleBounds.y * model.scale.y,
+      visibleBounds.width * model.scale.x,
+      visibleBounds.height * model.scale.y,
     );
   }
 
@@ -508,6 +547,7 @@ export class Live2dAvatar implements AvatarController {
     this.app = null;
     this.renderer = null;
     this.model = null;
+    this.visibleBounds = null;
     this.headBounds = null;
   }
 }

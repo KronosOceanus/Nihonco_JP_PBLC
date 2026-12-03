@@ -73,7 +73,9 @@ input, textarea, [contenteditable="true"] {
 
 .pet-dialog > * {
   padding: calc(7px * var(--bubble-scale, 1)) calc(11px * var(--bubble-scale, 1));
-  background: color-mix(in srgb, var(--bubble-color, #fff9ef) calc(100% * var(--bubble-opacity, 0.94)), transparent);
+  color: var(--bubble-ink, #35263a);
+  border-color: var(--bubble-border, #a68079);
+  background: color-mix(in srgb, var(--bubble-surface, var(--bubble-color, #fff9ef)) calc(100% * var(--bubble-opacity, 0.94)), transparent);
 }
 
 .pet-dialog:empty {
@@ -311,17 +313,44 @@ input, textarea, [contenteditable="true"] {
   align-items: center;
   gap: 5px;
   max-width: 100%;
+  transition: opacity 180ms ease, transform 180ms ease;
 }
 
-.pet-toolbar-aux,
+.pet-toolbar[data-edge-peek="true"] {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  max-height: 0;
+  overflow: hidden;
+}
+
+.pet-toolbar-aux {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.pet-toolbar-aux-row,
 .pet-toolbar-main,
 .pet-chat-input {
   display: flex;
   justify-content: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   max-width: 100%;
+}
+
+.pet-toolbar-aux-row > * {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.pet-chat-input {
+  flex-wrap: wrap;
 }
 
 .pet-toolbar-main {
