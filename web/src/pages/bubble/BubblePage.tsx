@@ -2,10 +2,11 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type LookupResult_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { resolveBubbleThemeVars, type BubbleTheme } from "../../theme/bubbleTheme";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
   BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_INTERACTION_EVENT,
-  BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_SPEAK_EVENT,
+  BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT,
   type BubbleContentPayload, type BubbleInteractionPayload, type BubblePreviewPayload,
 } from "./bubbleProtocol";
 
@@ -18,7 +19,7 @@ const resizeEdges = ["n", "e", "s", "w", "ne", "se", "sw", "nw"] as const;
 type ResizeEdge = typeof resizeEdges[number];
 type Geometry = Pick<BubbleGeometryDto, "width" | "height" | "offsetY" | "scale">;
 type Preview = Extract<BubblePreviewPayload, { active: true }>;
-type Appearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
+type Appearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect"> & Partial<BubbleTheme>;
 
 const defaultAppearance: Appearance = { opacity: 0.94, fontSizePx: defaultFontSize, fontSizeMode: "auto", allowTextSelect: true };
 const emptyContent: BubbleContentPayload = { kind: "empty" };
@@ -321,7 +322,7 @@ function BubbleMessage({ content, lookup, speak }: {
     </div>}
     {kind === "chat" && showCorrection && correction && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
       <strong>语法纠错</strong>
-      <p className="bubble-translation" lang="ja">{correction.original}</p>
+      <p className="bubble-original" lang="ja">{correction.original}</p>
       <p className="bubble-japanese"><span aria-hidden="true">→ </span>
         <JapaneseText text={correction.corrected} ruby={correction.ruby} showFurigana onLookup={lookup} />
       </p>
@@ -336,7 +337,7 @@ function BubbleMessage({ content, lookup, speak }: {
             <button type="button" aria-label={`朗读 ${word.jp}`} onClick={() => speak(word.jp)}>朗读</button>
           </div>
         </div>
-        <p>{word.zh}</p>
+        <p className="bubble-meaning">{word.zh}</p>
         {word.noteZh && <p className="bubble-translation">{word.noteZh}</p>}
       </li>)}
     </ul>}
@@ -357,8 +358,9 @@ export function BubblePage() {
   const [zoomBadge, setZoomBadge] = useState<{ percent: number; revision: number }>();
   const [lookup, setLookup] = useState<Lookup>();
   const [error, setError] = useState("");
-  const appearance = preview ?? savedAppearance;
+  const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
   const renderedContent = preview && content.kind === "empty" ? previewContent : content;
+  const showReplay = !preview && content.canReplay && content.kind !== "status" && content.kind !== "empty";
   const compact = !lookup && !error && (renderedContent.kind === "touch" ||
     (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
 
@@ -598,6 +600,11 @@ export function BubblePage() {
     void emitTo("pet", BUBBLE_SPEAK_EVENT, { text }).catch((error) => setError(errorMessage(error)));
   }
 
+  function replay(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation();
+    void emitTo("pet", BUBBLE_REPLAY_EVENT, {}).catch((error) => setError(errorMessage(error)));
+  }
+
   function trackPress(event: ReactPointerEvent<HTMLElement>) {
     if (event.type === "pointerdown" && event.button === 0) {
       press.current = { pointerId: event.pointerId, x: event.screenX, y: event.screenY, moved: false };
@@ -615,11 +622,20 @@ export function BubblePage() {
   }
 
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
-    data-compact={compact ? "true" : "false"}
-    style={{ "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity, fontSize: appearance.fontSizePx } as CSSProperties}
+    data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"}
+    style={{ ...resolveBubbleThemeVars(appearance), "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
+      fontSize: appearance.fontSizePx } as CSSProperties}
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
     <header className="bubble-controls">
+      {showReplay && <button type="button" className="bubble-replay" aria-label="重播语音" aria-busy={Boolean(content.replaying)}
+        disabled={Boolean(content.replaying)} title={content.replaying ? "正在朗读…" : "重播语音"}
+        onPointerDown={(event) => event.stopPropagation()} onClick={replay}>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3 9v6h4l5 4V5L7 9H3Zm13 0a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12" />
+        </svg>
+      </button>}
       <button type="button" className="bubble-close" aria-label="关闭气泡" onClick={() => closeWindow.current()}>×</button>
     </header>
     <div ref={scroll} className="bubble-scroll" role="region" aria-label="气泡内容" tabIndex={0}>
@@ -641,10 +657,10 @@ export function BubblePage() {
               <span lang="ja">{lookup.result.readingKana}</span>
               {lookup.result.jlptLevel && <span>{lookup.result.jlptLevel}</span>}
             </p>
-            <p>{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
+            <p className="bubble-meaning">{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
             {lookup.result.examples.map((example, index) => <div className="bubble-example" key={`${example.jp}-${index}`}>
               <div className="bubble-card-heading">
-                <p><JapaneseText text={example.jp} ruby={example.ruby} showFurigana /></p>
+                <p className="bubble-example-japanese"><JapaneseText text={example.jp} ruby={example.ruby} showFurigana /></p>
                 <button type="button" aria-label="朗读例句" onClick={() => speak(example.jp)}>朗读</button>
               </div>
               <p className="bubble-translation">{example.zh}</p>

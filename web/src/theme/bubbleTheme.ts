@@ -11,7 +11,7 @@ const palettes = {
     surface: "#fff9ef", border: "#a68079",
     text: {
       soft: { jp: "#57434a", example: "#675555", zh: "#756360" },
-      standard: { jp: "#35263a", example: "#514053", zh: "#65535c" },
+      standard: { jp: "#35263a", example: "#35263a", zh: "#65535c" },
       high: { jp: "#211324", example: "#302133", zh: "#42313a" },
     },
   },
