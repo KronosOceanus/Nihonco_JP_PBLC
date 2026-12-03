@@ -837,13 +837,27 @@ struct Geometry {
 }
 
 impl Geometry {
+    fn min_physical_size(dpi: f64) -> PhysicalSize<u32> {
+        let scale = if dpi.is_finite() { dpi.max(0.5) } else { 1.0 };
+        PhysicalSize::new(
+            (f64::from(MIN_WIDTH) * scale).round() as u32,
+            (f64::from(MIN_HEIGHT) * scale).round() as u32,
+        )
+    }
+
     fn capture(pet: &WebviewWindow) -> tauri::Result<Option<Self>> {
         if pet.is_minimized()? || pet.is_maximized()? {
             return Ok(None);
         }
         let size = pet.inner_size()?;
         let position = pet.outer_position()?;
-        Ok((size.width > 0 && size.height > 0).then_some(Self { position, size }))
+        let min = Self::min_physical_size(pet.scale_factor().unwrap_or(1.0));
+        // Ignore transient Windows minimized stub rects (e.g. 199x34 or -32000,-32000).
+        let valid = size.width >= min.width
+            && size.height >= min.height
+            && position.x > -16_000
+            && position.y > -16_000;
+        Ok(valid.then_some(Self { position, size }))
     }
 
     fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -872,7 +886,11 @@ impl Geometry {
             };
             let position = PhysicalPosition::new(x.parse().ok()?, y.parse().ok()?);
             let size = PhysicalSize::new(width.parse().ok()?, height.parse().ok()?);
-            (size.width > 0 && size.height > 0).then_some(Self { position, size })
+            (size.width >= MIN_WIDTH
+                && size.height >= MIN_HEIGHT
+                && position.x > -16_000
+                && position.y > -16_000)
+                .then_some(Self { position, size })
         };
         parse().map(Some).ok_or_else(|| {
             io::Error::new(
@@ -892,9 +910,12 @@ impl Geometry {
             return Ok(());
         };
         let area = monitor.work_area();
+        let min = Self::min_physical_size(monitor.scale_factor());
+        let min_w = min.width.min(area.size.width);
+        let min_h = min.height.min(area.size.height);
         let size = PhysicalSize::new(
-            self.size.width.min(area.size.width),
-            self.size.height.min(area.size.height),
+            self.size.width.clamp(min_w, area.size.width),
+            self.size.height.clamp(min_h, area.size.height),
         );
         let position = PhysicalPosition::new(
             self.position.x.clamp(
@@ -1025,7 +1046,12 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("nihonco-geometry-{}.state", std::process::id()));
         let result = (|| -> io::Result<()> {
-            for corrupt in [b"10 20 0 540".as_slice(), b"\xff".as_slice()] {
+            for corrupt in [
+                b"10 20 0 540".as_slice(),
+                b"0 0 199 34".as_slice(),
+                b"-32000 -32000 420 540".as_slice(),
+                b"\xff".as_slice(),
+            ] {
                 fs::write(&path, corrupt)?;
                 assert!(Geometry::load(&path)?.is_none());
             }
