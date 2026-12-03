@@ -325,6 +325,7 @@ type StudyCardProps = {
   onStartStudyVoice: (mode: StudyVoiceMode) => Promise<string | null>;
   onStopStudyVoice: () => void;
   onCancelStudyVoice: () => void;
+  onClose?: () => void;
 };
 
 function stageName(stage: number) {
@@ -619,12 +620,27 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
 }
 
 export function DailyStudyCard(props: StudyCardProps) {
-  const { study, themeStyle } = props;
+  const { study, themeStyle, onClose } = props;
   const { mode, batch, pattern, failure, loading, submitting } = study;
   return (
     <section className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
+      <div className="pet-study-header">
+        <span className="pet-study-header-spacer" aria-hidden="true" />
+        <p className="pet-card-label pet-study-title">
+          {mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}
+          {mode === "pattern" && batch ? ` · 今日进度 ${batch.completedCount} / ${batch.totalTarget}` : ""}
+        </p>
+        {onClose ? (
+          <button
+            type="button"
+            className="pet-study-close"
+            aria-label="关闭练习卡片"
+            title="关闭练习卡片"
+            onClick={onClose}
+          >×</button>
+        ) : <span className="pet-study-header-spacer" aria-hidden="true" />}
+      </div>
       {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
-      {mode === "pattern" && batch && <p className="pet-card-label">今日进度 {batch.completedCount} / {batch.totalTarget}</p>}
       {pattern && <PatternStudyCard key={pattern.id} {...props} pattern={pattern} />}
       {submitting && <p role="status">{pattern ? "判分中…" : "保存答案中…"}</p>}
       {failure && <p className="pet-study-error" role="alert">{failure}</p>}

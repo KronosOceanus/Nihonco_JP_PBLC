@@ -114,9 +114,13 @@ export function AssetDownloadControls({ item, resources, disabled, label = "下�
   return <div className="space-y-2">
     {item.requiresTermsAccept && (
       <div className="flex flex-wrap items-center gap-2">
-        {item.termsUrl && <a className="text-teal-800 underline" href={item.termsUrl} onClick={(event) => {
+        {item.termsUrl && <a className="text-teal-800 underline" href={item.termsUrl} title={item.termsUrl} onClick={(event) => {
           event.preventDefault();
-          void openUrl(item.termsUrl!).catch((failure) => setError(errorMessage(failure)));
+          setError("");
+          void openUrl(item.termsUrl!).catch((failure) => {
+            void navigator.clipboard?.writeText(item.termsUrl!).catch(() => undefined);
+            setError(`无法打开浏览器（已尝试复制链接 ${item.termsUrl}）：${errorMessage(failure)}`);
+          });
         }}>角色使用条款</a>}
         {item.status !== "installed" && !downloading && <label className="flex items-center gap-2">
           <input type="checkbox" checked={terms} onChange={(event) => setTerms(event.target.checked)} />

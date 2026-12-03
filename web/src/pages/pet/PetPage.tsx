@@ -288,7 +288,18 @@ export function PetPage() {
   const bubbleInteractingRef = useRef(false);
   const auxItemRefs = useRef<Record<string, HTMLElement | null>>({});
   const dialogEl = useRef<HTMLDivElement>(null);
-  const dialogDrag = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null);
+  const dialogDrag = useRef<{ pointerId: number; startY: number; originY: number } | null>(null);
+  const dialogResize = useRef<{
+    pointerId: number;
+    edge: "w" | "e" | "s" | "sw" | "se";
+    startX: number;
+    startY: number;
+    originW: number;
+    originH: number;
+    explicitHeight: boolean;
+  } | null>(null);
+  const studyLayoutSaveTimer = useRef<number | undefined>(undefined);
+  const studyCardHydrated = useRef(false);
   const patTracker = useRef<{ lastX: number; lastDir: number; reversals: number; travel: number; startedAt: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [micWarmingUp, setMicWarmingUp] = useState(false);
@@ -296,7 +307,8 @@ export function PetPage() {
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [touchTtsBusy, setTouchTtsBusy] = useState(false);
   const [bubbleInteracting, setBubbleInteracting] = useState(false);
-  const [dialogOffset, setDialogOffset] = useState({ x: 0, y: 0 });
+  const [dialogOffsetY, setDialogOffsetY] = useState(0);
+  const [studyCardSize, setStudyCardSize] = useState<{ width?: number; height?: number }>({});
   const [menuMaxWidth, setMenuMaxWidth] = useState<number>(360);
   const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
@@ -690,6 +702,14 @@ export function PetPage() {
           lastBubbleAudioRef.current = undefined;
         }
         setConfig(config);
+        if (!studyCardHydrated.current) {
+          studyCardHydrated.current = true;
+          setDialogOffsetY(clamp(config.petUi.studyCardOffsetY ?? 0, 0, 900));
+          setStudyCardSize({
+            width: config.petUi.studyCardWidth ?? undefined,
+            height: config.petUi.studyCardHeight ?? undefined,
+          });
+        }
         setAutoPeekInterval(config.screenPeek.autoEnabled ? config.screenPeek.autoIntervalMins : undefined);
         if (config.llm.apiKey.trim()) setShowLlmSetup(false);
         frameRates = rates;
@@ -1558,13 +1578,38 @@ export function PetPage() {
     }
   }
 
-  function clampDialogOffset(nextX: number, nextY: number) {
+  const persistStudyCardLayout = useCallback((next: { offsetY?: number; width?: number | null; height?: number | null }) => {
+    window.clearTimeout(studyLayoutSaveTimer.current);
+    studyLayoutSaveTimer.current = window.setTimeout(() => {
+      const runtime = session.current;
+      if (!runtime?.alive) return;
+      void writePetUi(runtime, (ui) => ({
+        ...ui,
+        ...(next.offsetY !== undefined ? { studyCardOffsetY: clamp(Math.round(next.offsetY), 0, 900) } : {}),
+        ...(next.width !== undefined ? { studyCardWidth: next.width === null ? null : clamp(Math.round(next.width), 220, 640) } : {}),
+        ...(next.height !== undefined ? { studyCardHeight: next.height === null ? null : clamp(Math.round(next.height), 160, 720) } : {}),
+      })).catch(() => undefined);
+    }, 240);
+  }, []);
+
+  const clampStudyWidth = useCallback((nextW: number) => {
+    const viewport = host.current?.parentElement;
+    const maxW = Math.min(640, Math.max(220, (viewport?.clientWidth ?? 420) - 8));
+    return clamp(Math.round(nextW), 220, maxW);
+  }, []);
+
+  const clampStudyHeight = useCallback((nextH: number) => {
+    const viewport = host.current?.parentElement;
+    const maxH = Math.min(720, Math.max(160, (viewport?.clientHeight ?? 520) - 8));
+    return clamp(Math.round(nextH), 160, maxH);
+  }, []);
+
+  function clampDialogOffsetY(nextY: number) {
     const viewport = host.current?.parentElement;
     const panel = dialogEl.current;
-    if (!viewport || !panel) return { x: nextX, y: nextY };
-    const maxX = Math.max(0, (viewport.clientWidth - panel.offsetWidth) / 2 - 4);
+    if (!viewport || !panel) return clamp(nextY, 0, 900);
     const maxY = Math.max(0, viewport.clientHeight - panel.offsetHeight - 8);
-    return { x: clamp(nextX, -maxX, maxX), y: clamp(nextY, 0, maxY) };
+    return clamp(nextY, 0, maxY);
   }
 
   function onDialogPointerDown(event: PointerEvent<HTMLDivElement>) {
@@ -1574,10 +1619,8 @@ export function PetPage() {
     event.currentTarget.setPointerCapture(event.pointerId);
     dialogDrag.current = {
       pointerId: event.pointerId,
-      startX: event.clientX,
       startY: event.clientY,
-      originX: dialogOffset.x,
-      originY: dialogOffset.y,
+      originY: dialogOffsetY,
     };
   }
 
@@ -1585,21 +1628,103 @@ export function PetPage() {
     const drag = dialogDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.stopPropagation();
-    setDialogOffset(clampDialogOffset(
-      drag.originX + (event.clientX - drag.startX),
-      drag.originY + (event.clientY - drag.startY),
-    ));
+    setDialogOffsetY(clampDialogOffsetY(drag.originY + (event.clientY - drag.startY)));
   }
 
   function onDialogPointerEnd(event: PointerEvent<HTMLDivElement>) {
     const drag = dialogDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.stopPropagation();
+    const finalY = clampDialogOffsetY(drag.originY + (event.clientY - drag.startY));
     dialogDrag.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    setDialogOffsetY(finalY);
+    if (studyMode) persistStudyCardLayout({ offsetY: finalY });
   }
+
+  function onStudyResizeDown(edge: "w" | "e" | "s" | "sw" | "se") {
+    return (event: PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || !studyMode) return;
+      const panel = dialogEl.current;
+      if (!panel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      dialogResize.current = {
+        pointerId: event.pointerId,
+        edge,
+        startX: event.clientX,
+        startY: event.clientY,
+        originW: studyCardSize.width ?? Math.round(panel.offsetWidth),
+        originH: studyCardSize.height ?? Math.round(panel.offsetHeight),
+        explicitHeight: edge.includes("s") || studyCardSize.height !== undefined,
+      };
+    };
+  }
+
+  function onStudyResizeMove(event: PointerEvent<HTMLDivElement>) {
+    const resize = dialogResize.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const dx = event.clientX - resize.startX;
+    const dy = event.clientY - resize.startY;
+    let nextW = resize.originW;
+    if (resize.edge.includes("e")) nextW = clampStudyWidth(resize.originW + dx * 2);
+    else if (resize.edge.includes("w")) nextW = clampStudyWidth(resize.originW - dx * 2);
+    const nextH = resize.explicitHeight
+      ? clampStudyHeight(resize.originH + (resize.edge.includes("s") ? dy : 0))
+      : undefined;
+    setStudyCardSize({ width: nextW, height: nextH });
+  }
+
+  function onStudyResizeEnd(event: PointerEvent<HTMLDivElement>) {
+    const resize = dialogResize.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const dx = event.clientX - resize.startX;
+    const dy = event.clientY - resize.startY;
+    let nextW = resize.originW;
+    if (resize.edge.includes("e")) nextW = clampStudyWidth(resize.originW + dx * 2);
+    else if (resize.edge.includes("w")) nextW = clampStudyWidth(resize.originW - dx * 2);
+    const nextH = resize.explicitHeight
+      ? clampStudyHeight(resize.originH + (resize.edge.includes("s") ? dy : 0))
+      : undefined;
+    dialogResize.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setStudyCardSize({ width: nextW, height: nextH });
+    persistStudyCardLayout({ width: nextW, height: nextH ?? null });
+  }
+
+  useEffect(() => {
+    const panel = dialogEl.current;
+    if (!panel || !studyMode) return;
+    const onStudyWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const factor = event.deltaY < 0 ? 1.07 : 1 / 1.07;
+      setStudyCardSize((current) => {
+        const baseW = current.width ?? Math.round(panel.offsetWidth || 320);
+        const nextW = clampStudyWidth(baseW * factor);
+        const nextH = current.height !== undefined
+          ? clampStudyHeight(current.height * factor)
+          : undefined;
+        persistStudyCardLayout({ width: nextW, height: nextH ?? null });
+        return { width: nextW, height: nextH };
+      });
+    };
+    panel.addEventListener("wheel", onStudyWheel, { passive: false });
+    return () => {
+      panel.removeEventListener("wheel", onStudyWheel);
+    };
+  }, [studyMode, clampStudyWidth, clampStudyHeight, persistStudyCardLayout]);
+
+  useEffect(() => () => window.clearTimeout(studyLayoutSaveTimer.current), []);
 
   function onAvatarMove(event: PointerEvent<HTMLElement>) {
     const gesture = avatarGesture.current;
@@ -1926,7 +2051,8 @@ export function PetPage() {
           ref={dialogEl}
           className="pet-dialog"
           data-pet-control
-          title={studyMode ? "右键拖动可移动练习卡片位置" : undefined}
+          data-study={studyMode ? "true" : undefined}
+          title={studyMode ? "右键上下拖动位置，Ctrl+滚轮或拖拽边框调整大小" : undefined}
           onPointerDown={onDialogPointerDown}
           onPointerMove={onDialogPointerMove}
           onPointerUp={onDialogPointerEnd}
@@ -1935,7 +2061,12 @@ export function PetPage() {
           style={{
             ...studyThemeStyle,
             "--bubble-opacity": clamp(config?.petUi.bubble.opacity ?? 0.94, 0.35, 1),
-            transform: `translate(calc(-50% + ${dialogOffset.x}px), ${dialogOffset.y}px)`,
+            ...(studyMode ? {
+              width: studyCardSize.width ? `${studyCardSize.width}px` : undefined,
+              height: studyCardSize.height ? `${studyCardSize.height}px` : undefined,
+              "--study-font-size": `${clamp(Math.round(((studyCardSize.width ?? Math.min(340, Math.max(240, menuMaxWidth))) / 320) * 13.5 * 10) / 10, 11, 22)}px`,
+            } : {}),
+            transform: `translate(-50%, ${dialogOffsetY}px)`,
           } as CSSProperties}>
           {resourceHint && <div role="status">
             <p>{resourceHint.message}</p>
@@ -1952,18 +2083,33 @@ export function PetPage() {
             </div>
           )}
           {studyMode && (
-            <DailyStudyCard
-              study={study}
-              blocked={!canStartTurn}
-              speaking={stage === "playing" || audioPlaying || touchTtsBusy}
-              furigana={furigana}
-              themeStyle={studyThemeStyle}
-              studyVoiceState={session.current?.turn?.studyResolve && stage !== "playing" ? stage : "idle"}
-              onStartStudyVoice={captureStudyVoice}
-              onStopStudyVoice={() => void finishRecording()}
-              onCancelStudyVoice={() => void finishRecording("cancel")}
-              speak={(text, options) => void speakWord(text, options?.mode ?? studyMode, options)}
-            />
+            <>
+              <DailyStudyCard
+                study={study}
+                blocked={!canStartTurn}
+                speaking={stage === "playing" || audioPlaying || touchTtsBusy}
+                furigana={furigana}
+                themeStyle={studyThemeStyle}
+                studyVoiceState={session.current?.turn?.studyResolve && stage !== "playing" ? stage : "idle"}
+                onStartStudyVoice={captureStudyVoice}
+                onStopStudyVoice={() => void finishRecording()}
+                onCancelStudyVoice={() => void finishRecording("cancel")}
+                onClose={() => chooseMode("chat")}
+                speak={(text, options) => void speakWord(text, options?.mode ?? studyMode, options)}
+              />
+              {(["w", "e", "s", "sw", "se"] as const).map((edge) => (
+                <div
+                  key={edge}
+                  className={`pet-dialog-resize-handle pet-dialog-resize-${edge}`}
+                  aria-hidden="true"
+                  onPointerDown={onStudyResizeDown(edge)}
+                  onPointerMove={onStudyResizeMove}
+                  onPointerUp={onStudyResizeEnd}
+                  onPointerCancel={onStudyResizeEnd}
+                  onLostPointerCapture={onStudyResizeEnd}
+                />
+              ))}
+            </>
           )}
         </div>
       </div>

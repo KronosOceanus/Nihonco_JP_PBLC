@@ -633,6 +633,15 @@ pub struct PetUiConfig {
     /// Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress.
     #[serde(default)]
     pub vocab_no_speaking_mode: bool,
+    /// Saved vertical offset (logical px) for the pet study card (vocab / pattern).
+    #[serde(default)]
+    pub study_card_offset_y: f32,
+    /// Saved custom width (logical px) for the pet study card; `None` uses default responsive width.
+    #[serde(default)]
+    pub study_card_width: Option<u32>,
+    /// Saved custom height (logical px) for the pet study card; `None` fits content automatically.
+    #[serde(default)]
+    pub study_card_height: Option<u32>,
 }
 
 impl Default for PetUiConfig {
@@ -645,6 +654,9 @@ impl Default for PetUiConfig {
             jp_reading_assist_mode: JpReadingAssistMode::default(),
             edge_peek_enabled: true,
             vocab_no_speaking_mode: false,
+            study_card_offset_y: 0.0,
+            study_card_width: None,
+            study_card_height: None,
         }
     }
 }

@@ -58,6 +58,12 @@ pub const BUBBLE_AUTO_HIDE_SECS_RANGE: (u32, u32) = (0, 600);
 pub const BUBBLE_TOUCH_AUTO_HIDE_SECS_RANGE: (u32, u32) = (0, 600);
 /// Allowed post-playback touch interaction quiet cooldown range in seconds.
 pub const TOUCH_COOLDOWN_SECS_RANGE: (u32, u32) = (0, 30);
+/// Allowed pet study card vertical offset range in logical pixels.
+pub const STUDY_CARD_OFFSET_Y_RANGE: (f32, f32) = (0.0, 900.0);
+/// Allowed pet study card custom width range in logical pixels.
+pub const STUDY_CARD_WIDTH_RANGE: (u32, u32) = (220, 640);
+/// Allowed pet study card custom height range in logical pixels.
+pub const STUDY_CARD_HEIGHT_RANGE: (u32, u32) = (160, 720);
 
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
 const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
@@ -426,6 +432,17 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         cfg.pet_ui.touch_cooldown_secs,
         TOUCH_COOLDOWN_SECS_RANGE,
     )?;
+    validate_range_f32(
+        "petUi.studyCardOffsetY",
+        cfg.pet_ui.study_card_offset_y,
+        STUDY_CARD_OFFSET_Y_RANGE,
+    )?;
+    if let Some(width) = cfg.pet_ui.study_card_width {
+        validate_range_u32("petUi.studyCardWidth", width, STUDY_CARD_WIDTH_RANGE)?;
+    }
+    if let Some(height) = cfg.pet_ui.study_card_height {
+        validate_range_u32("petUi.studyCardHeight", height, STUDY_CARD_HEIGHT_RANGE)?;
+    }
     validate_optional_hex_color(
         "petUi.bubble.customBgColor",
         cfg.pet_ui.bubble.custom_bg_color.as_deref(),

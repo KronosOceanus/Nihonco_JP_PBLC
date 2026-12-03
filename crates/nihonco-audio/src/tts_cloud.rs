@@ -55,9 +55,12 @@ const QWEN_TTS_VOICES: &[(&str, &str)] = &[
 
 const DASHSCOPE_VOICES: &[(&str, &str)] = &[
     ("longanlingxin", "龙安灵心（温柔知心女声）"),
-    ("longanhuan", "龙安欢（元气女声）"),
-    ("longanfengyue", "龙安风月（温润女声）"),
     ("longanlufeng", "龙安鲁风（明亮开朗男声）"),
+];
+
+const COSYVOICE_JA_VOICES: &[(&str, &str)] = &[
+    ("loongtomoka_v2", "Tomoka（日语音色女声）"),
+    ("loongtomoya_v2", "Tomoya（日语音色男声）"),
 ];
 
 #[derive(Debug, Clone)]
@@ -245,6 +248,8 @@ impl CloudAiTtsEngine {
     fn known_voices(&self) -> Vec<(&str, String)> {
         let presets = if self.dashscope_mode && is_qwen_tts(&self.model) {
             QWEN_TTS_VOICES
+        } else if self.dashscope_mode && is_cosyvoice(&self.model) {
+            COSYVOICE_JA_VOICES
         } else if self.dashscope_mode {
             DASHSCOPE_VOICES
         } else {
@@ -497,6 +502,10 @@ fn is_qwen_tts(model: &str) -> bool {
     model.starts_with("qwen3-tts") || model.starts_with("qwen-tts")
 }
 
+fn is_cosyvoice(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with("cosyvoice")
+}
+
 fn dashscope_speech_request<'a>(
     model: &'a str,
     text: &'a str,
@@ -591,7 +600,8 @@ pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
         return None;
     }
     let extracted = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        val.get("error")
+        let msg = val
+            .get("error")
             .and_then(|e| {
                 e.get("message")
                     .and_then(|m| m.as_str())
@@ -599,7 +609,18 @@ pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
             })
             .or_else(|| val.get("message").and_then(|m| m.as_str()))
             .or_else(|| val.get("detail").and_then(|m| m.as_str()))
-            .map(str::to_string)
+            .map(str::to_string);
+        let code = val
+            .get("code")
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        match (code, msg) {
+            (Some(code), Some(msg)) if !msg.contains(code) => Some(format!("{code}: {msg}")),
+            (_, Some(msg)) => Some(msg),
+            (Some(code), None) => Some(code.to_string()),
+            (None, None) => None,
+        }
     } else {
         Some(raw.to_string())
     }?;

@@ -933,6 +933,12 @@ export type PetUiConfig_Deserialize = {
 	edgePeekEnabled?: boolean,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode?: boolean,
+	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
+	studyCardOffsetY?: number | null,
+	/**  Saved custom width (logical px) for the pet study card; `None` uses default responsive width. */
+	studyCardWidth?: number | null,
+	/**  Saved custom height (logical px) for the pet study card; `None` fits content automatically. */
+	studyCardHeight?: number | null,
 };
 
 export type PetUiConfig_Serialize = {
@@ -947,6 +953,12 @@ export type PetUiConfig_Serialize = {
 	edgePeekEnabled: boolean,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode: boolean,
+	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
+	studyCardOffsetY: number | null,
+	/**  Saved custom width (logical px) for the pet study card; `None` uses default responsive width. */
+	studyCardWidth: number | null,
+	/**  Saved custom height (logical px) for the pet study card; `None` fits content automatically. */
+	studyCardHeight: number | null,
 };
 
 export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;

@@ -32,9 +32,12 @@ const qwenTtsVoices = [
 
 const qwenAudioVoices = [
   { id: "longanlingxin", label: "龙安灵心 · 温柔知心" },
-  { id: "longanhuan", label: "龙安欢 · 元气女声" },
-  { id: "longanfengyue", label: "龙安风月 · 温润女声" },
   { id: "longanlufeng", label: "龙安鲁风 · 明亮开朗" },
+];
+
+const cosyVoiceJaVoices = [
+  { id: "loongtomoka_v2", label: "Tomoka · 日语女声" },
+  { id: "loongtomoya_v2", label: "Tomoya · 日语男声" },
 ];
 const officialSamplesPage = "https://voicevox.hiroshiba.jp/";
 
@@ -94,9 +97,10 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const cloudBaseUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl;
   const cloudModel = tts.cloudModel?.trim().toLowerCase() ?? "";
   const qwenAudio = cloudModel.startsWith("qwen-audio-3.");
-  const showQwenVoices = qwenAudio || /^(qwen3-tts|qwen-tts)/i.test(cloudModel) ||
+  const cosyVoice = cloudModel.startsWith("cosyvoice");
+  const showQwenVoices = qwenAudio || cosyVoice || /^(qwen3-tts|qwen-tts)/i.test(cloudModel) ||
     (!cloudModel && /aliyuncs\.com/i.test(cloudBaseUrl));
-  const qwenVoices = qwenAudio ? qwenAudioVoices : qwenTtsVoices;
+  const qwenVoices = qwenAudio ? qwenAudioVoices : cosyVoice ? cosyVoiceJaVoices : qwenTtsVoices;
   const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloudBaseUrl,
     tts.cloudApiKey?.trim() || llm.apiKey, llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
@@ -452,11 +456,13 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           </label>
           <datalist id="cloud-tts-voices">{(showQwenVoices ? qwenVoices.map(({ id }) => id) : cloudVoices).map((voice) => <option key={voice} value={voice} />)}</datalist>
           {showQwenVoices && <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-            <span className="text-slate-600">{qwenAudio ? "百炼 Qwen-Audio 音色快捷填入" : "百炼 Qwen-TTS 日语音色"}</span>
+            <span className="text-slate-600">
+              {qwenAudio ? "百炼 Qwen-Audio 可用音色" : cosyVoice ? "百炼 CosyVoice 日语音色" : "百炼 Qwen-TTS 日语音色"}
+            </span>
             {qwenVoices.map(({ id, label }) => <button key={id} type="button" className={fieldStyle} title={id} aria-pressed={tts.cloudVoice === id}
               onClick={() => onChange({ cloudVoice: id, ...(!cloudModel ? { cloudModel: "qwen3-tts-flash" } : {}) })}>{label}</button>)}
             {qwenAudio && <p className="w-full text-xs text-slate-600">
-              龙安系列的可用音色随模型和地区而异，官方系统音色表主要标注普通话和英语。
+              龙安系列主要标注普通话和英语，日语场景建议优先切换为 qwen3-tts-flash 系列音色。
             </p>}
           </div>}
         </div>

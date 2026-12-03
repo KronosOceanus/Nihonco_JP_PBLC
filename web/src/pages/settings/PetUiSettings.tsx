@@ -18,8 +18,8 @@ const menuLabels = {
 
 const readingAssistModes = {
   off: { label: "关闭", description: "仅使用本地词典注音，零额外耗时。" },
-  light: { label: "轻量纠偏（推荐）", description: "同轮轻量修正多音字与 TTS 断句停顿，同步改善注音与朗读。" },
-  full: { label: "全句校对（不推荐）", description: "同轮逐词校对整句振假名，输出稍慢，若校验有偏差会自动回退本地词典。" },
+  light: { label: "轻量纠偏", description: "同轮轻量修正多音字与 TTS 断句停顿，同步改善注音与朗读。" },
+  full: { label: "全句校对", description: "同轮逐词校对整句振假名，输出稍慢，若校验有偏差会自动回退本地词典。" },
 } satisfies Record<JpReadingAssistMode, { label: string; description: string }>;
 
 const themePresets = {
