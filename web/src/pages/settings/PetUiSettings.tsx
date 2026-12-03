@@ -1,7 +1,9 @@
 import { emitTo, listen, TauriEvent } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type CompanionMode, type JpReadingAssistMode, type PetMenuConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type BubbleTextContrast, type BubbleThemePreset, type CompanionMode, type JpReadingAssistMode, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { resolveBubbleThemeVars, type BubbleTheme } from "../../theme/bubbleTheme";
+import { BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbleProtocol";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
 const menuLabels = {
@@ -20,8 +22,20 @@ const readingAssistModes = {
   full: { label: "全句校对（不推荐）", description: "同轮逐词校对整句振假名，输出稍慢，若校验有偏差会自动回退本地词典。" },
 } satisfies Record<JpReadingAssistMode, { label: string; description: string }>;
 
-type BubbleAppearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
-type BubblePreview = { active: false } | ({ active: true } & BubbleAppearance);
+const themePresets = {
+  warmPaper: "暖纸默认", snowWhite: "素白清晰", matchaPaper: "抹茶护眼", nightInk: "夜墨深色", custom: "自定义",
+} satisfies Record<BubbleThemePreset, string>;
+const textContrasts = { soft: "柔和", standard: "标准", high: "高对比" } satisfies Record<BubbleTextContrast, string>;
+const colorFields = [
+  { key: "customBgColor", variable: "--bubble-surface", label: "背景颜色" },
+  { key: "customJpColor", variable: "--bubble-ink", label: "日语正文颜色" },
+  { key: "customExampleColor", variable: "--bubble-example", label: "例句颜色" },
+  { key: "customZhColor", variable: "--bubble-muted", label: "中文翻译颜色" },
+] as const;
+const defaultColors = { customBgColor: null, customJpColor: null, customExampleColor: null, customZhColor: null };
+
+type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
+type BubblePreview = BubblePreviewPayload & ({ active: false } | ({ active: true } & BubbleTheme));
 type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
 
 export function PetUiSettings({ config, busy, hideRevision, save }: {
@@ -35,6 +49,8 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   const bubbleEditsRef = useRef(bubbleEdits);
   const [timingEdits, setTimingEdits] = useState<TimingEdits>({});
   const [touchEdit, setTouchEdit] = useState<boolean>();
+  const [edgePeekEdit, setEdgePeekEdit] = useState<boolean>();
+  const [noSpeakingEdit, setNoSpeakingEdit] = useState<boolean>();
   const [readingAssistEdit, setReadingAssistEdit] = useState<JpReadingAssistMode>();
   const [savingAppearance, setSavingAppearance] = useState(false);
   const [modeStatus, setModeStatus] = useState("");
@@ -43,6 +59,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   const pendingPreview = useRef(Promise.resolve());
   const menu = { ...config.petUi.menu, ...menuEdits };
   const bubble = { ...config.petUi.bubble, ...bubbleEdits };
+  const themeVars = resolveBubbleThemeVars(bubble);
   const disabled = busy || savingAppearance;
 
   const updateBubbleEdits = useCallback((edits: Partial<BubbleAppearance>) => {
@@ -54,8 +71,8 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
     previewActive.current = payload.active;
     pendingPreview.current = pendingPreview.current.then(async () => {
       await Promise.allSettled([
-        emitTo("bubble", "bubble-preview", payload),
-        emitTo("pet", "bubble-preview", payload),
+        emitTo("bubble", BUBBLE_PREVIEW_EVENT, payload),
+        emitTo("pet", BUBBLE_PREVIEW_EVENT, payload),
       ]);
     });
   }, []);
@@ -70,7 +87,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
     let active = true;
     const onVisibility = () => { if (document.hidden) endPreview(); };
     const closeListener = listen(TauriEvent.WINDOW_CLOSE_REQUESTED, endPreview, { target: { kind: "Window", label: "settings" } });
-    const fontSyncListener = listen<{ fontSizePx: number }>("bubble-font-size-synced", ({ payload }) => {
+    const fontSyncListener = listen<{ fontSizePx: number }>(BUBBLE_FONT_SIZE_SYNCED_EVENT, ({ payload }) => {
       const edits = bubbleEditsRef.current;
       if (active && (edits.fontSizePx !== undefined || previewActive.current) && edits.fontSizePx !== payload.fontSizePx) {
         updateBubbleEdits({ ...edits, fontSizePx: payload.fontSizePx });
@@ -105,7 +122,23 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
       fontSizePx: next.fontSizePx,
       fontSizeMode: next.fontSizeMode,
       allowTextSelect: next.allowTextSelect,
+      themePreset: next.themePreset ?? "warmPaper",
+      textContrast: next.textContrast ?? "standard",
+      customBgColor: next.customBgColor ?? null,
+      customJpColor: next.customJpColor ?? null,
+      customExampleColor: next.customExampleColor ?? null,
+      customZhColor: next.customZhColor ?? null,
     });
+  }
+
+  function changeColor(key: (typeof colorFields)[number]["key"], color: string) {
+    const current = { ...config.petUi.bubble, ...bubbleEditsRef.current };
+    const colors = resolveBubbleThemeVars(current);
+    // Carry over the visible palette when a picker first switches a preset to custom.
+    const fromAnotherPreset = current.themePreset && current.themePreset !== "warmPaper" && current.themePreset !== "custom";
+    const defaults = fromAnotherPreset ? Object.fromEntries(colorFields.map((field) => [field.key, colors[field.variable]]))
+      : current.themePreset === "custom" ? {} : defaultColors;
+    previewAppearance({ ...defaults, [key]: color, themePreset: "custom" });
   }
 
   function changeTiming(field: keyof TimingEdits, value: string) {
@@ -123,6 +156,8 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         petUi: {
           ...latest.petUi,
           touchInteractionEnabled: touchEdit ?? latest.petUi.touchInteractionEnabled,
+          edgePeekEnabled: edgePeekEdit ?? latest.petUi.edgePeekEnabled,
+          vocabNoSpeakingMode: noSpeakingEdit ?? latest.petUi.vocabNoSpeakingMode,
           touchCooldownSecs: Number(timingEdits.touchCooldownSecs ?? latest.petUi.touchCooldownSecs),
           jpReadingAssistMode: readingAssistEdit ?? latest.petUi.jpReadingAssistMode,
           menu: { ...latest.petUi.menu, ...menuEdits },
@@ -140,6 +175,8 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         updateBubbleEdits({});
         setTimingEdits({});
         setTouchEdit(undefined);
+        setEdgePeekEdit(undefined);
+        setNoSpeakingEdit(undefined);
         setReadingAssistEdit(undefined);
       }
     } catch (failure) {
@@ -149,7 +186,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
     }
   }
 
-  return <section className="mb-6 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+  return <section id="pet-ui" className="mb-6 scroll-mt-16 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h2 className="text-base font-semibold">桌宠互动</h2>
     <label className="grid max-w-xs gap-1">
       陪伴模式
@@ -161,12 +198,28 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
       </select>
     </label>
     {modeStatus && <p role="status">{modeStatus}</p>}
-    <form className="space-y-4" onSubmit={(event) => void saveAppearance(event)}>
-      <label className="flex items-center gap-2">
+    <form className="grid gap-4" onSubmit={(event) => void saveAppearance(event)}>
+      <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={touchEdit ?? config.petUi.touchInteractionEnabled} disabled={disabled}
           onChange={(event) => setTouchEdit(event.target.checked)} />
         启用桌宠点击与摸头互动
       </label>
+      <div className="grid gap-1">
+        <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
+          <input type="checkbox" checked={edgePeekEdit ?? config.petUi.edgePeekEnabled} disabled={disabled}
+            aria-describedby="edge-peek-description" onChange={(event) => setEdgePeekEdit(event.target.checked)} />
+          贴边自动隐藏菜单与偷窥
+        </label>
+        <p id="edge-peek-description" className="text-slate-600">将桌宠拖到屏幕左／右边缘松手后，自动收起菜单并探头偷窥。</p>
+      </div>
+      <div className="grid gap-1">
+        <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
+          <input type="checkbox" checked={noSpeakingEdit ?? config.petUi.vocabNoSpeakingMode} disabled={disabled}
+            aria-describedby="vocab-no-speaking-description" onChange={(event) => setNoSpeakingEdit(event.target.checked)} />
+          单词免开口模式
+        </label>
+        <p id="vocab-no-speaking-description" className="text-slate-600">单词练习时可用确认或文字作答。</p>
+      </div>
       <label className="grid gap-1">
         触摸互动播完冷却（秒）
         <input className={`${fieldStyle} w-24`} type="number" min={0} step={1} required disabled={disabled}
@@ -179,7 +232,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
         <legend className="px-1 font-medium">底部菜单</legend>
         <p className="text-slate-600 sm:col-span-2">在桌宠上按鼠标中键可收起或展开。录音按钮会保留。</p>
         {(Object.keys(menuLabels) as (keyof typeof menuLabels)[]).map((key) => (
-          <label className="flex items-center gap-2" key={key}>
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer" key={key}>
             <input type="checkbox" checked={menu[key]} onChange={(event) => setMenuEdits({ ...menuEdits, [key]: event.target.checked })} />
             {menuLabels[key]}
           </label>
@@ -188,6 +241,41 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
       <fieldset disabled={disabled} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">对话框外观与交互</legend>
         <p className="text-slate-600 sm:col-span-2">在对话框上按住右键可上下移动，滚轮可缩放。</p>
+        <label className="grid gap-1">
+          配色预设
+          <select className={fieldStyle} value={bubble.themePreset ?? "warmPaper"}
+            onChange={(event) => previewAppearance({ themePreset: event.target.value as BubbleThemePreset })}>
+            {Object.entries(themePresets).map(([preset, label]) => <option key={preset} value={preset}>{label}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1">
+          文字深度
+          <select className={fieldStyle} value={bubble.textContrast ?? "standard"}
+            onChange={(event) => previewAppearance({ textContrast: event.target.value as BubbleTextContrast })}>
+            {Object.entries(textContrasts).map(([contrast, label]) => <option key={contrast} value={contrast}>{label}</option>)}
+          </select>
+        </label>
+        <div className="grid gap-3 sm:col-span-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            {colorFields.map(({ key, variable, label }) => (
+              <label key={key} className="inline-flex items-center gap-2">
+                <input className="h-7 w-9 cursor-pointer rounded border border-slate-300 p-0.5" type="color"
+                  value={themeVars[variable]} onChange={(event) => changeColor(key, event.target.value)} />
+                {label}
+              </label>
+            ))}
+            <button type="button" className={fieldStyle} onClick={() => previewAppearance(defaultColors)}>恢复预设色</button>
+          </div>
+          <div role="group" aria-label="对话框配色预览" className="rounded-lg border p-3" style={{
+            ...themeVars,
+            backgroundColor: `color-mix(in srgb, var(--bubble-surface) ${(bubble.opacity ?? 1) * 100}%, transparent)`,
+            borderColor: "var(--bubble-border)", color: "var(--bubble-ink)", fontSize: bubble.fontSizePx,
+          }}>
+            <p className="font-semibold" lang="ja">今日も一緒に日本語を楽しもう。</p>
+            <p className="text-[var(--bubble-example)]" lang="ja">例文　毎朝、日本語を練習します。</p>
+            <p className="text-[var(--bubble-muted)]">例句翻译 · 我每天早上都练习日语。</p>
+          </div>
+        </div>
         <label className="grid gap-1">
           气泡不透明度 · {Math.round((bubble.opacity ?? 1) * 100)}%
           <input type="range" min={0.35} max={1} step={0.01} value={bubble.opacity ?? 1}
@@ -199,18 +287,20 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
             onChange={(event) => previewAppearance({ fontSizePx: event.target.valueAsNumber })} />
         </label>
         <div className="grid gap-1 sm:col-span-2">
-          <label className="flex items-center gap-2">
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={bubble.fontSizeMode === "auto"}
               onChange={(event) => previewAppearance({ fontSizeMode: event.target.checked ? "auto" : "manual" })} />
             随气泡缩放
           </label>
           <p className="text-slate-600">开启后每次缩放气泡会自动同步字号，缩放前仍可在此手动微调。</p>
         </div>
-        <label className="flex items-center gap-2 sm:col-span-2">
-          <input type="checkbox" checked={bubble.allowTextSelect}
-            onChange={(event) => previewAppearance({ allowTextSelect: event.target.checked })} />
-          允许左键选中文字，按 Ctrl+C 复制
-        </label>
+        <div className="sm:col-span-2">
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={bubble.allowTextSelect}
+              onChange={(event) => previewAppearance({ allowTextSelect: event.target.checked })} />
+            允许左键选中文字，按 Ctrl+C 复制
+          </label>
+        </div>
         <label className="grid content-start gap-1">
           普通对话 / 看屏气泡自动消失时间（秒）
           <input className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required

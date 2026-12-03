@@ -47,12 +47,12 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
   }
 
   return (
-    <section className="mb-6 rounded-xl border border-slate-200 bg-white p-4">
+    <section id="screen-peek" className="mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">屏幕陪伴（一起看）</h2>
       <form className="grid gap-3 text-sm" onSubmit={(event) => void submit(event)}>
         <fieldset className="grid gap-3" disabled={saving}>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex items-center gap-2">
+            <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={draft.autoEnabled} onChange={(event) => patch({ autoEnabled: event.target.checked })} />
               开启定时自动窥屏
             </label>
@@ -78,14 +78,25 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
               </select>
             </label>
           </div>
-          <label className="flex items-center gap-2">
+          <label className="grid gap-1">
+            截图清晰度
+            <select className={fieldStyle} value={draft.maxImageWidth}
+              onChange={(event) => patch({ maxImageWidth: Number(event.target.value) })}>
+              <option value={768}>省流模式（768px 宽 · 更省视觉 Token）</option>
+              <option value={1024}>标准清晰（1024px 宽 · 默认推荐）</option>
+              {initial.maxImageWidth !== 768 && initial.maxImageWidth !== 1024 && (
+                <option value={initial.maxImageWidth}>已保存的宽度（{initial.maxImageWidth}px）</option>
+              )}
+            </select>
+          </label>
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={draft.sendWindowTitle} onChange={(event) => patch({ sendWindowTitle: event.target.checked })} />
             向视觉模型附带窗口标题
           </label>
           <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">视觉模型</legend>
             <div className="space-y-1 rounded-lg border border-teal-200 bg-teal-50 p-3 text-teal-950 sm:col-span-2">
-              <label className="flex items-center gap-2 font-semibold">
+              <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer font-semibold">
                 <input type="checkbox" className="accent-teal-800" checked={reuseLlm}
                   onChange={(event) => setReuseLlm(event.target.checked)} />
                 复用主对话模型与密钥（推荐）

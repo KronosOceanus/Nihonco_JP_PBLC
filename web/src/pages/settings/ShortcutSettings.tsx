@@ -64,7 +64,7 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
   }
 
   return (
-    <section className="mb-6 rounded-xl border border-slate-200 bg-white p-4">
+    <section id="shortcuts" className="mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">全局快捷键</h2>
       <form className="space-y-3 text-sm" onSubmit={(event) => void save(event)}>
         <fieldset className="grid gap-3 sm:grid-cols-3" disabled={!draft || busy}>
@@ -79,7 +79,7 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
         <p className="text-slate-600">用 + 连接按键，例如 Alt+Shift+P。留空可停用。按住说话，松开后转写。</p>
         <fieldset className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2" disabled={!draft || busy}>
           <legend className="px-1 font-medium">悬停桌宠按住说话</legend>
-          <label className="flex items-center gap-2">
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={draft?.hoverPushToTalkEnabled ?? false}
               onChange={(event) => draft && setDraft({ ...draft, hoverPushToTalkEnabled: event.target.checked })} />
             启用悬停录音快捷键

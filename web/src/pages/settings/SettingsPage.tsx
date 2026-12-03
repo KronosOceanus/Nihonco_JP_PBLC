@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type { AvatarFrameRates } from "../../avatar/controller";
 import {
   commands,
@@ -54,6 +54,25 @@ const asrEngines = {
 } satisfies Record<AppHealth_Serialize["asr"]["kind"], string>;
 const sections = { general: "常规", progress: "学习进度", memory: "长期记忆", data: "导入与维护", logs: "日志" } as const;
 type Section = keyof typeof sections;
+const generalSections = [
+  { id: "llm", label: "大语言模型" },
+  { id: "avatar", label: "桌宠形象" },
+  { id: "pet-ui", label: "桌宠互动" },
+  { id: "shortcuts", label: "快捷键" },
+  { id: "voice", label: "语音设置" },
+  { id: "screen-peek", label: "屏幕陪伴" },
+  { id: "network", label: "下载网络" },
+  { id: "resources", label: "资源中心" },
+] as const;
+
+function scrollToGeneralSection(id: string) {
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function followSectionLink(event: MouseEvent<HTMLAnchorElement>) {
+  event.preventDefault();
+  scrollToGeneralSection(event.currentTarget.hash.slice(1));
+}
 
 function usesLlmForAsr(asr: AsrConfig_Serialize) {
   return !(asr.cloudBaseUrl?.trim() || asr.cloudApiKey?.trim());
@@ -73,7 +92,6 @@ export function SettingsPage() {
   const [preparationNeeded, setPreparationNeeded] = useState(false);
   const [llmVerified, setLlmVerified] = useState(false);
   const healthRevision = useRef(0);
-  const llmSection = useRef<HTMLElement>(null);
   const apiKeyInput = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState("");
   const [frameRates, setFrameRates] = useState<AvatarFrameRates>();
@@ -96,6 +114,10 @@ export function SettingsPage() {
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
   const [section, setSection] = useState<Section>("general");
+  const scrollContainer = useRef<HTMLElement>(null);
+  const generalNav = useRef<HTMLElement>(null);
+  const [activeGeneralSection, setActiveGeneralSection] = useState<string>("llm");
+  const configLoaded = config !== null;
   const [importRevision, setImportRevision] = useState(0);
   const [hideRevision, setHideRevision] = useState(0);
   const [dropDragging, setDropDragging] = useState(false);
@@ -129,6 +151,44 @@ export function SettingsPage() {
   const resources = useVoiceAssets(refreshHealth);
   const refreshResources = useRef(resources.refresh);
   useEffect(() => { refreshResources.current = resources.refresh; }, [resources.refresh]);
+
+  useEffect(() => {
+    const container = scrollContainer.current;
+    const nav = generalNav.current;
+    if (section !== "general" || !container || !nav) return;
+
+    const targets = generalSections.flatMap(({ id }) => {
+      const target = document.getElementById(id);
+      return target ? [target] : [];
+    }).reverse();
+    let frame: number | undefined;
+    const update = () => {
+      frame = undefined;
+      const threshold = nav.getBoundingClientRect().bottom + 24;
+      const current = targets.find((target) => target.getBoundingClientRect().top <= threshold);
+      setActiveGeneralSection(current?.id ?? "llm");
+    };
+    const scheduleUpdate = () => { frame ??= requestAnimationFrame(update); };
+    const observer = new ResizeObserver(scheduleUpdate);
+    for (const element of [container, nav, ...targets]) observer.observe(element);
+    container.addEventListener("scroll", scheduleUpdate, { passive: true });
+    scheduleUpdate();
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      observer.disconnect();
+      container.removeEventListener("scroll", scheduleUpdate);
+    };
+  }, [section, configLoaded]);
+
+  useEffect(() => {
+    const nav = generalNav.current;
+    const link = nav?.querySelector('[aria-current="location"]');
+    if (!nav || !link) return;
+    const { left, right } = nav.getBoundingClientRect();
+    const linkBounds = link.getBoundingClientRect();
+    if (linkBounds.left < left) nav.scrollLeft += linkBounds.left - left;
+    if (linkBounds.right > right) nav.scrollLeft += linkBounds.right - right;
+  }, [section, activeGeneralSection]);
 
   const refreshMicStatus = useCallback(async () => {
     const revision = ++micStatusRevision.current;
@@ -175,11 +235,8 @@ export function SettingsPage() {
       setSection("general");
       requestAnimationFrame(() => {
         if (!active) return;
-        if (payload === "resources") document.getElementById("resources")?.scrollIntoView({ block: "start" });
-        else {
-          llmSection.current?.scrollIntoView({ block: "start" });
-          apiKeyInput.current?.focus({ preventScroll: true });
-        }
+        scrollToGeneralSection(payload);
+        if (payload === "llm") apiKeyInput.current?.focus({ preventScroll: true });
       });
     });
     const uiListener = listen("pet-ui-config-updated", () => {
@@ -426,13 +483,13 @@ export function SettingsPage() {
     (!!config.avatar.cubismCorePath && !!config.avatar.live2dModelPath));
 
   return (
-    <main className="w-full h-full bg-[#f7f5f1] text-slate-900 p-6 overflow-auto">
+    <main ref={scrollContainer} className="w-full h-full bg-[#f7f5f1] text-slate-900 px-6 pb-6 overflow-auto">
       {(dropDragging || dropBusy) && (
         <p role="status" className="pointer-events-none fixed inset-x-6 top-3 z-20 rounded-lg bg-teal-800 px-3 py-2 text-center text-sm font-medium text-white">
           {dropBusy ? "正在导入拖入的资源，请稍候…" : "松开鼠标即可自动识别并导入资源"}
         </p>
       )}
-      <header className="mb-6 flex items-center justify-between gap-4">
+      <header className="my-6 flex items-center justify-between gap-4">
         <h1 className="text-xl font-bold">Nihonco 设置</h1>
         <button
           type="button"
@@ -452,6 +509,17 @@ export function SettingsPage() {
             onClick={() => setSection(item)}>{sections[item]}</button>
         ))}
       </nav>
+      {section === "general" && (
+        <nav ref={generalNav} aria-label="常规设置快捷导航"
+          className="sticky top-0 z-10 mb-4 -mx-6 flex gap-1 overflow-x-auto border-b border-slate-300/70 bg-[#f7f5f1]/95 px-6 py-2 text-sm backdrop-blur-sm">
+          {generalSections.map(({ id, label }) => (
+            <a key={id} href={`#${id}`} onClick={followSectionLink} aria-current={activeGeneralSection === id ? "location" : undefined}
+              className="shrink-0 rounded-md px-2.5 py-1.5 text-slate-700 hover:bg-white aria-[current=location]:bg-teal-800 aria-[current=location]:text-white">
+              {label}
+            </a>
+          ))}
+        </nav>
+      )}
       {status && <p role="alert" className="mb-4 text-sm text-red-800">{status}</p>}
       {dropError && <p role="alert" className="mb-4 text-sm text-red-800">{dropError}</p>}
 
@@ -469,17 +537,14 @@ export function SettingsPage() {
               <li key={href} className="flex items-baseline gap-2">
                 <span aria-label={done ? "已完成" : "待完成"}>{done ? "✓" : "○"}</span>
                 <a href={href} className="text-teal-900 underline underline-offset-2"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    document.getElementById(href.slice(1))?.scrollIntoView({ block: "start" });
-                  }}>{index + 1}. {label}</a>
+                  onClick={followSectionLink}>{index + 1}. {label}</a>
               </li>
             ))}
           </ol>
         </section>
       )}
 
-      <section id="llm" ref={llmSection} className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      <section id="llm" className="mb-6 scroll-mt-16 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">对话大语言模型（LLM）</h2>
         <p className="mb-3 text-sm text-slate-600">负责理解你说的话，并生成桌宠的回复。</p>
         <form className="space-y-3" onSubmit={(event) => void saveLlm(event)}>
@@ -527,7 +592,7 @@ export function SettingsPage() {
         </form>
       </section>
 
-      <section id="avatar" className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      <section id="avatar" className="mb-6 scroll-mt-16 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">桌宠形象</h2>
         <p className="mb-3 text-sm text-slate-600">想让桌宠眨眼、动嘴或跟随光标，可导入 Live2D 动态形象和 Cubism Core 播放引擎。</p>
         <AvatarLibrary config={config} busy={saving || dropBusy} onBusy={setSaving} onConfig={setConfig}
@@ -562,7 +627,7 @@ export function SettingsPage() {
       {config && <PetUiSettings config={config} busy={saving} hideRevision={hideRevision} save={saveConfig} />}
       <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
 
-      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      <section id="voice" className="mb-6 scroll-mt-16 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">语音设置</h2>
         <p className="mb-3 text-sm text-slate-600">语音识别把录音变成文字，语音合成把桌宠的回复读出来。</p>
         <form className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}>
@@ -573,7 +638,8 @@ export function SettingsPage() {
             <p aria-live="polite">{voiceDirty && "检测到未保存的语音设置修改，请点击底部「应用语音设置」保存。"}</p>
           </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
-            {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources} onChange={patchTts} />}
+            {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources}
+              onChange={patchTts} onResourcesClick={followSectionLink} />}
           </fieldset>
           {asrDraft && <fieldset disabled={saving} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">语音识别（ASR）</legend>
@@ -598,10 +664,12 @@ export function SettingsPage() {
               {health?.asr.fallbackReason && ` · ${health.asr.fallbackReason}`}
             </p>
             {asrDraft.providerMode === "cloudAi" && <>
-              <label className="flex items-center gap-2 sm:col-span-2">
-                <input type="checkbox" checked={reuseAsrLlm} onChange={(event) => setReuseAsrLlm(event.target.checked)} />
-                复用主对话接口与密钥
-              </label>
+              <div className="sm:col-span-2">
+                <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={reuseAsrLlm} onChange={(event) => setReuseAsrLlm(event.target.checked)} />
+                  复用主对话接口与密钥
+                </label>
+              </div>
               {!reuseAsrLlm && <>
                 <label className="grid gap-1">
                   云端识别服务地址（Base URL）
@@ -629,13 +697,13 @@ export function SettingsPage() {
               </p>
             </>}
           </fieldset>}
-          <fieldset className="space-y-2" disabled={!config || saving}>
+          <fieldset className="grid gap-2" disabled={!config || saving}>
             <legend className="font-medium mb-1">启动语音</legend>
-            <label className="flex items-center gap-2">
+            <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={ttsDraft?.preloadOnStartup ?? false} onChange={(event) => patchTts({ preloadOnStartup: event.target.checked })} />
               启动时预加载语音模型
             </label>
-            <label className="flex items-center gap-2">
+            <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={ttsDraft?.startupGreeting ?? false} onChange={(event) => patchTts({ startupGreeting: event.target.checked })} />
               启动时播放开场问候
             </label>
@@ -679,7 +747,7 @@ export function SettingsPage() {
                 />
               </label>
             )}
-            <label className="flex items-center gap-2">
+            <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={autoDowngrade} onChange={(event) => setAutoDowngrade(event.target.checked)} />
               检测到蓝牙耳机时自动回退为仅录音时开麦
             </label>
@@ -709,7 +777,7 @@ export function SettingsPage() {
 
       {config && <ScreenPeekSettings initial={config.screenPeek} llm={config.llm} saving={saving}
         save={(screenPeek, report) => saveConfig({ ...config, screenPeek }, "screenPeek", report)} />}
-      <section className="mb-6 rounded-xl bg-white p-4 border border-slate-200">
+      <section id="network" className="mb-6 scroll-mt-16 rounded-xl bg-white p-4 border border-slate-200">
         <h2 className="font-semibold mb-3">下载网络设置</h2>
         <form className="space-y-3 text-sm" onSubmit={(event) => void saveNetwork(event)}>
           <fieldset disabled={!config || saving} className="grid gap-3 sm:grid-cols-2">
@@ -730,7 +798,10 @@ export function SettingsPage() {
           <p role="status" className="text-slate-700">{networkStatus}</p>
         </form>
       </section>
-      <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport} />
+      {/* Leave enough space for the last anchor to reach the sticky navigation. */}
+      <div className="min-h-[calc(100dvh-5.5rem)] [&>#resources]:scroll-mt-16">
+        <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport} />
+      </div>
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>
       <div hidden={section !== "memory"}><MemorySettings active={section === "memory"} importRevision={importRevision} /></div>

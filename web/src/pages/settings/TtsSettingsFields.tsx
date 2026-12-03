@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
@@ -37,13 +37,13 @@ function VoiceOptions({ speakers, styleLabel }: {
   ));
 }
 
-export function TtsSettingsFields({ tts, llm, resources, onChange }: {
+export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesClick }: {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
+  onResourcesClick: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
-  const [selectedName, setSelectedName] = useState("");
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
   const [speakerStatus, setSpeakerStatus] = useState("");
   const [loading, setLoading] = useState(false);
@@ -68,8 +68,9 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
     setLoading(true);
     setSpeakerStatus("");
     try {
-      const list = await commands.listTtsSpeakers(url, builtin);
+      const catalog = await commands.listTtsSpeakers(url, builtin);
       if (current !== revision.current) return;
+      const list = builtin ? catalog.filter(({ uuid, styles }) => uuid !== "mock-sayo-uuid" && styles.length > 0) : catalog;
       setSpeakers(list);
       if (!list.some(({ styles }) => styles.length)) setSpeakerStatus("暂无可用说话人风格");
     } catch (failure) {
@@ -108,7 +109,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
   function changeMode(mode: TtsProviderMode) {
     clearSpeakers();
     setPreviewStatus("");
-    setSelectedName("");
     onChange({ mode });
   }
 
@@ -160,17 +160,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
 
   const styles = speakers.flatMap((speaker) => speaker.styles);
   const hasSpeaker = styles.some(({ id }) => id === tts.speakerId);
-  const personas = resources.personas;
+  const personas = [...resources.personas].sort((a, b) => Number(b.featured) - Number(a.featured));
   const personasByName = new Map(personas.map((persona) => [persona.speakerName.normalize("NFKC"), persona]));
-  const selected = selectedName || speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId))?.name
-    || personas[0]?.speakerName || "";
-  const selectedPersona = personasByName.get(selected.normalize("NFKC"));
-  const character = speakers.find(({ name }) => name.normalize("NFKC") === selected.normalize("NFKC"));
-  const pack = resources.assets.find(({ id }) => id === selectedPersona?.assetId);
-  const defaultStyle = character?.styles.find(({ name }) => name === "ノーマル") ?? character?.styles[0];
-  const hasSelectedStyle = character?.styles.some(({ id }) => id === tts.speakerId);
-  const nextStyle = builtin && !hasSelectedStyle ? defaultStyle?.id
-    : external && !hasSpeaker ? styles[0]?.id : undefined;
+  const character = speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId));
+  const selectedPersona = character && personasByName.get(character.name.normalize("NFKC"));
+  const nextStyle = external && !hasSpeaker ? styles[0]?.id : undefined;
   useEffect(() => {
     if (nextStyle !== undefined) onChange({ speakerId: nextStyle });
   }, [nextStyle, onChange]);
@@ -180,15 +174,17 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
       ?.find(({ styleJp }) => styleJp === styleName)?.styleZh ?? styleName;
   }
 
+  const availableNames = new Set(speakers.map(({ name }) => name.normalize("NFKC")));
   const installedPacks = new Set(resources.assets.filter(({ status }) => status === "installed").map(({ id }) => id));
-  const characters = [
-    ...[...personas].sort((a, b) => Number(b.featured) - Number(a.featured))
-      .map(({ speakerName, personaZh, assetId }) => ({
-        name: speakerName, label: `${speakerName} · ${personaZh}（${installedPacks.has(assetId) ? "已下载" : "未下载"}）`,
-      })),
-    ...speakers.filter(({ name }) => !personasByName.has(name.normalize("NFKC")))
-      .map(({ name }) => ({ name, label: `${name}（已下载）` })),
-  ];
+  const voicesOutsideCatalog = personas.filter(({ speakerName }) => !availableNames.has(speakerName.normalize("NFKC")));
+  const installedWithoutStyles = voicesOutsideCatalog.filter(({ assetId }) => installedPacks.has(assetId));
+  const packsToDownload = resources.assets.flatMap((item) => {
+    if (item.kind !== "voicevoxVvm" || item.status === "installed") return [];
+    const voices = voicesOutsideCatalog.filter(({ assetId }) => assetId === item.id);
+    return voices.length ? [{ item, voices }] : [];
+  });
+  const notDownloadedCount = packsToDownload.reduce((count, { voices }) => count + voices.length, 0);
+  const checkingBuiltinCatalog = loading || (!speakers.length && !speakerStatus);
 
   return (
     <>
@@ -215,34 +211,58 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="grid content-start gap-1">
             角色（名字 · 声线人设）
-            <select className={fieldStyle} value={selectedPersona?.speakerName ?? selected} disabled={!characters.length}
-              onChange={(event) => setSelectedName(event.target.value)}>
-              {!characters.length && <option value="">正在读取角色…</option>}
-              {characters.map(({ name, label }) => <option key={name} value={name}>{label}</option>)}
+            <select className={fieldStyle} value={character?.styles[0].id ?? ""} disabled={!speakers.length}
+              onChange={(event) => {
+                const speaker = speakers.find(({ styles }) => styles[0].id === Number(event.target.value));
+                const style = speaker?.styles.find(({ name }) => name === "ノーマル") ?? speaker?.styles[0];
+                if (style) onChange({ speakerId: style.id });
+              }}>
+              {!character && <option value="" disabled>{checkingBuiltinCatalog ? "正在读取角色…" : "请选择可用角色"}</option>}
+              {speakers.map(({ name, styles }) => {
+                const persona = personasByName.get(name.normalize("NFKC"));
+                return <option key={styles[0].id} value={styles[0].id}>{name}{persona && ` · ${persona.personaZh}`}</option>;
+              })}
+              {installedWithoutStyles.map(({ speakerName, personaZh }) => (
+                <option key={speakerName} value={speakerName} disabled>{speakerName} · {personaZh}（暂不可用）</option>
+              ))}
             </select>
             {selectedPersona && <span className="text-xs text-slate-600">{selectedPersona.descriptionZh}</span>}
           </label>
-          {pack && pack.status !== "installed" && !character?.styles.length ? <div className="grid content-start gap-1">
-            <span>默认对话风格</span>
-            <p className="text-slate-600">该声线需下载对应语音包</p>
-            <AssetDownloadControls key={pack.id} item={pack} resources={resources} label="下载语音包" />
-          </div> : <div className="grid content-start gap-1">
-            <label className="grid gap-1">
-              默认对话风格
-              <select className={fieldStyle} disabled={!character?.styles.length}
-                value={hasSelectedStyle ? tts.speakerId : defaultStyle?.id ?? ""}
-                onChange={(event) => onChange({ speakerId: Number(event.target.value) })}>
-                {!character?.styles.length && <option value="">{loading ? "正在读取…" : "暂无可用风格"}</option>}
-                {character?.styles.map(({ id, name }) => <option key={id} value={id}>{styleLabel(character.name, name)}</option>)}
-              </select>
-            </label>
-            {pack && resources.downloads[pack.id]?.message && (
-              <p role="status" className={resources.downloads[pack.id]?.failed ? "text-xs text-red-800" : "text-xs text-slate-700"}>
-                {resources.downloads[pack.id]?.message}
-              </p>
-            )}
-          </div>}
+          <label className="grid content-start gap-1">
+            默认对话风格
+            <select className={fieldStyle} disabled={!character} value={character ? tts.speakerId : ""}
+              onChange={(event) => onChange({ speakerId: Number(event.target.value) })}>
+              {!character && <option value="">{checkingBuiltinCatalog ? "正在读取…" : "请先选择角色"}</option>}
+              {character?.styles.map(({ id, name }) => <option key={id} value={id}>{styleLabel(character.name, name)}</option>)}
+            </select>
+          </label>
           {speakerStatus && <p role="status" className="text-red-800 sm:col-span-2">{speakerStatus}</p>}
+          {!checkingBuiltinCatalog && !character && (
+            <p role="status" className="text-amber-900 sm:col-span-2">
+              当前设置的风格（ID {tts.speakerId}）暂不可用。请选择可用角色，或下载对应语音包后重试。
+            </p>
+          )}
+          <div className="grid gap-2 sm:col-span-2">
+            <a href="#resources" className={`${fieldStyle} justify-self-start text-teal-800`} onClick={onResourcesClick}>
+              前往资源中心下载更多声线
+            </a>
+            <details className="rounded-lg border border-slate-200 p-3">
+              <summary className="cursor-pointer font-medium">查看未下载的官方声线（{notDownloadedCount} 个）</summary>
+              {packsToDownload.length ? <ul className="mt-2 space-y-2">
+                {packsToDownload.map(({ item, voices }) => (
+                  <li key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
+                    {voices.map(({ speakerName, personaZh, descriptionZh }) => (
+                      <div key={speakerName}>
+                        <p className="font-medium">{speakerName} · {personaZh}</p>
+                        <p className="text-slate-600">{descriptionZh}</p>
+                      </div>
+                    ))}
+                    <AssetDownloadControls item={item} resources={resources} label="下载语音包" />
+                  </li>
+                ))}
+              </ul> : <p className="mt-2 text-slate-600">{resources.scanStatus || "暂无未下载的官方声线。"}</p>}
+            </details>
+          </div>
         </div>
       )}
       {external && (
@@ -306,12 +326,12 @@ export function TtsSettingsFields({ tts, llm, resources, onChange }: {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={`${fieldStyle} disabled:opacity-40`}
-          disabled={previewing || (builtin && !hasSelectedStyle)} onClick={() => void preview()}>试听当前声线</button>
+          disabled={previewing || (builtin && !character)} onClick={() => void preview()}>试听当前声线</button>
         <span role="status">{previewStatus}</span>
       </div>
       {builtin && (
         <>
-          <label className="flex items-center gap-2">
+          <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={tts.autoEmotionStyle} onChange={(event) => onChange({ autoEmotionStyle: event.target.checked })} />
             按对话情绪自动切换风格
           </label>
