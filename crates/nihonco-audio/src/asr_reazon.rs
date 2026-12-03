@@ -21,11 +21,15 @@ use nihonco_core::traits::AsrEngine;
 use nihonco_core::{CoreError, CoreResult};
 
 const SAMPLE_RATE: i32 = 16_000;
+const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1_000;
 const MIN_AUDIO_SAMPLES: usize = 1_600;
 const ENERGY_WINDOW: usize = 320;
 const MIN_SPEECH_RMS: f32 = 0.001;
 const TRIM_PADDING: usize = 1_920;
 const PAUSE_MS: u32 = 260;
+const PAUSE_CONTEXT_SAMPLES: usize = 120 * SAMPLES_PER_MS;
+const MIN_SPEECH_WINDOWS: usize = 2;
+const MIN_QUIET_WINDOWS: usize = 5;
 const ZIPFORMER_FRAME_MS: u32 = 40;
 
 // Layouts from include/sherpa-onnx/c-api/c-api.h in the v1.12.29
@@ -424,8 +428,7 @@ impl AsrEngine for ReazonSpeechEngine {
                 self.api.destroy_result,
                 "无法读取 ReazonSpeech 识别结果。",
             )?;
-            (result.text, result.segments) =
-                read_result(native.ptr.as_ref(), offset, samples.len());
+            (result.text, result.segments) = read_result(native.ptr.as_ref(), offset, samples);
         }
         result.elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         Ok(result)
@@ -439,10 +442,7 @@ fn trim_silence(samples: &[f32]) -> Option<(usize, &[f32])> {
     let mut speech_windows = samples
         .chunks(ENERGY_WINDOW)
         .enumerate()
-        .filter(|(_, window)| {
-            let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
-            energy >= MIN_SPEECH_RMS.powi(2) * window.len() as f32
-        });
+        .filter(|(_, window)| has_speech_energy(window));
     let (first, _) = speech_windows.next()?;
     let last = speech_windows.next_back().map_or(first, |(index, _)| index);
     let start = (first * ENERGY_WINDOW).saturating_sub(TRIM_PADDING);
@@ -450,10 +450,47 @@ fn trim_silence(samples: &[f32]) -> Option<(usize, &[f32])> {
     Some((start, &samples[start..end]))
 }
 
+fn has_speech_energy(window: &[f32]) -> bool {
+    let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
+    energy >= MIN_SPEECH_RMS.powi(2) * window.len() as f32
+}
+
+fn has_acoustic_pause(samples: &[f32], left: usize, right: usize) -> bool {
+    let start = left.saturating_sub(PAUSE_CONTEXT_SAMPLES);
+    let end = (right + PAUSE_CONTEXT_SAMPLES).min(samples.len());
+    let mut voiced_windows = 0;
+    let mut quiet_windows = 0;
+    let mut heard_speech = false;
+    let mut heard_pause = false;
+    let (windows, _) = samples[start..end].as_chunks::<ENERGY_WINDOW>();
+    for (index, window) in windows.iter().enumerate() {
+        if has_speech_energy(window) {
+            voiced_windows += 1;
+            quiet_windows = 0;
+            if voiced_windows == MIN_SPEECH_WINDOWS {
+                if heard_pause {
+                    return true;
+                }
+                heard_speech = true;
+            }
+        } else {
+            voiced_windows = 0;
+            let window_start = start + index * ENERGY_WINDOW;
+            // Only count the valley inside the token gap. Speech can extend
+            // outside it because the timestamps mark token positions.
+            if heard_speech && window_start >= left && window_start + ENERGY_WINDOW <= right {
+                quiet_windows += 1;
+                heard_pause |= quiet_windows >= MIN_QUIET_WINDOWS;
+            }
+        }
+    }
+    false
+}
+
 unsafe fn read_result(
     result: &OfflineRecognizerResult,
     offset: usize,
-    length: usize,
+    samples: &[f32],
 ) -> (String, Vec<AsrSegment>) {
     if result.text.is_null() {
         return (String::new(), Vec::new());
@@ -465,9 +502,10 @@ unsafe fn read_result(
     if text.is_empty() {
         return (text, Vec::new());
     }
-    let samples_per_ms = SAMPLE_RATE as u64 / 1_000;
+    let samples_per_ms = SAMPLES_PER_MS as u64;
     let start_ms = (offset as u64 / samples_per_ms).min(u32::MAX as u64) as u32;
-    let end_ms = ((offset as u64 + length as u64) / samples_per_ms).min(u32::MAX as u64) as u32;
+    let end_ms =
+        ((offset as u64 + samples.len() as u64) / samples_per_ms).min(u32::MAX as u64) as u32;
     let fallback = || {
         vec![AsrSegment {
             start_ms,
@@ -488,7 +526,9 @@ unsafe fn read_result(
             .map(|&token| (!token.is_null()).then(|| CStr::from_ptr(token).to_bytes()))
             .collect();
         tokens
-            .and_then(|tokens| timed_segments(&text, &tokens, timestamps, start_ms, end_ms))
+            .and_then(|tokens| {
+                timed_segments(&text, &tokens, timestamps, start_ms, end_ms, samples)
+            })
             .unwrap_or_else(fallback)
     } else {
         fallback()
@@ -502,6 +542,7 @@ fn timed_segments(
     timestamps: &[f32],
     offset_ms: u32,
     end_ms: u32,
+    samples: &[f32],
 ) -> Option<Vec<AsrSegment>> {
     let mut times = Vec::with_capacity(timestamps.len());
     for &time in timestamps {
@@ -520,7 +561,13 @@ fn timed_segments(
     let mut start = 0;
     let mut joined = String::new();
     for (end, pair) in times.windows(2).enumerate() {
-        if pair[1] - pair[0] >= PAUSE_MS {
+        if pair[1] - pair[0] >= PAUSE_MS
+            && has_acoustic_pause(
+                samples,
+                (pair[0] - offset_ms) as usize * SAMPLES_PER_MS,
+                (pair[1] - offset_ms) as usize * SAMPLES_PER_MS,
+            )
+        {
             let part = token_text(&tokens[start..=end])?;
             joined.push_str(&part);
             segments.push(AsrSegment {
@@ -735,8 +782,17 @@ mod tests {
     #[test]
     fn segments_keep_the_recording_offset_and_exact_pause_threshold() {
         let tokens = ["読", "む", "話", "す"].map(str::as_bytes);
-        let segments =
-            timed_segments("読む話す", &tokens, &[0.04, 0.10, 0.36, 0.44], 120, 900).unwrap();
+        let mut samples = vec![0.05; 780 * SAMPLES_PER_MS];
+        samples[160 * SAMPLES_PER_MS..360 * SAMPLES_PER_MS].fill(0.0001);
+        let segments = timed_segments(
+            "読む話す",
+            &tokens,
+            &[0.04, 0.10, 0.36, 0.44],
+            120,
+            900,
+            &samples,
+        )
+        .unwrap();
         assert_eq!(segments.len(), 2);
         assert_eq!(
             (
@@ -754,9 +810,26 @@ mod tests {
             ),
             ("話す", 480, 600)
         );
-        assert!(
-            timed_segments("読む話す", &tokens, &[0.0, 0.04, f32::NAN, 0.08], 0, 100).is_none()
-        );
+        assert!(timed_segments(
+            "読む話す",
+            &tokens,
+            &[0.0, 0.04, f32::NAN, 0.08],
+            0,
+            100,
+            &samples
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn leading_quiet_audio_does_not_split_a_word() {
+        let tokens = ["気", "象", "庁"].map(str::as_bytes);
+        let mut samples = vec![0.0001; 960 * SAMPLES_PER_MS];
+        samples[500 * SAMPLES_PER_MS..].fill(0.05);
+        let segments =
+            timed_segments("気象庁", &tokens, &[0.0, 0.48, 0.68], 0, 960, &samples).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "気象庁");
     }
 
     fn archive_bytes(entries: &[(&str, EntryType)]) -> Vec<u8> {
@@ -881,6 +954,7 @@ mod tests {
             );
             assert!(result.text.contains("気象庁"), "{}", result.text);
             assert!(result.segments.len() > 1);
+            assert!(result.segments[0].text.starts_with("気象庁"));
             assert_eq!(result.backend.kind, AsrBackendKind::Cpu);
             let silence = engine.transcribe(&[0.0; 16_000], &options).unwrap();
             assert!(silence.text.is_empty() && silence.segments.is_empty());

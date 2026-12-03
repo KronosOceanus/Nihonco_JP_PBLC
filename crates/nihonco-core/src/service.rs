@@ -1351,12 +1351,18 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
         return;
     }
     let mut joined = String::with_capacity(result.text.len() + result.segments.len() * 3);
+    let mut remaining = result.text.as_str();
     let mut prev_end_ms: Option<u32> = None;
     for seg in &result.segments {
         let piece = seg.text.trim();
         if piece.is_empty() {
             continue;
         }
+        let after_whitespace = remaining.trim_start();
+        let Some(after_piece) = after_whitespace.strip_prefix(piece) else {
+            // Only insert punctuation where the segments align to the original transcript.
+            return;
+        };
         if let Some(prev_end) = prev_end_ms {
             let gap_ms = seg.start_ms.saturating_sub(prev_end);
             let ends_punct = joined
@@ -1371,10 +1377,13 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
                 }
             }
         }
-        joined.push_str(piece);
+        let consumed = remaining.len() - after_piece.len();
+        joined.push_str(&remaining[..consumed]);
+        remaining = after_piece;
         prev_end_ms = Some(seg.end_ms);
     }
-    if !joined.is_empty() {
+    if prev_end_ms.is_some() && remaining.trim().is_empty() {
+        joined.push_str(remaining);
         result.text = joined;
     }
 }
@@ -1638,5 +1647,44 @@ mod tests {
         };
         punctuate_ja_asr_result(&mut res);
         assert_eq!(res.text, "おはよう、今日は暑いね。また明日");
+    }
+
+    #[test]
+    fn japanese_asr_punctuation_preserves_the_original_transcript() {
+        let original = "昨日 学校に行きますそれから、図書館に寄りました。";
+        let mut result = AsrResult {
+            text: original.into(),
+            backend: MockAsrEngine.active_backend(),
+            elapsed_ms: 0,
+            segments: vec![
+                AsrSegment {
+                    text: "昨日".into(),
+                    start_ms: 0,
+                    end_ms: 400,
+                },
+                AsrSegment {
+                    text: " 学校に行きます".into(),
+                    start_ms: 700,
+                    end_ms: 1_600,
+                },
+                AsrSegment {
+                    text: "それから、図書館に寄りました。".into(),
+                    start_ms: 2_300,
+                    end_ms: 3_600,
+                },
+            ],
+        };
+        punctuate_ja_asr_result(&mut result);
+        assert_eq!(
+            result.text,
+            "昨日、 学校に行きます。それから、図書館に寄りました。"
+        );
+        assert_eq!(result.text.remove("昨日、 学校に行きます".len()), '。');
+        assert_eq!(result.text.remove("昨日".len()), '、');
+        assert_eq!(result.text, original);
+
+        result.segments[1].text = "学校に行きました".into();
+        punctuate_ja_asr_result(&mut result);
+        assert_eq!(result.text, original);
     }
 }
