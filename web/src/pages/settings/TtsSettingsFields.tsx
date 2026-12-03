@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize } from "../../bindings";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { commands, type LlmConfig_Serialize, type ScenePresetDto, type SpeakerInfo, type TtsConfig_Serialize, type TtsProviderMode, type VoiceRouteRule_Serialize, type VoiceSampleProgress } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
@@ -14,10 +15,35 @@ const routingProsody = [
 const prosody = [...routingProsody, { key: "volumeScale", label: "音量", min: 0, max: 2 }] as const;
 
 const cloudVoices = ["coral", "nova", "shimmer", "sage", "alloy", "ballad", "verse", "ash", "echo", "onyx", "fable"];
-const qwenVoices = [
-  { id: "longanlingxin", label: "龙安灵心女声" },
-  { id: "longanlufeng", label: "龙安鲁风男声" },
+const cloudProsody = [
+  routingProsody[0],
+  { key: "cloudPitchScale", label: "音高", min: 0.5, max: 2 },
+] as const;
+
+const qwenTtsVoices = [
+  { id: "Cherry", label: "芊悦 · 阳光亲切" },
+  { id: "Serena", label: "苏瑶 · 温柔女声" },
+  { id: "Chelsie", label: "千雪 · 二次元女友" },
+  { id: "Momo", label: "茉兔 · 活泼撒娇" },
+  { id: "Vivian", label: "十三 · 个性女声" },
+  { id: "Moon", label: "月白 · 率性男声" },
+  { id: "Ethan", label: "晨煦 · 阳光男声" },
 ];
+
+const qwenAudioVoices = [
+  { id: "longanlingxin", label: "龙安灵心 · 温柔知心" },
+  { id: "longanhuan", label: "龙安欢 · 元气女声" },
+  { id: "longanfengyue", label: "龙安风月 · 温润女声" },
+  { id: "longanlufeng", label: "龙安鲁风 · 明亮开朗" },
+];
+const officialSamplesPage = "https://voicevox.hiroshiba.jp/";
+
+type SamplePlayback = {
+  speakerName: string;
+  phase: "loading" | "playing" | "error" | "done";
+  progress?: VoiceSampleProgress;
+  message?: string;
+};
 
 const emptyRule: VoiceRouteRule_Serialize = {
   mode: null, sceneId: null, emotion: null, speakerId: null, cloudVoice: null, emotionHint: null,
@@ -37,12 +63,14 @@ function VoiceOptions({ speakers, styleLabel }: {
   ));
 }
 
-export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesClick }: {
+export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice, onDeletePack, packStatus }: {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
-  onResourcesClick: (event: MouseEvent<HTMLAnchorElement>) => void;
+  onApplyVoice: () => Promise<void>;
+  onDeletePack: (assetId: string) => Promise<void>;
+  packStatus: string;
 }) {
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
   const [speakerStatus, setSpeakerStatus] = useState("");
@@ -52,6 +80,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
   const [showKey, setShowKey] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [previewStatus, setPreviewStatus] = useState("");
+  const [confirmPack, setConfirmPack] = useState<string>();
+  const [sample, setSample] = useState<SamplePlayback>();
+  const samplePlayer = useRef<HTMLAudioElement>(null);
+  const sampleRequest = useRef(0);
+  const sampleActive = useRef(false);
   const player = useRef<HTMLAudioElement>(null);
   const previewRevision = useRef(0);
   const builtin = tts.mode === "voicevoxBuiltin";
@@ -59,7 +92,12 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
   const cloud = tts.mode === "cloudAi";
   const externalUrl = tts.externalUrl?.trim() ?? "";
   const cloudBaseUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl;
-  const showQwenVoices = /aliyuncs\.com/i.test(cloudBaseUrl) || /qwen/i.test(tts.cloudModel ?? "");
+  const cloudModel = tts.cloudModel?.trim().toLowerCase() ?? "";
+  const qwenAudio = cloudModel.startsWith("qwen-audio-3.");
+  const showQwenVoices = qwenAudio || /^(qwen3-tts|qwen-tts)/i.test(cloudModel) ||
+    (!cloudModel && /aliyuncs\.com/i.test(cloudBaseUrl));
+  const qwenVoices = qwenAudio ? qwenAudioVoices : qwenTtsVoices;
+  const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloudBaseUrl,
     tts.cloudApiKey?.trim() || llm.apiKey, llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
 
@@ -74,7 +112,10 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
       setSpeakers(list);
       if (!list.some(({ styles }) => styles.length)) setSpeakerStatus("暂无可用说话人风格");
     } catch (failure) {
-      if (current === revision.current) setSpeakerStatus(errorMessage(failure));
+      if (current === revision.current) {
+        setSpeakers([]);
+        setSpeakerStatus(errorMessage(failure));
+      }
     } finally {
       if (current === revision.current) setLoading(false);
     }
@@ -106,9 +147,27 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
     };
   }, []);
 
+  useEffect(() => {
+    if (!builtin) return;
+    const subscription = listen<VoiceSampleProgress>("voice-sample-progress", ({ payload }) => {
+      setSample((current) => current?.speakerName === payload.speakerName && current.phase === "loading"
+        ? { ...current, progress: payload }
+        : current);
+    });
+    return () => {
+      sampleRequest.current++;
+      sampleActive.current = false;
+      samplePlayer.current?.pause();
+      samplePlayer.current = null;
+      void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, [builtin]);
+
   function changeMode(mode: TtsProviderMode) {
     clearSpeakers();
     setPreviewStatus("");
+    setSample(undefined);
+    setConfirmPack(undefined);
     onChange({ mode });
   }
 
@@ -120,8 +179,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
   }
 
   async function preview() {
-    const invalid = prosody.find(({ key, min, max }) => {
-      if (cloud && key !== "speedScale") return false;
+    const invalid = currentProsody.find(({ key, min, max }) => {
       const value = tts[key];
       return value === null || !Number.isFinite(value) || value < min || value > max;
     });
@@ -154,6 +212,39 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
     }
   }
 
+  function endSample(speakerName: string, message: string, phase: "done" | "error" = "done") {
+    sampleRequest.current++;
+    sampleActive.current = false;
+    samplePlayer.current?.pause();
+    samplePlayer.current = null;
+    setSample({ speakerName, phase, message });
+  }
+
+  async function playSample(speakerName: string) {
+    if (sampleActive.current || previewing) return;
+    const request = ++sampleRequest.current;
+    sampleActive.current = true;
+    setSample({ speakerName, phase: "loading" });
+    try {
+      const audioData = await commands.fetchVoicePersonaSample(speakerName);
+      if (request !== sampleRequest.current) return;
+      const audio = new Audio(`data:${audioData.mime};base64,${audioData.dataBase64}`);
+      samplePlayer.current = audio;
+      audio.onended = () => {
+        if (request === sampleRequest.current) endSample(speakerName, "试听完成");
+      };
+      audio.onerror = () => {
+        if (request === sampleRequest.current) endSample(speakerName, "无法播放官方试听音频", "error");
+      };
+      await audio.play();
+      if (request === sampleRequest.current) setSample({ speakerName, phase: "playing", message: "正在播放试听…" });
+    } catch (failure) {
+      if (request === sampleRequest.current) {
+        endSample(speakerName, `无法播放官方试听 · ${errorMessage(failure)}`, "error");
+      }
+    }
+  }
+
   function changeRule(index: number, patch: Partial<VoiceRouteRule_Serialize>) {
     onChange({ voiceRules: tts.voiceRules.map((rule, i) => i === index ? { ...rule, ...patch } : rule) });
   }
@@ -164,6 +255,8 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
   const personasByName = new Map(personas.map((persona) => [persona.speakerName.normalize("NFKC"), persona]));
   const character = speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId));
   const selectedPersona = character && personasByName.get(character.name.normalize("NFKC"));
+  const pack = resources.assets.find((asset) => asset.id === selectedPersona?.assetId && asset.status === "installed");
+  const packCharacters = personas.filter(({ assetId }) => assetId === pack?.id).map(({ speakerName }) => speakerName);
   const nextStyle = external && !hasSpeaker ? styles[0]?.id : undefined;
   useEffect(() => {
     if (nextStyle !== undefined) onChange({ speakerId: nextStyle });
@@ -215,7 +308,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
               onChange={(event) => {
                 const speaker = speakers.find(({ styles }) => styles[0].id === Number(event.target.value));
                 const style = speaker?.styles.find(({ name }) => name === "ノーマル") ?? speaker?.styles[0];
-                if (style) onChange({ speakerId: style.id });
+                if (speaker && style) {
+                  const persona = personasByName.get(speaker.name.normalize("NFKC"));
+                  setConfirmPack(undefined);
+                  onChange({ speakerId: style.id, ...(persona ? { vvmFile: persona.vvmFile } : {}) });
+                }
               }}>
               {!character && <option value="" disabled>{checkingBuiltinCatalog ? "正在读取角色…" : "请选择可用角色"}</option>}
               {speakers.map(({ name, styles }) => {
@@ -243,20 +340,66 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
             </p>
           )}
           <div className="grid gap-2 sm:col-span-2">
-            <a href="#resources" className={`${fieldStyle} justify-self-start text-teal-800`} onClick={onResourcesClick}>
-              前往资源中心下载更多声线
-            </a>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={`${fieldStyle} text-teal-800 disabled:opacity-40`}
+                disabled={!character || loading} onClick={() => void onApplyVoice()}>应用当前声线</button>
+              <button type="button" className={`${fieldStyle} text-red-800 disabled:opacity-40`}
+                disabled={!pack || loading || resources.downloads[pack.id]?.running}
+                onClick={() => setConfirmPack(pack?.id)}>删除当前语音包</button>
+            </div>
+            {packStatus && <p role="status" className="text-slate-700">{packStatus}</p>}
+            {pack && confirmPack === pack.id && <div role="alertdialog" aria-label="确认删除语音包"
+              className="grid gap-2 rounded-lg border border-red-200 bg-red-50 p-3">
+              <p>删除 <strong>{selectedPersona?.vvmFile}</strong> 将一并移除 {packCharacters.join("、")} 并释放磁盘空间。</p>
+              <div className="flex gap-2">
+                <button type="button" className={`${fieldStyle} text-red-800`} onClick={() => {
+                  setConfirmPack(undefined);
+                  void onDeletePack(pack.id);
+                }}>确认删除</button>
+                <button type="button" className={fieldStyle} onClick={() => setConfirmPack(undefined)}>取消</button>
+              </div>
+            </div>}
             <details className="rounded-lg border border-slate-200 p-3">
               <summary className="cursor-pointer font-medium">查看未下载的官方声线（{notDownloadedCount} 个）</summary>
               {packsToDownload.length ? <ul className="mt-2 space-y-2">
                 {packsToDownload.map(({ item, voices }) => (
                   <li key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
-                    {voices.map(({ speakerName, personaZh, descriptionZh }) => (
+                    {voices.map(({ speakerName, personaZh, descriptionZh, styleNamesZh = [] }) => {
+                      const status = sample?.speakerName === speakerName ? sample : undefined;
+                      const progress = status?.progress;
+                      const fraction = progress?.totalBytes ? progress.downloadedBytes / progress.totalBytes : null;
+                      return (
                       <div key={speakerName}>
                         <p className="font-medium">{speakerName} · {personaZh}</p>
                         <p className="text-slate-600">{descriptionZh}</p>
+                        <ul className="my-1 flex flex-wrap gap-1" aria-label="角色风格">
+                          {styleNamesZh.map(({ styleJp, styleZh }) => <li key={styleJp}
+                            className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{styleZh}</li>)}
+                        </ul>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button type="button" className={`${fieldStyle} disabled:opacity-40`}
+                            disabled={previewing || sample?.phase === "loading" || (sample?.phase === "playing" && !status)}
+                            onClick={() => status?.phase === "playing"
+                              ? endSample(speakerName, "试听已停止")
+                              : void playSample(speakerName)}>
+                            {status?.phase === "playing" ? "停止试听" : "官方试听"}
+                          </button>
+                          {status?.phase === "loading" && <span role="status" className="inline-flex items-center gap-2">
+                            <span aria-hidden="true" className="size-3 animate-spin rounded-full border-2 border-teal-700 border-r-transparent" />
+                            正在拉取试听…{fraction !== null && ` ${Math.floor(fraction * 100)}%`}
+                          </span>}
+                          {status?.phase === "loading" && fraction !== null && <progress max={1} value={fraction}
+                            className="w-24 accent-teal-800" aria-label={`${speakerName} 试听下载进度`} />}
+                          {status?.message && <span role="status" className={status.phase === "error" ? "text-red-800" : "text-slate-700"}>
+                            {status.message}
+                          </span>}
+                          {status?.phase === "error" && <button type="button" className={`${fieldStyle} text-teal-800`}
+                            onClick={() => void openUrl(officialSamplesPage).catch((failure) =>
+                              endSample(speakerName, errorMessage(failure), "error"))}>在浏览器打开官网试听</button>}
+                        </div>
                       </div>
-                    ))}
+                    );
+                    })}
                     <AssetDownloadControls item={item} resources={resources} label="下载语音包" />
                   </li>
                 ))}
@@ -304,19 +447,22 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
             state={models} onChange={(cloudModel) => onChange({ cloudModel })} />
           <label className="grid gap-1">
             音色（可自定义）
-            <input className={fieldStyle} list="cloud-tts-voices" placeholder="coral" spellCheck={false}
+            <input className={fieldStyle} list="cloud-tts-voices" placeholder={showQwenVoices ? (qwenAudio ? "longanlingxin" : "Cherry") : "coral"} spellCheck={false}
               value={tts.cloudVoice ?? ""} onChange={(event) => onChange({ cloudVoice: event.target.value })} />
           </label>
-          <datalist id="cloud-tts-voices">{cloudVoices.map((voice) => <option key={voice} value={voice} />)}</datalist>
+          <datalist id="cloud-tts-voices">{(showQwenVoices ? qwenVoices.map(({ id }) => id) : cloudVoices).map((voice) => <option key={voice} value={voice} />)}</datalist>
           {showQwenVoices && <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-            <span className="text-slate-600">阿里云百炼常用音色</span>
-            {qwenVoices.map(({ id, label }) => <button key={id} type="button" className={fieldStyle} title={id}
-              onClick={() => onChange({ cloudVoice: id })}>{label}</button>)}
+            <span className="text-slate-600">{qwenAudio ? "百炼 Qwen-Audio 音色快捷填入" : "百炼 Qwen-TTS 日语音色"}</span>
+            {qwenVoices.map(({ id, label }) => <button key={id} type="button" className={fieldStyle} title={id} aria-pressed={tts.cloudVoice === id}
+              onClick={() => onChange({ cloudVoice: id, ...(!cloudModel ? { cloudModel: "qwen3-tts-flash" } : {}) })}>{label}</button>)}
+            {qwenAudio && <p className="w-full text-xs text-slate-600">
+              龙安系列的可用音色随模型和地区而异，官方系统音色表主要标注普通话和英语。
+            </p>}
           </div>}
         </div>
       )}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {prosody.filter(({ key }) => !cloud || key === "speedScale").map(({ key, label, min, max }) => (
+        {currentProsody.map(({ key, label, min, max }) => (
           <label key={key} className="grid gap-1">
             {label}
             <input className={fieldStyle} type="number" min={min} max={max} step="any" required value={tts[key] ?? ""}
@@ -326,7 +472,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onResourcesCl
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={`${fieldStyle} disabled:opacity-40`}
-          disabled={previewing || (builtin && !character)} onClick={() => void preview()}>试听当前声线</button>
+          disabled={previewing || sample?.phase === "loading" || sample?.phase === "playing" || (builtin && !character)} onClick={() => void preview()}>试听当前声线</button>
         <span role="status">{previewStatus}</span>
       </div>
       {builtin && (

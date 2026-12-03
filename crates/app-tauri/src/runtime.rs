@@ -286,6 +286,7 @@ impl AppState {
                 protected.extend([
                     dir.join(format!("{name}.part")),
                     dir.join(format!("{name}.import.part")),
+                    dir.join(format!("{name}.delete.part")),
                 ]);
             }
         }

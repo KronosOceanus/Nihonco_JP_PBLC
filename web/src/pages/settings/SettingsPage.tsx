@@ -98,6 +98,7 @@ export function SettingsPage() {
   const [frameRateStatus, setFrameRateStatus] = useState("");
   const [saving, setSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
+  const [voicePackStatus, setVoicePackStatus] = useState("");
   const [micStatus, setMicStatus] = useState<MicStatusDto>();
   const [micStatusError, setMicStatusError] = useState("");
   const micStatusRevision = useRef(0);
@@ -330,7 +331,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "voice" | "network" | "screenPeek" | "petUi" | "companionMode",
+    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -343,10 +344,8 @@ export function SettingsPage() {
     } catch (failure) {
       report(errorMessage(failure));
     } finally {
-      if (scope === "voice") {
-        void refreshMicStatus();
-        void refreshHealth();
-      }
+      if (scope === "voice") void refreshMicStatus();
+      if (scope === "voice" || scope === "tts") void refreshHealth();
       setSaving(false);
     }
   }
@@ -400,6 +399,32 @@ export function SettingsPage() {
       setMicMode(saved.mic.mode);
       setReleaseSeconds(String(saved.mic.releaseAfterSecs));
       setAutoDowngrade(saved.mic.autoDowngradeBluetooth);
+    }
+  }
+
+  async function applyCurrentVoice() {
+    if (!config || !ttsDraft || saving) return;
+    const saved = await saveConfig({ ...config, tts: ttsDraft }, "tts", setVoicePackStatus);
+    if (saved) {
+      setTtsDraft(saved.tts);
+      setVoicePackStatus("已应用并开始预热…");
+    }
+  }
+
+  async function deleteVoicePack(assetId: string) {
+    if (saving) return;
+    setSaving(true);
+    setVoicePackStatus("");
+    try {
+      const saved = await commands.deleteVoicevoxPack(assetId);
+      setConfig(saved);
+      setTtsDraft(saved.tts);
+      setVoicePackStatus("语音包已删除，声线列表已刷新");
+      await resources.refresh();
+    } catch (failure) {
+      setVoicePackStatus(errorMessage(failure));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -639,7 +664,7 @@ export function SettingsPage() {
           </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
             {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources}
-              onChange={patchTts} onResourcesClick={followSectionLink} />}
+              onChange={patchTts} onApplyVoice={applyCurrentVoice} onDeletePack={deleteVoicePack} packStatus={voicePackStatus} />}
           </fieldset>
           {asrDraft && <fieldset disabled={saving} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">语音识别（ASR）</legend>

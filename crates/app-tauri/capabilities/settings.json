@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "settings",
-  "description": "Native file selection and the official Live2D download link",
+  "description": "Native file selection and official Live2D and VOICEVOX links",
   "windows": ["settings"],
   "permissions": [
     "dialog:allow-open",
@@ -10,7 +10,8 @@
       "allow": [
         { "url": "https://www.live2d.com/zh-CHS/sdk/download/web/" },
         { "url": "https://www.live2d.com/zh-CHS/learn/sample/" },
-        { "url": "https://www.live2d.com/en/sdk/download/web/" }
+        { "url": "https://www.live2d.com/en/sdk/download/web/" },
+        { "url": "https://voicevox.hiroshiba.jp/" }
       ]
     }
   ]

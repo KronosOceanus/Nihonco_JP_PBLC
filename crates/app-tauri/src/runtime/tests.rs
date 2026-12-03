@@ -133,9 +133,18 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
     fs::create_dir_all(&archives).unwrap();
     let active_download = models.join(format!("{WHISPER_MODEL}.part"));
     let active_import = archives.join("lindera-ipadic.tar.gz.import.part");
+    let vvms = state.asset_destination(AssetKind::VoicevoxVvm);
+    fs::create_dir_all(&vvms).unwrap();
+    let active_delete = vvms.join("15.vvm.delete.part");
     let finished = models.join(WHISPER_MODEL);
     let stale = archives.join("stale.part");
-    for path in [&active_download, &active_import, &finished, &stale] {
+    for path in [
+        &active_download,
+        &active_import,
+        &active_delete,
+        &finished,
+        &stale,
+    ] {
         fs::write(path, b"asset").unwrap();
     }
     state.store.put_enrich_cache("猫", "{}", None).unwrap();
@@ -143,6 +152,9 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
         .begin_download("whisper-ggml-small-q5_1".into())
         .unwrap();
     let import = state.begin_asset_import("lindera-ipadic".into()).unwrap();
+    let deletion = state
+        .begin_asset_operation("voicevox-15-sayo".into(), false)
+        .unwrap();
     assert!(!state.cancel_download("lindera-ipadic").unwrap());
 
     let summary = state.clear_app_cache().unwrap();
@@ -157,7 +169,8 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
     assert!(state.store.get_enrich_cache("猫", 0).unwrap().is_none());
     assert!(!stale.exists());
     assert!(active_download.is_file() && active_import.is_file() && finished.is_file());
-    drop((download, import));
+    assert!(active_delete.is_file());
+    drop((download, import, deletion));
     let summary = state.clear_app_cache().unwrap();
     assert_eq!(
         (
@@ -165,8 +178,9 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
             summary.partialFiles,
             summary.freedBytes
         ),
-        (0.0, 2.0, 10.0)
+        (0.0, 3.0, 15.0)
     );
+    assert!(!active_delete.exists());
     assert!(!active_download.exists() && !active_import.exists() && finished.is_file());
 }
 
