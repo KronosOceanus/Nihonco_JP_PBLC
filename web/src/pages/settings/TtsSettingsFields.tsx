@@ -74,12 +74,13 @@ function VoiceOptions({ speakers, styleLabel }: {
   ));
 }
 
-export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice, packStatus }: {
+export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice, onApplyAivisVoice, packStatus }: {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   onApplyVoice: () => Promise<void>;
+  onApplyAivisVoice: (patch: Partial<TtsConfig_Serialize>) => Promise<void>;
   packStatus: string;
 }) {
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
@@ -361,7 +362,14 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} speakerId={tts.speakerId} onChange={(patch) => {
             if (patch.externalUrl !== undefined && patch.externalUrl !== tts.externalUrl) clearSpeakers();
             onChange(patch);
-          }} refreshSpeakers={refreshSpeakers} />
+          }} refreshSpeakers={refreshSpeakers} onApplyVoice={async (patch, catalog) => {
+            await onApplyAivisVoice(patch);
+            revision.current++;
+            setSpeakers(catalog);
+            setSpeakerStatus("");
+            setLoading(false);
+            setPreviewStatus("");
+          }} />
         </>
       )}
       {builtin && (

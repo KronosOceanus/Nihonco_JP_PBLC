@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import {
   commands,
   type AppMode,
@@ -33,6 +33,8 @@ type VocabFeedback = {
 };
 type Feedback = VocabFeedback | { mode: "pattern"; result: PatternAnswerResult_Serialize };
 type StudyAction = "answer" | "skip" | "accept" | "confirm";
+
+const MIN_STUDY_FONT_PX = 11;
 
 const drillModes = {
   smartCycle: "智能四步", readOnly: "仅练读", writeOnly: "仅练写", listenOnly: "仅练听", speakOnly: "仅练说",
@@ -362,8 +364,8 @@ async function spokenKana(text: string) {
   return isKana(reading) ? reading : "";
 }
 
-function StudyVoiceControls({ props, mode, label, disabled }: {
-  props: StudyCardProps; mode: StudyVoiceMode; label: string; disabled: boolean;
+function StudyVoiceControls({ props, mode, label, disabled, actions }: {
+  props: StudyCardProps; mode: StudyVoiceMode; label: string; disabled: boolean; actions?: ReactNode;
 }) {
   const { study, studyVoiceState, onStartStudyVoice, onStopStudyVoice, onCancelStudyVoice } = props;
   const [status, setStatus] = useState("");
@@ -430,7 +432,7 @@ function StudyVoiceControls({ props, mode, label, disabled }: {
         }}>
         {processing ? "识别中…" : recording ? "⏹ 结束录音" : "🎤 " + label}
       </button>
-      {recording && <button type="button" onClick={cancel}>取消</button>}
+      {recording ? <button type="button" onClick={cancel}>取消</button> : actions}
     </div>
     {status && <p role="status">{status}</p>}
   </>;
@@ -453,6 +455,8 @@ function VocabStudyCard(props: StudyCardProps) {
     : [];
 
   const visibleFeedback = feedback ?? answerRetry;
+  const reading = word?.reading && word.reading !== word.word ? word.reading : undefined;
+  const skip = <button type="button" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>;
   return <>
     <div className="pet-study-actions pet-study-toolbar">
       {batch && <p className="pet-card-label">
@@ -464,7 +468,7 @@ function VocabStudyCard(props: StudyCardProps) {
         onChange={(event) => study.changeDrillMode(event.target.value as VocabDrillMode)}>
         {Object.entries(drillModes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
       </select>
-      <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
+      <label className="inline-flex items-center gap-1 cursor-pointer">
         <input type="checkbox" checked={noSpeakingMode} disabled={busy || !batch}
           onChange={(event) => void study.changeNoSpeakingMode(event.target.checked)} />
         免开口模式
@@ -494,25 +498,31 @@ function VocabStudyCard(props: StudyCardProps) {
         <span className="pet-study-badge">{skillLabels[skill]}练习 · {stageName(word.masteryStage)}</span>
         {word.isConsolidation && <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>}
       </div>
-      {(skill === "read" || skill === "write") && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
-      {(skill === "read" || (usedHint && skill === "write")) && (
-        <p className="pet-study-muted" lang="ja">{word.reading}</p>
-      )}
-      {(skill === "read" || skill === "speak") && <p className="pet-translation">{word.glossZh}</p>}
-      {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
-      {(skill === "read" || skill === "listen") && <div className="pet-study-actions">
-        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
-          mode: "vocab",
-          expectedRuby: word.reading && word.reading !== word.word ? [{ text: word.word, reading: word.reading }] : undefined,
-        })}>
-          {skill === "read" ? "播放示范音" : "播放题目"}
-        </button>
-        {skill === "listen" && <button type="button" disabled={busy || speaking}
+      {skill === "read" && <div className="pet-study-read-prompt">
+        <button type="button" className="pet-study-word-trigger" lang="ja" title="点击朗读日语"
+          disabled={busy || speaking}
           onClick={() => speak(word.word, {
             mode: "vocab",
-            speedScale: 0.75,
-            expectedRuby: word.reading && word.reading !== word.word ? [{ text: word.word, reading: word.reading }] : undefined,
-          })}>0.75× 慢速重播</button>}
+            expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+          })}>
+          <strong>{word.word}</strong>{reading && <span>（{reading}）</span>}
+        </button>
+        <p className="pet-translation">{word.glossZh}</p>
+      </div>}
+      {skill === "write" && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
+      {skill === "write" && usedHint && <p className="pet-study-muted" lang="ja">{word.reading}</p>}
+      {skill === "speak" && <p className="pet-translation">{word.glossZh}</p>}
+      {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
+      {skill === "listen" && <div className="pet-study-actions">
+        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
+          mode: "vocab",
+          expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+        })}>播放题目</button>
+        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
+          mode: "vocab",
+          speedScale: 0.75,
+          expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+        })}>0.75× 慢速重播</button>
       </div>}
       {visibleFeedback && <VocabFeedbackCard feedback={visibleFeedback} />}
       {feedback ? <div className="pet-study-actions">
@@ -522,7 +532,7 @@ function VocabStudyCard(props: StudyCardProps) {
         <button type="button" disabled={busy} onClick={study.next}>下一题</button>
       </div> : <>
         {canUseVoice && <StudyVoiceControls props={props} mode="jpKana"
-          label={skill === "read" ? "语音跟读" : "语音说出日语"} disabled={busy || speaking} />}
+          label={skill === "read" ? "语音跟读" : "语音说出日语"} disabled={busy || speaking} actions={skip} />}
         {canType && <form className="pet-study-actions" onSubmit={(event) => {
           event.preventDefault();
           if (!busy) void study.submit("answer");
@@ -538,10 +548,8 @@ function VocabStudyCard(props: StudyCardProps) {
           )}
           {silentReading && <button type="button" disabled={busy}
             onClick={() => void study.submit("confirm")}>已记住</button>}
+          {skip}
         </form>}
-        <div className="pet-study-actions">
-          <button type="button" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>
-        </div>
       </>}
     </> : batch && (
       <div className="pet-study-feedback" role="status">
@@ -598,14 +606,15 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
         onClick={() => speak(pattern.exampleJp, { mode: "pattern", expectedRuby: pattern.exampleRuby })}>朗读例句</button>
     </div>}
     {pattern.exampleZh && <p className="pet-translation">{pattern.exampleZh}</p>}
-    {!feedback && <>
-      <StudyVoiceControls props={props} mode="jpSentence" label="语音造句" disabled={busy || speaking} />
-      <form className="pet-study-actions" onSubmit={(event) => { event.preventDefault(); if (!busy) void study.submit("answer"); }}>
+    {!feedback && <StudyVoiceControls props={props} mode="jpSentence" label="语音造句" disabled={busy || speaking}
+      actions={<form className="pet-study-actions" onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy) void study.submit("answer");
+      }}>
         <input className="pet-study-answer" type="text" lang="ja" aria-label="日语造句" placeholder="用这个句型造句"
           value={study.answer} disabled={busy} onChange={(event) => study.setAnswer(event.target.value)} />
         <button type="submit" disabled={busy || !study.answer.trim()}>提交</button>
-      </form>
-    </>}
+      </form>} />}
     {feedback && <div className="pet-study-feedback">
       <div role="status">
         <p><strong>{feedback.passed ? "通过" : "未通过"}</strong> · {feedback.feedbackZh}</p>
@@ -619,34 +628,79 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
   </>;
 }
 
+function fitStudyCard(card: HTMLElement) {
+  const style = card.style;
+  const baseSize = parseFloat(getComputedStyle(card).getPropertyValue("--study-font-size")) || 13.5;
+  const setSize = (size: number) => style.setProperty("--study-fit-font-size", `${size}px`);
+  const fits = () => card.scrollHeight <= card.clientHeight;
+
+  style.overflowY = "hidden";
+  let upper = Math.max(MIN_STUDY_FONT_PX, baseSize);
+  setSize(upper);
+  if (fits()) return;
+
+  let lower = MIN_STUDY_FONT_PX;
+  setSize(lower);
+  if (!fits()) {
+    style.overflowY = "auto";
+    return;
+  }
+  while (upper - lower > 0.25) {
+    const middle = (upper + lower) / 2;
+    setSize(middle);
+    if (fits()) lower = middle;
+    else upper = middle;
+  }
+  setSize(lower);
+}
+
 export function DailyStudyCard(props: StudyCardProps) {
   const { study, themeStyle, onClose } = props;
   const { mode, batch, pattern, failure, loading, submitting } = study;
+  const cardRef = useRef<HTMLElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (cardRef.current) fitStudyCard(cardRef.current);
+  });
+
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    const content = contentRef.current;
+    if (!card || !content) return;
+    const observer = new ResizeObserver(() => fitStudyCard(card));
+    observer.observe(card);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
+
   return (
-    <section className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
-      <div className="pet-study-header">
-        <span className="pet-study-header-spacer" aria-hidden="true" />
-        <p className="pet-card-label pet-study-title">
-          {mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}
-          {mode === "pattern" && batch ? ` · 今日进度 ${batch.completedCount} / ${batch.totalTarget}` : ""}
-        </p>
-        {onClose ? (
-          <button
-            type="button"
-            className="pet-study-close"
-            aria-label="关闭练习卡片"
-            title="关闭练习卡片"
-            onClick={onClose}
-          >×</button>
-        ) : <span className="pet-study-header-spacer" aria-hidden="true" />}
+    <section ref={cardRef} className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
+      <div ref={contentRef} className="pet-study-content">
+        <div className="pet-study-header">
+          <span className="pet-study-header-spacer" aria-hidden="true" />
+          <p className="pet-card-label pet-study-title">
+            {mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}
+            {mode === "pattern" && batch ? ` · 今日进度 ${batch.completedCount} / ${batch.totalTarget}` : ""}
+          </p>
+          {onClose ? (
+            <button
+              type="button"
+              className="pet-study-close"
+              aria-label="关闭练习卡片"
+              title="关闭练习卡片"
+              onClick={onClose}
+            >×</button>
+          ) : <span className="pet-study-header-spacer" aria-hidden="true" />}
+        </div>
+        {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
+        {pattern && <PatternStudyCard key={pattern.id} {...props} pattern={pattern} />}
+        {submitting && <p role="status">{pattern ? "判分中…" : "保存答案中…"}</p>}
+        {failure && <p className="pet-study-error" role="alert">{failure}</p>}
+        {loading && <p role="status">正在加载每日练习…</p>}
+        {!loading && !batch && failure && <button type="button" onClick={study.retry}>重试</button>}
+        {mode === "pattern" && batch && !pattern && <p>{batch.items.length ? "今日句型练习已完成。" : "今天没有待练句型。"}</p>}
       </div>
-      {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
-      {pattern && <PatternStudyCard key={pattern.id} {...props} pattern={pattern} />}
-      {submitting && <p role="status">{pattern ? "判分中…" : "保存答案中…"}</p>}
-      {failure && <p className="pet-study-error" role="alert">{failure}</p>}
-      {loading && <p role="status">正在加载每日练习…</p>}
-      {!loading && !batch && failure && <button type="button" onClick={study.retry}>重试</button>}
-      {mode === "pattern" && batch && !pattern && <p>{batch.items.length ? "今日句型练习已完成。" : "今天没有待练句型。"}</p>}
     </section>
   );
 }

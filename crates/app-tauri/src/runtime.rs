@@ -125,7 +125,13 @@ impl AppState {
 
         let mic_warming_up = Arc::new(AtomicBool::new(cfg.mic.mode == MicKeepAliveMode::AlwaysOn));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
-        let aivis = Arc::new(AivisRuntime::new(cfg.network.http_proxy.clone()));
+        let aivis_handle = app.handle().clone();
+        let aivis = Arc::new(AivisRuntime::new(
+            cfg.network.http_proxy.clone(),
+            Some(Box::new(move |status| {
+                let _ = aivis_handle.emit("aivis-status-changed", &status);
+            })),
+        ));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
         #[cfg(debug_assertions)]

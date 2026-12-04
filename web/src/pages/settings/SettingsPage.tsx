@@ -452,6 +452,24 @@ export function SettingsPage() {
     }
   }
 
+  async function applyAivisVoice(patch: Partial<TtsConfig_Serialize>) {
+    setSaving(true);
+    setVoiceStatus("");
+    setVoicePackStatus("");
+    try {
+      const latest = await commands.getConfig();
+      const saved = await commands.updateConfig({ ...latest, tts: { ...latest.tts, ...patch } }, "tts");
+      setConfig(saved);
+      setTtsDraft((draft) => draft && {
+        ...draft, mode: saved.tts.mode, externalUrl: saved.tts.externalUrl,
+        aivis: saved.tts.aivis, speakerId: saved.tts.speakerId,
+      });
+    } finally {
+      void refreshHealth();
+      setSaving(false);
+    }
+  }
+
   function applyResourceConfig(saved: AppConfig_Serialize) {
     setConfig(saved);
     setAsrDraft((draft) => draft && config?.asr.reazonVariant !== saved.asr.reazonVariant
@@ -710,12 +728,13 @@ export function SettingsPage() {
           <div className={`rounded-lg border px-3 py-2 text-xs ${voiceDirty
             ? "border-amber-300 bg-amber-50 font-medium text-amber-950"
             : "border-teal-200 bg-teal-50 text-teal-950"}`}>
-            <p>编辑语音字段后，请点击底部「应用语音设置」。点击已安装的 ReazonSpeech 版本会立即切换。</p>
+            <p>编辑语音字段后，请点击底部「应用语音设置」。启动 AivisSpeech 或点击已安装的 ReazonSpeech 版本会立即应用相应设置。</p>
             <p aria-live="polite">{voiceDirty && "检测到未保存的语音设置修改，请点击底部「应用语音设置」保存。"}</p>
           </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
             {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources}
-              onChange={patchTts} onApplyVoice={applyCurrentVoice} packStatus={voicePackStatus} />}
+              onChange={patchTts} onApplyVoice={applyCurrentVoice} onApplyAivisVoice={applyAivisVoice}
+              packStatus={voicePackStatus} />}
           </fieldset>
           {asrDraft && <fieldset disabled={saving} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">语音识别（ASR）</legend>

@@ -1,13 +1,14 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { commands, type AppConfig_Serialize, type AivisDownloadProgress, type AivisStatus, type TtsConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AivisDownloadProgress, type AivisStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { formatSize } from "./VoiceAssets";
 
 const buttonStyle = fieldStyle + " bg-white disabled:opacity-40";
-export const aivisDefaultUrl = "http://127.0.0.1:10101";
+const defaultPort = 10101;
+export const aivisDefaultUrl = `http://127.0.0.1:${defaultPort}`;
 export const aivisModelDropId = "aivis-model-drop";
 export const isAivmxPath = (path: string) => /\.aivmx$/i.test(path);
 
@@ -18,16 +19,18 @@ const phaseLabel = {
   failed: "启动或运行失败",
 };
 
-export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, refreshSpeakers }: {
+export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, refreshSpeakers, onApplyVoice }: {
   config: TtsConfig_Serialize["aivis"];
   externalUrl: string;
   speakerId: number;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   refreshSpeakers: (url: string, builtin: boolean) => Promise<void>;
+  onApplyVoice: (patch: Partial<TtsConfig_Serialize>, speakers: SpeakerInfo[]) => Promise<void>;
 }) {
   const [status, setStatus] = useState<AivisStatus>();
   const [operation, setOperation] = useState<"start" | "stop">();
   const [engineError, setEngineError] = useState("");
+  const [appliedEndpoint, setAppliedEndpoint] = useState<string>();
   const [logCopyStatus, setLogCopyStatus] = useState("");
   const [modelStatus, setModelStatus] = useState("");
   const [importing, setImporting] = useState(false);
@@ -37,7 +40,10 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
   const logOutput = useRef<HTMLPreElement>(null);
   const externalUrlRef = useRef(externalUrl);
   externalUrlRef.current = externalUrl;
+  const speakerIdRef = useRef(speakerId);
+  speakerIdRef.current = speakerId;
   const port = config.port;
+  const [advancedOpen, setAdvancedOpen] = useState(port !== defaultPort);
   const managedUrl = `http://127.0.0.1:${port}`;
   const validPort = Number.isInteger(port) && port >= 1 && port <= 65535;
 
@@ -58,6 +64,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
     void poll();
     return () => {
       active = false;
+      engineOperation.current++;
       clearTimeout(timer);
     };
   }, []);
@@ -70,23 +77,33 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
 
   const runningEndpoint = status?.phase === "running" ? status.endpoint : null;
   useEffect(() => {
-    if (runningEndpoint && externalUrl &&
+    if (!operation && runningEndpoint && runningEndpoint !== appliedEndpoint && externalUrl &&
       externalUrl.replace(/\/$/, "").replace("://localhost:", "://127.0.0.1:") === runningEndpoint) {
       void refreshSpeakers(externalUrl, false);
     }
-  }, [runningEndpoint, externalUrl, refreshSpeakers]);
+  }, [operation, runningEndpoint, appliedEndpoint, externalUrl, refreshSpeakers]);
 
   async function toggleEngine(action: "start" | "stop") {
     const revision = ++engineOperation.current;
     setOperation(action);
     setEngineError("");
+    setAppliedEndpoint(undefined);
     setLogCopyStatus("");
     try {
       if (action === "start") {
         const next = await commands.startAivisEngine(config, speakerId);
         if (revision !== engineOperation.current) return;
         setStatus(next);
-        if (next.phase === "running" && next.endpoint === managedUrl) onChange({ externalUrl: managedUrl });
+        if (next.phase !== "running" || next.endpoint !== managedUrl) return;
+        const speakers = await commands.listTtsSpeakers(managedUrl, false);
+        if (revision !== engineOperation.current) return;
+        const styles = speakers.flatMap(({ styles }) => styles);
+        const selected = styles.find(({ id }) => id === speakerIdRef.current) ?? styles[0];
+        if (!selected) throw new Error("AivisSpeech 暂无可用声线，无法应用配音");
+        await onApplyVoice({
+          mode: "externalHttp", externalUrl: managedUrl, aivis: config, speakerId: selected.id,
+        }, speakers);
+        if (revision === engineOperation.current) setAppliedEndpoint(managedUrl);
       } else {
         const next = await commands.stopAivisEngine();
         if (revision === engineOperation.current) setStatus(next);
@@ -155,7 +172,8 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
     <legend className="px-1 font-medium">AivisSpeech 便携版托管</legend>
     <div className="flex flex-wrap items-center gap-2">
       <span role="status" className={status?.phase === "failed" ? "text-red-800" : "text-slate-700"}>
-        {engineError || status?.message || (status ? phaseLabel[status.phase] : "正在读取状态…")}
+        {engineError || (appliedEndpoint && runningEndpoint === appliedEndpoint ? "引擎已启动并已自动应用为当前配音"
+          : status?.message || (status ? phaseLabel[status.phase] : "正在读取状态…"))}
         {status?.phase === "running" && ` · ${status.endpoint} · v${status.version}`}
       </span>
       {status?.phase === "starting" || status?.phase === "running" || operation === "start"
@@ -183,23 +201,10 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
       <pre ref={logOutput} aria-label="AivisSpeech 引擎日志" tabIndex={0}
         className="max-h-48 min-w-0 cursor-text select-text overflow-auto whitespace-pre-wrap break-all text-xs">{logs}</pre>
     </div>}
-    <div className="flex flex-wrap items-center gap-3">
-      <label className="flex items-center gap-2">端口
-        <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required
-          value={port || ""} onChange={(event) => {
-            const nextPort = event.target.valueAsNumber || 0;
-            onChange({
-              aivis: { ...config, port: nextPort },
-              ...(config.autoStart && nextPort >= 1 && nextPort <= 65535
-                ? { externalUrl: `http://127.0.0.1:${nextPort}` } : {}),
-            });
-          }} />
-      </label>
-    </div>
     <div className="grid gap-2">
       <label className="grid gap-1">
         <span className="inline-flex items-center gap-2">
-          <input type="checkbox" checked={config.useGpu}
+          <input type="checkbox" checked={config.useGpu} disabled={!!operation}
             onChange={(event) => onChange({ aivis: { ...config, useGpu: event.target.checked } })} />
           启用 GPU 加速（DirectML）
         </span>
@@ -207,7 +212,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
       </label>
       <label className="grid gap-1">
         <span className="inline-flex items-center gap-2">
-          <input type="checkbox" checked={config.autoStart} disabled={!validPort}
+          <input type="checkbox" checked={config.autoStart} disabled={!!operation || !validPort}
             onChange={(event) => onChange({
               aivis: { ...config, autoStart: event.target.checked },
               ...(event.target.checked ? { externalUrl: managedUrl } : {}),
@@ -227,6 +232,20 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
         onClick={() => void importModels([null])}>{importing ? "正在安装…" : "选择 .aivmx 文件"}</button>
       {modelStatus && <p role="status">{modelStatus}</p>}
     </div>
+    <details className="text-sm" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-slate-700">高级设置（自定义端口，默认 10101）</summary>
+      <label className="mt-2 flex items-center gap-2">端口
+        <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required disabled={!!operation}
+          value={port || ""} onChange={(event) => {
+            const nextPort = event.target.valueAsNumber || 0;
+            onChange({
+              aivis: { ...config, port: nextPort },
+              ...(config.autoStart && nextPort >= 1 && nextPort <= 65535
+                ? { externalUrl: `http://127.0.0.1:${nextPort}` } : {}),
+            });
+          }} />
+      </label>
+    </details>
   </fieldset>;
 }
 

@@ -6,6 +6,7 @@ import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import {
   commands,
+  type AivisStatus_Serialize,
   type AppConfig_Serialize,
   type AppMode,
   type AsrStudyMode,
@@ -206,6 +207,10 @@ function isTtsStarting(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "TTS_STARTING";
 }
 
+function isAivisConnectionError(message: string): boolean {
+  return message.includes("POST /audio_query failed");
+}
+
 function isManagedAivisTts(tts: AppConfig_Serialize["tts"]): boolean {
   if (tts.mode !== "externalHttp") return false;
   const raw = tts.externalUrl?.trim();
@@ -340,7 +345,12 @@ export function PetPage() {
   const [menuMaxWidth, setMenuMaxWidth] = useState<number>(360);
   const [chatMaxWidth, setChatMaxWidth] = useState<number>(360);
   const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
-  const [error, setError] = useState("");
+  const [error, setErrorState] = useState("");
+  const errorRef = useRef("");
+  const setError = useCallback((message: string) => {
+    errorRef.current = message;
+    setErrorState(message);
+  }, []);
   const [voiceNotice, setVoiceNotice] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
@@ -646,7 +656,9 @@ export function PetPage() {
     let avatarReady = Promise.resolve();
     let startupStarted = false;
     let deferredStartupGreeting = false;
-    let aivisWatchTimer: number | undefined;
+    let sawAivisStarting = false;
+    let aivisStartingNotice = "";
+    let aivisStatus: AivisStatus_Serialize | undefined;
     let aivisReadyNoticeTimer: number | undefined;
     let candidate: Live2dAvatar | undefined;
 
@@ -703,15 +715,9 @@ export function PetPage() {
       }
     };
 
-    const clearAivisTimers = () => {
-      if (aivisWatchTimer !== undefined) {
-        window.clearTimeout(aivisWatchTimer);
-        aivisWatchTimer = undefined;
-      }
-      if (aivisReadyNoticeTimer !== undefined) {
-        window.clearTimeout(aivisReadyNoticeTimer);
-        aivisReadyNoticeTimer = undefined;
-      }
+    const clearAivisNoticeTimer = () => {
+      window.clearTimeout(aivisReadyNoticeTimer);
+      aivisReadyNoticeTimer = undefined;
     };
 
     const prepareStartupVoice = async (tts: AppConfig_Serialize["tts"]) => {
@@ -723,15 +729,28 @@ export function PetPage() {
         }
       }
       if (!runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
-      const request = await commands.resolveTtsRequest({ text: greetingText(), mode: "chat", sceneId: null, expression: null });
+      const statusAtRequest = aivisStatus;
       let wav: string;
       try {
+        const request = await commands.resolveTtsRequest({ text: greetingText(), mode: "chat", sceneId: null, expression: null });
         wav = await synthesizeSpeech(runtime, request);
       } catch (failure) {
-        if (isTtsStarting(failure)) {
+        const currentTts = runtime.config?.tts;
+        if (!runtime.alive || !currentTts?.startupGreeting) return;
+        if (isManagedAivisTts(currentTts) && (isTtsStarting(failure)
+          || (currentTts.aivis.autoStart && isAivisConnectionError(errorMessage(failure))))) {
           deferredStartupGreeting = true;
-          setVoiceNotice("配音引擎正在启动中…");
-          watchAivisStartup();
+          if (aivisStatus?.phase === "running" && aivisStatus !== statusAtRequest) {
+            applyAivisStatus(aivisStatus);
+          } else if (isTtsStarting(failure) || aivisStatus?.phase === "starting") {
+            sawAivisStarting = true;
+            if (aivisStatus?.phase !== "starting") {
+              aivisStartingNotice = "配音引擎正在启动中…";
+              setVoiceNotice(aivisStartingNotice);
+            }
+          } else {
+            throw failure;
+          }
           return;
         }
         throw failure;
@@ -742,45 +761,51 @@ export function PetPage() {
       if (!runtime.turn && await runtime.player.tryStartupUnlock()) await playGreetingIfReady(runtime);
     };
 
-    const watchAivisStartup = (sawStarting = false) => {
-      if (aivisWatchTimer !== undefined) {
-        window.clearTimeout(aivisWatchTimer);
-        aivisWatchTimer = undefined;
+    const playStartupVoice = (tts: AppConfig_Serialize["tts"]) => {
+      void prepareStartupVoice(tts).catch((failure) => {
+        if (runtime.alive) reportVoiceFailure(failure);
+      });
+    };
+
+    const clearAivisStartingNotice = () => {
+      const notice = aivisStartingNotice;
+      aivisStartingNotice = "";
+      if (notice) setVoiceNotice((current) => current === notice ? "" : current);
+    };
+
+    const applyAivisStatus = (status: AivisStatus_Serialize) => {
+      const tts = runtime.config?.tts;
+      if (!runtime.alive || !tts || !isManagedAivisTts(tts)) return;
+      if (status.endpoint && Number(new URL(status.endpoint).port) !== tts.aivis.port) return;
+      if (status.phase === "starting") {
+        sawAivisStarting = true;
+        clearAivisNoticeTimer();
+        setError("");
+        aivisStartingNotice = status.message || "配音引擎正在启动中…";
+        setVoiceNotice(aivisStartingNotice);
+        return;
       }
-      void commands.getAivisStatus().then((status) => {
-        if (!runtime.alive) return;
-        const currentTts = runtime.config?.tts;
-        if (!currentTts || !isManagedAivisTts(currentTts)) return;
-        if (status.phase === "starting") {
-          setError("");
-          setVoiceNotice(status.message || "配音引擎正在启动中…");
-          aivisWatchTimer = window.setTimeout(() => {
-            aivisWatchTimer = undefined;
-            watchAivisStartup(true);
-          }, 900);
-          return;
-        }
-        if (status.phase === "running" && sawStarting) {
+      if (status.phase === "running") {
+        const connectionFailed = isAivisConnectionError(errorRef.current);
+        if (sawAivisStarting || connectionFailed || deferredStartupGreeting) {
+          sawAivisStarting = false;
+          aivisStartingNotice = "";
           setError("");
           setVoiceNotice("配音引擎已启动");
-          if (aivisReadyNoticeTimer !== undefined) window.clearTimeout(aivisReadyNoticeTimer);
+          clearAivisNoticeTimer();
           aivisReadyNoticeTimer = window.setTimeout(() => {
             aivisReadyNoticeTimer = undefined;
-            if (runtime.alive) setVoiceNotice((prev) => (prev === "配音引擎已启动" ? "" : prev));
+            if (runtime.alive) setVoiceNotice((current) => current === "配音引擎已启动" ? "" : current);
           }, 4000);
-          if (deferredStartupGreeting && currentTts.startupGreeting) {
-            deferredStartupGreeting = false;
-            void prepareStartupVoice(currentTts).catch((failure) => {
-              if (runtime.alive) reportVoiceFailure(failure);
-            });
-          }
-          return;
-        }
-        if (status.phase === "failed" && sawStarting) {
+          const replayGreeting = deferredStartupGreeting && tts.startupGreeting;
           deferredStartupGreeting = false;
-          setVoiceNotice("");
+          if (replayGreeting) playStartupVoice(tts);
         }
-      }).catch(console.error);
+        return;
+      }
+      sawAivisStarting = false;
+      deferredStartupGreeting = false;
+      clearAivisStartingNotice();
     };
 
     const onInteraction = (event: Event) => {
@@ -834,32 +859,31 @@ export function PetPage() {
           avatarReady = loadAvatar(config.avatar, ++avatarRevision);
         }
         setReady(true);
-        if (isManagedAivisTts(config.tts)) {
-          watchAivisStartup();
+        const managedTts = isManagedAivisTts(config.tts);
+        const managedEndpointChanged = !previous || !isManagedAivisTts(previous.tts)
+          || previous.tts.aivis.port !== config.tts.aivis.port;
+        if (!managedTts || managedEndpointChanged) {
+          sawAivisStarting = false;
+          deferredStartupGreeting = false;
+          clearAivisStartingNotice();
         }
+        if (managedTts && managedEndpointChanged && aivisStatus) applyAivisStatus(aivisStatus);
         if (!startupStarted) {
           startupStarted = true;
-          if (isManagedAivisTts(config.tts) && config.tts.aivis.autoStart) {
-            const aivisStatus = await commands.getAivisStatus().catch(() => undefined);
-            if (runtime.alive && aivisStatus?.phase === "starting") {
-              setVoiceNotice(aivisStatus.message || "配音引擎正在启动中…");
-              deferredStartupGreeting = config.tts.startupGreeting;
-              watchAivisStartup(true);
-            } else if (runtime.alive) {
-              void prepareStartupVoice(config.tts).catch((failure) => {
-                if (runtime.alive) reportVoiceFailure(failure);
-              });
-            }
+          if (managedTts && sawAivisStarting) {
+            deferredStartupGreeting = config.tts.startupGreeting;
           } else {
-            void prepareStartupVoice(config.tts).catch((failure) => {
-              if (runtime.alive) reportVoiceFailure(failure);
-            });
+            playStartupVoice(config.tts);
           }
         }
       } catch (failure) {
         report(failure);
       }
     };
+    listeners.push(listen<AivisStatus_Serialize>("aivis-status-changed", ({ payload }) => {
+      aivisStatus = payload;
+      applyAivisStatus(payload);
+    }));
     for (const event of ["pet-config-updated", "pet-ui-config-updated"]) {
       listeners.push(listen(event, () => { if (runtime.alive) void loadConfig(); }));
     }
@@ -872,9 +896,13 @@ export function PetPage() {
       setDialogOffsetY(0);
       setStudyCardSize({});
     }));
-    void Promise.allSettled(listeners).then((results) => {
+    void Promise.allSettled(listeners).then(async (results) => {
       if (!runtime.alive) return;
       for (const result of results) if (result.status === "rejected") report(result.reason);
+      const snapshot = await commands.getAivisStatus().catch(() => undefined);
+      if (!runtime.alive) return;
+      aivisStatus ??= snapshot;
+      if (aivisStatus) applyAivisStatus(aivisStatus);
       void loadConfig();
     });
     window.addEventListener("pointerdown", onInteraction, true);
@@ -1024,7 +1052,7 @@ export function PetPage() {
       runtime.alive = false;
       session.current = null;
       clearTimeout(timer);
-      clearAivisTimers();
+      clearAivisNoticeTimer();
       dialogObserver.disconnect();
       cancelAnimationFrame(dialogFrame.current);
       dialogFrame.current = 0;
@@ -1043,7 +1071,7 @@ export function PetPage() {
       }
       void runtime.player.dispose().catch(report);
     };
-  }, [scheduleDialog, setAvatarOffset]);
+  }, [scheduleDialog, setAvatarOffset, setError]);
 
   function setTurnStage(turn: Turn, next: Turn["stage"]) {
     turn.stage = next;

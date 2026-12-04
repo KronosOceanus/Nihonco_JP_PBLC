@@ -43,7 +43,7 @@ pub(crate) enum AivisPhase {
     Failed,
 }
 
-#[derive(Clone, Default, Serialize, specta::Type)]
+#[derive(Clone, Default, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AivisStatus {
     phase: AivisPhase,
@@ -240,9 +240,12 @@ fn endpoint_matches(tts: &TtsConfig, port: u16) -> bool {
     })
 }
 
+type StatusListener = Box<dyn Fn(AivisStatus) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct AivisRuntime {
     process: Mutex<ProcessState>,
+    on_status: Option<StatusListener>,
     download: Mutex<Option<watch::Sender<bool>>>,
 }
 
@@ -251,7 +254,9 @@ struct ProcessState {
     generation: u64,
     closed: bool,
     pet_visible: bool,
+    started_automatically: bool,
     status: AivisStatus,
+    pending_status: Option<VecDeque<AivisStatus>>,
     logs: EngineLogs,
     http_proxy: Option<String>,
     child: Option<(Launch, process::EngineProcess)>,
@@ -267,6 +272,7 @@ impl ProcessState {
     fn stop(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.child = None;
+        self.started_automatically = false;
         self.status = AivisStatus::default();
         self.logs = EngineLogs::default();
     }
@@ -296,8 +302,9 @@ impl ProcessState {
 }
 
 impl AivisRuntime {
-    pub(crate) fn new(http_proxy: Option<String>) -> Self {
+    pub(crate) fn new(http_proxy: Option<String>, on_status: Option<StatusListener>) -> Self {
         Self {
+            on_status,
             process: Mutex::new(ProcessState {
                 http_proxy,
                 ..ProcessState::default()
@@ -316,45 +323,77 @@ impl AivisRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn status(&self) -> AivisStatus {
+    fn update_process<T>(&self, update: impl FnOnce(&mut ProcessState) -> T) -> T {
         let mut state = self.process();
-        state.check_child();
-        state.snapshot()
+        let Some(notify) = &self.on_status else {
+            return update(&mut state);
+        };
+        let previous = state.status.clone();
+        let result = update(&mut state);
+        if previous == state.status {
+            return result;
+        }
+        let mut status = state.snapshot();
+        if let Some(pending) = state.pending_status.as_mut() {
+            pending.push_back(status);
+            return result;
+        }
+        // Deliver transitions in order even when the readiness worker and UI update concurrently.
+        state.pending_status = Some(VecDeque::new());
+        drop(state);
+        loop {
+            notify(status);
+            let mut state = self.process();
+            if let Some(next) = state.pending_status.as_mut().and_then(VecDeque::pop_front) {
+                status = next;
+            } else {
+                state.pending_status = None;
+                break;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn status(&self) -> AivisStatus {
+        self.update_process(|state| {
+            state.check_child();
+            state.snapshot()
+        })
     }
 
     pub(crate) fn is_starting_for_tts(&self, tts: &TtsConfig) -> bool {
         if tts.mode != TtsProviderMode::ExternalHttp {
             return false;
         }
-        let mut state = self.process();
-        state.check_child();
-        let port = state
-            .child
-            .as_ref()
-            .map_or(tts.aivis.port, |(launch, _)| launch.port);
-        state.status.phase == AivisPhase::Starting && endpoint_matches(tts, port)
+        self.update_process(|state| {
+            state.check_child();
+            let port = state
+                .child
+                .as_ref()
+                .map_or(tts.aivis.port, |(launch, _)| launch.port);
+            state.status.phase == AivisPhase::Starting && endpoint_matches(tts, port)
+        })
     }
 
     pub(crate) fn stop(&self) -> AivisStatus {
-        let mut state = self.process();
-        state.stop();
-        state.snapshot()
+        self.update_process(|state| {
+            state.stop();
+            state.snapshot()
+        })
     }
 
     pub(crate) fn shutdown(&self) {
-        {
-            let mut state = self.process();
+        self.update_process(|state| {
             state.closed = true;
             state.stop();
-        }
+        });
         self.cancel_download();
     }
 
     pub(crate) fn set_pet_visible(self: &Arc<Self>, visible: bool, tts: &TtsConfig) {
-        {
-            let mut state = self.process();
+        let changed = self.update_process(|state| {
             if state.pet_visible == visible {
-                return;
+                return false;
             }
             state.pet_visible = visible;
             if !visible
@@ -366,8 +405,9 @@ impl AivisRuntime {
             {
                 state.stop();
             }
-        }
-        if visible {
+            true
+        });
+        if changed && visible {
             self.reconcile(None, tts);
         }
     }
@@ -384,21 +424,22 @@ impl AivisRuntime {
                 }
             }
         } else if let Some(previous) = previous {
-            let mut state = self.process();
-            if let Some((launch, _)) = state.child.as_ref() {
-                let left_endpoint = previous.mode == TtsProviderMode::ExternalHttp
-                    && (next.mode != TtsProviderMode::ExternalHttp
-                        || (endpoint_matches(previous, launch.port)
-                            && !endpoint_matches(next, launch.port)));
-                if left_endpoint || auto_start(previous) {
-                    state.stop();
+            self.update_process(|state| {
+                if let Some((launch, _)) = state.child.as_ref() {
+                    let left_endpoint = previous.mode == TtsProviderMode::ExternalHttp
+                        && (next.mode != TtsProviderMode::ExternalHttp
+                            || (endpoint_matches(previous, launch.port)
+                                && !endpoint_matches(next, launch.port)));
+                    if left_endpoint || (auto_start(previous) && state.started_automatically) {
+                        state.stop();
+                    }
                 }
-            }
+            });
         }
     }
 
     pub(crate) fn start(
-        &self,
+        self: &Arc<Self>,
         config: &AivisConfig,
         warmup_speaker_id: Option<u32>,
     ) -> AivisStatus {
@@ -412,55 +453,86 @@ impl AivisRuntime {
     }
 
     fn begin_start(
-        &self,
+        self: &Arc<Self>,
         config: &AivisConfig,
         warmup_speaker_id: Option<u32>,
         automatic: bool,
     ) -> Option<(u64, u16, Option<u32>)> {
-        let mut state = self.process();
-        if state.closed || (automatic && !state.pet_visible) {
-            return None;
-        }
-        state.check_child();
-        let launch = match Launch::from_config(config, state.http_proxy.clone()) {
-            Ok(launch) => launch,
-            Err(error) if state.child.is_none() => {
-                state.stop();
-                state.fail(error.to_string());
+        let started = self.update_process(|state| {
+            if state.closed || (automatic && !state.pet_visible) {
                 return None;
             }
-            // Keep a working engine when a new directory selection is invalid.
-            Err(_) => return None,
-        };
-        if state
-            .child
-            .as_ref()
-            .is_some_and(|(current, _)| current == &launch)
-        {
-            return None;
-        }
-        state.stop();
-        state.status.endpoint = Some(endpoint(launch.port));
-        let process = (|| -> io::Result<_> {
-            // A user-managed server on this port belongs to the user, so leave it alone.
-            TcpListener::bind(("127.0.0.1", launch.port))?;
-            process::EngineProcess::spawn(&launch, state.logs.clone())
-        })();
-        match process {
-            Ok(child) => {
-                let port = launch.port;
-                state.child = Some((launch, child));
-                state.status.phase = AivisPhase::Starting;
-                Some((state.generation, port, warmup_speaker_id))
+            state.check_child();
+            let launch = match Launch::from_config(config, state.http_proxy.clone()) {
+                Ok(launch) => launch,
+                Err(error) if state.child.is_none() => {
+                    state.stop();
+                    state.fail(error.to_string());
+                    return None;
+                }
+                // Keep a working engine when a new directory selection is invalid.
+                Err(_) => return None,
+            };
+            if state
+                .child
+                .as_ref()
+                .is_some_and(|(current, _)| current == &launch)
+            {
+                if !automatic {
+                    state.started_automatically = false;
+                }
+                return None;
             }
-            Err(error) => {
-                state.fail(format!(
-                    "无法启动 AivisSpeech，端口 {}：{error}",
-                    launch.port
-                ));
-                None
+            state.stop();
+            state.status.endpoint = Some(endpoint(launch.port));
+            let process = (|| -> io::Result<_> {
+                // A user-managed server on this port belongs to the user, so leave it alone.
+                TcpListener::bind(("127.0.0.1", launch.port))?;
+                process::EngineProcess::spawn(&launch, state.logs.clone())
+            })();
+            match process {
+                Ok(child) => {
+                    let port = launch.port;
+                    state.child = Some((launch, child));
+                    state.started_automatically = automatic;
+                    state.status.phase = AivisPhase::Starting;
+                    Some((state.generation, port, warmup_speaker_id))
+                }
+                Err(error) => {
+                    state.fail(format!(
+                        "无法启动 AivisSpeech，端口 {}：{error}",
+                        launch.port
+                    ));
+                    None
+                }
             }
+        });
+        if let Some((generation, _, _)) = started {
+            self.watch_child(generation);
         }
+        started
+    }
+
+    fn watch_child(self: &Arc<Self>, generation: u64) {
+        let runtime = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(PROBE_INTERVAL).await;
+                let Some(runtime) = runtime.upgrade() else {
+                    break;
+                };
+                let alive = runtime.update_process(|state| {
+                    if state.generation != generation {
+                        return false;
+                    }
+                    state.check_child();
+                    state.child.is_some()
+                });
+                if !alive {
+                    break;
+                }
+            }
+        });
     }
 
     fn wait_ready(
@@ -473,18 +545,21 @@ impl AivisRuntime {
         let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(endpoint(port)));
         loop {
             let attempt = Instant::now();
-            {
-                let mut state = self.process();
+            let finished = self.update_process(|state| {
                 state.check_child();
                 if state.generation != generation || state.status.phase != AivisPhase::Starting {
-                    return state.snapshot();
+                    return Some(state.snapshot());
                 }
                 if deadline.saturating_duration_since(attempt) < PROBE_INTERVAL {
                     state.fail(
                         "AivisSpeech 在 600 秒内未就绪。请查看引擎日志，确认声线下载进度和网络连接。".into(),
                     );
-                    return state.snapshot();
+                    return Some(state.snapshot());
                 }
+                None
+            });
+            if let Some(status) = finished {
+                return status;
             }
             if let Ok(engine) = &engine {
                 if let Ok(version) = engine.probe_version() {
@@ -503,24 +578,28 @@ impl AivisRuntime {
         warmup_speaker_id: Option<u32>,
     ) -> AivisStatus {
         if let Some(speaker) = warmup_speaker_id {
-            {
-                let mut state = self.process();
+            let finished = self.update_process(|state| {
                 state.check_child();
                 if state.generation != generation || state.status.phase != AivisPhase::Starting {
-                    return state.snapshot();
+                    return Some(state.snapshot());
                 }
                 state.status.message = Some("引擎已响应，正在预热当前声线…".into());
+                None
+            });
+            if let Some(status) = finished {
+                return status;
             }
             if let Err(error) = engine.initialize_speaker(speaker) {
                 tracing::warn!(%error, speaker, "AivisSpeech 声线预热失败");
             }
         }
-        let mut state = self.process();
-        state.check_child();
-        if state.generation == generation && state.status.phase == AivisPhase::Starting {
-            state.ready(version);
-        }
-        state.snapshot()
+        self.update_process(|state| {
+            state.check_child();
+            if state.generation == generation && state.status.phase == AivisPhase::Starting {
+                state.ready(version);
+            }
+            state.snapshot()
+        })
     }
 
     pub(crate) fn uninstall(
@@ -536,46 +615,47 @@ impl AivisRuntime {
                 "AivisSpeech 正在下载，请先取消下载".into(),
             ));
         }
-        let mut state = self.process();
-        if let Some((launch, child)) = &state.child {
-            child.terminate_and_wait()?;
-            #[cfg(windows)]
-            process::set_gpu_preference(&launch.directory.join("run.exe"), false);
-            #[cfg(not(windows))]
-            let _ = launch;
-        }
-        state.stop();
-        if let Some(directory) = directory {
-            #[cfg(windows)]
-            {
-                let installed =
-                    engine_directory(directory).unwrap_or_else(|_| directory.to_path_buf());
-                process::set_gpu_preference(&installed.join("run.exe"), false);
+        self.update_process(|state| {
+            if let Some((launch, child)) = &state.child {
+                child.terminate_and_wait()?;
+                #[cfg(windows)]
+                process::set_gpu_preference(&launch.directory.join("run.exe"), false);
+                #[cfg(not(windows))]
+                let _ = launch;
             }
-            if let Some(version) = managed_engine_version(root, directory)? {
-                remove_resource_path(&version)?;
-                match fs::remove_dir(root) {
-                    Ok(()) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
-                        ) => {}
-                    Err(error) => return Err(error.into()),
+            state.stop();
+            if let Some(directory) = directory {
+                #[cfg(windows)]
+                {
+                    let installed =
+                        engine_directory(directory).unwrap_or_else(|_| directory.to_path_buf());
+                    process::set_gpu_preference(&installed.join("run.exe"), false);
+                }
+                if let Some(version) = managed_engine_version(root, directory)? {
+                    remove_resource_path(&version)?;
+                    match fs::remove_dir(root) {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                            ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
-        }
-        if clear_user_cache {
-            let cache = roaming.join("AivisSpeech-Engine");
-            let paths = [cache.join("BertModelCaches"), cache.join("Models")];
-            for path in &paths {
-                checked_managed_removal(roaming, path)?;
+            if clear_user_cache {
+                let cache = roaming.join("AivisSpeech-Engine");
+                let paths = [cache.join("BertModelCaches"), cache.join("Models")];
+                for path in &paths {
+                    checked_managed_removal(roaming, path)?;
+                }
+                for path in &paths {
+                    remove_resource_path(path)?;
+                }
             }
-            for path in &paths {
-                remove_resource_path(path)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(crate) fn cancel_download(&self) {
@@ -1091,30 +1171,98 @@ mod process {
 
     use super::{capture_logs, EngineLogs, Launch};
 
-    fn gpu_value_name(path: &Path) -> Vec<u16> {
-        let path: Vec<_> = path.as_os_str().encode_wide().collect();
-        let verbatim: Vec<_> = r"\\?\".encode_utf16().collect();
-        let unc: Vec<_> = r"\\?\UNC\".encode_utf16().collect();
-        if let Some(tail) = path.strip_prefix(unc.as_slice()) {
-            return r"\\"
-                .encode_utf16()
+    fn standard_win32_path(path: &Path) -> Option<Vec<u16>> {
+        const SEPARATOR: u16 = b'\\' as u16;
+        const VERBATIM: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, SEPARATOR];
+        let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        let verbatim_unc: Vec<_> = r"\\?\UNC\".encode_utf16().collect();
+        let ordinary = if let Some(tail) = wide.strip_prefix(verbatim_unc.as_slice()) {
+            [SEPARATOR, SEPARATOR]
+                .into_iter()
                 .chain(tail.iter().copied())
-                .chain([0])
-                .collect();
+                .collect()
+        } else if let Some(tail) = wide.strip_prefix(VERBATIM) {
+            tail.to_vec()
+        } else {
+            wide
+        };
+        if ordinary.len() >= 260 {
+            return None;
         }
-        path.strip_prefix(verbatim.as_slice())
-            .unwrap_or(&path)
-            .iter()
-            .copied()
-            .chain([0])
-            .collect()
+        let (tail, unc) = match ordinary.as_slice() {
+            [SEPARATOR, SEPARATOR, tail @ ..] => (tail, true),
+            [drive, colon, SEPARATOR, tail @ ..]
+                if u8::try_from(*drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+                    && *colon == b':' as u16 =>
+            {
+                (tail, false)
+            }
+            _ => return None,
+        };
+        let mut segments = tail.split(|unit| *unit == SEPARATOR);
+        if unc && segments.clone().nth(2).is_none() {
+            return None;
+        }
+        if !segments.all(standard_win32_segment) {
+            return None;
+        }
+        Some(ordinary)
     }
 
-    pub(super) fn set_gpu_preference(executable: &Path, high_performance: bool) {
+    fn standard_win32_segment(segment: &[u16]) -> bool {
+        let Some(&last) = segment.last() else {
+            return false;
+        };
+        if last == b'.' as u16 || last == b' ' as u16 {
+            return false;
+        }
+        if segment
+            .iter()
+            .any(|&unit| unit < 32 || (unit < 128 && b"\"*/:<>?|".contains(&(unit as u8))))
+        {
+            return false;
+        }
+        // Ordinary Win32 paths interpret reserved DOS names as devices, even with an extension.
+        let stem = segment
+            .split(|unit| *unit == b'.' as u16)
+            .next()
+            .unwrap_or_default();
+        let name = String::from_utf16_lossy(stem)
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if matches!(
+            name.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) {
+            return false;
+        }
+        !name
+            .strip_prefix("COM")
+            .or_else(|| name.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    }
+
+    // This same NUL-terminated path is used for DXGI's registry lookup and CreateProcessW.
+    fn executable_path(executable: &Path) -> Vec<u16> {
         let executable = executable
             .canonicalize()
             .unwrap_or_else(|_| executable.to_path_buf());
-        let name = gpu_value_name(&executable);
+        let mut path = standard_win32_path(&executable)
+            .unwrap_or_else(|| executable.as_os_str().encode_wide().collect());
+        path.push(0);
+        path
+    }
+
+    pub(super) fn set_gpu_preference(executable: &Path, high_performance: bool) {
+        write_gpu_preference(&executable_path(executable), high_performance);
+    }
+
+    fn write_gpu_preference(name: &[u16], high_performance: bool) {
         let key: Vec<_> = r"Software\Microsoft\DirectX\UserGpuPreferences"
             .encode_utf16()
             .chain([0])
@@ -1136,7 +1284,7 @@ mod process {
             }
         };
         if status != ERROR_SUCCESS && (high_performance || status != ERROR_FILE_NOT_FOUND) {
-            tracing::warn!(status, path = %executable.display(), "无法更新 AivisSpeech GPU 首选项");
+            tracing::warn!(status, path = %String::from_utf16_lossy(&name[..name.len() - 1]), "无法更新 AivisSpeech GPU 首选项");
         }
     }
 
@@ -1250,10 +1398,10 @@ mod process {
 
     impl EngineProcess {
         pub(super) fn spawn(launch: &Launch, logs: EngineLogs) -> io::Result<Self> {
-            let executable = launch.directory.join("run.exe");
-            set_gpu_preference(&executable, launch.use_gpu);
+            let application = executable_path(&launch.directory.join("run.exe"));
+            write_gpu_preference(&application, launch.use_gpu);
             Self::spawn_exe(
-                &executable,
+                &application,
                 &launch.directory,
                 &launch.args().join(" "),
                 launch.http_proxy.as_deref(),
@@ -1262,7 +1410,7 @@ mod process {
         }
 
         fn spawn_exe(
-            executable: &Path,
+            application: &[u16],
             directory: &Path,
             args: &str,
             http_proxy: Option<&str>,
@@ -1302,13 +1450,11 @@ mod process {
                 attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &stdio)?;
             }
 
-            let mut application: Vec<u16> = executable.as_os_str().encode_wide().collect();
-            // Build argv[0] from the original UTF-16 path. The remaining arguments are generated
+            // Build argv[0] from the same UTF-16 path as lpApplicationName. The remaining arguments are generated
             // from the TCP port and fixed flags above, and contain no user-provided text.
             let mut command = vec![b'"' as u16];
-            command.extend_from_slice(&application);
+            command.extend_from_slice(&application[..application.len() - 1]);
             command.extend("\" ".encode_utf16().chain(args.encode_utf16()).chain([0]));
-            application.push(0);
             let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
             let mut info = PROCESS_INFORMATION::default();
             let mut startup = STARTUPINFOEXW::default();
@@ -1424,7 +1570,7 @@ mod process {
         use super::*;
 
         #[test]
-        fn gpu_registry_paths_use_standard_windows_prefixes() {
+        fn gpu_registry_and_create_process_share_standard_windows_paths() {
             for (input, expected) in [
                 (
                     r"\\?\C:\Users\test\aivis-engine\1.3.1\run.exe",
@@ -1432,7 +1578,7 @@ mod process {
                 ),
                 (r"\\?\UNC\server\share\run.exe", r"\\server\share\run.exe"),
             ] {
-                let value = gpu_value_name(Path::new(input));
+                let value = executable_path(Path::new(input));
                 assert_eq!(value.last(), Some(&0));
                 assert_eq!(
                     String::from_utf16(&value[..value.len() - 1]).unwrap(),
@@ -1442,11 +1588,32 @@ mod process {
         }
 
         #[test]
+        fn executable_path_keeps_verbatim_paths_that_win32_would_change() {
+            let long = format!(r"\\?\C:\{}\run.exe", "x".repeat(249));
+            for input in [
+                long.as_str(),
+                r"\\?\C:\aivis \run.exe",
+                r"\\?\C:\aivis\run.exe.",
+                r"\\?\C:\aivis\run.exe ",
+                r"\\?\C:\aivis\.\run.exe",
+                r"\\?\C:\aivis\..\run.exe",
+                r"\\?\C:\aivis\NUL.exe",
+            ] {
+                let path = Path::new(input);
+                assert!(standard_win32_path(path).is_none(), "{input}");
+                assert_eq!(
+                    executable_path(path),
+                    input.encode_utf16().chain([0]).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        #[test]
         fn closing_the_job_terminates_a_live_windows_process() {
             let directory = std::env::current_exe().unwrap();
             let logs = EngineLogs::default();
             let child = EngineProcess::spawn_exe(
-                &directory,
+                &executable_path(&directory),
                 directory.parent().unwrap(),
                 "--nocapture --ignored --exact aivis_runtime::process::tests::job_child",
                 Some("http://127.0.0.1:3128"),
@@ -1663,7 +1830,7 @@ mod tests {
 
     #[test]
     fn tracks_failure_and_ignores_start_after_shutdown() {
-        let runtime = AivisRuntime::default();
+        let runtime = Arc::new(AivisRuntime::default());
         assert_eq!(runtime.status().phase, AivisPhase::Stopped);
         assert_eq!(
             runtime.start(&AivisConfig::default(), None).phase,
@@ -1674,6 +1841,32 @@ mod tests {
         assert_eq!(
             runtime.start(&AivisConfig::default(), None).phase,
             AivisPhase::Stopped
+        );
+    }
+
+    #[test]
+    fn status_listener_runs_unlocked_and_delivers_transitions_in_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let collected = events.clone();
+        let runtime = Arc::new_cyclic(|runtime: &std::sync::Weak<AivisRuntime>| {
+            let runtime = runtime.clone();
+            AivisRuntime::new(
+                None,
+                Some(Box::new(move |status| {
+                    let runtime = runtime.upgrade().unwrap();
+                    assert!(runtime.process.try_lock().is_ok());
+                    collected.lock().unwrap().push(status.phase);
+                    if status.phase == AivisPhase::Failed {
+                        runtime.stop();
+                    }
+                })),
+            )
+        });
+
+        runtime.start(&AivisConfig::default(), None);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [AivisPhase::Failed, AivisPhase::Stopped]
         );
     }
 
