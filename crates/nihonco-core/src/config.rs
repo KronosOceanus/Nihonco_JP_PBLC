@@ -151,13 +151,19 @@ pub fn from_json_str(raw: &str) -> CoreResult<AppConfig> {
 #[cfg(test)]
 #[test]
 fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
-    use crate::dto::AsrProviderMode;
+    use crate::dto::{AsrProviderMode, ReazonModelVariant};
 
     assert_eq!(default_config().asr.provider_mode, AsrProviderMode::ReazonSpeechLocal);
     assert_eq!(
         from_json_str(r#"{"asr":{"language":"ja"}}"#).unwrap().asr.provider_mode,
         AsrProviderMode::ReazonSpeechLocal
     );
+    let legacy_config = from_json_str(r#"{"asr":{"backendPreference":"cuda"}}"#).unwrap();
+    assert_eq!(legacy_config.asr.reazon_variant, ReazonModelVariant::Int8);
+    assert_eq!(serde_json::to_value(legacy_config).unwrap()["asr"]["backendPreference"], "cuda");
+    let fp32 = from_json_str(r#"{"asr":{"reazonVariant":"fp32"}}"#).unwrap();
+    assert_eq!(fp32.asr.reazon_variant, ReazonModelVariant::Fp32);
+    assert_eq!(serde_json::to_value(fp32).unwrap()["asr"]["reazonVariant"], "fp32");
     for (serialized, mode) in [
         ("reazonSpeechLocal", AsrProviderMode::ReazonSpeechLocal),
         ("localWhisper", AsrProviderMode::LocalWhisper),

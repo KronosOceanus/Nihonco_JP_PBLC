@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use nihonco_audio::asr_reazon;
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::dto::{
-    AppConfig, AssetKind, AssetManifestItem, AssetPathsDto, AvatarMode, DroppedImportItem,
-    DroppedImportReport, DroppedResourceKind, LogEntry, V1ImportRequest, V1ImportSummary,
+    AppConfig, AssetKind, AssetManifestItem, AssetPathsDto, AvatarMode, DownloadProgressEvent,
+    DroppedImportItem, DroppedImportReport, DroppedResourceKind, LogEntry, V1ImportRequest,
+    V1ImportSummary,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
@@ -44,20 +45,59 @@ pub async fn download_asset(
             github_proxy_prefix: network.github_proxy_prefix,
             terms_accepted,
         };
-        let download = state.begin_download(asset_id)?;
+        let download = state.begin_download(asset_id.clone())?;
         if kind == AssetKind::WhisperModel && !network.prefer_hf_mirror {
             definition.sources.reverse();
         }
         let mut last_progress = None::<Instant>;
-        let archive = assets::download_asset(&definition, &options, &download.cancelled, |event| {
+        let mut progress = |event: &DownloadProgressEvent| {
             if event.stage != "downloading"
                 || last_progress.is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
             {
                 last_progress = Some(Instant::now());
                 let _ = app.emit(ASSET_DOWNLOAD_PROGRESS, event);
             }
-        })?;
-        install_asr_archive(kind, &archive, &download.cancelled)?;
+        };
+        if kind == AssetKind::ReazonSpeechModel {
+            assets::download_reazon_model(
+                &definition,
+                &options,
+                &download.cancelled,
+                network.prefer_hf_mirror,
+                progress,
+            )?;
+            let selected = state.core.get_config()?.asr.reazon_variant;
+            return Ok(if selected.asset_id() == asset_id {
+                reload_engine(&app, kind)
+            } else {
+                None
+            });
+        }
+        let archive =
+            assets::download_asset(&definition, &options, &download.cancelled, |event| {
+                if kind == AssetKind::LinderaDict && event.stage == "complete" {
+                    progress(&DownloadProgressEvent {
+                        stage: "verifying".into(),
+                        ..event.clone()
+                    });
+                } else {
+                    progress(event);
+                }
+            })?;
+        if kind == AssetKind::LinderaDict {
+            state.install_ipadic(&archive, &download.cancelled)?;
+            let _ = fs::remove_file(&archive);
+            progress(&DownloadProgressEvent {
+                asset_id,
+                stage: "complete".into(),
+                downloaded_bytes: definition.manifest.size_bytes,
+                total_bytes: Some(definition.manifest.size_bytes),
+                speed_bps: None,
+                error: None,
+            });
+        } else {
+            install_asr_archive(kind, &archive, &download.cancelled)?;
+        }
         Ok(reload_engine(&app, kind))
     })
     .await
@@ -81,6 +121,15 @@ pub async fn import_local_asset(
     asset_worker(move || {
         let state = app.state::<AppState>();
         let _import = state.begin_asset_import(asset_id)?;
+        if kind == AssetKind::LinderaDict {
+            state.install_ipadic(Path::new(&source_path), &AtomicBool::new(false))?;
+            return Ok(reload_engine(&app, kind));
+        }
+        if kind == AssetKind::ReazonSpeechModel {
+            return Err(CoreError::Asset(
+                "请从资源中心下载 ReazonSpeech 模型".into(),
+            ));
+        }
         let destination = state.asset_destination(kind);
         let archive = assets::import_local_asset(source_path, &definition, destination)?;
         install_asr_archive(kind, &archive, &AtomicBool::new(false))?;
@@ -105,7 +154,7 @@ pub async fn delete_voicevox_pack(app: AppHandle, asset_id: String) -> Result<Ap
 fn asset_definition(id: &str) -> CoreResult<AssetDefinition> {
     assets::builtin_asset_definitions()
         .into_iter()
-        .chain(assets::asr_archive_definitions())
+        .chain(assets::asr_asset_definitions())
         .find(|definition| definition.manifest.id == id)
         .ok_or_else(|| CoreError::Asset(format!("未知资源：{id}")))
 }
@@ -125,7 +174,12 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
             if kind == AssetKind::VoicevoxVvm {
                 let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
             }
-            if kind == AssetKind::WhisperModel || assets::asr_archive_dir(kind).is_some() {
+            if matches!(
+                kind,
+                AssetKind::WhisperModel
+                    | AssetKind::ReazonSpeechModel
+                    | AssetKind::SherpaOnnxRuntime
+            ) {
                 let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
                 let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
             }

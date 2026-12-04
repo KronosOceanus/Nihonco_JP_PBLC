@@ -22,16 +22,31 @@ const MOCK_TIMEOUT: Duration = Duration::from_secs(5);
 #[test]
 fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     let definitions = builtin_asset_definitions();
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 7);
     let mut ids = std::collections::HashSet::new();
     let mut filenames = std::collections::HashSet::new();
     for definition in &definitions {
         assert!(ids.insert(&definition.manifest.id));
         assert!(filenames.insert(definition.manifest.local_path.as_deref().unwrap()));
     }
-    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic", "cuda-plugin"] {
+    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic"] {
         assert!(ids.contains(&id.to_string()));
     }
+
+    assert!(!ids.iter().any(|id| id.as_str() == "cuda-plugin"));
+    let dictionary = definitions
+        .iter()
+        .find(|def| def.manifest.kind == AssetKind::LinderaDict)
+        .unwrap();
+    assert_eq!(dictionary.manifest.size_bytes, 10_519_912);
+    assert_eq!(
+        dictionary.manifest.sha256,
+        "0c022e2bfcf9c406ac0a8e0f3e6fdf00ebf57c24c6c571e868b99df484f39e71"
+    );
+    assert_eq!(
+        dictionary.sources,
+        ["https://github.com/lindera/lindera/releases/download/v7.2.0/lindera-ipadic-7.2.0.zip"]
+    );
 
     let expected = [
         (

@@ -16,6 +16,7 @@ use nihonco_core::assets::{
 };
 use nihonco_core::dto::{
     AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult, AsrSegment, AssetKind,
+    ReazonModelVariant,
 };
 use nihonco_core::traits::AsrEngine;
 use nihonco_core::{CoreError, CoreResult};
@@ -323,16 +324,17 @@ pub struct ReazonSpeechEngine {
     // The recognizer is destroyed before its DLLs are unloaded.
     recognizer: Mutex<Handle<OfflineRecognizer>>,
     api: SherpaApi,
+    variant: ReazonModelVariant,
 }
 
 impl ReazonSpeechEngine {
-    pub fn new(model_dir: &Path, runtime_dir: &Path) -> CoreResult<Self> {
-        if !asr_archive_is_installed(AssetKind::ReazonSpeechModel, model_dir) {
-            return Err(CoreError::Asr(
-                "请在设置的资源中心下载 ReazonSpeech 日语识别模型。".into(),
-            ));
-        }
-        let paths = reazon_model_files(model_dir)?;
+    pub fn new(
+        model_dir: &Path,
+        runtime_dir: &Path,
+        variant: ReazonModelVariant,
+    ) -> CoreResult<Self> {
+        let paths = reazon_model_files(model_dir, variant)
+            .map_err(|error| CoreError::Asr(error.to_string()))?;
         let [encoder, decoder, joiner, tokens] = paths.each_ref().map(|path| {
             CString::new(
                 path.to_str()
@@ -368,6 +370,7 @@ impl ReazonSpeechEngine {
         Ok(Self {
             recognizer: Mutex::new(recognizer),
             api,
+            variant,
         })
     }
 }
@@ -376,7 +379,13 @@ impl AsrEngine for ReazonSpeechEngine {
     fn active_backend(&self) -> AsrBackendInfo {
         AsrBackendInfo {
             kind: AsrBackendKind::Cpu,
-            device_name: "ReazonSpeech v2.1 (sherpa-onnx CPU)".into(),
+            device_name: format!(
+                "ReazonSpeech v2.1 ({} · sherpa-onnx CPU)",
+                match self.variant {
+                    ReazonModelVariant::Int8 => "int8",
+                    ReazonModelVariant::Fp32 => "fp32",
+                }
+            ),
             is_discrete_gpu: false,
             fallback_reason: None,
         }
@@ -700,20 +709,6 @@ fn extract_archive(
 
 fn archive_filename(kind: AssetKind, path: &str) -> Option<&str> {
     match kind {
-        AssetKind::ReazonSpeechModel => {
-            let (root, name) = path.split_once('/')?;
-            if Some(root) == asr_archive_dir(kind)
-                && (name == "tokens.txt"
-                    || (!name.contains('/')
-                        && name.ends_with("int8.onnx")
-                        && ["encoder", "decoder", "joiner"]
-                            .iter()
-                            .any(|prefix| name.starts_with(prefix))))
-            {
-                return Some(name);
-            }
-            None
-        }
         AssetKind::SherpaOnnxRuntime => {
             let (root, path) = path.split_once('/')?;
             let name = path.strip_prefix("lib/")?;
@@ -742,7 +737,7 @@ mod tests {
     use super::*;
     use bzip2::write::BzEncoder;
     use bzip2::Compression;
-    use nihonco_core::assets::{REAZON_MODEL_DIR, SHERPA_RUNTIME_DIR};
+    use nihonco_core::assets::SHERPA_RUNTIME_DIR;
     use tar::{Builder, EntryType, Header};
 
     #[test]
@@ -887,8 +882,8 @@ mod tests {
     #[test]
     fn tar_bz2_rejects_unsafe_entries_even_after_valid_files() {
         let directory = tempfile::tempdir().unwrap();
-        let archive = directory.path().join("model.tar.bz2");
-        let tokens = format!("{REAZON_MODEL_DIR}/tokens.txt");
+        let archive = directory.path().join("runtime.tar.bz2");
+        let dll = format!("{SHERPA_RUNTIME_DIR}/lib/onnxruntime.dll");
         let cancelled = AtomicBool::new(false);
         for (unsafe_path, entry_type) in [
             ("../outside", EntryType::Regular),
@@ -901,36 +896,47 @@ mod tests {
             fs::write(
                 &archive,
                 archive_bytes(&[
-                    (tokens.as_str(), EntryType::Regular),
+                    (dll.as_str(), EntryType::Regular),
                     (unsafe_path, entry_type),
                 ]),
             )
             .unwrap();
             let error =
-                install_archive(AssetKind::ReazonSpeechModel, &archive, &cancelled).unwrap_err();
+                install_archive(AssetKind::SherpaOnnxRuntime, &archive, &cancelled).unwrap_err();
             assert!(error.to_string().contains(unsafe_path), "{error}");
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         }
     }
 
     #[test]
-    fn model_discovery_prefers_int8_and_falls_back_per_component() {
-        let directory = tempfile::tempdir().unwrap();
-        let [encoder, int8_encoder, decoder, joiner, tokens] = [
-            "encoder-epoch-99-avg-1.onnx",
+    fn model_discovery_requires_all_files_at_the_selected_precision() {
+        use nihonco_core::assets::{asr_asset_definitions, scan_definitions, REAZON_MODEL_DIR};
+        use nihonco_core::dto::AssetStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let model = root.path().join(REAZON_MODEL_DIR);
+        fs::create_dir(&model).unwrap();
+        let [encoder, decoder, joiner, fp32_decoder, tokens] = [
             "encoder-epoch-99-avg-1.int8.onnx",
-            "decoder-epoch-99-avg-1.onnx",
+            "decoder-epoch-99-avg-1.int8.onnx",
             "joiner-epoch-99-avg-1.int8.onnx",
+            "decoder-epoch-99-avg-1.onnx",
             "tokens.txt",
         ]
-        .map(|name| directory.path().join(name));
-        for file in [&encoder, &int8_encoder, &decoder, &joiner, &tokens] {
+        .map(|name| model.join(name));
+        for file in [&encoder, &fp32_decoder, &joiner, &tokens] {
             fs::write(file, b"fixture").unwrap();
         }
+        assert!(reazon_model_files(&model, ReazonModelVariant::Int8).is_err());
+        fs::write(&decoder, b"fixture").unwrap();
         assert_eq!(
-            reazon_model_files(directory.path()).unwrap(),
-            [int8_encoder, decoder, joiner, tokens]
+            reazon_model_files(&model, ReazonModelVariant::Int8).unwrap(),
+            [encoder, decoder, joiner, tokens]
         );
+        let assets = scan_definitions(root.path(), &asr_asset_definitions()).unwrap();
+        assert_eq!(assets[0].status, AssetStatus::Installed);
+        assert_eq!(assets[0].local_path.as_deref(), model.to_str());
+        assert_eq!(assets[1].status, AssetStatus::NotInstalled);
     }
 
     #[test]
@@ -939,14 +945,21 @@ mod tests {
     fn official_windows_release_smoke() {
         let source =
             std::path::PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_ROOT").unwrap());
-        let model_dir = source.join(REAZON_MODEL_DIR);
         let runtime_dir = source.join(SHERPA_RUNTIME_DIR).join("lib");
-        let wav = fs::read(model_dir.join("test_wavs/1.wav")).unwrap();
+        let wav = fs::read(source.join("1.wav")).unwrap();
         let pcm = crate::wav::wav_to_16k_f32(&wav).unwrap();
         let options = AsrOptions::default();
-        // Open twice to exercise destruction and DLL reloading during hot switches.
-        for _ in 0..2 {
-            let engine = ReazonSpeechEngine::new(&model_dir, &runtime_dir).unwrap();
+        // Open both precisions and return to int8 to exercise DLL reload.
+        for variant in [
+            ReazonModelVariant::Int8,
+            ReazonModelVariant::Fp32,
+            ReazonModelVariant::Int8,
+        ] {
+            let engine = ReazonSpeechEngine::new(&source, &runtime_dir, variant).unwrap();
+            assert!(engine.active_backend().device_name.contains(match variant {
+                ReazonModelVariant::Int8 => "int8",
+                ReazonModelVariant::Fp32 => "fp32",
+            }));
             let result = engine.transcribe(&pcm, &options).unwrap();
             println!(
                 "{} ms: {}\n{:?}",

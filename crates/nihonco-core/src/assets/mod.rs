@@ -6,13 +6,13 @@
 
 mod manifest;
 pub use manifest::{
-    asr_archive_definitions, builtin_asset_definitions, builtin_voice_personas, REAZON_MODEL_DIR,
+    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, REAZON_MODEL_DIR,
     SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
 };
 
 use crate::dto::{
-    AssetKind, AssetManifestItem, AssetStatus, DownloadProgressEvent, VoiceSampleProgress,
-    VoiceSampleStage,
+    AssetKind, AssetManifestItem, AssetStatus, DownloadProgressEvent, ReazonModelVariant,
+    VoiceSampleProgress, VoiceSampleStage,
 };
 use crate::error::{CoreError, CoreResult};
 use reqwest::blocking::{Client, Response};
@@ -78,22 +78,24 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A create-new lock serializes download/import operations targeting one asset.
-struct AssetLock(PathBuf);
+/// The OS releases this lock on exit, so interrupted downloads can resume.
+struct AssetLock {
+    _file: File,
+}
+
 impl AssetLock {
     fn acquire(target: &Path) -> CoreResult<Self> {
         let path = suffixed(target, ".lock");
-        OpenOptions::new()
+        reject_symlink(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
-            .open(&path)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock()
             .map_err(|error| asset_error(format!("cannot lock asset: {error}")))?;
-        Ok(Self(path))
-    }
-}
-impl Drop for AssetLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        Ok(Self { _file: file })
     }
 }
 
@@ -103,7 +105,6 @@ pub fn scan_assets(root: impl AsRef<Path>) -> CoreResult<Vec<AssetManifestItem>>
 
 pub fn asr_archive_dir(kind: AssetKind) -> Option<&'static str> {
     match kind {
-        AssetKind::ReazonSpeechModel => Some(REAZON_MODEL_DIR),
         AssetKind::SherpaOnnxRuntime => Some(SHERPA_RUNTIME_DIR),
         _ => None,
     }
@@ -114,29 +115,42 @@ fn regular_nonempty_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
 }
 
-/// Returns encoder, decoder, joiner and tokens, preferring int8 for each ONNX component.
-pub fn reazon_model_files(dir: &Path) -> CoreResult<[PathBuf; 4]> {
-    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    let find = |prefix: &str| {
-        entries
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                if !name.starts_with(prefix) || !name.ends_with(".onnx") {
-                    return None;
-                }
-                let path = entry.path();
-                regular_nonempty_file(&path).then_some((!name.ends_with("int8.onnx"), path))
-            })
-            .min()
-            .map(|(_, path)| path)
-            .ok_or_else(|| asset_error(format!("ReazonSpeech 模型缺少 {prefix}*.onnx")))
-    };
-    let tokens = dir.join("tokens.txt");
-    if !regular_nonempty_file(&tokens) {
-        return Err(asset_error("ReazonSpeech 模型缺少 tokens.txt"));
+/// Returns exactly the encoder, decoder, joiner, and tokens for the selected precision.
+pub fn reazon_model_files(dir: &Path, variant: ReazonModelVariant) -> CoreResult<[PathBuf; 4]> {
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(asset_error("请在资源中心下载所选 ReazonSpeech 模型"));
     }
-    Ok([find("encoder")?, find("decoder")?, find("joiner")?, tokens])
+    let paths = manifest::reazon_files(variant).map(|(name, _, _)| dir.join(name));
+    if let Some(missing) = paths.iter().find(|path| !regular_nonempty_file(path)) {
+        return Err(asset_error(format!(
+            "ReazonSpeech 模型缺少 {}",
+            missing.display()
+        )));
+    }
+    Ok(paths)
+}
+
+/// Older releases installed the complete int8 set under the upstream archive name.
+pub fn reazon_model_dir(root: &Path, variant: ReazonModelVariant) -> PathBuf {
+    let managed = root.join(variant.asset_id());
+    if variant == ReazonModelVariant::Int8 && reazon_model_files(&managed, variant).is_err() {
+        let legacy = root.join(REAZON_MODEL_DIR);
+        if reazon_model_files(&legacy, variant).is_ok() {
+            return legacy;
+        }
+    }
+    managed
+}
+
+fn reazon_variant(id: &str) -> Option<ReazonModelVariant> {
+    [ReazonModelVariant::Int8, ReazonModelVariant::Fp32]
+        .into_iter()
+        .find(|variant| variant.asset_id() == id)
+}
+
+/// Each model is downloaded in isolation until all four files are verified.
+pub fn reazon_download_dir(root: &Path, variant: ReazonModelVariant) -> PathBuf {
+    root.join(format!("{}.download", variant.asset_id()))
 }
 
 pub fn asr_archive_is_installed(kind: AssetKind, dir: &Path) -> bool {
@@ -144,7 +158,6 @@ pub fn asr_archive_is_installed(kind: AssetKind, dir: &Path) -> bool {
         return false;
     }
     match kind {
-        AssetKind::ReazonSpeechModel => reazon_model_files(dir).is_ok(),
         AssetKind::SherpaOnnxRuntime => ["sherpa-onnx-c-api.dll", "onnxruntime.dll"]
             .iter()
             .all(|name| regular_nonempty_file(&dir.join(name))),
@@ -161,10 +174,23 @@ pub fn scan_definitions(
         .iter()
         .map(|definition| {
             let mut item = definition.manifest.clone();
-            if let Some(dir) = asr_archive_dir(item.kind) {
-                let path = root.as_ref().join(dir);
+            let root = root.as_ref();
+            let folder = if item.kind == AssetKind::ReazonSpeechModel {
+                reazon_variant(&item.id).map(|variant| {
+                    let path = reazon_model_dir(root, variant);
+                    let installed = reazon_model_files(&path, variant).is_ok();
+                    (path, installed)
+                })
+            } else {
+                asr_archive_dir(item.kind).map(|dir| {
+                    let path = root.join(dir);
+                    let installed = asr_archive_is_installed(item.kind, &path);
+                    (path, installed)
+                })
+            };
+            if let Some((path, installed)) = folder {
                 item.status = match fs::symlink_metadata(&path) {
-                    Ok(_) if asr_archive_is_installed(item.kind, &path) => AssetStatus::Installed,
+                    Ok(_) if installed => AssetStatus::Installed,
                     Ok(_) => AssetStatus::Error,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         AssetStatus::NotInstalled
@@ -174,7 +200,7 @@ pub fn scan_definitions(
                 item.local_path = Some(path.to_string_lossy().into_owned());
                 return Ok(item);
             }
-            let path = target_path(root.as_ref(), definition)?;
+            let path = target_path(root, definition)?;
             item.local_path = Some(path.to_string_lossy().into_owned());
             item.status = match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_file() => {
@@ -229,6 +255,171 @@ where
     result
 }
 
+pub fn download_reazon_model(
+    definition: &AssetDefinition,
+    options: &DownloadOptions,
+    cancelled: &AtomicBool,
+    prefer_hf_mirror: bool,
+    mut progress: impl FnMut(&DownloadProgressEvent),
+) -> CoreResult<PathBuf> {
+    let id = &definition.manifest.id;
+    let variant = reazon_variant(id).ok_or_else(|| asset_error("未知 ReazonSpeech 版本"))?;
+    let root = &options.destination_dir;
+    let total = Some(definition.manifest.size_bytes);
+    let mut downloaded = [0; 4];
+    let result: CoreResult<PathBuf> = (|| {
+        check_cancelled(cancelled)?;
+        let installed = reazon_model_dir(root, variant);
+        if reazon_model_files(&installed, variant).is_ok() {
+            return Ok(installed);
+        }
+        fs::create_dir_all(root)?;
+        let target = root.join(id);
+        let _lock = AssetLock::acquire(&target)?;
+        let staging = reazon_download_dir(root, variant);
+        let files = staging.join("files");
+        for dir in [&staging, &files] {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(dir)?.is_dir() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let options = DownloadOptions {
+            destination_dir: files.clone(),
+            ..options.clone()
+        };
+        let definitions = manifest::reazon_files(variant).map(|(name, bytes, digest)| {
+            let mut member = definition.clone();
+            member.manifest.local_path = Some(name.into());
+            member.manifest.size_bytes = bytes;
+            member.manifest.sha256 = digest.into();
+            member.sources = ["https://hf-mirror.com", "https://huggingface.co"]
+                .map(|host| format!("{host}/{}/resolve/main/{name}", manifest::REAZON_HF_REPO))
+                .to_vec();
+            if !prefer_hf_mirror {
+                member.sources.reverse();
+            }
+            member
+        });
+        for (index, member) in definitions.iter().enumerate() {
+            let path = target_path(&files, member)?;
+            downloaded[index] = [&path, &suffixed(&path, ".part")]
+                .into_iter()
+                .find_map(|path| fs::symlink_metadata(path).ok().filter(|m| m.is_file()))
+                .map_or(0, |meta| meta.len().min(member.manifest.size_bytes));
+        }
+        emit(
+            &mut progress,
+            id,
+            downloaded.iter().sum(),
+            total,
+            "downloading",
+            None,
+        );
+        for (index, member) in definitions.iter().enumerate() {
+            check_cancelled(cancelled)?;
+            let path = target_path(&files, member)?;
+            reject_symlink(&path)?;
+            emit(
+                &mut progress,
+                id,
+                downloaded.iter().sum(),
+                total,
+                "verifying",
+                None,
+            );
+            if validate_file(&path, member, true, cancelled).is_ok() {
+                downloaded[index] = member.manifest.size_bytes;
+                let part = suffixed(&path, ".part");
+                if regular_nonempty_file(&part) {
+                    fs::remove_file(part)?;
+                }
+                continue;
+            }
+            check_cancelled(cancelled)?;
+            download_asset(member, &options, cancelled, |event| {
+                downloaded[index] = event.downloaded_bytes;
+                if event.stage != "complete" && event.stage != "error" && event.stage != "cancelled"
+                {
+                    progress(&DownloadProgressEvent {
+                        downloaded_bytes: downloaded.iter().sum(),
+                        total_bytes: total,
+                        ..event.clone()
+                    });
+                }
+            })?;
+        }
+        check_cancelled(cancelled)?;
+        for member in &definitions {
+            let lock = suffixed(&target_path(&files, member)?, ".lock");
+            match fs::remove_file(lock) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        publish_reazon_model(&files, &target, &staging.join("previous"))?;
+        let _ = fs::remove_dir(&staging);
+        Ok(target)
+    })();
+    match &result {
+        Ok(_) => emit(
+            &mut progress,
+            id,
+            definition.manifest.size_bytes,
+            total,
+            "complete",
+            None,
+        ),
+        Err(error) => {
+            let stage = if cancelled.load(Ordering::Relaxed) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            emit(
+                &mut progress,
+                id,
+                downloaded.iter().sum(),
+                total,
+                stage,
+                Some(error.to_string()),
+            );
+        }
+    }
+    result
+}
+
+fn publish_reazon_model(files: &Path, target: &Path, previous: &Path) -> CoreResult<()> {
+    let replacing = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_dir() => {
+            fs::rename(target, previous)?;
+            true
+        }
+        Ok(_) => return Err(asset_error("ReazonSpeech 安装路径不是普通目录")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(error) = fs::rename(files, target) {
+        if replacing {
+            fs::rename(previous, target).map_err(|restore| {
+                asset_error(format!(
+                    "ReazonSpeech 安装失败：{error}，恢复失败：{restore}，旧文件位于 {}",
+                    previous.display()
+                ))
+            })?;
+        }
+        return Err(error.into());
+    }
+    if replacing {
+        let _ = fs::remove_dir_all(previous);
+    }
+    Ok(())
+}
+
 fn download_inner<F>(
     definition: &AssetDefinition,
     options: &DownloadOptions,
@@ -248,27 +439,29 @@ where
     fs::create_dir_all(&options.destination_dir)?;
     let target = target_path(&options.destination_dir, definition)?;
     let _lock = AssetLock::acquire(&target)?;
-    if asr_archive_dir(definition.manifest.kind).is_some() {
+    if asr_archive_dir(definition.manifest.kind).is_some()
+        || definition.manifest.kind == AssetKind::LinderaDict
+    {
         reject_symlink(&target)?;
         if validate_file(&target, definition, true, cancelled).is_ok() {
             let size = definition.manifest.size_bytes;
-            emit(progress, &definition.manifest.id, size, Some(size), "complete", None);
+            emit(
+                progress,
+                &definition.manifest.id,
+                size,
+                Some(size),
+                "complete",
+                None,
+            );
             return Ok(target);
         }
     }
     let part = suffixed(&target, ".part");
     reject_symlink(&part)?;
-    let client = build_client(options, &definition.sources, Duration::from_secs(1800))?;
+    let client = build_client(options, &definition.sources, Duration::from_secs(30))?;
     let mut last_error = asset_error("asset has no download sources");
-    for (index, source) in definition.sources.iter().enumerate() {
+    for source in &definition.sources {
         check_cancelled(cancelled)?;
-        if index > 0 {
-            match fs::remove_file(&part) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         let attempt =
             apply_github_proxy(source, options.github_proxy_prefix.as_deref()).and_then(|source| {
                 download_from_source(
@@ -504,6 +697,11 @@ where
             break;
         }
         check_cancelled(cancelled)?;
+        if total.is_some_and(|total| downloaded + count as u64 > total) {
+            drop(file);
+            fs::remove_file(part)?;
+            return Err(asset_error("asset response exceeds expected size"));
+        }
         file.write_all(&buffer[..count])?;
         downloaded += count as u64;
         let mut event = progress_event(
@@ -520,6 +718,9 @@ where
     file.sync_all()?;
     drop(file);
     check_cancelled(cancelled)?;
+    if total.is_some_and(|total| downloaded < total) {
+        return Err(asset_error("asset response ended before the expected size"));
+    }
     emit(
         progress,
         &definition.manifest.id,
@@ -709,6 +910,65 @@ pub fn import_local_asset(
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires verified upstream model files and access to Hugging Face"]
+fn resume_reazon_model_and_publish_only_after_verification() {
+    let source = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_ROOT").unwrap());
+    let root = crate::test_support::TempDir::new("reazon-resume");
+    let variant = ReazonModelVariant::Int8;
+    let definition = manifest::reazon_definition(variant);
+    let options = DownloadOptions::new(root.path());
+    let staging = reazon_download_dir(root.path(), variant).join("files");
+    fs::create_dir_all(&staging).unwrap();
+    let [encoder, decoder, joiner, tokens] = manifest::reazon_files(variant);
+    for (name, _, _) in [encoder, decoder, joiner] {
+        fs::copy(source.join(name), staging.join(name)).unwrap();
+    }
+    let partial_path = staging.join("tokens.txt.part");
+    fs::write(
+        &partial_path,
+        &fs::read(source.join(tokens.0)).unwrap()[..1024],
+    )
+    .unwrap();
+    let target = root.path().join(variant.asset_id());
+    let partial_bytes = encoder.1 + decoder.1 + joiner.1 + 1024;
+    let cancelled = AtomicBool::new(false);
+    assert!(
+        download_reazon_model(&definition, &options, &cancelled, false, |event| {
+            assert_eq!(event.total_bytes, Some(definition.manifest.size_bytes));
+            if event.stage == "downloading" {
+                assert_eq!(event.downloaded_bytes, partial_bytes);
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        })
+        .is_err()
+    );
+    assert!(!target.exists());
+    assert_eq!(fs::metadata(partial_path).unwrap().len(), 1024);
+
+    cancelled.store(false, Ordering::Relaxed);
+    let mut completed = false;
+    assert_eq!(
+        download_reazon_model(&definition, &options, &cancelled, false, |event| {
+            assert_eq!(event.total_bytes, Some(definition.manifest.size_bytes));
+            assert!(event.downloaded_bytes >= partial_bytes);
+            if event.stage == "complete" {
+                assert_eq!(event.downloaded_bytes, definition.manifest.size_bytes);
+                assert!(target.is_dir());
+                completed = true;
+            } else {
+                assert!(!target.exists());
+            }
+        })
+        .unwrap(),
+        target
+    );
+    assert!(completed);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 4);
+    assert!(!staging.exists());
 }
 
 #[cfg(test)]

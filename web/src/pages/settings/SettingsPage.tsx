@@ -29,6 +29,11 @@ import { StudyProgress } from "./StudyProgress";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { useVoiceAssets } from "./VoiceAssets";
 
+const reazonVariants = [
+  { variant: "int8", id: "reazonspeech-ja-int8", label: "轻量版（int8 · 约 160 MB）" },
+  { variant: "fp32", id: "reazonspeech-ja-fp32", label: "全量版（fp32 · 约 600 MB）" },
+] as const;
+
 const micModes = {
   alwaysOn: {
     name: "常驻保活",
@@ -376,6 +381,31 @@ export function SettingsPage() {
     }
   }
 
+  async function chooseReazon({ variant, id }: typeof reazonVariants[number]) {
+    if (!config || saving) return;
+    if (!resources.assets.some((asset) => asset.id === id && asset.status === "installed")) {
+      const card = document.getElementById(id);
+      if (card) {
+        card.focus({ preventScroll: true });
+        scrollToGeneralSection(id);
+        card.animate([
+          { boxShadow: "inset 0 0 0 2px #0f766e", backgroundColor: "#f0fdfa", offset: 0 },
+          { boxShadow: "inset 0 0 0 2px #0f766e", backgroundColor: "#f0fdfa", offset: 0.7 },
+          { boxShadow: "inset 0 0 0 0 transparent", backgroundColor: "transparent", offset: 1 },
+        ], { duration: 2000 });
+      } else {
+        scrollToGeneralSection("resources");
+      }
+      return;
+    }
+
+    const saved = await saveConfig({
+      ...config,
+      asr: { ...config.asr, providerMode: "reazonSpeechLocal", language: "ja", reazonVariant: variant },
+    }, "voice", setVoiceStatus);
+    if (saved) patchAsr({ reazonVariant: saved.asr.reazonVariant });
+  }
+
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!config || !ttsDraft || !asrDraft || saving) return;
@@ -670,7 +700,7 @@ export function SettingsPage() {
           <div className={`rounded-lg border px-3 py-2 text-xs ${voiceDirty
             ? "border-amber-300 bg-amber-50 font-medium text-amber-950"
             : "border-teal-200 bg-teal-50 text-teal-950"}`}>
-            <p>提醒：更改语音合成（TTS）、语音识别（ASR）或麦克风设置后，均需点击底部「应用语音设置」保存才会生效。</p>
+            <p>编辑语音字段后，请点击底部「应用语音设置」。点击已安装的 ReazonSpeech 版本会立即切换。</p>
             <p aria-live="polite">{voiceDirty && "检测到未保存的语音设置修改，请点击底部「应用语音设置」保存。"}</p>
           </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
@@ -709,13 +739,30 @@ export function SettingsPage() {
                 : healthError ? "读取失败" : "读取中…"}
               {health?.asr.fallbackReason && ` · ${health.asr.fallbackReason}`}
             </p>
-            {asrDraft.providerMode === "reazonSpeechLocal" && (
-              !["reazonSpeechModel", "sherpaOnnxRuntime"].every((kind) =>
-                resources.assets.some((item) => item.kind === kind && item.status === "installed"))
-            ) && <p className="text-slate-600 sm:col-span-2">
-              使用 ReazonSpeech 前，请在<a className="font-medium text-teal-800 underline" href="#resources"
-                onClick={followSectionLink}>资源中心</a>安装日语模型和 Windows x64 运行库。
-            </p>}
+            {asrDraft.providerMode === "reazonSpeechLocal" && <>
+              <div className="grid gap-2 sm:col-span-2 sm:grid-cols-2" role="group" aria-label="ReazonSpeech 模型版本">
+                {reazonVariants.map((item) => {
+                  const installed = resources.assets.some((asset) => asset.id === item.id && asset.status === "installed");
+                  const active = installed && config?.asr.providerMode === "reazonSpeechLocal" &&
+                    config.asr.reazonVariant === item.variant;
+                  return <button key={item.id} type="button" aria-pressed={active} disabled={!config}
+                    className={`rounded-lg border px-3 py-2 text-left ${active
+                      ? "border-teal-600 bg-teal-50 text-teal-950"
+                      : "border-slate-300 bg-white text-slate-900 hover:border-teal-500"}`}
+                    onClick={() => void chooseReazon(item)}>
+                    <span className="block font-semibold">{item.label}</span>
+                    <span className="block text-xs text-slate-600">
+                      {active ? "当前版本" : installed ? "已安装 · 点击切换" : "未安装 · 前往下载"}
+                    </span>
+                  </button>;
+                })}
+              </div>
+              {!resources.assets.some((item) => item.kind === "sherpaOnnxRuntime" && item.status === "installed") &&
+                <p className="text-slate-600 sm:col-span-2">
+                  启用 ReazonSpeech 还需要<a className="font-medium text-teal-800 underline" href="#sherpa-onnx-win-x64"
+                    onClick={followSectionLink}>安装 sherpa-onnx 运行库</a>。
+                </p>}
+            </>}
             {asrDraft.providerMode === "cloudAi" && <>
               <div className="sm:col-span-2">
                 <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
@@ -853,9 +900,9 @@ export function SettingsPage() {
       </section>
       {/* Leave enough space for the last anchor to reach the sticky navigation. */}
       <div className="min-h-[calc(100dvh-5.5rem)] [&>#resources]:scroll-mt-16">
-        <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport} />
-        {ttsDraft && <AivisSpeechResources directory={ttsDraft.aivis.engineDir}
-          onDirectory={(engineDir) => setTtsDraft((draft) => draft && { ...draft, aivis: { ...draft.aivis, engineDir } })} />}
+        <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport}
+          aivis={ttsDraft && <AivisSpeechResources directory={ttsDraft.aivis.engineDir}
+            onDirectory={(engineDir) => setTtsDraft((draft) => draft && { ...draft, aivis: { ...draft.aivis, engineDir } })} />} />
       </div>
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>

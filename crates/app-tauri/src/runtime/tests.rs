@@ -253,11 +253,8 @@ fn asset_scan_checks_managed_files_and_local_import() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);
     let initial = state.scan_asset_manifest().unwrap();
-    for kind in [
-        AssetKind::VoicevoxVvm,
-        AssetKind::LinderaDict,
-        AssetKind::CudaPack,
-    ] {
+    assert!(!initial.iter().any(|item| item.id == "cuda-plugin"));
+    for kind in [AssetKind::VoicevoxVvm, AssetKind::LinderaDict] {
         assert_eq!(
             initial
                 .iter()
@@ -283,12 +280,15 @@ fn asset_scan_checks_managed_files_and_local_import() {
         state.asset_destination(AssetKind::VoicevoxVvm),
     )
     .is_err());
-    let installed = assets::import_local_asset(
+    assert!(assets::import_local_asset(
         &source,
         asset(AssetKind::LinderaDict),
         state.asset_destination(AssetKind::LinderaDict),
     )
-    .unwrap();
+    .is_err());
+    assert!(state
+        .install_ipadic(&source, &AtomicBool::new(false))
+        .is_err());
     let models = state.asset_destination(AssetKind::WhisperModel);
     fs::create_dir_all(&models).unwrap();
     fs::write(models.join(WHISPER_MODEL), b"invalid model").unwrap();
@@ -296,9 +296,9 @@ fn asset_scan_checks_managed_files_and_local_import() {
     let scanned = state.scan_asset_manifest().unwrap();
     let item = |kind| scanned.iter().find(|item| item.kind == kind).unwrap();
     let dictionary = item(AssetKind::LinderaDict);
-    assert_eq!(dictionary.status, AssetStatus::Installed);
-    assert_eq!(dictionary.local_path.as_deref(), installed.to_str());
-    assert_eq!(dictionary.size_bytes, 5);
+    assert_eq!(dictionary.status, AssetStatus::NotInstalled);
+    assert!(dictionary.local_path.is_none());
+    assert_eq!(dictionary.size_bytes, 10_519_912);
     let whisper = item(AssetKind::WhisperModel);
     assert_eq!(whisper.status, AssetStatus::Error);
     assert_eq!(

@@ -245,6 +245,7 @@ export type AsrConfig = AsrConfig_Serialize | AsrConfig_Deserialize;
 
 export type AsrConfig_Deserialize = {
 	providerMode?: AsrProviderMode,
+	reazonVariant?: ReazonModelVariant,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -256,6 +257,7 @@ export type AsrConfig_Deserialize = {
 
 export type AsrConfig_Serialize = {
 	providerMode: AsrProviderMode,
+	reazonVariant: ReazonModelVariant,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -1065,6 +1067,8 @@ export type ProviderModelKind = "chat" | "vision" | "tts" | "asr";
  *  `Auto` omits `reasoning_effort` from request JSON for universal provider compatibility.
  */
 export type ReasoningEffort = "auto" | "none" | "low" | "medium" | "high";
+
+export type ReazonModelVariant = "int8" | "fp32";
 
 export type RubySpan = RubySpan_Serialize | RubySpan_Deserialize;
 

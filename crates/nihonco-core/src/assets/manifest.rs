@@ -11,36 +11,103 @@
 //! character's terms, and using another included voice requires its own terms
 //! and the corresponding `VOICEVOX:<character>` credit as listed in that README.
 //!
-//! Lindera and CUDA entries are local-import placeholders. Their empty sources,
-//! zero sizes, and empty digests indicate that verified release metadata is
-//! unavailable. Local import support must handle these user-supplied files.
+//! ReazonSpeech file digests come from csukuangfj/reazonspeech-k2-v2, and
+//! IPADIC comes from the official Lindera release matching Cargo.lock.
 
 use super::AssetDefinition;
-use crate::dto::{AssetKind, AssetManifestItem, AssetStatus, VoicePersonaInfo, VoiceStyleLabel};
+use crate::dto::{
+    AssetKind, AssetManifestItem, AssetStatus, ReazonModelVariant, VoicePersonaInfo,
+    VoiceStyleLabel,
+};
 
 pub const REAZON_MODEL_DIR: &str = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01";
 pub const SHERPA_ONNX_VERSION: &str = "1.12.29";
 pub const SHERPA_RUNTIME_DIR: &str = "sherpa-onnx-v1.12.29-win-x64-shared-MT-Release-no-tts";
 
-/// Archives that the desktop installer expands into managed directories.
-pub fn asr_archive_definitions() -> Vec<AssetDefinition> {
-    let mut definitions = vec![
-        AssetDefinition {
-            manifest: AssetManifestItem {
-                id: "reazonspeech-ja-int8".into(),
-                kind: AssetKind::ReazonSpeechModel,
-                name: "ReazonSpeech v2.1 日语识别模型（int8）".into(),
-                version: "2.1".into(),
-                size_bytes: 713_097_333,
-                sha256: "e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d".into(),
-                terms_url: None,
-                requires_terms_accept: false,
-                status: AssetStatus::NotInstalled,
-                local_path: Some(format!("{REAZON_MODEL_DIR}.tar.bz2")),
-            },
-            sources: vec![format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{REAZON_MODEL_DIR}.tar.bz2")],
+pub(super) const REAZON_HF_REPO: &str = "csukuangfj/reazonspeech-k2-v2";
+
+type ModelFile = (&'static str, u64, &'static str);
+
+pub(super) fn reazon_files(variant: ReazonModelVariant) -> [ModelFile; 4] {
+    let tokens = (
+        "tokens.txt",
+        45_754,
+        "2c3ac659818a48a0c04010e0593bbc4d7c8a24a054340b01131499c05fd52def",
+    );
+    match variant {
+        ReazonModelVariant::Int8 => [
+            (
+                "encoder-epoch-99-avg-1.int8.onnx",
+                154_670_139,
+                "2c7bd08a8a99f9ddd0d9e458456577b1f6279214e51426f114f9eced44c54e1d",
+            ),
+            (
+                "decoder-epoch-99-avg-1.int8.onnx",
+                2_959_337,
+                "8f0bff94d38797b03b762634ed03211a8e303d06cc4603cdd0cf4199d6eb1485",
+            ),
+            (
+                "joiner-epoch-99-avg-1.int8.onnx",
+                2_696_970,
+                "49cc7ea1d3d35a40a27442db5e89996da64bf0e683a903dce76e99e57a12e4de",
+            ),
+            tokens,
+        ],
+        ReazonModelVariant::Fp32 => [
+            (
+                "encoder-epoch-99-avg-1.onnx",
+                592_347_848,
+                "ecdb0b771e16104aaf8e579cb3c1e32fbd589eb641c5946d82b615bd366c5f96",
+            ),
+            (
+                "decoder-epoch-99-avg-1.onnx",
+                11_767_836,
+                "58b18211ae06265466bfa17172dab574df94f76c8bcb61a3640c28ba860e4124",
+            ),
+            (
+                "joiner-epoch-99-avg-1.onnx",
+                10_720_115,
+                "d38a81d1191c9ed6de6a1719503692e07e3e973e2364adde0abae5eaaded1174",
+            ),
+            tokens,
+        ],
+    }
+}
+
+pub(super) fn reazon_definition(variant: ReazonModelVariant) -> AssetDefinition {
+    let (name, fingerprint) = match variant {
+        ReazonModelVariant::Int8 => (
+            "ReazonSpeech 轻量版（int8）",
+            "e4e709381b5cac056846e4782c82028c0b5f7245d2183f01a59f79cd425bd4a0",
+        ),
+        ReazonModelVariant::Fp32 => (
+            "ReazonSpeech 全量版（fp32）",
+            "dcc34cf353bed5036e9db43f67f169e6c4c9bdbfdb50aade5800aa58db46237d",
+        ),
+    };
+    AssetDefinition {
+        manifest: AssetManifestItem {
+            id: variant.asset_id().into(),
+            kind: AssetKind::ReazonSpeechModel,
+            name: name.into(),
+            version: "2.1".into(),
+            size_bytes: reazon_files(variant).iter().map(|file| file.1).sum(),
+            // Fingerprint of the four binary SHA-256 digests in model order.
+            sha256: fingerprint.into(),
+            terms_url: None,
+            requires_terms_accept: false,
+            status: AssetStatus::NotInstalled,
+            local_path: Some(variant.asset_id().into()),
         },
-    ];
+        sources: Vec::new(),
+    }
+}
+
+/// Folder-based ASR assets managed by the desktop installer.
+pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
+    let mut definitions = [ReazonModelVariant::Int8, ReazonModelVariant::Fp32]
+        .map(reazon_definition)
+        .to_vec();
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         definitions.push(AssetDefinition {
             manifest: AssetManifestItem {
@@ -63,27 +130,31 @@ pub fn asr_archive_definitions() -> Vec<AssetDefinition> {
 
 #[cfg(test)]
 #[test]
-fn reazon_archives_pin_official_release_files() {
-    let definitions = asr_archive_definitions();
-    let model = &definitions[0];
-    assert_eq!(model.manifest.kind, AssetKind::ReazonSpeechModel);
-    assert_eq!(model.manifest.size_bytes, 713_097_333);
-    assert_eq!(
-        model.sources,
-        ["https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01.tar.bz2"]
-    );
-    for definition in &definitions {
-        assert_eq!(hex::decode(&definition.manifest.sha256).unwrap().len(), 32);
-        assert!(definition.sources[0].ends_with(definition.manifest.local_path.as_deref().unwrap()));
+fn reazon_manifest_matches_the_per_file_digests() {
+    use sha2::{Digest, Sha256};
+
+    let definitions = asr_asset_definitions();
+    for (index, variant) in [ReazonModelVariant::Int8, ReazonModelVariant::Fp32]
+        .into_iter()
+        .enumerate()
+    {
+        let model = &definitions[index].manifest;
+        assert_eq!(model.id, variant.asset_id());
+        assert_eq!(model.size_bytes, [160_372_200, 614_881_553][index]);
+        let mut fingerprint = Sha256::new();
+        for (_, _, hash) in reazon_files(variant) {
+            fingerprint.update(hex::decode(hash).unwrap());
+        }
+        assert_eq!(model.sha256, hex::encode(fingerprint.finalize()));
     }
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        let runtime = &definitions[1];
+        let runtime = &definitions[2];
         assert_eq!(runtime.manifest.kind, AssetKind::SherpaOnnxRuntime);
         assert_eq!(runtime.manifest.version, SHERPA_ONNX_VERSION);
         assert_eq!(runtime.manifest.size_bytes, 19_023_935);
-        assert_eq!(runtime.sources, ["https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.29/sherpa-onnx-v1.12.29-win-x64-shared-MT-Release-no-tts.tar.bz2"]);
+        assert!(runtime.sources[0].ends_with(runtime.manifest.local_path.as_deref().unwrap()));
     } else {
-        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions.len(), 2);
     }
 }
 
@@ -201,31 +272,16 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
             manifest: AssetManifestItem {
                 id: "lindera-ipadic".into(),
                 kind: AssetKind::LinderaDict,
-                name: "Lindera IPADIC 外置词典（本地导入）".into(),
-                version: "local".into(),
-                size_bytes: 0,
-                sha256: String::new(),
+                name: "Lindera IPADIC 外置词典".into(),
+                version: "7.2.0".into(),
+                size_bytes: 10_519_912,
+                sha256: "0c022e2bfcf9c406ac0a8e0f3e6fdf00ebf57c24c6c571e868b99df484f39e71".into(),
                 terms_url: None,
                 requires_terms_accept: false,
                 status: AssetStatus::NotInstalled,
-                local_path: Some("lindera-ipadic.tar.gz".into()),
+                local_path: Some("lindera-ipadic-7.2.0.zip".into()),
             },
-            sources: Vec::new(),
-        },
-        AssetDefinition {
-            manifest: AssetManifestItem {
-                id: "cuda-plugin".into(),
-                kind: AssetKind::CudaPack,
-                name: "Whisper CUDA 插件包（本地导入）".into(),
-                version: "local".into(),
-                size_bytes: 0,
-                sha256: String::new(),
-                terms_url: None,
-                requires_terms_accept: false,
-                status: AssetStatus::NotInstalled,
-                local_path: Some("nihonco-cuda-pack.zip".into()),
-            },
-            sources: Vec::new(),
+            sources: vec!["https://github.com/lindera/lindera/releases/download/v7.2.0/lindera-ipadic-7.2.0.zip".into()],
         },
     ]
 }

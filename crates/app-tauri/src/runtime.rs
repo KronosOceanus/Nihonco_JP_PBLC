@@ -1,6 +1,6 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,8 +19,8 @@ use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AppHealth, AsrBackendInfo, AsrBackendPreference, AsrConfig, AsrOptions,
     AsrProviderMode, AsrResult, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
-    AvatarConfig, LlmConfig, MicKeepAliveMode, SpeakerInfo, TtsConfig, TtsProviderMode, TtsRequest,
-    TtsSynthesisResponse,
+    AvatarConfig, LlmConfig, MicKeepAliveMode, ReazonModelVariant, SpeakerInfo, TtsConfig,
+    TtsProviderMode, TtsRequest, TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -113,7 +113,7 @@ impl AppState {
             }
         };
         let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) =
-            match LinderaTokenizer::from_dir(root.join("lindera-ipadic")) {
+            match open_lindera(&user_data.join("assets"), &root) {
                 Ok(engine) => (Arc::new(engine), true),
                 Err(error) => {
                     warn_mock("tokenizer", &error);
@@ -246,7 +246,8 @@ impl AppState {
 
     pub fn health(&self) -> CoreResult<AppHealth> {
         let mut health = self.core.health()?;
-        health.tokenizer_ready = self.tokenizer_ready;
+        health.tokenizer_ready =
+            self.tokenizer_ready || managed_ipadic_dir(&self.user_data.join("assets")).is_some();
         Ok(health)
     }
 
@@ -280,13 +281,31 @@ impl AppState {
         let enrich_entries = self.store.clear_enrich_cache()?;
         let downloads = self.downloads.lock().map_err(asset_lock_error)?;
         let mut protected = Vec::new();
-        for definition in assets::builtin_asset_definitions() {
+        for definition in assets::builtin_asset_definitions()
+            .into_iter()
+            .chain(assets::asr_asset_definitions())
+        {
             let asset = definition.manifest;
+            if downloads.contains_key(&asset.id) && asset.kind == AssetKind::ReazonSpeechModel {
+                let variant = if asset.id == ReazonModelVariant::Int8.asset_id() {
+                    ReazonModelVariant::Int8
+                } else {
+                    ReazonModelVariant::Fp32
+                };
+                protected.push(assets::reazon_download_dir(
+                    &self.asset_destination(asset.kind),
+                    variant,
+                ));
+                continue;
+            }
             if let Some(name) = asset
                 .local_path
                 .filter(|_| downloads.contains_key(&asset.id))
             {
                 let dir = self.asset_destination(asset.kind);
+                if asset.kind == AssetKind::LinderaDict {
+                    protected.push(dir.join("lindera-ipadic.tar.gz.import.part"));
+                }
                 protected.extend([
                     dir.join(format!("{name}.part")),
                     dir.join(format!("{name}.import.part")),
@@ -426,64 +445,70 @@ impl AppState {
 
     pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
         match kind {
-            AssetKind::WhisperModel | AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime => {
-                self.user_data.join("models")
-            }
+            AssetKind::WhisperModel
+            | AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime => self.user_data.join("models"),
             AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
             AssetKind::CudaPack | AssetKind::LinderaDict => self.user_data.join("assets"),
         }
     }
 
     pub fn scan_asset_manifest(&self) -> CoreResult<Vec<AssetManifestItem>> {
-        let archives = assets::scan_assets(self.user_data.join("assets"))?;
         let mut items = assets::scan_definitions(
             self.user_data.join("models"),
-            &assets::asr_archive_definitions(),
+            &assets::asr_asset_definitions(),
         )?;
-        let existing = assets::builtin_asset_definitions()
-            .into_iter()
-            .zip(archives)
-            .map(|(definition, archive)| {
-                let kind = definition.manifest.kind;
-                match kind {
-                    AssetKind::CudaPack | AssetKind::LinderaDict => {
-                        let mut item = archive;
-                        if item.status == AssetStatus::Installed {
-                            item.size_bytes = item
-                                .local_path
-                                .as_deref()
-                                .and_then(|path| fs::metadata(path).ok())
-                                .map_or(0, |metadata| metadata.len());
-                        }
-                        Ok(item)
+        for definition in assets::builtin_asset_definitions() {
+            let kind = definition.manifest.kind;
+            let dir = self.asset_destination(kind);
+            if kind == AssetKind::LinderaDict {
+                let mut item = definition.manifest;
+                let installed = managed_ipadic_dir(&dir).or_else(|| {
+                    self.tokenizer_ready
+                        .then(|| self.runtime_root.join("lindera-ipadic"))
+                });
+                item.status = if installed.is_some() {
+                    AssetStatus::Installed
+                } else {
+                    AssetStatus::NotInstalled
+                };
+                item.local_path = installed.map(|path| path.to_string_lossy().into_owned());
+                items.push(item);
+                continue;
+            }
+            let mut item = scan_asset(dir, &definition)?;
+            if item.status == AssetStatus::NotInstalled {
+                let fallback = match kind {
+                    AssetKind::VoicevoxVvm => Some(
+                        VoicevoxConfig::from_runtime_root(self.runtime_root.join("voicevox"))
+                            .vvm_dir,
+                    ),
+                    AssetKind::WhisperModel => whisper_dev_model_dir(),
+                    _ => None,
+                };
+                if let Some(dir) = fallback {
+                    let existing = scan_asset(dir, &definition)?;
+                    if existing.status != AssetStatus::NotInstalled {
+                        item = existing;
                     }
-                    AssetKind::WhisperModel | AssetKind::VoicevoxVvm => {
-                        let mut item = scan_asset(self.asset_destination(kind), &definition)?;
-                        if item.status == AssetStatus::NotInstalled {
-                            let fallback = match kind {
-                                AssetKind::VoicevoxVvm => Some(
-                                    VoicevoxConfig::from_runtime_root(
-                                        self.runtime_root.join("voicevox"),
-                                    )
-                                    .vvm_dir,
-                                ),
-                                _ => whisper_dev_model_dir(),
-                            };
-                            if let Some(dir) = fallback {
-                                let existing = scan_asset(dir, &definition)?;
-                                if existing.status != AssetStatus::NotInstalled {
-                                    item = existing;
-                                }
-                            }
-                        }
-                        Ok(item)
-                    }
-                    AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime => Ok(archive),
                 }
-            })
-            .collect::<CoreResult<Vec<_>>>()?;
-        items.extend(existing);
+            }
+            items.push(item);
+        }
         Ok(items)
+    }
+
+    pub(crate) fn install_ipadic(&self, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+        let root = self.asset_destination(AssetKind::LinderaDict);
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let previous = managed_ipadic_dir(&root);
+        let tokenizer = install_ipadic_archive(archive, &root, cancelled)?;
+        self.core.set_tokenizer(Arc::new(tokenizer))?;
+        if let Some(previous) = previous {
+            // An in-flight tokenizer can still have files mapped on Windows.
+            let _ = fs::remove_dir_all(previous);
+        }
+        Ok(())
     }
 
     pub fn begin_download(&self, id: String) -> CoreResult<AssetDownload> {
@@ -647,17 +672,18 @@ impl AppState {
             AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime
                 if cfg.asr.provider_mode == AsrProviderMode::ReazonSpeechLocal =>
             {
-                let (model, runtime) = reazon_dirs(&self.user_data);
-                if !assets::asr_archive_is_installed(AssetKind::ReazonSpeechModel, &model)
-                    || !assets::asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, &runtime)
-                {
-                    return self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
-                        cfg.asr.provider_mode,
-                        reazon_assets_required(),
-                    )));
+                match open_asr(&self.runtime_root, &self.user_data, &cfg.asr, &cfg.llm) {
+                    Ok(engine) => self.core.set_asr_engine(engine),
+                    Err(error)
+                        if !reazon_assets_installed(&self.user_data, cfg.asr.reazon_variant) =>
+                    {
+                        self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
+                            cfg.asr.provider_mode,
+                            error,
+                        )))
+                    }
+                    Err(error) => Err(error),
                 }
-                self.core
-                    .set_asr_engine(Arc::new(ReazonSpeechEngine::new(&model, &runtime)?))
             }
             AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
                 self.core.set_asr_engine(Arc::new(open_whisper(
@@ -771,6 +797,7 @@ impl AppState {
                 current.tts.cloud_model = next.tts.cloud_model;
                 current.tts.cloud_voice = next.tts.cloud_voice;
                 current.asr.provider_mode = next.asr.provider_mode;
+                current.asr.reazon_variant = next.asr.reazon_variant;
                 current.asr.backend_preference = next.asr.backend_preference;
                 current.asr.language = next.asr.language;
                 current.asr.hotwords = next.asr.hotwords;
@@ -979,10 +1006,17 @@ impl AppState {
                     Err(error) => return Err(error),
                 }
             }
-            AsrProviderMode::ReazonSpeechLocal if switching_mode => {
+            AsrProviderMode::ReazonSpeechLocal
+                if switching_mode || current.reazon_variant != next.reazon_variant =>
+            {
                 match open_asr(&self.runtime_root, &self.user_data, next, llm) {
                     Ok(engine) => engine,
-                    Err(error) => Arc::new(UnavailableAsr::new(next.provider_mode, error)),
+                    Err(error)
+                        if !reazon_assets_installed(&self.user_data, next.reazon_variant) =>
+                    {
+                        Arc::new(UnavailableAsr::new(next.provider_mode, error))
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             _ => return Ok(None),
@@ -1054,15 +1088,18 @@ fn clear_partial_files(
         if is_link(&metadata) {
             continue;
         }
+        if protected
+            .iter()
+            .any(|active| same_asset_path(active, &path))
+        {
+            continue;
+        }
         if metadata.is_dir() {
             clear_partial_files(&path, protected, summary)?;
         } else if metadata.is_file()
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-            && !protected
-                .iter()
-                .any(|active| same_asset_path(active, &path))
         {
             fs::remove_file(path)?;
             summary.partialFiles += 1.0;
@@ -1112,6 +1149,269 @@ impl Drop for AssetDownload {
 
 fn asset_lock_error(error: impl std::fmt::Display) -> CoreError {
     CoreError::Asset(format!("locking asset downloads: {error}"))
+}
+
+const IPADIC_FILES: [&str; 9] = [
+    "char_def.bin",
+    "matrix.mtx",
+    "dict.trie",
+    "dict.valsidx",
+    "dict.vals",
+    "dict.wordsidx",
+    "dict.words",
+    "unk.bin",
+    "metadata.json",
+];
+const IPADIC_ACTIVE: &str = "lindera-ipadic.active";
+
+fn managed_ipadic_dir(root: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(root.join(IPADIC_ACTIVE)).ok()?;
+    let name = name.trim();
+    if !name.starts_with("lindera-ipadic-")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let path = root.join(name);
+    (fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+        && IPADIC_FILES.iter().all(|file| {
+            fs::symlink_metadata(path.join(file))
+                .is_ok_and(|meta| meta.is_file() && meta.len() != 0)
+        }))
+    .then_some(path)
+}
+
+fn open_lindera(managed: &Path, runtime: &Path) -> CoreResult<LinderaTokenizer> {
+    if let Some(dir) = managed_ipadic_dir(managed) {
+        match LinderaTokenizer::from_dir(dir) {
+            Ok(tokenizer) => return Ok(tokenizer),
+            Err(error) => warn_mock("managed tokenizer", &error),
+        }
+    }
+    LinderaTokenizer::from_dir(runtime.join("lindera-ipadic"))
+}
+
+fn install_ipadic_archive(
+    archive: &Path,
+    root: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<LinderaTokenizer> {
+    check_ipadic_cancelled(cancelled)?;
+    fs::create_dir_all(root)?;
+    let staging = tempfile::Builder::new()
+        .prefix("lindera-ipadic-")
+        .tempdir_in(root)?;
+    let mut magic = [0; 2];
+    fs::File::open(archive)?.read_exact(&mut magic)?;
+    if magic == [0x1f, 0x8b] {
+        extract_ipadic_tar(archive, staging.path(), cancelled)?;
+    } else {
+        let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(ipadic_zip_error)?;
+        let entries = (0..zip.len())
+            .filter_map(|index| {
+                let entry = zip.by_index(index).ok()?;
+                if !entry.is_file() || entry.is_symlink() {
+                    return None;
+                }
+                Some((index, entry.enclosed_name()?))
+            })
+            .collect::<Vec<_>>();
+        for (index, name) in ipadic_members(&entries)? {
+            let entry = zip.by_index(*index).map_err(ipadic_zip_error)?;
+            write_ipadic_file(entry, &staging.path().join(name), cancelled)?;
+        }
+    }
+
+    let tokenizer = LinderaTokenizer::from_dir(staging.path())?;
+    tokenizer.tokenize("日本語を勉強します。")?;
+    check_ipadic_cancelled(cancelled)?;
+    let mut marker = tempfile::NamedTempFile::new_in(root)?;
+    let stage = staging
+        .path()
+        .file_name()
+        .ok_or_else(|| CoreError::Asset("IPADIC 安装目录无效".into()))?;
+    writeln!(marker, "{}", stage.to_string_lossy())?;
+    marker.as_file().sync_all()?;
+    marker
+        .persist(root.join(IPADIC_ACTIVE))
+        .map_err(|error| error.error)?;
+    let _ = staging.keep();
+    Ok(tokenizer)
+}
+
+fn ipadic_members<T>(entries: &[(T, PathBuf)]) -> CoreResult<Vec<(&T, &'static str)>> {
+    let mut candidates = entries.iter().filter_map(|(_, path)| {
+        (path.file_name()? == "metadata.json")
+            .then(|| path.parent())
+            .flatten()
+    });
+    let parent = candidates
+        .find(|parent| {
+            IPADIC_FILES.iter().all(|name| {
+                let target = parent.join(name);
+                entries.iter().any(|(_, path)| path == &target)
+            })
+        })
+        .ok_or_else(|| CoreError::Asset("压缩包缺少完整的 Lindera IPADIC 二进制词典".into()))?;
+    let mut members = Vec::new();
+    for name in IPADIC_FILES.into_iter().chain(["NOTICE.txt"]) {
+        let expected = parent.join(name);
+        let mut matching = entries.iter().filter(|(_, path)| path == &expected);
+        if let Some((entry, _)) = matching.next() {
+            if matching.next().is_some() {
+                return Err(CoreError::Asset(format!("IPADIC 压缩包含重复文件：{name}")));
+            }
+            members.push((entry, name));
+        }
+    }
+    Ok(members)
+}
+
+fn ipadic_zip_error(error: zip::result::ZipError) -> CoreError {
+    CoreError::Asset(format!("无法读取 IPADIC ZIP：{error}"))
+}
+
+fn check_ipadic_cancelled(cancelled: &AtomicBool) -> CoreResult<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CoreError::Asset("download cancelled".into()));
+    }
+    Ok(())
+}
+
+fn write_ipadic_file(mut input: impl Read, path: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+    const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let mut output = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    let mut buffer = [0; 64 * 1024];
+    let mut written = 0;
+    loop {
+        check_ipadic_cancelled(cancelled)?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        written += count as u64;
+        if written > MAX_FILE_BYTES {
+            return Err(CoreError::Asset("IPADIC 词典文件过大".into()));
+        }
+        output.write_all(&buffer[..count])?;
+    }
+    if written == 0 {
+        return Err(CoreError::Asset("IPADIC 词典文件为空".into()));
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+fn extract_ipadic_tar(
+    archive: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<()> {
+    // Only stream explicitly selected members. The system tar never writes file paths.
+    let listing = stream_ipadic_tar(archive, None, |output| {
+        const LIMIT: u64 = 1024 * 1024;
+        let mut listing = String::new();
+        output.take(LIMIT + 1).read_to_string(&mut listing)?;
+        if listing.len() as u64 > LIMIT {
+            return Err(CoreError::Asset("IPADIC 压缩包文件列表过大".into()));
+        }
+        Ok(listing)
+    })?;
+    let entries = listing
+        .lines()
+        .filter_map(|name| {
+            let path = Path::new(name);
+            if name.contains(['\\', ':'])
+                || path.components().any(|part| {
+                    !matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return None;
+            }
+            Some((name, path.to_path_buf()))
+        })
+        .collect::<Vec<_>>();
+    for (member, name) in ipadic_members(&entries)? {
+        check_ipadic_cancelled(cancelled)?;
+        stream_ipadic_tar(archive, Some(member), |output| {
+            write_ipadic_file(output, &destination.join(name), cancelled)
+        })?;
+    }
+    Ok(())
+}
+
+fn stream_ipadic_tar<T>(
+    archive: &Path,
+    member: Option<&str>,
+    consume: impl FnOnce(std::process::ChildStdout) -> CoreResult<T>,
+) -> CoreResult<T> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let windows = std::env::var_os("SystemRoot")
+            .ok_or_else(|| CoreError::Asset("未找到 Windows tar.exe".into()))?;
+        let mut command = Command::new(PathBuf::from(windows).join("System32").join("tar.exe"));
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new("tar");
+    if let Some(member) = member {
+        command.arg("-xOf").arg(archive).arg("--").arg(member);
+    } else {
+        command.arg("-tf").arg(archive);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| CoreError::Asset(format!("无法启动系统 tar 来导入 IPADIC：{error}")))?;
+    let output = child.stdout.take().expect("stdout configured as a pipe");
+    let result = consume(output);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let value = result?;
+    if !status.success() {
+        return Err(CoreError::Asset(format!(
+            "无法读取 IPADIC .tar.gz：{status}"
+        )));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an upstream IPADIC archive"]
+fn official_ipadic_archive_smoke() {
+    let archive = PathBuf::from(std::env::var_os("NIHONCO_IPADIC_SMOKE_ARCHIVE").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let engine = install_ipadic_archive(&archive, root.path(), &AtomicBool::new(false)).unwrap();
+    let tokens = engine.tokenize("日本語を勉強します。").unwrap();
+    println!("{tokens:?}");
+    assert!(tokens
+        .iter()
+        .any(|token| token.surface == "日本語" && token.reading_kana == "にほんご"));
+    assert!(managed_ipadic_dir(root.path()).is_some());
+    assert_eq!(
+        open_lindera(root.path(), root.path())
+            .unwrap()
+            .tokenize("日本語を勉強します。")
+            .unwrap()
+            .len(),
+        tokens.len()
+    );
 }
 
 fn scan_asset(dir: PathBuf, definition: &AssetDefinition) -> CoreResult<AssetManifestItem> {
@@ -1294,15 +1594,16 @@ fn open_asr(
     match asr.provider_mode {
         AsrProviderMode::ReazonSpeechLocal => {
             if !cfg!(all(windows, target_arch = "x86_64")) {
-                return Err(CoreError::Asr("ReazonSpeech 本地运行库适用于 Windows x64。".into()));
+                return Err(CoreError::Asr(
+                    "ReazonSpeech 本地运行库适用于 Windows x64。".into(),
+                ));
             }
-            let (model, runtime) = reazon_dirs(data_dir);
-            if !assets::asr_archive_is_installed(AssetKind::ReazonSpeechModel, &model)
-                || !assets::asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, &runtime)
-            {
-                return Err(reazon_assets_required());
-            }
-            Ok(Arc::new(ReazonSpeechEngine::new(&model, &runtime)?))
+            let (model, runtime) = reazon_dirs(data_dir, asr.reazon_variant);
+            Ok(Arc::new(ReazonSpeechEngine::new(
+                &model,
+                &runtime,
+                asr.reazon_variant,
+            )?))
         }
         AsrProviderMode::CloudAi => Ok(Arc::new(open_cloud_asr(asr, llm)?)),
         AsrProviderMode::LocalWhisper => Ok(Arc::new(open_whisper(
@@ -1313,16 +1614,18 @@ fn open_asr(
     }
 }
 
-fn reazon_dirs(data_dir: &Path) -> (PathBuf, PathBuf) {
+fn reazon_dirs(data_dir: &Path, variant: ReazonModelVariant) -> (PathBuf, PathBuf) {
     let models = data_dir.join("models");
     (
-        models.join(assets::REAZON_MODEL_DIR),
+        assets::reazon_model_dir(&models, variant),
         models.join(assets::SHERPA_RUNTIME_DIR),
     )
 }
 
-fn reazon_assets_required() -> CoreError {
-    CoreError::Asr("请在设置的资源中心安装 ReazonSpeech 日语模型和 sherpa-onnx 运行库。".into())
+fn reazon_assets_installed(data_dir: &Path, variant: ReazonModelVariant) -> bool {
+    let (model, runtime) = reazon_dirs(data_dir, variant);
+    assets::reazon_model_files(&model, variant).is_ok()
+        && assets::asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, &runtime)
 }
 
 pub fn open_external_tts(url: &str) -> CoreResult<ExternalHttpTtsEngine> {

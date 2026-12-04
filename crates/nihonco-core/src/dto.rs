@@ -284,12 +284,32 @@ pub enum AsrBackendPreference {
     Cpu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum ReazonModelVariant {
+    #[default]
+    Int8,
+    Fp32,
+}
+
+impl ReazonModelVariant {
+    pub fn asset_id(self) -> &'static str {
+        match self {
+            Self::Int8 => "reazonspeech-ja-int8",
+            Self::Fp32 => "reazonspeech-ja-fp32",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct AsrConfig {
     #[serde(default)]
     pub provider_mode: AsrProviderMode,
+    #[serde(default)]
+    pub reazon_variant: ReazonModelVariant,
     pub backend_preference: AsrBackendPreference,
     pub model_id: String,
     pub language: String,
@@ -306,6 +326,7 @@ impl Default for AsrConfig {
     fn default() -> Self {
         Self {
             provider_mode: AsrProviderMode::default(),
+            reazon_variant: ReazonModelVariant::default(),
             backend_preference: AsrBackendPreference::Auto,
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
@@ -1448,6 +1469,7 @@ pub enum AssetKind {
     ReazonSpeechModel,
     SherpaOnnxRuntime,
     VoicevoxVvm,
+    // Retained for deserializing legacy asset kinds.
     CudaPack,
     LinderaDict,
 }

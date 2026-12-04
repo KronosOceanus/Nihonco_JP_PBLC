@@ -1,14 +1,55 @@
-import { useCallback, useEffect, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { commands, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle } from "./PathPicker";
 import { ResourceDropZone } from "./ResourceDropZone";
-import { AssetDownloadControls, formatSize, type VoiceAssets } from "./VoiceAssets";
+import { AssetDownloadControls, type VoiceAssets } from "./VoiceAssets";
 
 const assetStatuses = {
   notInstalled: "未安装", downloading: "下载中", installed: "已安装", error: "需要重新安装",
 };
 const actionStyle = fieldStyle + " bg-white disabled:opacity-40";
+const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
+  reazonSpeechModel: "把日语录音离线转成文字，安装后搭配 sherpa-onnx 运行库使用。",
+  sherpaOnnxRuntime: "在 Windows x64 上运行 ReazonSpeech 所需的组件，安装后才能用已下载的日语模型识别录音。",
+  whisperModel: "离线识别日语、中文等多种语言。安装后可在语音设置中切换到 Whisper。",
+  voicevoxVvm: "给桌宠增加对应角色的本地日语配音和语气，下载后可在语音设置中选用。",
+  linderaDict: "把日语句子拆成单词并补上汉字读音，装好后可离线分词和标注假名。",
+};
+const reazonPurposes: Record<string, string> = {
+  "reazonspeech-ja-int8": "占用空间和内存更少，适合日常离线日语转写。",
+  "reazonspeech-ja-fp32": "保留完整精度，适合希望使用原始模型精度的日语转写。",
+};
+
+function ResourceGroup({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  return <section aria-labelledby={id} className="mt-4 space-y-2 border-t border-slate-200 pt-3 text-sm">
+    <h3 id={id} className="text-base font-semibold text-slate-900">{title}</h3>
+    {children}
+  </section>;
+}
+
+function AivisVoiceLibrary({ children }: { children: ReactNode }) {
+  const [error, setError] = useState("");
+  const url = "https://hub.aivis-project.com/";
+  return <div className="rounded-lg border border-slate-200 p-3">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+      <h4 className="font-medium">AivisSpeech 本地高表现力引擎</h4>
+      <span className="text-slate-600">便携版约 220 MB</span>
+    </div>
+    <p className="mt-1 text-slate-600">基于 Style-BERT-VITS2 的本地日语配音引擎，可让桌宠读出更丰富的情绪，也支持导入社区 .aivmx 声线。</p>
+    <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 font-medium text-amber-950">
+      首次启动引擎会自动联网下载默认声线（约 100 MB）；也可提前拖入本地 .aivmx 文件跳过下载。
+    </p>
+    <a href={url} className="mt-2 inline-block text-teal-800 underline" onClick={(event) => {
+      event.preventDefault();
+      setError("");
+      void openUrl(url).catch((failure) => setError(errorMessage(failure)));
+    }}>AivisHub 官方声线库</a>
+    {error && <p role="status" className="text-red-800">{error}</p>}
+    {children}
+  </div>;
+}
 
 function CopyPathButton({ path }: { path: string }) {
   const [status, setStatus] = useState("");
@@ -43,7 +84,9 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
     setStatus(undefined);
     try {
       const warning = await commands.importLocalAsset(item.id, path);
-      const copied = "已复制到 Nihonco 本地资源目录，可安心删除原文件。";
+      const copied = item.kind === "linderaDict"
+        ? "词典已解压并加载，日语注音可立即使用。"
+        : "已复制到 Nihonco 本地资源目录，可安心删除原文件。";
       setStatus(warning ? { text: `${copied}引擎加载失败 · ${warning}`, failed: true } : { text: copied });
     } catch (failure) {
       setStatus({ text: errorMessage(failure), failed: true });
@@ -53,13 +96,17 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
     }
   }
 
-  return <li className="space-y-2 rounded-lg border border-slate-200 p-3">
+  return <li id={item.id} tabIndex={-1} className="scroll-mt-20 space-y-2 rounded-lg border border-slate-200 p-3">
+
     <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-      <h3 className="font-medium">{item.name}</h3>
+      <h4 className="font-medium">{item.name}</h4>
       <span className={item.status === "error" ? "text-red-800" : "text-slate-600"}>
-        {item.sizeBytes ? `${formatSize(item.sizeBytes)} · ` : ""}{downloading ? "下载中" : statusLabel}
+        {item.sizeBytes != null && <span title={`${item.sizeBytes.toLocaleString()} 字节`}>
+          约 {(item.sizeBytes / 1_000_000).toFixed(2)} MB · </span>}
+        {downloading ? "下载中" : statusLabel}
       </span>
     </div>
+    <p className="text-slate-600">{assetPurposes[item.kind]} {reazonPurposes[item.id]}</p>
     {installed && item.localPath && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
       <span className="break-all">{item.localPath}</span>
       <CopyPathButton key={item.localPath} path={item.localPath} />
@@ -69,23 +116,26 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
       disabled={importing || downloading} onClick={() => void importFile(v1WhisperCandidate)}>
       检测到 V1 已有 Whisper 模型，一键复用
     </button>}
-    <AssetDownloadControls item={item} resources={resources} disabled={importing} />
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <BrowseButton options={{ title: `选择 ${item.name} 的本地文件` }} disabled={importing || downloading}
-        onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
-        {importing ? "正在导入…" : "本地已有？浏览导入…"}
+    <AssetDownloadControls item={item} resources={resources} disabled={importing}
+      label={item.id === "reazonspeech-ja-int8" ? "下载轻量版 / 续传" :
+        item.id === "reazonspeech-ja-fp32" ? "下载全量版 / 续传" : undefined} />
+    {item.kind !== "reazonSpeechModel" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
+        ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
+        disabled={importing || downloading} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
+        {importing ? "正在导入…" : item.kind === "linderaDict" ? "导入本地词典（.tar.gz / .zip）" : "本地已有？浏览导入…"}
       </BrowseButton>
-      <span className="text-xs text-slate-600">仅在本地已有资源文件时点击浏览导入</span>
-    </div>
+    </div>}
     {status && <p role="status" className={status.failed ? "text-red-800" : "text-slate-700"}>{status.text}</p>}
   </li>;
 }
 
-export function ResourceCenter({ resources, dragging, dropBusy, dropReport }: {
+export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivis }: {
   resources: VoiceAssets;
   dragging?: boolean;
   dropBusy?: boolean;
   dropReport?: DroppedImportReport_Serialize | null;
+  aivis?: ReactNode;
 }) {
   const [paths, setPaths] = useState<AssetPathsDto_Serialize>();
   const [pathsError, setPathsError] = useState("");
@@ -130,15 +180,42 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport }: {
     </div>
     {(pathsError || openError) && <p role="status" className="mb-2 text-sm text-red-800">{pathsError || openError}</p>}
     {resources.scanStatus && <p role="status" className="mb-2 text-sm">{resources.scanStatus}</p>}
-    <ul className="space-y-2 text-sm">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("whisperModel")}</ul>
-    <details className="mt-3 rounded-lg border border-slate-200 p-3 text-sm">
-      <summary className="cursor-pointer font-medium">角色语音包（VOICEVOX）</summary>
-      <button type="button" className={`${actionStyle} my-2`} onClick={() => void openDirectory("vvms")}>一键打开语音包目录</button>
-      <ul className="space-y-2">{rows("voicevoxVvm")}</ul>
-    </details>
-    <details className="mt-3 rounded-lg border border-slate-200 p-3 text-sm">
-      <summary className="cursor-pointer font-medium">进阶 / 手动维护</summary>
-      <ul className="mt-2 space-y-2">{rows("linderaDict")}{rows("cudaPack")}</ul>
-    </details>
+    <ResourceGroup id="resources-asr" title="日语语音识别">
+      <ul className="space-y-2">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("whisperModel")}</ul>
+    </ResourceGroup>
+    <ResourceGroup id="resources-tts" title="本地配音（TTS）">
+      <details className="rounded-lg border border-slate-200 p-3">
+        <summary className="cursor-pointer font-medium">VOICEVOX 角色语音包</summary>
+        <p className="mt-1 text-slate-600">让桌宠用不同角色和语气在本地说日语，每包约 58–66 MB。</p>
+        <button type="button" className={`${actionStyle} my-2`} onClick={() => void openDirectory("vvms")}>打开语音包目录</button>
+        <ul className="space-y-2">{rows("voicevoxVvm")}</ul>
+      </details>
+      <AivisVoiceLibrary>{aivis}</AivisVoiceLibrary>
+    </ResourceGroup>
+    <ResourceGroup id="resources-dictionary" title="日语注音词典">
+      <ul className="space-y-2">{rows("linderaDict")}</ul>
+    </ResourceGroup>
+    <ResourceGroup id="resources-live2d" title="桌宠立绘（Live2D）">
+      <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+        <div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+            <h4 className="font-medium">Live2D 动态模型</h4>
+            <span className="text-slate-600">模型约 5–50 MB，随角色变化</span>
+          </div>
+          <p className="text-slate-600">给桌宠换上能眨眼、对口型和跟随光标的动态立绘。</p>
+        </div>
+        <div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+            <h4 className="font-medium">Live2D Cubism Core</h4>
+            <span className="text-slate-600">Core 脚本约 0.2 MB</span>
+          </div>
+          <p className="text-slate-600">负责播放 Live2D 模型，导入一次后即可显示动态立绘。</p>
+        </div>
+        <a href="#avatar" className="inline-block text-teal-800 underline" onClick={(event) => {
+          event.preventDefault();
+          document.getElementById("avatar")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }}>下载与导入 Live2D</a>
+      </div>
+    </ResourceGroup>
   </section>;
 }
