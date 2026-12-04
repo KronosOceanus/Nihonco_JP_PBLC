@@ -20,7 +20,7 @@ const MAX_SENTENCE_CHARS: usize = 200;
 const SYSTEM_PROMPT: &str = r#"你是一位日语教师。给用户消息中的一个目标词写一条短小、自然、日常可用的日语例句和一条简体中文翻译。
 只输出一个 JSON 对象：{"example":"日语例句","example_zh":"中文翻译"}。不需要词义解释、标注假名或 Markdown。
 例句必须自然包含目标词本身或其常见活用形，不能换成同义词。复合词、带〜或读音标记的词，保留核心部分。
-语法和词汇不要超过目标 JLPT 等级：N5、N4 分别使用对应的基础语法和常用词；N3、N2、N1 不超过指定等级；N5-N4 使用初级语法。等级未知时使用简单的词汇和语法。"#;
+语法和词汇不要超过目标 JLPT 等级；等级未知时，用最简单的词汇和语法。"#;
 
 #[derive(Deserialize)]
 struct ModelExample {

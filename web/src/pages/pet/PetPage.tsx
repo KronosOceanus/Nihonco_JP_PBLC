@@ -45,6 +45,7 @@ interface Turn {
   studyResolve?: (text: string | null) => void;
   studyReject?: (error: unknown) => void;
   touchReplay?: boolean;
+  chatPending?: boolean;
 }
 
 interface AvatarHit {
@@ -162,6 +163,12 @@ function sameVoice(previous: AppConfig_Serialize, current: AppConfig_Serialize) 
   return voiceSignature(previous) === voiceSignature(current) &&
     (previous.tts.cloudApiKey?.trim() || previous.llm.apiKey) ===
     (current.tts.cloudApiKey?.trim() || current.llm.apiKey);
+}
+
+function effectiveChatMode(mode: ChatMode, companionMode: AppConfig_Serialize["companionMode"] | undefined): ChatMode {
+  if (companionMode === "chatOnly") return "chat";
+  if (companionMode === "studyOnly") return "explain";
+  return mode;
 }
 
 function bubbleAudioKey(config: AppConfig_Serialize | null, source: SpeechMode, text: string) {
@@ -358,7 +365,7 @@ export function PetPage() {
   const [input, setInput] = useState("");
   const [furigana, setFurigana] = useState(true);
   const [clearing, setClearing] = useState(false);
-  const [reply, setReply] = useState<{ mode: ChatMode; response: ChatTurnResponse_Serialize }>();
+  const [reply, setReply] = useState<{ effectiveMode: ChatMode; response: ChatTurnResponse_Serialize }>();
   const [screenReply, setScreenReply] = useState<ScreenPeekResponse>();
   const [touchReaction, setTouchReaction] = useState<TouchReaction>();
   const [peeking, setPeeking] = useState(false);
@@ -471,15 +478,16 @@ export function PetPage() {
       };
     }
     if (reply) {
-      const showCorrection = !chatOnly && (reply.mode === "explain" || config?.companionMode === "studyOnly");
+      const showCorrection = !chatOnly && reply.effectiveMode === "explain";
       return {
         kind: "chat",
         statusText: voiceNotice || undefined,
         replyJp: reply.response.replyJp,
         replyZh: reply.response.replyZh,
         ruby: furigana ? reply.response.ruby : undefined,
-        echoJp: reply.response.echoJp,
-        correction: reply.response.correction,
+        echoJp: chatOnly ? null : reply.response.echoJp,
+        explanationZh: chatOnly ? null : reply.response.explanationZh,
+        correction: chatOnly ? null : reply.response.correction,
         showCorrection,
         badge: transcript ? `「${transcript}」` : undefined,
         canReplay: !!reply.response.speechText.trim(),
@@ -503,7 +511,7 @@ export function PetPage() {
       return { kind: "status", statusText: voiceNotice };
     }
     return { kind: "empty" };
-  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, config?.companionMode, furigana, transcript, touchReaction, bubbleReplaying, voiceNotice]);
+  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, furigana, transcript, touchReaction, bubbleReplaying, voiceNotice]);
 
   useEffect(() => {
     latestBubblePayload.current = bubblePayload;
@@ -827,6 +835,16 @@ export function PetPage() {
         if (!runtime.alive || revision !== configRevision) return;
         const previous = runtime.config;
         runtime.config = config;
+        if (previous && previous.companionMode !== config.companionMode) {
+          setReply((current) => current && {
+            ...current,
+            response: { ...current.response, echoJp: null, explanationZh: null, correction: null },
+          });
+          if (runtime.turn?.chatPending) {
+            setTranscript("");
+            endTurn(runtime);
+          }
+        }
         if (previous && !sameVoice(previous, config)) {
           touchVoiceRevision.current++;
           lastBubbleAudioRef.current = undefined;
@@ -1162,12 +1180,12 @@ export function PetPage() {
       if (preset && preset.openingJa && runtime?.alive && !studyMode && !runtime.turn) {
         const ruby = await commands.furiganaJp(preset.openingJa).catch(() => []);
         if (!runtime.alive || runtime.turn) return;
-        const openingMode: ChatMode = mode === "explain" ? "explain" : "chat";
+        const openingMode = effectiveChatMode(mode === "explain" ? "explain" : "chat", runtime.config?.companionMode);
         setScreenReply(undefined);
         setTouchReaction(undefined);
         setTranscript("");
         setReply({
-          mode: openingMode,
+          effectiveMode: openingMode,
           response: {
             turnId: `scene-${preset.id}-${Date.now()}`,
             replyJp: preset.openingJa,
@@ -1175,6 +1193,7 @@ export function PetPage() {
             speechText: preset.openingJa,
             ruby,
             correction: null,
+            explanationZh: null,
             echoJp: null,
             expression: "happy",
             createdAtMs: Date.now(),
@@ -1399,17 +1418,20 @@ export function PetPage() {
   }
 
   async function respond(runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) {
-    const chatMode = runtime.config?.companionMode === "chatOnly" ? "chat" : turn.mode;
-    if (chatMode !== "chat" && chatMode !== "explain") return;
-    const response = await commands.runChatTurn({ mode: chatMode, userText, audioDurationMs });
+    if (!isCurrent(runtime, turn) || (turn.mode !== "chat" && turn.mode !== "explain")) return;
+    const effectiveMode = effectiveChatMode(turn.mode, runtime.config?.companionMode);
+    turn.chatPending = true;
+    const response = await commands.runChatTurn({ mode: effectiveMode, userText, audioDurationMs });
     if (!isCurrent(runtime, turn)) return;
-    setReply({ mode: chatMode, response });
+    turn.chatPending = false;
+    turn.mode = effectiveMode;
+    setReply({ effectiveMode, response });
     wakeAvatar(runtime);
     runtime.avatar.setExpression(response.expression ?? "neutral");
     runtime.avatar.playMotion("greet");
     await playSpeech(runtime, turn, response.speechText, response.expression, {
       expectedRuby: response.ruby,
-      bubbleKey: bubbleAudioKey(runtime.config, chatMode, response.speechText),
+      bubbleKey: bubbleAudioKey(runtime.config, effectiveMode, response.speechText),
     });
   }
 
@@ -1543,10 +1565,10 @@ export function PetPage() {
         bubbleKey: bubbleAudioKey(runtime.config, "screenPeek", screenReply.speechText),
       });
     } else if (reply?.response.speechText.trim()) {
-      await speakWord(reply.response.speechText, reply.mode, {
+      await speakWord(reply.response.speechText, reply.effectiveMode, {
         expression: reply.response.expression,
         expectedRuby: reply.response.ruby,
-        bubbleKey: bubbleAudioKey(runtime.config, reply.mode, reply.response.speechText),
+        bubbleKey: bubbleAudioKey(runtime.config, reply.effectiveMode, reply.response.speechText),
       });
     } else if (touchReaction?.jp.trim()) {
       await speakWord(touchReaction.jp, "chat", {

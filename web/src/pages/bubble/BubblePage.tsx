@@ -305,7 +305,9 @@ function BubbleMessage({ content, lookup, speak }: {
   lookup: (word: string) => void;
   speak: (text: string) => void;
 }) {
-  const { kind, statusText, isError, replyJp, replyZh, ruby, echoJp, correction, showCorrection, vocabPicks, badge } = content;
+  const { kind, statusText, isError, replyJp, replyZh, ruby, echoJp, explanationZh, correction, showCorrection, vocabPicks, badge } = content;
+  const visibleCorrection = showCorrection ? correction : null;
+  const explanation = explanationZh?.trim();
   if (kind === "empty") return null;
   return <div className="bubble-message">
     {badge && <p className="bubble-badge">{badge}</p>}
@@ -321,13 +323,17 @@ function BubbleMessage({ content, lookup, speak }: {
       {replyZh && <p className="bubble-translation">{replyZh}</p>}
       {(kind !== "touch" || replyJp) && statusText && <p className="bubble-badge" role="status">{statusText}</p>}
     </div>}
-    {kind === "chat" && showCorrection && correction && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
+    {kind === "chat" && visibleCorrection && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
       <strong>语法纠错</strong>
-      <p className="bubble-original" lang="ja">{correction.original}</p>
+      <p className="bubble-original" lang="ja">{visibleCorrection.original}</p>
       <p className="bubble-japanese"><span aria-hidden="true">→ </span>
-        <JapaneseText text={correction.corrected} ruby={correction.ruby} showFurigana onLookup={lookup} />
+        <JapaneseText text={visibleCorrection.corrected} ruby={visibleCorrection.ruby} showFurigana onLookup={lookup} />
       </p>
-      <p>{correction.explanationZh}</p>
+      <p>{visibleCorrection.explanationZh}</p>
+    </aside>}
+    {kind === "chat" && !visibleCorrection && explanation && <aside className="bubble-card bubble-explanation" aria-label="用法讲解">
+      <strong>用法讲解</strong>
+      <p>{explanation}</p>
     </aside>}
     {kind === "screenPeek" && !!vocabPicks?.length && <ul className="bubble-vocab" aria-label="画面词卡">
       {vocabPicks.map((word, index) => <li className="bubble-card bubble-word-card" key={`${word.jp}-${index}`}>

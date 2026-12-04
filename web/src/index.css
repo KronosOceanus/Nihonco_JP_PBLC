@@ -792,11 +792,13 @@ body.bubble-route #root {
 }
 
 .bubble-echo,
+.bubble-explanation,
 .bubble-word-card { --bubble-card-surface: var(--bubble-accent-card-bg, var(--bubble-card-bg, #e7f3eb)); }
 .bubble-correction {
   --bubble-card-surface: var(--bubble-correction-bg, var(--bubble-card-bg, #fff0bd));
   border-color: var(--bubble-correction-border, var(--bubble-card-border, #ad873d));
 }
+.bubble-explanation p { white-space: pre-wrap; }
 .bubble-lookup { margin-bottom: 6px; }
 
 .bubble-card-heading,

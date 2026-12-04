@@ -113,9 +113,7 @@ pub fn check_japanese(text: &str) -> JapaneseCheck {
     }
 }
 
-/// Conversation routing uses the V1 contamination rules plus a small set of
-/// Chinese-only phrase shapes for all-Han inputs that share Japanese glyphs.
-/// This is intentionally not a general-purpose language classifier.
+/// Checks for contamination markers and established Chinese-only phrase shapes.
 pub fn looks_chinese(text: &str) -> bool {
     let check = check_japanese(text);
     !check.hits.is_empty()
@@ -130,6 +128,26 @@ pub fn looks_chinese(text: &str) -> bool {
                 "您好",
                 "謝謝",
                 "早上好",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase)))
+}
+
+/// User input can be Chinese even when every character is also used in Japanese.
+pub(crate) fn looks_chinese_input(text: &str) -> bool {
+    looks_chinese(text)
+        || (kana_ratio(text) == 0.0
+            && [
+                "好累",
+                "太累了",
+                "好困",
+                "有点累",
+                "有點累",
+                "今天真",
+                "今天很",
+                "怎麼講",
+                "怎麼說",
+                "有何區別",
             ]
             .iter()
             .any(|phrase| text.contains(phrase)))
@@ -167,6 +185,14 @@ mod tests {
         }
         for text in ["日本語", "東京駅", "学校", "我思う、ゆえに我あり"] {
             assert!(!looks_chinese(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn input_phrases_do_not_expand_the_output_guard() {
+        for text in ["今天好累", "好累", "今天真好"] {
+            assert!(looks_chinese_input(text));
+            assert!(allows_japanese(text));
         }
     }
 

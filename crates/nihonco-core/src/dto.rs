@@ -1153,6 +1153,8 @@ pub struct ChatTurnResponse {
     pub speech_text: String,
     pub ruby: Vec<RubySpan>,
     pub correction: Option<CorrectionCard>,
+    #[serde(default)]
+    pub explanation_zh: Option<String>,
     pub echo_jp: Option<String>,
     pub expression: Option<String>,
     #[cfg_attr(feature = "specta", specta(type = f64))]

@@ -330,7 +330,7 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
         chat_messages[0]["content"]
             .as_str()
             .unwrap()
-            .contains("会話のスタンス")
+            .contains("【闲聊模式立场】")
     );
     assert_eq!(
         chat_messages.last().unwrap(),
@@ -341,15 +341,270 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
         requests[1].1["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("解説モード")
+            .contains("讲解模式")
     );
     assert!(
         requests[2].1["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|message| message["content"].as_str().unwrap().contains("是中文原文"))
+            .any(|message| message["content"]
+                .as_str()
+                .unwrap()
+                .contains("【中文输入】"))
     );
+}
+
+#[test]
+fn chinese_inputs_use_the_companion_contract_in_the_complete_request_and_reply() {
+    let ordinary = "今天好累";
+    let translation = "‘今天好累’用日语怎么说？";
+    let knowledge = "は 和 が 有什么区别？";
+    let echo = "今日はとても疲れた。";
+    let explanation = "「は」提示话题，「が」标出主语。\n例：私は学生です。";
+    let reply_jp = "いい質問だね。";
+    let reply_zh = "问得好。";
+    let make_reply = |input, companion| {
+        let has_explanation = input == knowledge || companion == CompanionMode::ChatOnly;
+        Reply::completion(
+            &json!({
+                "reply_ja": reply_jp,
+                "reply_zh": reply_zh,
+                "echo_jp": echo,
+                "corrections": [{"wrong": "学校を行く", "right": "学校に行く"}],
+                "explain_zh": if has_explanation { explanation } else { " " },
+                "next_question_ja": if input == knowledge && companion != CompanionMode::ChatOnly {
+                    "明日も勉強する？"
+                } else { "" },
+                "next_question_zh": if input == knowledge && companion != CompanionMode::ChatOnly {
+                    "明天还学习吗？"
+                } else { "" },
+                "reply_ruby_ja": "いい質問[しつもん]だね。",
+                "next_question_ruby_ja": "明日[あした]も勉強[べんきょう]する？",
+                "speech_ja": if input == knowledge && companion != CompanionMode::ChatOnly {
+                    "いい質問だね。 明日も勉強する？"
+                } else { "" },
+                "reading_hints": [{"surface": "明日", "reading": "あした"}],
+            })
+            .to_string(),
+        )
+    };
+    for (companion, selected, effective_name) in [
+        (CompanionMode::Balanced, AppMode::Chat, "【闲聊模式立场】"),
+        (CompanionMode::Balanced, AppMode::Explain, "【讲解模式】"),
+        (CompanionMode::StudyOnly, AppMode::Chat, "【讲解模式】"),
+        (
+            CompanionMode::ChatOnly,
+            AppMode::Explain,
+            "【闲聊模式立场】",
+        ),
+    ] {
+        let (base, server) = mock_http(
+            [ordinary, translation, knowledge]
+                .into_iter()
+                .map(|input| make_reply(input, companion))
+                .collect(),
+        );
+        let service = CoreService::with_mocks();
+        let mut cfg = service.get_config().unwrap();
+        cfg.llm = config(base);
+        cfg.companion_mode = companion;
+        cfg.pet_ui.jp_reading_assist_mode = crate::dto::JpReadingAssistMode::Full;
+        service.update_config(cfg).unwrap();
+
+        let chat_only = companion == CompanionMode::ChatOnly;
+        for input in [ordinary, translation, knowledge] {
+            let response = service
+                .run_chat_turn(&ChatTurnRequest {
+                    mode: selected,
+                    user_text: input.into(),
+                    audio_duration_ms: None,
+                })
+                .unwrap();
+            assert_eq!(response.reply_jp, reply_jp);
+            assert_eq!(response.reply_zh, reply_zh);
+            assert!(response.correction.is_none());
+            assert_eq!(
+                response.echo_jp.as_deref(),
+                (!chat_only && input != knowledge).then_some(echo)
+            );
+            assert_eq!(
+                response.explanation_zh.as_deref(),
+                (!chat_only && input == knowledge).then_some(explanation)
+            );
+            if input == knowledge && !chat_only {
+                let displayed: String = response
+                    .ruby
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(displayed, reply_jp);
+                assert_eq!(response.speech_text, "いいしつもんだね。");
+                assert!(
+                    response
+                        .ruby
+                        .iter()
+                        .any(|span| span.reading.as_deref() == Some("しつもん"))
+                );
+            }
+        }
+
+        let requests = server.join().unwrap();
+        for ((_, body), input) in requests.iter().zip([ordinary, translation, knowledge]) {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(
+                messages.last().unwrap(),
+                &json!({"role": "user", "content": input})
+            );
+            let system: Vec<_> = messages
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .map(|message| message["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(system.len(), 2);
+            assert!(system[0].contains(effective_name));
+            assert!(system[0].contains("独立讲解最多 240 字"));
+            assert!(system[0].contains("若 reply_ja 已含追问"));
+            let all_system = system.join("\n");
+            for old_rule in [
+                "【本轮不出黄卡】",
+                "本轮不出黄卡时",
+                "corrections 与 explain_zh 必须保持为空",
+                "explain_zh 必须为空",
+                "w 用",
+                "下のカード",
+            ] {
+                assert!(!all_system.contains(old_rule), "{old_rule}");
+            }
+            assert!(system[1].starts_with("【中文输入】"));
+            if chat_only {
+                assert!(system[1].contains("echo_jp 和 explain_zh 留空"));
+                assert!(!all_system.contains("忠实翻译用户原意"));
+                assert!(!all_system.contains("被询问内容"));
+            } else {
+                assert!(system[1].contains("echo_jp 忠实翻译用户原意"));
+                assert!(system[1].contains("echo_jp 只写被询问内容"));
+                assert!(system[1].contains("echo_jp、next_question_ja、next_question_zh 都留空"));
+            }
+        }
+    }
+}
+
+#[test]
+fn common_chinese_phrases_and_japanese_kanji_take_different_routes() {
+    let inputs = [
+        "好累",
+        "怎么说",
+        "有什么区别",
+        "今日",
+        "学校",
+        "大丈夫",
+        "元気",
+        "仕事",
+    ];
+    let raw = r#"{"reply_ja":"そうだね。","reply_zh":"是啊。","echo_jp":"そういうことだね。"}"#;
+    let (base, server) = mock_http(inputs.iter().map(|_| Reply::completion(raw)).collect());
+    let service = CoreService::with_mocks();
+    let mut cfg = service.get_config().unwrap();
+    cfg.llm = config(base);
+    service.update_config(cfg).unwrap();
+    let mut profile = service.get_memory_profile().unwrap();
+    profile.jlpt_target = Some("N5".into());
+    service.save_memory_profile(&profile).unwrap();
+
+    for (i, input) in inputs.iter().enumerate() {
+        let response = service
+            .run_chat_turn(&ChatTurnRequest {
+                mode: AppMode::Chat,
+                user_text: (*input).into(),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+        assert_eq!(response.echo_jp.is_some(), i < 3, "{input}");
+        assert!(response.explanation_zh.is_none());
+    }
+    for (i, (_, body)) in server.join().unwrap().iter().enumerate() {
+        let messages = body["messages"].as_array().unwrap();
+        let all_system = messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(all_system.contains("【中文输入】"), i < 3, "{}", inputs[i]);
+        if i >= 3 {
+            assert_eq!(
+                messages[1],
+                json!({"role": "user", "content": "今日は疲れました。"})
+            );
+            assert!(
+                messages[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("お疲れさまです。")
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_chinese_learning_fields_degrade_once_with_matching_text_and_voice() {
+    let no_echo = r#"{"reply_ja":"無理しないでね。","reply_zh":"别太勉强。"}"#;
+    let no_explanation = json!({
+        "reply_ja": "下のカードにまとめたよ。",
+        "reply_zh": "我整理在下面的卡片里了。",
+        "echo_jp": "いい質問だね。",
+        "explain_zh": " ",
+        "next_question_ja": "次は何を勉強する？",
+        "next_question_zh": "接下来学什么？",
+        "speech_ja": "ごめん、今はうまくまとめられなかったかも？",
+        "reply_ruby_ja": "下[した]のカードにまとめたよ。",
+        "next_question_ruby_ja": "次[つぎ]は何[なに]を勉強[べんきょう]する？",
+        "reading_hints": [{"surface": "今", "reading": "いま"}],
+    });
+    let natural_without_card = r#"{"reply_ja":"難しいところだね。","reply_zh":"这是个难点。"}"#;
+    let (base, server) = mock_http(vec![
+        Reply::completion(no_echo),
+        Reply::completion(&no_explanation.to_string()),
+        Reply::completion(natural_without_card),
+    ]);
+    let service = CoreService::with_mocks();
+    service.set_tokenizer(Arc::new(MarkingTokenizer)).unwrap();
+    let mut cfg = service.get_config().unwrap();
+    cfg.llm = config(base);
+    cfg.pet_ui.jp_reading_assist_mode = crate::dto::JpReadingAssistMode::Full;
+    service.update_config(cfg).unwrap();
+    for (input, reply_jp, reply_zh) in [
+        ("今天好累", "無理しないでね。", "别太勉强。"),
+        (
+            "は 和 が 有什么区别？",
+            "ごめん、今うまくまとめられなかった。もう一回聞いてもいい？",
+            "抱歉，刚才没整理好。可以再问一次吗？",
+        ),
+        (
+            "は 和 が 有什么区别？",
+            "難しいところだね。",
+            "这是个难点。",
+        ),
+    ] {
+        let response = service
+            .run_chat_turn(&ChatTurnRequest {
+                mode: AppMode::Chat,
+                user_text: input.into(),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+        assert_eq!(response.reply_jp, reply_jp);
+        assert_eq!(response.reply_zh, reply_zh);
+        assert_eq!(response.ruby[0].text, reply_jp);
+        assert_eq!(
+            response.speech_text,
+            crate::jp::speech_text::normalize_speech_text(reply_jp)
+        );
+        assert!(response.echo_jp.is_none());
+        assert!(response.explanation_zh.is_none());
+    }
+    assert_eq!(server.join().unwrap().len(), 3);
 }
 
 #[test]
@@ -396,13 +651,13 @@ fn service_injects_switches_and_clears_scenes_without_losing_history() {
         assert_eq!(messages(i)[0]["role"], "system");
         messages(i)[0]["content"].as_str().unwrap()
     };
-    assert!(!system(0).contains("会話の場面"));
-    assert!(system(1).contains("会話の場面：カフェ"));
-    assert!(system(1).contains("会話のスタンス"));
+    assert!(!system(0).contains("对话场景"));
+    assert!(system(1).contains("对话场景：カフェ"));
+    assert!(system(1).contains("【闲聊模式立场】"));
     assert_eq!(messages(0)[1..7], messages(1)[1..7]); // V1 chat examples are unchanged.
-    assert!(system(2).contains("会話の場面：旅行"));
-    assert!(system(2).contains("解説モード"));
-    assert!(!system(2).contains("会話の場面：カフェ"));
+    assert!(system(2).contains("对话场景：旅行"));
+    assert!(system(2).contains("讲解模式"));
+    assert!(!system(2).contains("对话场景：カフェ"));
     assert_eq!(system(3), system(0));
     for i in 1..4 {
         assert!(messages(i).iter().any(|message| {

@@ -20,7 +20,7 @@ use crate::dto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
-    lang_guard::{allows_japanese, looks_chinese},
+    lang_guard::{allows_japanese, looks_chinese, looks_chinese_input},
     lookup::{self, LookupCache},
     reading_assist,
     speech_text::normalize_speech_text,
@@ -42,7 +42,6 @@ const CHAT_HISTORY_LIMIT: usize = 10;
 const MEMORY_EPISODE_LIMIT: u32 = 5;
 const MEMORY_TEXT_LIMIT: usize = 320;
 const MEMORY_LIST_LIMIT: usize = 10;
-const CHINESE_ECHO_PROMPT: &str = "这条用户消息是中文原文，不是日语错误。把它翻译成自然的日语并放入 echo_jp；reply_ja 是对原意的日语回复，不要复述译文。corrections 必须为空，explain_zh 必须留空。";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -727,7 +726,7 @@ impl CoreService {
         }
         let cfg = self.get_config()?;
         let client = LlmClient::new(&cfg.llm)?;
-        let suspect_chinese = looks_chinese(user_text);
+        let suspect_chinese = looks_chinese_input(user_text);
         let from_audio = req.audio_duration_ms.is_some();
         let asr_language = cfg
             .asr
@@ -753,12 +752,8 @@ impl CoreService {
             CompanionMode::StudyOnly => AppMode::Explain,
         };
         let profile = self.store.get_memory_profile().ok();
-        let mut system = prompt::system_prompt_with_scene(
-            effective_mode,
-            profile.as_ref().and_then(|p| p.jlpt_target.as_deref()),
-            user_text,
-            scene,
-        )?;
+        let level = profile.as_ref().and_then(|p| p.jlpt_target.as_deref());
+        let mut system = prompt::system_prompt_with_scene(effective_mode, level, user_text, scene)?;
         if let Some(patch) = prompt::companion_mode_patch(cfg.companion_mode) {
             system.push_str("\n\n");
             system.push_str(patch);
@@ -778,7 +773,7 @@ impl CoreService {
             content: &system,
         }];
         if is_japanese_input {
-            for &(user, assistant) in prompt::few_shot(effective_mode) {
+            for &(user, assistant) in prompt::few_shot_for_level(effective_mode, level) {
                 messages.extend([
                     Message {
                         role: "user",
@@ -793,11 +788,7 @@ impl CoreService {
         } else {
             messages.push(Message {
                 role: "system",
-                content: prompt::no_card_patch(),
-            });
-            messages.push(Message {
-                role: "system",
-                content: CHINESE_ECHO_PROMPT,
+                content: prompt::chinese_input_patch(cfg.companion_mode),
             });
         }
         for previous in &history {
@@ -819,10 +810,12 @@ impl CoreService {
         let raw = client.complete(&messages)?;
         let created_at_ms = now_ms();
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let (mut response, mut assist) = turn::build_chat_turn_with_assist(
+        let (mut response, mut assist) = turn::build_chat_turn_for_input(
             &raw,
             effective_mode,
+            cfg.companion_mode,
             is_japanese_input,
+            user_text,
             format!("turn-{created_at_ms}-{seq}"),
             created_at_ms,
         )?;
@@ -835,9 +828,6 @@ impl CoreService {
             response.expression = None;
             assist = turn::TurnReadingAssist::default();
         }
-        response.echo_jp = response
-            .echo_jp
-            .filter(|echo| !is_japanese_input && allows_japanese(echo) && echo != user_text);
         response.correction = response
             .correction
             .filter(|card| allows_japanese(&card.corrected));

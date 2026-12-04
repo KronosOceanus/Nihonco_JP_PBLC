@@ -5,8 +5,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::dto::{AppMode, ChatTurnResponse, CorrectionCard};
+use crate::dto::{AppMode, ChatTurnResponse, CompanionMode, CorrectionCard};
 use crate::error::{CoreError, CoreResult};
+use crate::jp::lang_guard::allows_japanese;
 use crate::jp::reading_assist::{self, ReadingHint};
 use crate::jp::speech_text::normalize_speech_text;
 
@@ -37,7 +38,9 @@ const NEXT_RUBY_JA: &[&str] = &[
 ];
 const READING_HINTS: &[&str] = &["reading_hints", "readingHints"];
 const FALLBACK_JP: &str = "ごめん、うまく言えなかった。もう一回いい？";
-const FALLBACK_ZH: &str = "（这次回复格式坏了，能再说一次吗？）";
+const FALLBACK_ZH: &str = "抱歉，刚才没说清楚。能再说一次吗？";
+const MISSING_EXPLANATION_JP: &str = "ごめん、今うまくまとめられなかった。もう一回聞いてもいい？";
+const MISSING_EXPLANATION_ZH: &str = "抱歉，刚才没整理好。可以再问一次吗？";
 
 /// Optional model-provided reading and pronunciation hints extracted from the same JSON turn.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -56,6 +59,7 @@ struct ModelTurn {
     echo_jp: String,
     expression: String,
     correction: Option<CorrectionCard>,
+    explanation_zh: String,
     reading_hints: Vec<ReadingHint>,
     speech_ja: String,
     reply_ruby_ja: String,
@@ -83,15 +87,69 @@ pub fn build_chat_turn_with_assist(
     turn_id: String,
     created_at_ms: i64,
 ) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
+    build_chat_turn_for_input(
+        raw,
+        mode,
+        CompanionMode::Balanced,
+        is_japanese_input,
+        "",
+        turn_id,
+        created_at_ms,
+    )
+}
+
+pub(crate) fn build_chat_turn_for_input(
+    raw: &str,
+    mode: AppMode,
+    companion_mode: CompanionMode,
+    is_japanese_input: bool,
+    user_text: &str,
+    turn_id: String,
+    created_at_ms: i64,
+) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
     if !matches!(mode, AppMode::Chat | AppMode::Explain) {
         return Err(CoreError::InvalidInput(format!(
             "not a conversation mode: {mode:?}"
         )));
     }
     let mut turn = parse_turn(raw)?;
+    let chinese_learning = !is_japanese_input && companion_mode != CompanionMode::ChatOnly;
+    let explanation_zh = if chinese_learning {
+        nonempty(turn.explanation_zh.chars().take(240).collect())
+    } else {
+        None
+    };
+    let mut echo_jp = if chinese_learning && explanation_zh.is_none() {
+        nonempty(std::mem::take(&mut turn.echo_jp))
+            .filter(|echo| echo != user_text && allows_japanese(echo))
+    } else {
+        None
+    };
+    if explanation_zh.is_some() {
+        turn.next_jp.clear();
+        turn.next_zh.clear();
+        turn.next_ruby_ja.clear();
+        // Model-provided speech covers both fields and could still contain the removed question.
+        turn.speech_ja.clear();
+    } else if chinese_learning && promises_explanation_card(&turn.reply_jp) {
+        echo_jp = None;
+        turn = ModelTurn {
+            reply_jp: MISSING_EXPLANATION_JP.into(),
+            reply_zh: MISSING_EXPLANATION_ZH.into(),
+            ..ModelTurn::default()
+        };
+    }
+    let correction =
+        if companion_mode != CompanionMode::ChatOnly && card_allowed(mode, is_japanese_input) {
+            turn.correction.take()
+        } else {
+            None
+        };
+
     // Defensively strip leaked inline ruby markup (`知[し]らない`) if the LLM mistakenly
     // emitted it inside `reply_ja` / `next_question_ja`, salvaging the annotation if needed.
-    let (clean_reply, salvaged_reply_ruby) = reading_assist::strip_leaked_inline_ruby(&turn.reply_jp);
+    let (clean_reply, salvaged_reply_ruby) =
+        reading_assist::strip_leaked_inline_ruby(&turn.reply_jp);
     turn.reply_jp = normalize_laugh(&clean_reply);
     if turn.reply_ruby_ja.is_empty() {
         if let Some(salvaged) = salvaged_reply_ruby {
@@ -106,6 +164,10 @@ pub fn build_chat_turn_with_assist(
         }
     }
     normalize_follow_up(&mut turn);
+    if explanation_zh.is_some() {
+        turn.reading_hints
+            .retain(|hint| turn.reply_jp.contains(&hint.surface));
+    }
     let reply_jp = join_reply(turn.reply_jp, &turn.next_jp);
     let reply_zh = join_reply(turn.reply_zh, &turn.next_zh);
     let speech_text = normalize_speech_text(&reply_jp);
@@ -130,16 +192,24 @@ pub fn build_chat_turn_with_assist(
         reply_zh,
         speech_text,
         ruby: Vec::new(),
-        correction: if card_allowed(mode, is_japanese_input) {
-            turn.correction
-        } else {
-            None
-        },
-        echo_jp: nonempty(turn.echo_jp),
+        correction,
+        explanation_zh,
+        echo_jp,
         expression: nonempty(turn.expression),
         created_at_ms,
     };
     Ok((response, assist))
+}
+
+fn promises_explanation_card(reply: &str) -> bool {
+    [
+        "下のカード",
+        "カードにまとめ",
+        "カードを見て",
+        "カードで確認",
+    ]
+    .iter()
+    .any(|phrase| reply.contains(phrase))
 }
 
 fn nonempty(value: String) -> Option<String> {
@@ -238,6 +308,7 @@ fn from_object(value: &Value) -> ModelTurn {
         echo_jp: str_field(value, ECHO_JP).to_owned(),
         expression: str_field(value, EXPRESSION).to_owned(),
         correction: correction_card(value),
+        explanation_zh: str_field(value, EXPLAIN_ZH).to_owned(),
         reading_hints: parse_reading_hints(value),
         speech_ja: str_field(value, SPEECH_JA).to_owned(),
         reply_ruby_ja: str_field(value, REPLY_RUBY_JA).to_owned(),
@@ -599,7 +670,7 @@ mod tests {
         assert_eq!(turn.reply_jp, "Nihoncoだよ 元気？");
         assert_eq!(turn.reply_zh, "我是 Nihonco 你好吗？");
         assert!(turn.speech_text.contains("にほんこ"));
-        assert_eq!(turn.echo_jp.as_deref(), Some("こんにちは"));
+        assert!(turn.echo_jp.is_none());
         assert_eq!(turn.expression.as_deref(), Some("happy"));
         assert_eq!(turn.correction.unwrap().explanation_zh, "修正原因，举例。");
         assert!(turn.ruby.is_empty());
