@@ -874,8 +874,11 @@ pub struct ClonedVoiceDto {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceCloneSampleDto {
+    pub path: String,
     pub file_name: String,
     pub size_bytes: u32,
+    pub duration_secs: Option<f32>,
+    pub preview_data_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

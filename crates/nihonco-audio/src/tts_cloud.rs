@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use serde::Serialize;
 use url::Url;
 
+use crate::voice_clone::{clone_origin, is_cloned_voice};
 use crate::wav::{decode_wav, postprocess_tts_wav};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -105,6 +106,7 @@ pub struct CloudAiTtsEngine {
     model: String,
     default_voice: String,
     dashscope_mode: bool,
+    cloned_voice: bool,
     postprocess_wav: bool,
     client: Client,
 }
@@ -165,19 +167,15 @@ struct DashScopeSpeechAudio {
 
 impl CloudAiTtsEngine {
     pub fn new(config: CloudAiTtsConfig) -> CoreResult<Self> {
-        let origin;
-        let trimmed_url = if config
-            .model
-            .to_ascii_lowercase()
-            .starts_with("qwen3-tts-vc-")
-        {
-            // Enrollment and synthesis must use the same DashScope region.
-            origin = crate::voice_clone::dashscope_origin(&config.base_url);
-            origin.as_str().trim_end_matches('/')
+        let cloned_voice = is_cloned_voice(&config.model, &config.voice);
+        let base_url = if cloned_voice {
+            let mut endpoint = clone_origin(&config.base_url, &config.api_key)?;
+            endpoint.set_path(dashscope_speech_path(&config.model));
+            endpoint.into()
         } else {
-            config.base_url.trim().trim_end_matches('/')
+            config.base_url.trim().trim_end_matches('/').to_owned()
         };
-        let parsed = Url::parse(trimmed_url)
+        let parsed = Url::parse(&base_url)
             .map_err(|e| CoreError::Config(format!("云端语音 Base URL 格式无效：{e}")))?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err(CoreError::Config(
@@ -211,11 +209,12 @@ impl CloudAiTtsEngine {
             .map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))?;
 
         Ok(Self {
-            base_url: trimmed_url.to_string(),
+            base_url,
             api_key,
             model,
             default_voice,
             dashscope_mode,
+            cloned_voice,
             postprocess_wav: config.postprocess_wav,
             client,
         })
@@ -235,12 +234,7 @@ impl CloudAiTtsEngine {
                 if let Some(port) = parsed.port() {
                     origin.push_str(&format!(":{port}"));
                 }
-                let endpoint = if language_api {
-                    "aigc/multimodal-generation/generation"
-                } else {
-                    "audio/tts/SpeechSynthesizer"
-                };
-                return format!("{origin}/api/v1/services/{endpoint}");
+                return format!("{origin}{}", dashscope_speech_path(&self.model));
             }
         }
         if self.base_url.ends_with("/audio/speech") {
@@ -257,6 +251,9 @@ impl CloudAiTtsEngine {
     }
 
     fn known_voices(&self) -> Vec<(&str, String)> {
+        if self.cloned_voice {
+            return vec![(&self.default_voice, self.default_voice.clone())];
+        }
         let presets = if self.dashscope_mode && is_qwen_tts(&self.model) {
             QWEN_TTS_VOICES
         } else if self.dashscope_mode && is_cosyvoice(&self.model) {
@@ -280,6 +277,9 @@ impl CloudAiTtsEngine {
     }
 
     fn resolve_voice<'a>(&'a self, req: &'a TtsRequest) -> &'a str {
+        if self.cloned_voice {
+            return &self.default_voice;
+        }
         let raw = if let Some(override_voice) = req
             .voice_override
             .as_deref()
@@ -513,6 +513,14 @@ fn is_qwen_tts(model: &str) -> bool {
     model.starts_with("qwen3-tts") || model.starts_with("qwen-tts")
 }
 
+fn dashscope_speech_path(model: &str) -> &'static str {
+    if is_qwen_tts(model) {
+        "/api/v1/services/aigc/multimodal-generation/generation"
+    } else {
+        "/api/v1/services/audio/tts/SpeechSynthesizer"
+    }
+}
+
 fn is_cosyvoice(model: &str) -> bool {
     model.to_ascii_lowercase().starts_with("cosyvoice")
 }
@@ -551,11 +559,7 @@ fn japanese_speech_text(req: &TtsRequest) -> Cow<'_, str> {
         .any(|ch| ch.is_whitespace() || "、。！？!?…「」『』（）()・,.;:".contains(ch));
     // Only convert isolated pure-kanji words (e.g. 五月, 図書館) into kana so cloud TTS
     // never reads them in Mandarin; normal Japanese sentences keep kanji & punctuation.
-    if text.chars().any(is_kanji)
-        && !has_kana
-        && !has_punct_or_space
-        && text.chars().count() <= 8
-    {
+    if text.chars().any(is_kanji) && !has_kana && !has_punct_or_space && text.chars().count() <= 8 {
         if let Some(spans) = req
             .expected_ruby
             .as_deref()
@@ -1094,14 +1098,17 @@ mod tests {
     fn cloned_qwen_voice_uses_japanese_multimodal_synthesis() {
         let voice = "qwen-tts-vc-test-123";
         for (base_url, origin) in [
-            ("", "https://dashscope.aliyuncs.com"),
+            (
+                "https://dashscope.aliyuncs.com",
+                "https://dashscope.aliyuncs.com",
+            ),
             (
                 "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
                 "https://dashscope-intl.aliyuncs.com",
             ),
             (
-                "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-                "https://workspace.cn-beijing.maas.aliyuncs.com",
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
             ),
         ] {
             let model = "qwen3-tts-vc-2026-01-22";
@@ -1136,18 +1143,105 @@ mod tests {
     }
 
     #[test]
-    fn dashscope_url_rewrites_compatible_mode_to_speech_synthesizer() {
+    fn cloned_qwen_audio_strips_existing_paths_and_preserves_workspace_endpoint() {
+        let origin = "https://llm-demo123.cn-beijing.maas.aliyuncs.com";
+        let model = "qwen-audio-3.1-tts-flash";
+        let voice = "qwen-audio-3.1-tts-flash-test-123";
+        for path in [
+            "",
+            "/compatible-mode/v1",
+            "/api/v1/services/aigc/multimodal-generation/generation?old=1",
+        ] {
+            let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                format!("{origin}{path}"),
+                "test",
+                Some(model.into()),
+                Some(voice.into()),
+            ))
+            .unwrap();
+            assert!(engine.cloned_voice);
+            assert_eq!(
+                engine.speech_url(),
+                format!("{origin}/api/v1/services/audio/tts/SpeechSynthesizer")
+            );
+            assert_eq!(engine.known_voices(), [(voice, voice.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn cloned_synthesis_rejects_token_plan_host_or_key() {
+        for (model, voice) in [
+            (
+                "qwen-audio-3.1-tts-plus",
+                "qwen-audio-3.1-tts-plus-test-123",
+            ),
+            ("qwen3-tts-vc-2026-01-22", "qwen-tts-vc-test-123"),
+        ] {
+            for (url, key) in [
+                (
+                    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                    "ordinary-key",
+                ),
+                (
+                    "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
+                    " sk-sp-test ",
+                ),
+            ] {
+                let error = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                    url,
+                    key,
+                    Some(model.into()),
+                    Some(voice.into()),
+                ))
+                .err()
+                .expect("cloned synthesis must reject Token Plan");
+                assert!(
+                    matches!(error, CoreError::Config(ref message) if message.contains("声音复刻不适用 Token Plan"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preset_qwen_audio_keeps_token_plan_address() {
         let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
             "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
             "sk-sp-test",
             Some("qwen-audio-3.0-tts-plus".into()),
-            None,
+            Some("longanlingxin".into()),
         ))
         .unwrap();
         assert_eq!(
             engine.speech_url(),
             "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
         );
+    }
+
+    #[test]
+    fn preset_models_keep_workspace_origin_and_select_their_synthesis_paths() {
+        let origin = "https://llm-demo123.cn-beijing.maas.aliyuncs.com";
+        for (model, voice, path) in [
+            (
+                "qwen-audio-3.1-tts-plus",
+                "longanlingxin",
+                "/api/v1/services/audio/tts/SpeechSynthesizer",
+            ),
+            (
+                "qwen3-tts-flash",
+                "Cherry",
+                "/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+        ] {
+            let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                format!("{origin}/compatible-mode/v1"),
+                "test",
+                Some(model.into()),
+                Some(voice.into()),
+            ))
+            .unwrap();
+            assert!(!engine.cloned_voice);
+            assert_eq!(engine.speech_url(), format!("{origin}{path}"));
+        }
     }
 
     #[test]
