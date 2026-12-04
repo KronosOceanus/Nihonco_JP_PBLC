@@ -476,16 +476,18 @@ input, textarea, [contenteditable="true"] {
   white-space: nowrap;
 }
 
-.pet-chat-input {
-  flex-wrap: wrap;
-}
-
 .pet-toolbar-main {
   gap: 6px;
 }
 
 .pet-chat-input {
+  width: 100%;
   margin-bottom: 6px;
+}
+
+.pet-chat-input > :is(button, .pet-furigana) {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .pet-toolbar[data-study="true"] .pet-learning {
@@ -521,9 +523,9 @@ input, textarea, [contenteditable="true"] {
 }
 
 .pet-chat-input input:not([type="checkbox"]) {
-  flex: 1 1 8em;
-  width: 8em;
-  min-width: 0;
+  flex: 1 1 72px;
+  min-width: 56px;
+  width: auto;
 }
 
 .pet-furigana {
@@ -542,6 +544,10 @@ input, textarea, [contenteditable="true"] {
   font-size: 0.875rem;
   white-space: nowrap;
   touch-action: none;
+}
+
+.pet .pet-chat-input > button {
+  padding-inline: clamp(5px, calc(4vw - 6px), 9px);
 }
 
 .pet button:hover:not(:disabled) {

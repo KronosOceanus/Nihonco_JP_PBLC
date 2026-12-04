@@ -16,6 +16,7 @@ const ALWAYS_ON_TOP: &str = "always-on-top";
 const RESET_AVATAR_OFFSET: &str = "reset-avatar-offset";
 const TOGGLE_BOTTOM_MENU: &str = "toggle-bottom-menu";
 const RESET_BUBBLE: &str = "reset-bubble";
+const RESET_STUDY_CARD: &str = "reset-study-card";
 const COMPANION_MODES: [(&str, &str, CompanionMode); 3] = [
     ("companion-balanced", "默认混合", CompanionMode::Balanced),
     ("companion-chat", "纯聊天", CompanionMode::ChatOnly),
@@ -26,6 +27,7 @@ const QUIT: &str = "quit";
 enum PetAction {
     ToggleBottomMenu,
     ResetBubble,
+    ResetStudyCard,
     CompanionMode(CompanionMode),
 }
 
@@ -34,6 +36,7 @@ impl PetAction {
         match id {
             TOGGLE_BOTTOM_MENU => Some(Self::ToggleBottomMenu),
             RESET_BUBBLE => Some(Self::ResetBubble),
+            RESET_STUDY_CARD => Some(Self::ResetStudyCard),
             id => COMPANION_MODES.iter().find(|(key, _, _)| *key == id)
                 .map(|(_, _, mode)| Self::CompanionMode(*mode)),
         }
@@ -48,6 +51,11 @@ impl PetAction {
                 config.pet_ui.bubble.scale = defaults.scale;
                 config.pet_ui.bubble.width = defaults.width;
                 config.pet_ui.bubble.height = defaults.height;
+            }
+            Self::ResetStudyCard => {
+                config.pet_ui.study_card_offset_y = 0.0;
+                config.pet_ui.study_card_width = None;
+                config.pet_ui.study_card_height = None;
             }
             Self::CompanionMode(mode) => config.companion_mode = mode,
         }
@@ -98,11 +106,17 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 if let Some(action) = PetAction::from_id(id) {
                     let app = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        let reset_study_card = matches!(action, PetAction::ResetStudyCard);
                         let result = app.state::<AppState>().write_config(|config| {
                             action.apply(config);
                             Ok(())
                         }).map_err(io::Error::other).map_err(tauri::Error::from)
-                            .and_then(|_| window::notify_pet_ui_config(&app));
+                            .and_then(|_| {
+                                if reset_study_card {
+                                    let _ = app.emit_to("pet", "pet-study-card-reset", ());
+                                }
+                                window::notify_pet_ui_config(&app)
+                            });
                         if let Err(error) = result {
                             eprintln!("Could not update the pet menu configuration: {error}");
                         }
@@ -156,6 +170,13 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
     let bottom_menu = MenuItem::with_id(app, TOGGLE_BOTTOM_MENU,
         bottom_menu_label(config.pet_ui.menu.collapsed), true, None::<&str>)?;
     let reset_bubble = MenuItem::with_id(app, RESET_BUBBLE, "重置对话框位置和大小", true, None::<&str>)?;
+    let reset_study_card = MenuItem::with_id(
+        app,
+        RESET_STUDY_CARD,
+        "重置单词/句型卡片位置和大小",
+        true,
+        None::<&str>,
+    )?;
     let modes = Submenu::new(app, "陪伴模式", true)?;
     for (id, label, mode) in COMPANION_MODES {
         modes.append(&CheckMenuItem::with_id(app, id, label, true, config.companion_mode == mode, None::<&str>)?)?;
@@ -172,6 +193,7 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
             &modes,
             &reset,
             &reset_bubble,
+            &reset_study_card,
             &separator,
             &hide_pet,
             &quit,
@@ -183,6 +205,24 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_click_resets_study_card_geometry() {
+        let mut config = AppConfig::default();
+        config.pet_ui.study_card_offset_y = 84.0;
+        config.pet_ui.study_card_width = Some(420);
+        config.pet_ui.study_card_height = Some(280);
+        config.pet_ui.bubble.offset_y = 35.0;
+
+        PetAction::from_id(RESET_STUDY_CARD)
+            .unwrap()
+            .apply(&mut config);
+
+        assert_eq!(config.pet_ui.study_card_offset_y, 0.0);
+        assert_eq!(config.pet_ui.study_card_width, None);
+        assert_eq!(config.pet_ui.study_card_height, None);
+        assert_eq!(config.pet_ui.bubble.offset_y, 35.0);
+    }
 
     #[test]
     fn right_click_actions_toggle_menu_set_modes_and_reset_bubble_geometry() {

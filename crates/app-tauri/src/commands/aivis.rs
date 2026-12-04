@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use nihonco_core::dto::AivisConfig;
 use nihonco_core::{ApiError, CoreError, CoreResult};
+use serde::Serialize;
 use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -54,23 +55,22 @@ pub(crate) async fn pick_aivis_engine_directory(
     .await
 }
 
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AivmxImport {
+    Cancelled,
+    Installed,
+    Preinstalled,
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn import_aivmx(
     app: AppHandle,
     external_url: String,
     path: Option<String>,
-) -> Result<bool, ApiError> {
+) -> Result<AivmxImport, ApiError> {
     worker(move || {
-        if aivis_runtime::local_endpoint_port(&external_url).is_none() {
-            return Err(CoreError::InvalidInput(
-                "请先连接本机 AivisSpeech 服务".into(),
-            ));
-        }
-        let client = open_external_tts(&external_url)?;
-        client.probe_version().map_err(|_| {
-            CoreError::Tts("请先启动 AivisSpeech 引擎，并确认外部配音地址正确".into())
-        })?;
         let path = match path {
             Some(path) => PathBuf::from(path),
             None => {
@@ -81,15 +81,31 @@ pub(crate) async fn import_aivmx(
                     .add_filter("AivisSpeech 声线", &["aivmx"])
                     .blocking_pick_file();
                 let Some(selected) = selected else {
-                    return Ok(false);
+                    return Ok(AivmxImport::Cancelled);
                 };
                 selected
                     .into_path()
                     .map_err(|error| CoreError::InvalidInput(error.to_string()))?
             }
         };
-        client.install_aivmx(Path::new(&path))?;
-        Ok(true)
+        if aivis_runtime::local_endpoint_port(&external_url).is_some() {
+            let client = open_external_tts(&external_url)?;
+            if client.probe_version().is_ok() {
+                client.install_aivmx(Path::new(&path))?;
+                return Ok(AivmxImport::Installed);
+            }
+        }
+        if !cfg!(windows) {
+            return Err(CoreError::InvalidInput(
+                "离线预置 AivisSpeech 声线需要 Windows".into(),
+            ));
+        }
+        let roaming_data = app
+            .path()
+            .data_dir()
+            .map_err(|error| CoreError::Asset(error.to_string()))?;
+        aivis_runtime::preinstall_aivmx(&roaming_data, &path)?;
+        Ok(AivmxImport::Preinstalled)
     })
     .await
 }

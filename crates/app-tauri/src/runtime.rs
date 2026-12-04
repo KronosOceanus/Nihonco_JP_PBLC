@@ -2,7 +2,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,8 @@ const WHISPER_MODEL_EXPECTED_BYTES: u64 = 190_085_487;
 const DEFAULT_AVATAR_FRAME_RATES: [u32; 2] = [60, 60];
 pub const MIC_WARMUP_READY: &str = "mic-warmup-ready";
 pub const ASR_ENGINE_UPDATED: &str = "asr-engine-updated";
+// The desktop process owns one live AppState.
+static TTS_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub struct AppState {
     pub core: Arc<CoreService>,
@@ -123,6 +125,7 @@ impl AppState {
 
         let mic_warming_up = Arc::new(AtomicBool::new(cfg.mic.mode == MicKeepAliveMode::AlwaysOn));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
+        let aivis = Arc::new(AivisRuntime::new(cfg.network.http_proxy.clone()));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
         #[cfg(debug_assertions)]
@@ -138,7 +141,7 @@ impl AppState {
             mic,
             mic_warming_up,
             screen_peek: Default::default(),
-            aivis: Arc::default(),
+            aivis,
             core: Arc::new(core),
             store,
             database_writes: RwLock::new(()),
@@ -337,8 +340,12 @@ impl AppState {
         if !req.use_cache {
             return self.core.synthesize_tts(req);
         }
+        // Config and engine are published together under config_write.
+        let config_guard = self.config_write.lock().map_err(config_lock_error)?;
         let cfg = self.core.get_config()?;
-        let cache_key = tts_cache_key(&cfg.tts, req);
+        let engine_id = self.core.health()?.tts_engine_id;
+        let generation = TTS_CACHE_GENERATION.load(Ordering::Relaxed);
+        let cache_key = tts_cache_key(&cfg.tts, &cfg.llm.base_url, &engine_id, req);
 
         if let Ok(cache) = self.tts_cache.lock() {
             if let Some(hit) = cache.get(&cache_key) {
@@ -351,7 +358,9 @@ impl AppState {
         let cache_dir = self.user_data.join("tts-cache");
         let cache_path = cache_dir.join(format!("{cache_key}.tts"));
         if let Ok(raw) = fs::read_to_string(&cache_path) {
-            if let Some(parsed) = decode_tts_cache_entry(&raw) {
+            if let Some(parsed) =
+                decode_tts_cache_entry(&raw).filter(|entry| entry.engine_id == engine_id)
+            {
                 if let Ok(mut cache) = self.tts_cache.lock() {
                     if cache.len() >= 64 {
                         cache.clear();
@@ -362,7 +371,14 @@ impl AppState {
             }
         }
 
+        drop(config_guard);
         let synthesized = self.core.synthesize_tts(req)?;
+        let _config_guard = self.config_write.lock().map_err(config_lock_error)?;
+        if generation != TTS_CACHE_GENERATION.load(Ordering::Relaxed)
+            || synthesized.engine_id != engine_id
+        {
+            return Err(CoreError::Tts("声线已切换，请重试语音合成".into()));
+        }
         if let Ok(mut cache) = self.tts_cache.lock() {
             if cache.len() >= 64 {
                 cache.clear();
@@ -609,6 +625,7 @@ impl AppState {
             config::save(&self.config_path, &cfg)?;
             self.core.update_config(cfg.clone())?;
             self.core.set_tts_engine(engine)?;
+            self.invalidate_tts_cache();
             Ok(())
         })();
         if let Err(error) = refresh {
@@ -679,6 +696,7 @@ impl AppState {
                     self.core.update_config(cfg)?;
                 }
                 self.core.set_tts_engine(engine)?;
+                self.invalidate_tts_cache();
                 self.preload_builtin_voice(&self.core.get_config()?.tts);
                 Ok(())
             }
@@ -853,13 +871,21 @@ impl AppState {
         }
         let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm)?;
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm)?;
+        let invalidate_tts =
+            tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
         if let Some(engine) = tts {
             self.core.set_tts_engine(engine)?;
         }
+        if invalidate_tts {
+            self.invalidate_tts_cache();
+        }
         if let Some(engine) = asr {
             self.core.set_asr_engine(engine)?;
+        }
+        if current.network.http_proxy != config.network.http_proxy {
+            self.aivis.set_http_proxy(config.network.http_proxy.clone());
         }
         self.aivis.reconcile(Some(&current.tts), &config.tts);
         self.tts_idle_secs
@@ -882,6 +908,13 @@ impl AppState {
             self.preload_builtin_voice(&config.tts);
         }
         Ok(config)
+    }
+
+    fn invalidate_tts_cache(&self) {
+        TTS_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut cache) = self.tts_cache.lock() {
+            cache.clear();
+        }
     }
 
     fn prepare_tts_update(
@@ -1488,24 +1521,31 @@ impl TtsEngine for IdleVoicevox {
     }
 }
 
-fn tts_cache_key(cfg: &TtsConfig, req: &TtsRequest) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+fn tts_cache_key(cfg: &TtsConfig, llm_base_url: &str, engine_id: &str, req: &TtsRequest) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
     let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
     };
     let mode_tag = match cfg.mode {
         TtsProviderMode::VoicevoxBuiltin => "voicevox",
         TtsProviderMode::ExternalHttp => "http",
         TtsProviderMode::CloudAi => "cloud",
     };
-    feed(b"v2-tts-cache-2");
+    let cloud_base_url = cfg
+        .cloud_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(llm_base_url);
+    feed(b"v2-tts-cache-3");
     feed(mode_tag.as_bytes());
-    feed(cfg.cloud_base_url.as_deref().unwrap_or("").as_bytes());
+    feed(engine_id.as_bytes());
+    feed(cfg.vvm_file.as_bytes());
+    feed(&cfg.speaker_id.to_le_bytes());
+    feed(cloud_base_url.as_bytes());
     feed(cfg.cloud_model.as_deref().unwrap_or("").as_bytes());
     feed(cfg.cloud_voice.as_deref().unwrap_or("").as_bytes());
     feed(cfg.external_url.as_deref().unwrap_or("").as_bytes());
@@ -1545,7 +1585,76 @@ fn tts_cache_key(cfg: &TtsConfig, req: &TtsRequest) -> String {
     feed(req.emotion_hint.as_deref().unwrap_or("").as_bytes());
     feed(req.voice_override.as_deref().unwrap_or("").as_bytes());
     feed(req.text.trim().as_bytes());
-    format!("{hash:016x}")
+    hex::encode(hash.finalize())
+}
+
+#[cfg(test)]
+#[test]
+fn touch_cache_keys_distinguish_voices_and_live_engines() {
+    let cfg = TtsConfig::default();
+    let request = TtsRequest {
+        text: "くすぐったいよ！".into(),
+        speaker_id: cfg.speaker_id,
+        speed_scale: None,
+        cloud_pitch_scale: None,
+        pitch_scale: None,
+        intonation_scale: None,
+        volume_scale: None,
+        emotion_hint: None,
+        voice_override: None,
+        expected_ruby: None,
+        use_cache: true,
+    };
+    let base = "https://example.com/v1";
+    let engine = "voicevox-core";
+    let key = |config: &TtsConfig| tts_cache_key(config, base, engine, &request);
+    let keys = [
+        key(&cfg),
+        key(&TtsConfig {
+            vvm_file: "1.vvm".into(),
+            ..cfg.clone()
+        }),
+        key(&TtsConfig {
+            speaker_id: cfg.speaker_id + 1,
+            ..cfg.clone()
+        }),
+        key(&TtsConfig {
+            cloud_voice: Some("different".into()),
+            ..cfg.clone()
+        }),
+        key(&TtsConfig {
+            mode: TtsProviderMode::CloudAi,
+            ..cfg.clone()
+        }),
+        key(&TtsConfig {
+            external_url: Some("http://localhost:10101".into()),
+            ..cfg.clone()
+        }),
+        key(&TtsConfig {
+            cloud_model: Some("model".into()),
+            ..cfg.clone()
+        }),
+        tts_cache_key(&cfg, base, "mock-tts", &request),
+        tts_cache_key(&cfg, "https://example.org/v1", engine, &request),
+    ];
+    assert_eq!(
+        keys.iter().collect::<std::collections::HashSet<_>>().len(),
+        keys.len()
+    );
+    assert_eq!(
+        keys[0],
+        key(&TtsConfig {
+            cloud_base_url: Some("  ".into()),
+            ..cfg.clone()
+        })
+    );
+    assert_eq!(
+        keys[0],
+        key(&TtsConfig {
+            cloud_base_url: Some(base.into()),
+            ..cfg
+        })
+    );
 }
 
 fn encode_tts_cache_entry(resp: &TtsSynthesisResponse) -> String {
