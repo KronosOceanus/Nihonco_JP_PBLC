@@ -68,6 +68,10 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
+      "../../.dev-runtime/voicevox/lib/voicevox_core.dll": "runtime/voicevox/lib/voicevox_core.dll",
+      "../../.dev-runtime/voicevox/lib/voicevox_onnxruntime.dll": "runtime/voicevox/lib/voicevox_onnxruntime.dll",
+      "../../.dev-runtime/whisper/vulkan/whisper.dll": "runtime/whisper/vulkan/whisper.dll",
+      "../../.dev-runtime/whisper/vulkan/ggml*.dll": "runtime/whisper/vulkan/",
       "../../data/README.md": "data/README.md",
       "../../data/enrich-cache.seed.json": "data/enrich-cache.seed.json",
       "../../data/jlpt.json": "data/jlpt.json",
