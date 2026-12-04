@@ -1,5 +1,6 @@
 //! On-demand AivisSpeech portable installation and process supervision.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -25,7 +26,10 @@ const RELEASE_API: &str =
     "https://api.github.com/repos/Aivis-Project/AivisSpeech-Engine/releases/latest";
 const PORTABLE_PREFIX: &str = "AivisSpeech-Engine-Windows-x64-";
 const PROBE_INTERVAL: Duration = Duration::from_millis(400);
-const START_TIMEOUT: Duration = Duration::from_secs(45);
+const START_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(any(windows, test))]
+const RECENT_LOG_LINES: usize = 20;
+type EngineLogs = Arc<Mutex<VecDeque<String>>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +48,7 @@ pub(crate) struct AivisStatus {
     endpoint: Option<String>,
     version: Option<String>,
     message: Option<String>,
+    recent_logs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,10 +56,46 @@ struct Launch {
     directory: PathBuf,
     port: u16,
     use_gpu: bool,
+    http_proxy: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+fn capture_logs(mut reader: impl Read, logs: &EngineLogs) {
+    let mut chunk = [0; 4096];
+    let mut line = Vec::new();
+    let push_line = |line: &mut Vec<u8>| {
+        let decoded = String::from_utf8_lossy(line);
+        let text = decoded.trim();
+        if !text.is_empty() {
+            let mut logs = logs.lock().unwrap();
+            if logs.len() == RECENT_LOG_LINES {
+                logs.pop_front();
+            }
+            logs.push_back(text.to_owned());
+        }
+        line.clear();
+    };
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                for &byte in &chunk[..count] {
+                    if matches!(byte, b'\r' | b'\n') {
+                        push_line(&mut line);
+                    } else if line.len() < chunk.len() {
+                        line.push(byte);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    push_line(&mut line);
 }
 
 impl Launch {
-    fn from_config(config: &AivisConfig) -> CoreResult<Self> {
+    fn from_config(config: &AivisConfig, http_proxy: Option<String>) -> CoreResult<Self> {
         if config.port == 0 {
             return Err(CoreError::InvalidInput("AivisSpeech 端口须大于 0".into()));
         }
@@ -65,6 +106,7 @@ impl Launch {
             directory: engine_directory(Path::new(directory))?,
             port: config.port,
             use_gpu: config.use_gpu,
+            http_proxy,
         })
     }
 
@@ -74,12 +116,51 @@ impl Launch {
             "127.0.0.1".into(),
             "--port".into(),
             self.port.to_string(),
+            "--output_log_utf8".into(),
         ];
         if self.use_gpu {
             args.push("--use_gpu".into());
         }
         args
     }
+}
+
+pub(crate) fn preinstall_aivmx(roaming_data: &Path, source: &Path) -> CoreResult<()> {
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("aivmx"))
+    {
+        return Err(CoreError::InvalidInput("请选择存在的 .aivmx 文件".into()));
+    }
+    let mut model = fs::File::open(source)?;
+    let metadata = model.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(CoreError::InvalidInput("请选择非空的 .aivmx 文件".into()));
+    }
+    // AivisSpeech Engine 1.3.0 run.py uses get_save_dir() / "Models".
+    let directory = roaming_data.join("AivisSpeech-Engine").join("Models");
+    fs::create_dir_all(&directory)?;
+    let destination = directory
+        .join(source.file_name().unwrap())
+        .with_extension("aivmx");
+    if destination
+        .canonicalize()
+        .is_ok_and(|path| source.canonicalize().is_ok_and(|source| path == source))
+    {
+        return Ok(());
+    }
+    // Publish only a complete file, so a concurrent engine scan cannot load a partial model.
+    let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+    io::copy(&mut model, &mut staging)?;
+    staging.as_file().sync_all()?;
+    staging.persist_noclobber(&destination).map_err(|error| {
+        if error.error.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::InvalidInput(format!("已存在同名声线文件：{}", destination.display()))
+        } else {
+            error.error.into()
+        }
+    })?;
+    Ok(())
 }
 
 pub(crate) fn engine_directory(path: &Path) -> CoreResult<PathBuf> {
@@ -143,14 +224,23 @@ struct ProcessState {
     generation: u64,
     closed: bool,
     status: AivisStatus,
+    logs: EngineLogs,
+    http_proxy: Option<String>,
     child: Option<(Launch, process::EngineProcess)>,
 }
 
 impl ProcessState {
+    fn snapshot(&self) -> AivisStatus {
+        let mut status = self.status.clone();
+        status.recent_logs = self.logs.lock().unwrap().iter().cloned().collect();
+        status
+    }
+
     fn stop(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.child = None;
         self.status = AivisStatus::default();
+        self.logs = EngineLogs::default();
     }
 
     fn fail(&mut self, message: String) {
@@ -177,6 +267,20 @@ impl ProcessState {
 }
 
 impl AivisRuntime {
+    pub(crate) fn new(http_proxy: Option<String>) -> Self {
+        Self {
+            process: Mutex::new(ProcessState {
+                http_proxy,
+                ..ProcessState::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn set_http_proxy(&self, http_proxy: Option<String>) {
+        self.process().http_proxy = http_proxy;
+    }
+
     fn process(&self) -> MutexGuard<'_, ProcessState> {
         self.process
             .lock()
@@ -186,13 +290,13 @@ impl AivisRuntime {
     pub(crate) fn status(&self) -> AivisStatus {
         let mut state = self.process();
         state.check_child();
-        state.status.clone()
+        state.snapshot()
     }
 
     pub(crate) fn stop(&self) -> AivisStatus {
         let mut state = self.process();
         state.stop();
-        state.status.clone()
+        state.snapshot()
     }
 
     pub(crate) fn shutdown(&self) {
@@ -239,9 +343,10 @@ impl AivisRuntime {
             return None;
         }
         state.check_child();
-        let launch = match Launch::from_config(config) {
+        let launch = match Launch::from_config(config, state.http_proxy.clone()) {
             Ok(launch) => launch,
             Err(error) if state.child.is_none() => {
+                state.stop();
                 state.fail(error.to_string());
                 return None;
             }
@@ -261,7 +366,7 @@ impl AivisRuntime {
         let process = (|| -> io::Result<_> {
             // A user-managed server on this port belongs to the user, so leave it alone.
             TcpListener::bind(("127.0.0.1", launch.port))?;
-            process::EngineProcess::spawn(&launch)
+            process::EngineProcess::spawn(&launch, state.logs.clone())
         })();
         match process {
             Ok(child) => {
@@ -289,13 +394,13 @@ impl AivisRuntime {
                 let mut state = self.process();
                 state.check_child();
                 if state.generation != generation || state.status.phase != AivisPhase::Starting {
-                    return state.status.clone();
+                    return state.snapshot();
                 }
                 if deadline.saturating_duration_since(attempt) < PROBE_INTERVAL {
                     state.fail(
-                        "AivisSpeech 在 45 秒内未就绪。首次启动需要从 AivisHub 获取默认声线，请检查网络和引擎日志。".into(),
+                        "AivisSpeech 在 300 秒内未就绪。请查看引擎日志，确认声线下载进度和网络连接。".into(),
                     );
-                    return state.status.clone();
+                    return state.snapshot();
                 }
             }
             let version = engine
@@ -308,7 +413,7 @@ impl AivisRuntime {
                 if state.generation == generation && state.status.phase == AivisPhase::Starting {
                     state.ready(version);
                 }
-                return state.status.clone();
+                return state.snapshot();
             }
             std::thread::sleep(PROBE_INTERVAL.saturating_sub(attempt.elapsed()));
         }
@@ -725,6 +830,7 @@ fn download_error(error: impl std::fmt::Display) -> CoreError {
 
 #[cfg(windows)]
 mod process {
+    use std::ffi::OsString;
     use std::io;
     use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
@@ -732,19 +838,74 @@ mod process {
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
         InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-        CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
-    use super::Launch;
+    use super::{capture_logs, EngineLogs, Launch};
+
+    fn environment(http_proxy: Option<&str>) -> Vec<u16> {
+        let mut variables: Vec<_> = std::env::vars_os().collect();
+        let mut set = |name: &str, value: &str| {
+            variables.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+            variables.push((OsString::from(name), OsString::from(value)));
+        };
+        set("HF_ENDPOINT", "https://hf-mirror.com");
+        set("NO_PROXY", "127.0.0.1,localhost,::1");
+        set("PYTHONUNBUFFERED", "1");
+        set("PYTHONIOENCODING", "utf-8");
+        if let Some(proxy) = http_proxy
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty() && !proxy.contains('\0'))
+        {
+            set("HTTP_PROXY", proxy);
+            set("HTTPS_PROXY", proxy);
+        }
+        variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
+        let mut block = Vec::new();
+        for (name, value) in variables {
+            block.extend(
+                name.encode_wide()
+                    .chain([b'=' as u16])
+                    .chain(value.encode_wide())
+                    .chain([0]),
+            );
+        }
+        block.push(0);
+        block
+    }
+
+    fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
+        let mut duplicate = null_mut();
+        // SAFETY: The handle is live and DuplicateHandle writes one owned handle on success.
+        unsafe {
+            let current = GetCurrentProcess();
+            if DuplicateHandle(
+                current,
+                handle.as_raw_handle(),
+                current,
+                &mut duplicate,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(OwnedHandle::from_raw_handle(duplicate))
+        }
+    }
 
     struct Attributes {
         list: LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -756,17 +917,36 @@ mod process {
         fn new() -> io::Result<Self> {
             let mut bytes = 0;
             // SAFETY: The null first call only queries the required buffer size.
-            unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
+            unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes) };
             let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
             let list = storage.as_mut_ptr().cast();
             // SAFETY: Storage is aligned, writable and sized by the preceding query.
-            if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) } == 0 {
+            if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut bytes) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self {
                 list,
                 _storage: storage,
             })
+        }
+
+        // Attribute data and its handles must outlive the list.
+        unsafe fn set(&self, attribute: u32, handles: &[HANDLE]) -> io::Result<()> {
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    self.list,
+                    0,
+                    attribute as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    null_mut(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 
@@ -783,15 +963,23 @@ mod process {
     }
 
     impl EngineProcess {
-        pub(super) fn spawn(launch: &Launch) -> io::Result<Self> {
+        pub(super) fn spawn(launch: &Launch, logs: EngineLogs) -> io::Result<Self> {
             Self::spawn_exe(
                 &launch.directory.join("run.exe"),
                 &launch.directory,
                 &launch.args().join(" "),
+                launch.http_proxy.as_deref(),
+                logs,
             )
         }
 
-        fn spawn_exe(executable: &Path, directory: &Path, args: &str) -> io::Result<Self> {
+        fn spawn_exe(
+            executable: &Path,
+            directory: &Path,
+            args: &str,
+            http_proxy: Option<&str>,
+            logs: EngineLogs,
+        ) -> io::Result<Self> {
             // SAFETY: Null security attributes create a non-inheritable handle.
             let handle = unsafe { CreateJobObjectW(null(), null()) };
             if handle.is_null() {
@@ -813,22 +1001,17 @@ mod process {
             {
                 return Err(io::Error::last_os_error());
             }
-            let jobs: [HANDLE; 1] = [handle];
+            let (reader, writer) = io::pipe()?;
+            let output = inheritable(&writer)?;
+            drop(writer);
+            let input = inheritable(&std::fs::File::open("NUL")?)?;
+            let jobs = [handle];
+            let stdio = [input.as_raw_handle(), output.as_raw_handle()];
             let attributes = Attributes::new()?;
-            // SAFETY: jobs and its handle stay valid through CreateProcessW and attribute cleanup.
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    attributes.list,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                    jobs.as_ptr().cast(),
-                    size_of_val(&jobs),
-                    null_mut(),
-                    null(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
+            // SAFETY: The arrays and their handles outlive the attribute list.
+            unsafe {
+                attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+                attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &stdio)?;
             }
 
             let mut application: Vec<u16> = executable.as_os_str().encode_wide().collect();
@@ -842,7 +1025,12 @@ mod process {
             let mut info = PROCESS_INFORMATION::default();
             let mut startup = STARTUPINFOEXW::default();
             startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = stdio[0];
+            startup.StartupInfo.hStdOutput = stdio[1];
+            startup.StartupInfo.hStdError = stdio[1];
             startup.lpAttributeList = attributes.list;
+            let env = environment(http_proxy);
             // SAFETY: All input buffers are NUL-terminated, the command buffer is writable, and
             // the attribute list and output structure remain valid for the call.
             if unsafe {
@@ -851,9 +1039,9 @@ mod process {
                     command.as_mut_ptr(),
                     null(),
                     null(),
-                    0,
-                    CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                    null(),
+                    1,
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                    env.as_ptr().cast(),
                     directory.as_ptr(),
                     &startup.StartupInfo,
                     &mut info,
@@ -863,13 +1051,19 @@ mod process {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: Both handles are returned to the caller by a successful CreateProcessW.
-            unsafe {
+            let engine = unsafe {
                 drop(OwnedHandle::from_raw_handle(info.hThread));
-                Ok(Self {
+                Self {
                     job: Some(job),
                     process: OwnedHandle::from_raw_handle(info.hProcess),
-                })
-            }
+                }
+            };
+            drop(attributes);
+            drop(output);
+            std::thread::Builder::new()
+                .name("aivis-engine-logs".into())
+                .spawn(move || capture_logs(reader, &logs))?;
+            Ok(engine)
         }
 
         pub(super) fn exit_code(&self) -> io::Result<Option<u32>> {
@@ -905,12 +1099,29 @@ mod process {
         #[test]
         fn closing_the_job_terminates_a_live_windows_process() {
             let directory = std::env::current_exe().unwrap();
+            let logs = EngineLogs::default();
             let child = EngineProcess::spawn_exe(
                 &directory,
                 directory.parent().unwrap(),
-                "--ignored --exact aivis_runtime::process::tests::job_child",
+                "--nocapture --ignored --exact aivis_runtime::process::tests::job_child",
+                Some("http://127.0.0.1:3128"),
+                logs.clone(),
             )
             .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let lines = logs.lock().unwrap();
+                if lines.iter().any(|line| line == "stderr: 启动中") {
+                    assert!(lines.iter().any(|line| line == "stdout: 代理已设置"));
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child logs: {lines:?}"
+                );
+                drop(lines);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             assert_eq!(child.exit_code().unwrap(), None);
             let process = child.process.try_clone().unwrap();
             drop(child);
@@ -924,6 +1135,19 @@ mod process {
         #[test]
         #[ignore = "subprocess fixture for closing_the_job_terminates_a_live_windows_process"]
         fn job_child() {
+            assert_eq!(
+                std::env::var("HF_ENDPOINT").unwrap(),
+                "https://hf-mirror.com"
+            );
+            assert_eq!(
+                std::env::var("NO_PROXY").unwrap(),
+                "127.0.0.1,localhost,::1"
+            );
+            for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
+                assert_eq!(std::env::var(key).unwrap(), "http://127.0.0.1:3128");
+            }
+            println!("stdout: 代理已设置");
+            eprintln!("stderr: 启动中");
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
     }
@@ -933,12 +1157,12 @@ mod process {
 mod process {
     use std::io;
 
-    use super::Launch;
+    use super::{EngineLogs, Launch};
 
     pub(super) struct EngineProcess;
 
     impl EngineProcess {
-        pub(super) fn spawn(launch: &Launch) -> io::Result<Self> {
+        pub(super) fn spawn(launch: &Launch, _logs: EngineLogs) -> io::Result<Self> {
             let _ = launch.args();
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -955,6 +1179,44 @@ mod process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_logs_keep_the_latest_twenty_lines_in_failure_status() {
+        let runtime = AivisRuntime::default();
+        let input = (0..25)
+            .map(|index| format!("日志 {index}"))
+            .collect::<Vec<_>>()
+            .join("\r");
+        {
+            let mut state = runtime.process();
+            capture_logs(input.as_bytes(), &state.logs);
+            state.fail("startup failed".into());
+        }
+        let logs = runtime.status().recent_logs;
+        assert_eq!(logs.len(), 20);
+        assert_eq!(logs.first().map(String::as_str), Some("日志 5"));
+        assert_eq!(logs.last().map(String::as_str), Some("日志 24"));
+        assert!(runtime.stop().recent_logs.is_empty());
+    }
+
+    #[test]
+    fn preinstalls_models_in_roaming_directory_without_overwriting() {
+        let source = tempfile::tempdir().unwrap();
+        let roaming = tempfile::tempdir().unwrap();
+        let file = source.path().join("Voice.AIVMX");
+        fs::write(&file, b"model file").unwrap();
+        preinstall_aivmx(roaming.path(), &file).unwrap();
+        let installed = roaming.path().join("AivisSpeech-Engine/Models/Voice.aivmx");
+        assert_eq!(fs::read(&installed).unwrap(), b"model file");
+        preinstall_aivmx(roaming.path(), &installed).unwrap();
+        fs::write(&file, b"different model").unwrap();
+        assert!(preinstall_aivmx(roaming.path(), &file).is_err());
+        assert_eq!(fs::read(&installed).unwrap(), b"model file");
+        assert_eq!(
+            fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
 
     #[test]
     fn detects_run_exe_in_the_selected_directory_or_its_engine_folder() {
@@ -977,12 +1239,29 @@ mod tests {
             directory: PathBuf::new(),
             port: 10103,
             use_gpu: false,
+            http_proxy: None,
         };
-        assert_eq!(launch.args(), ["--host", "127.0.0.1", "--port", "10103"]);
+        assert_eq!(
+            launch.args(),
+            [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "10103",
+                "--output_log_utf8"
+            ]
+        );
         launch.use_gpu = true;
         assert_eq!(
             launch.args(),
-            ["--host", "127.0.0.1", "--port", "10103", "--use_gpu"]
+            [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "10103",
+                "--output_log_utf8",
+                "--use_gpu"
+            ]
         );
     }
 

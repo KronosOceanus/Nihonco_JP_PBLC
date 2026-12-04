@@ -31,6 +31,8 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
   const [importing, setImporting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const importBusy = useRef(false);
+  const engineOperation = useRef(0);
+  const logOutput = useRef<HTMLPreElement>(null);
   const externalUrlRef = useRef(externalUrl);
   externalUrlRef.current = externalUrl;
   const port = config.port;
@@ -41,9 +43,10 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
+      const revision = engineOperation.current;
       try {
         const next = await commands.getAivisStatus();
-        if (active) setStatus(next);
+        if (active && revision === engineOperation.current) setStatus(next);
       } catch (failure) {
         if (active) setEngineError(errorMessage(failure));
       } finally {
@@ -57,6 +60,12 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
     };
   }, []);
 
+  const logs = status?.recentLogs.join("\n");
+  useEffect(() => {
+    const output = logOutput.current;
+    if (output) output.scrollTop = output.scrollHeight;
+  }, [logs]);
+
   const runningEndpoint = status?.phase === "running" ? status.endpoint : null;
   useEffect(() => {
     if (runningEndpoint && externalUrl &&
@@ -66,20 +75,26 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
   }, [runningEndpoint, externalUrl, refreshSpeakers]);
 
   async function toggleEngine(action: "start" | "stop") {
+    const revision = ++engineOperation.current;
     setOperation(action);
     setEngineError("");
     try {
       if (action === "start") {
         const next = await commands.startAivisEngine(config);
+        if (revision !== engineOperation.current) return;
         setStatus(next);
         if (next.phase === "running" && next.endpoint === managedUrl) onChange({ externalUrl: managedUrl });
       } else {
-        setStatus(await commands.stopAivisEngine());
+        const next = await commands.stopAivisEngine();
+        if (revision === engineOperation.current) setStatus(next);
       }
     } catch (failure) {
-      setEngineError(errorMessage(failure));
+      if (revision === engineOperation.current) setEngineError(errorMessage(failure));
     } finally {
-      setOperation((current) => current === action ? undefined : current);
+      if (revision === engineOperation.current) {
+        engineOperation.current++;
+        setOperation(undefined);
+      }
     }
   }
 
@@ -88,25 +103,34 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
     importBusy.current = true;
     setImporting(true);
     setModelStatus("");
-    const url = externalUrlRef.current;
+    const external = externalUrlRef.current;
+    const url = external.trim() || managedUrl;
     let installed = 0;
+    let preinstalled = 0;
     const errors: string[] = [];
     try {
       for (const path of paths) {
         try {
-          if (await commands.importAivmx(url, path)) installed++;
+          const outcome = await commands.importAivmx(url, path);
+          if (outcome === "installed") installed++;
+          if (outcome === "preinstalled") preinstalled++;
         } catch (failure) {
           errors.push(errorMessage(failure));
-          if (!installed) break;
         }
       }
-      if (installed && url === externalUrlRef.current) await refreshSpeakers(url, false);
-      setModelStatus([installed ? `已安装 ${installed} 个声线模型` : "", ...errors].filter(Boolean).join(" · "));
+      if (installed && external === externalUrlRef.current) {
+        await refreshSpeakers(url, false).catch((failure) => errors.push(errorMessage(failure)));
+      }
+      setModelStatus([
+        installed ? `已安装 ${installed} 个声线模型` : "",
+        preinstalled ? `已预置 ${preinstalled} 个声线文件，下次启动时将加载。已预置且版本符合要求的默认声线可跳过下载。` : "",
+        ...errors,
+      ].filter(Boolean).join(" · "));
     } finally {
       setImporting(false);
       importBusy.current = false;
     }
-  }, [refreshSpeakers]);
+  }, [managedUrl, refreshSpeakers]);
 
   useEffect(() => {
     const listener = getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -132,15 +156,19 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
         {status?.phase === "running" && ` · ${status.endpoint} · v${status.version}`}
       </span>
       {status?.phase === "starting" || status?.phase === "running" || operation === "start"
-        ? <button type="button" className={buttonStyle} disabled={operation === "stop" || importing}
+        ? <button type="button" className={buttonStyle} disabled={operation === "stop"}
             onClick={() => void toggleEngine("stop")}>停止引擎</button>
-        : <button type="button" className={buttonStyle} disabled={operation === "stop" || !config.engineDir || !validPort}
+        : <button type="button" className={buttonStyle} disabled={operation === "stop" || importing || !config.engineDir || !validPort}
             onClick={() => void toggleEngine("start")}>启动引擎</button>}
       <button type="button" className={buttonStyle}
         onClick={() => document.getElementById("aivis-resources")?.scrollIntoView({ behavior: "smooth" })}>
         前往资源中心
       </button>
     </div>
+    {(status?.phase === "starting" || status?.phase === "failed") && logs && (
+      <pre ref={logOutput} aria-label="AivisSpeech 引擎日志" tabIndex={0}
+        className="max-h-48 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-100 p-2 text-xs">{logs}</pre>
+    )}
     <div className="flex flex-wrap items-center gap-3">
       <label className="flex items-center gap-2">端口
         <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required
@@ -172,7 +200,7 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
       className={`grid justify-items-start gap-2 rounded-lg border-2 border-dashed p-4 ${dragging
         ? "border-teal-600 bg-teal-100" : "border-slate-300 bg-slate-50"}`}>
       <p className="font-medium">拖入 .aivmx 声线模型</p>
-      <p className="text-slate-600">连接本机 AivisSpeech 后即可安装，成功后自动刷新声线。</p>
+      <p className="text-slate-600">可在启动前预置声线。连接本机 AivisSpeech 后，导入会立即安装并刷新声线列表。</p>
       <button type="button" className={buttonStyle} disabled={importing}
         onClick={() => void importModels([null])}>{importing ? "正在安装…" : "选择 .aivmx 文件"}</button>
       {modelStatus && <p role="status">{modelStatus}</p>}

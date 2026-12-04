@@ -38,7 +38,7 @@ export const commands = {
 	startAivisEngine: (config: AivisConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("start_aivis_engine", { config }, options),
 	stopAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("stop_aivis_engine", undefined, options),
 	pickAivisEngineDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_engine_directory", undefined, options),
-	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("import_aivmx", { externalUrl, path }, options),
+	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AivmxImport>("import_aivmx", { externalUrl, path }, options),
 	downloadAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", undefined, options),
 	cancelAivisDownload: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_aivis_download", undefined, options),
 	openAivisWebsite: (releases: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_aivis_website", { releases }, options),
@@ -153,6 +153,7 @@ export type AivisStatus_Deserialize = {
 	endpoint?: string | null,
 	version?: string | null,
 	message?: string | null,
+	recentLogs: string[],
 };
 
 export type AivisStatus_Serialize = {
@@ -160,7 +161,10 @@ export type AivisStatus_Serialize = {
 	endpoint: string | null,
 	version: string | null,
 	message: string | null,
+	recentLogs: string[],
 };
+
+export type AivmxImport = "cancelled" | "installed" | "preinstalled";
 
 /**  Serializable error payload returned across IPC boundaries. */
 export type ApiError = {

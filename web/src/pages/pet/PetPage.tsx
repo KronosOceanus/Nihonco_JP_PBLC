@@ -43,6 +43,7 @@ interface Turn {
   studyVoiceMode?: StudyVoiceMode;
   studyResolve?: (text: string | null) => void;
   studyReject?: (error: unknown) => void;
+  touchReplay?: boolean;
 }
 
 interface AvatarHit {
@@ -135,14 +136,15 @@ const touchReactionPools: Record<AvatarReactionKind, readonly Omit<TouchReaction
   ],
 };
 
-function voiceSignature(tts: AppConfig_Serialize["tts"] | undefined) {
-  if (!tts) return "";
+function voiceSignature(config: AppConfig_Serialize | null) {
+  if (!config) return "";
+  const { tts, llm } = config;
   return JSON.stringify([
     tts.mode,
     tts.speakerId,
     tts.vvmFile,
     tts.externalUrl,
-    tts.cloudBaseUrl,
+    tts.cloudBaseUrl?.trim() || llm.baseUrl,
     tts.cloudModel,
     tts.cloudVoice,
     tts.speedScale,
@@ -150,11 +152,19 @@ function voiceSignature(tts: AppConfig_Serialize["tts"] | undefined) {
     tts.cloudPitchScale,
     tts.intonationScale,
     tts.volumeScale,
+    tts.autoEmotionStyle,
+    tts.voiceRules,
   ]);
 }
 
-function bubbleAudioKey(tts: AppConfig_Serialize["tts"] | undefined, source: SpeechMode | "touch", text: string) {
-  return JSON.stringify([voiceSignature(tts), source, text]);
+function sameVoice(previous: AppConfig_Serialize, current: AppConfig_Serialize) {
+  return voiceSignature(previous) === voiceSignature(current) &&
+    (previous.tts.cloudApiKey?.trim() || previous.llm.apiKey) ===
+    (current.tts.cloudApiKey?.trim() || current.llm.apiKey);
+}
+
+function bubbleAudioKey(config: AppConfig_Serialize | null, source: SpeechMode, text: string) {
+  return JSON.stringify([voiceSignature(config), source, text]);
 }
 
 function pickTouchReaction(kind: AvatarReactionKind): TouchReaction {
@@ -299,7 +309,6 @@ export function PetPage() {
     explicitHeight: boolean;
   } | null>(null);
   const studyLayoutSaveTimer = useRef<number | undefined>(undefined);
-  const studyCardHydrated = useRef(false);
   const patTracker = useRef<{ lastX: number; lastDir: number; reversals: number; travel: number; startedAt: number } | null>(null);
   const [ready, setReady] = useState(false);
   const [micWarmingUp, setMicWarmingUp] = useState(false);
@@ -310,6 +319,7 @@ export function PetPage() {
   const [dialogOffsetY, setDialogOffsetY] = useState(0);
   const [studyCardSize, setStudyCardSize] = useState<{ width?: number; height?: number }>({});
   const [menuMaxWidth, setMenuMaxWidth] = useState<number>(360);
+  const [chatMaxWidth, setChatMaxWidth] = useState<number>(360);
   const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
@@ -378,8 +388,9 @@ export function PetPage() {
       const runtime = session.current;
       const visible = runtime?.avatar.getVisibleBounds?.() ?? runtime?.avatar.getHeadBounds() ?? bounds;
       if (bounds.width > 20) {
-        const capped = Math.round(Math.min(bounds.width - 10, Math.max(180, Math.min(visible.width * 1.65, 290))));
-        setMenuMaxWidth((prev) => (Math.abs(prev - capped) >= 2 ? capped : prev));
+        const menuWidth = Math.round(Math.min(bounds.width - 16, Math.max(240, Math.min(visible.width * 1.65, 440))));
+        setMenuMaxWidth(menuWidth);
+        setChatMaxWidth(Math.round(Math.min(bounds.width - 12, Math.max(menuWidth, 340))));
       }
     });
   }, []);
@@ -696,14 +707,17 @@ export function PetPage() {
       try {
         const [config, rates] = await Promise.all([commands.getConfig(), commands.getAvatarFrameRates()]);
         if (!runtime.alive || revision !== configRevision) return;
-        const prevVoice = voiceSignature(runtime.config?.tts);
+        const previous = runtime.config;
         runtime.config = config;
-        if (prevVoice && prevVoice !== voiceSignature(config.tts)) {
+        if (previous && !sameVoice(previous, config)) {
+          touchVoiceRevision.current++;
           lastBubbleAudioRef.current = undefined;
+          if (touchBusyRef.current || runtime.turn?.touchReplay) runtime.player.stop();
         }
         setConfig(config);
-        if (!studyCardHydrated.current) {
-          studyCardHydrated.current = true;
+        if (!previous || previous.petUi.studyCardOffsetY !== config.petUi.studyCardOffsetY ||
+            previous.petUi.studyCardWidth !== config.petUi.studyCardWidth ||
+            previous.petUi.studyCardHeight !== config.petUi.studyCardHeight) {
           setDialogOffsetY(clamp(config.petUi.studyCardOffsetY ?? 0, 0, 900));
           setStudyCardSize({
             width: config.petUi.studyCardWidth ?? undefined,
@@ -740,6 +754,15 @@ export function PetPage() {
     for (const event of ["pet-config-updated", "pet-ui-config-updated"]) {
       listeners.push(listen(event, () => { if (runtime.alive) void loadConfig(); }));
     }
+    listeners.push(listen("pet-study-card-reset", () => {
+      if (!runtime.alive) return;
+      configRevision++;
+      window.clearTimeout(studyLayoutSaveTimer.current);
+      dialogDrag.current = null;
+      dialogResize.current = null;
+      setDialogOffsetY(0);
+      setStudyCardSize({});
+    }));
     void Promise.allSettled(listeners).then((results) => {
       if (!runtime.alive) return;
       for (const result of results) if (result.status === "rejected") report(result.reason);
@@ -954,6 +977,7 @@ export function PetPage() {
       try {
         const unlocked = await runtime.player.tryStartupUnlock();
         if (!unlocked || !runtime.alive || runtime.turn || voiceRevision !== touchVoiceRevision.current) return;
+        const voiceConfig = await commands.getConfig();
         const req = await commands.resolveTtsRequest({
           text: reaction.jp,
           mode: "chat",
@@ -962,18 +986,17 @@ export function PetPage() {
           useCache: true,
         });
         const speech = await commands.synthesizeTts(req);
+        const currentConfig = await commands.getConfig();
         if (
           !runtime.alive ||
           runtime.turn ||
           voiceRevision !== touchVoiceRevision.current ||
-          (runtime.config?.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts")
+          !sameVoice(voiceConfig, currentConfig) ||
+          (currentConfig.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts")
         ) {
           return;
         }
-        const wavs = [speech.wavBase64];
-        if (await runtime.player.playSequence(wavs, async (wav) => wav)) {
-          lastBubbleAudioRef.current = { key: bubbleAudioKey(runtime.config?.tts, "touch", reaction.jp), wavs };
-        }
+        await runtime.player.playWavBase64(speech.wavBase64);
       } catch {
         // Best-effort touch voice; bubble text remains visible even if TTS fails.
       } finally {
@@ -1239,7 +1262,7 @@ export function PetPage() {
     runtime.avatar.playMotion("greet");
     await playSpeech(runtime, turn, response.speechText, response.expression, {
       expectedRuby: response.ruby,
-      bubbleKey: bubbleAudioKey(runtime.config?.tts, chatMode, response.speechText),
+      bubbleKey: bubbleAudioKey(runtime.config, chatMode, response.speechText),
     });
   }
 
@@ -1298,7 +1321,7 @@ export function PetPage() {
           try {
             await playSpeech(runtime, playTurn, response.speechText, response.expression, {
               expectedRuby: response.ruby,
-              bubbleKey: bubbleAudioKey(runtime.config?.tts, "screenPeek", response.speechText),
+              bubbleKey: bubbleAudioKey(runtime.config, "screenPeek", response.speechText),
             });
           } catch {
             // Silent auto-peek speech failure leaves bubble visible without intrusive errors.
@@ -1338,7 +1361,7 @@ export function PetPage() {
         if (isCurrent(runtime, turn)) {
           await playSpeech(runtime, turn, response.speechText, response.expression, {
             expectedRuby: response.ruby,
-            bubbleKey: bubbleAudioKey(runtime.config?.tts, "screenPeek", response.speechText),
+            bubbleKey: bubbleAudioKey(runtime.config, "screenPeek", response.speechText),
           });
         }
       }
@@ -1370,20 +1393,19 @@ export function PetPage() {
       await speakWord(screenReply.speechText, "screenPeek", {
         expression: screenReply.expression,
         expectedRuby: screenReply.ruby,
-        bubbleKey: bubbleAudioKey(runtime.config.tts, "screenPeek", screenReply.speechText),
+        bubbleKey: bubbleAudioKey(runtime.config, "screenPeek", screenReply.speechText),
       });
     } else if (reply?.response.speechText.trim()) {
       await speakWord(reply.response.speechText, reply.mode, {
         expression: reply.response.expression,
         expectedRuby: reply.response.ruby,
-        bubbleKey: bubbleAudioKey(runtime.config.tts, reply.mode, reply.response.speechText),
+        bubbleKey: bubbleAudioKey(runtime.config, reply.mode, reply.response.speechText),
       });
     } else if (touchReaction?.jp.trim()) {
       await speakWord(touchReaction.jp, "chat", {
         expression: touchReaction.expression,
         useCache: true,
         preserveTouchBubble: true,
-        bubbleKey: bubbleAudioKey(runtime.config.tts, "touch", touchReaction.jp),
       });
     }
   }
@@ -1417,7 +1439,7 @@ export function PetPage() {
     }
     speakLockRef.current = true;
     const unlock = runtime.player.unlock();
-    const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null };
+    const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null, touchReplay: options?.preserveTouchBubble };
     if (options?.preserveTouchBubble || options?.bubbleKey) {
       autoPeekGenerationRef.current++;
       runtime.turn = turn;
@@ -1472,7 +1494,9 @@ export function PetPage() {
     setTurnStage(turn, "playing");
     const ruby = speechRuby(text, sentences, options?.expectedRuby);
     const wavs: string[] = [];
+    const voiceRevision = touchVoiceRevision.current;
     const completed = await runtime.player.playSequence(sentences, async (sentence, index) => {
+      const voiceConfig = turn.touchReplay ? await commands.getConfig() : null;
       const request = await commands.resolveTtsRequest({
         text: sentence,
         mode: turn.mode,
@@ -1487,10 +1511,16 @@ export function PetPage() {
         request.speedScale = clamp(baseSpeed * options.speedScale, 0.5, 2.0);
       }
       const wav = await synthesizeSpeech(runtime, request);
+      if (voiceConfig && (!sameVoice(voiceConfig, await commands.getConfig()) ||
+          voiceRevision !== touchVoiceRevision.current) && isCurrent(runtime, turn)) {
+        runtime.player.stop();
+      }
       if (options?.bubbleKey) wavs.push(wav);
       return wav;
     });
-    if (completed && options?.bubbleKey) lastBubbleAudioRef.current = { key: options.bubbleKey, wavs };
+    if (completed && options?.bubbleKey && voiceRevision === touchVoiceRevision.current) {
+      lastBubbleAudioRef.current = { key: options.bubbleKey, wavs };
+    }
   }
 
   async function completeTurn(runtime: Session, turn: Turn, work: () => Promise<void>) {
@@ -2114,7 +2144,7 @@ export function PetPage() {
         </div>
       </div>
       {!studyMode && expanded && menu.showTextInputButton && textOpen && (
-        <form className="pet-chat-input" data-pet-control style={{ maxWidth: `${menuMaxWidth}px` }} onSubmit={(event) => void submitText(event)}>
+        <form className="pet-chat-input" data-pet-control style={{ maxWidth: `${chatMaxWidth}px` }} onSubmit={(event) => void submitText(event)}>
           <label className="pet-furigana">
             <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
           </label>
