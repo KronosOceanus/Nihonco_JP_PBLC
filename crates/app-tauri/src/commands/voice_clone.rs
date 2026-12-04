@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use nihonco_audio::loopback::SystemAudioCapture;
 use nihonco_audio::voice_clone::{inspect_sample, VoiceCloneClient};
 use nihonco_core::dto::{ClonedVoiceDto, VoiceCloneSampleDto};
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -39,9 +40,12 @@ pub async fn list_cloned_voices(
     app: AppHandle,
     cloud_base_url: Option<String>,
     cloud_api_key: Option<String>,
+    target_model: Option<String>,
 ) -> Result<Vec<ClonedVoiceDto>, ApiError> {
-    voice_clone_worker(move || voice_clone_client(&app, cloud_base_url, cloud_api_key)?.list())
-        .await
+    voice_clone_worker(move || {
+        voice_clone_client(&app, cloud_base_url, cloud_api_key)?.list(target_model.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -51,11 +55,43 @@ pub async fn delete_cloned_voice(
     cloud_base_url: Option<String>,
     cloud_api_key: Option<String>,
     voice_id: String,
+    target_model: Option<String>,
 ) -> Result<(), ApiError> {
     voice_clone_worker(move || {
-        voice_clone_client(&app, cloud_base_url, cloud_api_key)?.delete(&voice_id)
+        voice_clone_client(&app, cloud_base_url, cloud_api_key)?
+            .delete(&voice_id, target_model.as_deref())
     })
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_system_audio_capture(app: AppHandle) -> Result<u32, ApiError> {
+    voice_clone_worker(move || app.state::<SystemAudioCapture>().start()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_system_audio_capture(
+    app: AppHandle,
+    session_id: u32,
+) -> Result<VoiceCloneSampleDto, ApiError> {
+    voice_clone_worker(move || {
+        let temp_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|error| CoreError::Audio(format!("无法读取应用临时目录：{error}")))?
+            .join("voice-clone");
+        app.state::<SystemAudioCapture>()
+            .stop(session_id, &temp_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_system_audio_capture(app: AppHandle, session_id: u32) -> Result<(), ApiError> {
+    voice_clone_worker(move || app.state::<SystemAudioCapture>().cancel(session_id)).await
 }
 
 fn voice_clone_client(

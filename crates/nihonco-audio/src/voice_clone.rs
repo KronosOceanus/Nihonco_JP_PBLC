@@ -18,6 +18,7 @@ const CUSTOMIZATION_PATH: &str = "/api/v1/services/audio/tts/customization";
 const DEFAULT_TARGET_MODEL: &str = "qwen-audio-3.1-tts-flash";
 const MAX_AUDIO_BYTES: u32 = 7 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+const TOKEN_PLAN_ERROR: &str = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（例如您的业务空间通用地址 https://llm-xxx.cn-beijing.maas.aliyuncs.com/...）和百炼通用 API Key。";
 
 pub struct VoiceCloneClient {
     client: Client,
@@ -25,9 +26,40 @@ pub struct VoiceCloneClient {
     api_key: String,
 }
 
+#[derive(Clone, Copy)]
+enum Enrollment {
+    QwenAudio,
+    Qwen3,
+}
+
+impl Enrollment {
+    fn for_target(target_model: &str) -> Self {
+        let model = target_model.trim().to_ascii_lowercase();
+        if model.starts_with("qwen-audio-") || model.starts_with("cosyvoice") {
+            Self::QwenAudio
+        } else {
+            Self::Qwen3
+        }
+    }
+
+    fn resolve_target(target_model: Option<&str>) -> &str {
+        target_model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(DEFAULT_TARGET_MODEL)
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::QwenAudio => "voice-enrollment",
+            Self::Qwen3 => "qwen-voice-enrollment",
+        }
+    }
+}
+
 impl VoiceCloneClient {
     pub fn new(base_url: &str, api_key: &str) -> CoreResult<Self> {
-        Self::with_endpoint(customization_endpoint(base_url), api_key)
+        Self::with_endpoint(customization_endpoint(base_url, api_key)?, api_key)
     }
 
     fn with_endpoint(endpoint: Url, api_key: &str) -> CoreResult<Self> {
@@ -57,20 +89,20 @@ impl VoiceCloneClient {
         preferred_name: &str,
         target_model: Option<&str>,
     ) -> CoreResult<ClonedVoiceDto> {
-        if !(1..=16).contains(&preferred_name.len())
+        let target_model = Enrollment::resolve_target(target_model);
+        let enrollment = Enrollment::for_target(target_model);
+        let (max_len, allow_underscore, name_error) = match enrollment {
+            Enrollment::QwenAudio => (10, false, "音色前缀须为 1–10 个英文字母或数字"),
+            Enrollment::Qwen3 => (16, true, "音色前缀须为 1–16 个英文字母、数字或下划线"),
+        };
+        if !(1..=max_len).contains(&preferred_name.len())
             || !preferred_name
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                .all(|byte| byte.is_ascii_alphanumeric() || (allow_underscore && byte == b'_'))
         {
-            return Err(CoreError::InvalidInput(
-                "音色前缀须为 1–16 个英文字母、数字或下划线".into(),
-            ));
+            return Err(CoreError::InvalidInput(name_error.into()));
         }
 
-        let target_model = target_model
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .unwrap_or(DEFAULT_TARGET_MODEL);
         let (file, mime, _) = open_sample(path)?;
         let mut bytes = Vec::new();
         file.take(u64::from(MAX_AUDIO_BYTES) + 1)
@@ -79,12 +111,18 @@ impl VoiceCloneClient {
         validate_sample_size(bytes.len() as u64)?;
         validate_sample_magic(mime, &bytes)?;
 
-        let response = self.request(json!({
-            "action": "create",
-            "target_model": target_model,
-            "preferred_name": preferred_name,
-            "audio": { "data": audio_data_uri(mime, &bytes) }
-        }))?;
+        let audio = audio_data_uri(mime, &bytes);
+        let input = match enrollment {
+            Enrollment::QwenAudio => json!({
+                "action": "create_voice", "target_model": target_model,
+                "prefix": preferred_name, "audio": audio,
+            }),
+            Enrollment::Qwen3 => json!({
+                "action": "create", "target_model": target_model,
+                "preferred_name": preferred_name, "audio": { "data": audio },
+            }),
+        };
+        let response = self.request(enrollment, input)?;
         let mut voice = parse_voice(&response["output"])
             .ok_or_else(|| CoreError::Tts("百炼未返回复刻音色 ID".into()))?;
         voice
@@ -93,12 +131,20 @@ impl VoiceCloneClient {
         Ok(voice)
     }
 
-    pub fn list(&self) -> CoreResult<Vec<ClonedVoiceDto>> {
-        let response = self.request(json!({
-            "action": "list",
-            "page_size": 50,
-            "page_index": 0
-        }))?;
+    pub fn list(&self, target_model: Option<&str>) -> CoreResult<Vec<ClonedVoiceDto>> {
+        let enrollment = Enrollment::for_target(Enrollment::resolve_target(target_model));
+        let action = match enrollment {
+            Enrollment::QwenAudio => "list_voice",
+            Enrollment::Qwen3 => "list",
+        };
+        let response = self.request(
+            enrollment,
+            json!({
+                "action": action,
+                "page_size": 50,
+                "page_index": 0
+            }),
+        )?;
         let output = &response["output"];
         Ok(output["voice_list"]
             .as_array()
@@ -109,21 +155,26 @@ impl VoiceCloneClient {
             .collect())
     }
 
-    pub fn delete(&self, voice_id: &str) -> CoreResult<()> {
+    pub fn delete(&self, voice_id: &str, target_model: Option<&str>) -> CoreResult<()> {
         if voice_id.trim().is_empty() {
             return Err(CoreError::InvalidInput("音色 ID 不能为空".into()));
         }
-        self.request(json!({ "action": "delete", "voice": voice_id }))?;
+        let enrollment = Enrollment::for_target(target_model.unwrap_or(voice_id));
+        let input = match enrollment {
+            Enrollment::QwenAudio => json!({ "action": "delete_voice", "voice_id": voice_id }),
+            Enrollment::Qwen3 => json!({ "action": "delete", "voice": voice_id }),
+        };
+        self.request(enrollment, input)?;
         Ok(())
     }
 
-    fn request(&self, input: Value) -> CoreResult<Value> {
+    fn request(&self, enrollment: Enrollment, input: Value) -> CoreResult<Value> {
         let response = self
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.api_key)
             .header("Content-Type", "application/json")
-            .body(json!({ "model": "qwen-voice-enrollment", "input": input }).to_string())
+            .body(json!({ "model": enrollment.model(), "input": input }).to_string())
             .send()
             .map_err(|error| {
                 CoreError::Tts(if error.is_timeout() {
@@ -166,35 +217,63 @@ pub fn inspect_sample(path: &Path) -> CoreResult<VoiceCloneSampleDto> {
         .map_err(|_| CoreError::InvalidInput("无法读取参考音频".into()))?;
     validate_sample_magic(mime, &header)?;
     Ok(VoiceCloneSampleDto {
+        path: path.to_string_lossy().into_owned(),
         file_name: path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
         size_bytes,
+        duration_secs: None,
+        preview_data_uri: None,
     })
 }
 
-pub(crate) fn dashscope_origin(base_url: &str) -> Url {
-    if let Ok(url) = Url::parse(base_url.trim()) {
-        if matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some_and(|host| {
-                matches!(
-                    host,
-                    "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
-                ) || host.ends_with(".maas.aliyuncs.com")
-            })
-        {
-            // Strip the configured API path, credentials, query and fragment.
-            return Url::parse(&url.origin().ascii_serialization()).expect("HTTP origin is a URL");
-        }
+pub(crate) fn clone_origin(base_url: &str, api_key: &str) -> CoreResult<Url> {
+    let parsed = Url::parse(base_url.trim());
+    if api_key.trim().starts_with("sk-sp-")
+        || parsed.as_ref().is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url
+                    .host_str()
+                    .is_some_and(|host| host.starts_with("token-plan."))
+        })
+    {
+        return Err(CoreError::Config(TOKEN_PLAN_ERROR.into()));
     }
-    Url::parse("https://dashscope.aliyuncs.com").expect("valid default DashScope origin")
+    let url = parsed
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| {
+                    matches!(
+                        host,
+                        "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
+                    ) || host.ends_with(".maas.aliyuncs.com")
+                })
+        })
+        .ok_or_else(|| CoreError::Config("请填写有效的百炼通用地址或业务空间通用地址。".into()))?;
+    Ok(Url::parse(&url.origin().ascii_serialization()).expect("HTTP origin is a URL"))
 }
 
-fn customization_endpoint(base_url: &str) -> Url {
-    let mut endpoint = dashscope_origin(base_url);
+fn customization_endpoint(base_url: &str, api_key: &str) -> CoreResult<Url> {
+    let mut endpoint = clone_origin(base_url, api_key)?;
     endpoint.set_path(CUSTOMIZATION_PATH);
-    endpoint
+    Ok(endpoint)
+}
+
+pub(crate) fn is_cloned_voice(model: &str, voice: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let voice = voice.trim().to_ascii_lowercase();
+    // Bailian voice IDs encode the target model, prefix and unique ID.
+    model.starts_with("qwen3-tts-vc-")
+        || voice.starts_with("qwen-tts-vc-")
+        || voice.starts_with("qwen3-tts-vc-")
+        || (!model.is_empty()
+            && voice
+                .strip_prefix(&model)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .and_then(|suffix| suffix.split_once('-'))
+                .is_some_and(|(prefix, id)| !prefix.is_empty() && !id.is_empty()))
 }
 
 fn open_sample(path: &Path) -> CoreResult<(File, &'static str, u32)> {
@@ -249,7 +328,7 @@ fn validate_sample_magic(mime: &str, bytes: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
-fn audio_data_uri(mime: &str, bytes: &[u8]) -> String {
+pub(crate) fn audio_data_uri(mime: &str, bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut uri = String::with_capacity(32 + bytes.len().div_ceil(3) * 4);
     uri.push_str("data:");
@@ -430,19 +509,19 @@ mod tests {
         let info = inspect_sample(&sample.0).unwrap();
         assert!(info.file_name.ends_with(".WAV"));
         assert_eq!(info.size_bytes, 12);
-        let voice = client.create(&sample.0, "Test_123", None).unwrap();
+        let voice = client.create(&sample.0, "Test123", None).unwrap();
 
         assert_eq!(voice.voice_id, "voice-a");
         assert_eq!(voice.target_model.as_deref(), Some(DEFAULT_TARGET_MODEL));
         assert_eq!(
             request.join().unwrap(),
             json!({
-                "model": "qwen-voice-enrollment",
+                "model": "voice-enrollment",
                 "input": {
-                    "action": "create",
+                    "action": "create_voice",
                     "target_model": DEFAULT_TARGET_MODEL,
-                    "preferred_name": "Test_123",
-                    "audio": { "data": "data:audio/wav;base64,UklGRiQAAABXQVZF" }
+                    "prefix": "Test123",
+                    "audio": "data:audio/wav;base64,UklGRiQAAABXQVZF"
                 }
             })
         );
@@ -458,6 +537,8 @@ mod tests {
 
         assert_eq!(voice.voice_id, "voice-b");
         assert_eq!(voice.target_model.as_deref(), Some(model));
+        assert_eq!(sent["model"], "qwen-voice-enrollment");
+        assert_eq!(sent["input"]["action"], "create");
         assert_eq!(sent["input"]["target_model"], model);
         assert_eq!(
             sent["input"]["audio"]["data"],
@@ -477,7 +558,7 @@ mod tests {
                 ] }
             }),
         );
-        let voices = client.list().unwrap();
+        let voices = client.list(None).unwrap();
 
         assert_eq!(voices.len(), 2);
         assert_eq!(
@@ -496,8 +577,8 @@ mod tests {
         assert_eq!(
             request.join().unwrap(),
             json!({
-                "model": "qwen-voice-enrollment",
-                "input": { "action": "list", "page_size": 50, "page_index": 0 }
+                "model": "voice-enrollment",
+                "input": { "action": "list_voice", "page_size": 50, "page_index": 0 }
             })
         );
     }
@@ -505,13 +586,28 @@ mod tests {
     #[test]
     fn delete_sends_voice_and_handles_no_content() {
         let (client, request) = mock_server("204 No Content", Value::Null);
-        client.delete("voice-a").unwrap();
+        client.delete("voice-a", None).unwrap();
 
         assert_eq!(
             request.join().unwrap(),
             json!({
                 "model": "qwen-voice-enrollment",
                 "input": { "action": "delete", "voice": "voice-a" }
+            })
+        );
+    }
+
+    #[test]
+    fn deletes_qwen_audio_voice_using_its_target_model() {
+        let (client, request) = mock_server("200 OK", json!({"output": {}}));
+        client
+            .delete("voice-a", Some(DEFAULT_TARGET_MODEL))
+            .unwrap();
+        assert_eq!(
+            request.join().unwrap(),
+            json!({
+                "model": "voice-enrollment",
+                "input": { "action": "delete_voice", "voice_id": "voice-a" }
             })
         );
     }
@@ -593,7 +689,7 @@ mod tests {
         ] {
             let (client, request) =
                 mock_server(status, json!({ "code": code, "message": message }));
-            let error = client.list().unwrap_err().to_string();
+            let error = client.list(None).unwrap_err().to_string();
             request.join().unwrap();
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains(message), "{error}");
@@ -603,10 +699,13 @@ mod tests {
     #[test]
     fn derives_customization_endpoint_from_trusted_dashscope_origin() {
         for (base, origin) in [
-            ("", "https://dashscope.aliyuncs.com"),
             (
-                "https://api.openai.com/v1",
-                "https://dashscope.aliyuncs.com",
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
+            ),
+            (
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
             ),
             (
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -624,15 +723,42 @@ mod tests {
                 "https://user:pass@workspace.maas.aliyuncs.com/compatible-mode/v1",
                 "https://workspace.maas.aliyuncs.com",
             ),
-            (
-                "https://dashscope.aliyuncs.com.other.com/v1",
-                "https://dashscope.aliyuncs.com",
-            ),
         ] {
             assert_eq!(
-                customization_endpoint(base).as_str(),
+                customization_endpoint(base, API_KEY).unwrap().as_str(),
                 format!("{origin}{CUSTOMIZATION_PATH}")
             );
+        }
+    }
+
+    #[test]
+    fn token_plan_host_or_key_rejects_client_before_network_use() {
+        for (url, key) in [
+            (
+                " HTTPS://TOKEN-PLAN.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 ",
+                API_KEY,
+            ),
+            (
+                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
+                " sk-sp-test ",
+            ),
+            ("https://token-plan.example.com", ""),
+        ] {
+            let error = VoiceCloneClient::new(url, key)
+                .err()
+                .expect("must reject Token Plan");
+            assert!(matches!(error, CoreError::Config(ref message) if message == TOKEN_PLAN_ERROR));
+        }
+    }
+
+    #[test]
+    fn unrelated_or_invalid_origins_are_rejected() {
+        for url in [
+            "",
+            "https://api.openai.com/v1",
+            "https://dashscope.aliyuncs.com.other.com/v1",
+        ] {
+            assert!(VoiceCloneClient::new(url, API_KEY).is_err());
         }
     }
 }

@@ -12,6 +12,7 @@
 pub mod asr_cloud;
 pub mod asr_reazon;
 pub mod asr_whisper;
+pub mod loopback;
 pub mod mic;
 pub mod tokenizer;
 pub mod tts_cloud;

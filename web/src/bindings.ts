@@ -51,10 +51,13 @@ export const commands = {
 	 *  using the unsaved draft settings so users can audition voice/style/prosody before saving.
 	 */
 	previewTts: (tts: TtsConfig_Deserialize, sampleText: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_tts", { tts, sampleText }, options),
-	inspectVoiceCloneSample: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCloneSampleDto>("inspect_voice_clone_sample", { path }, options),
+	inspectVoiceCloneSample: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCloneSampleDto_Serialize>("inspect_voice_clone_sample", { path }, options),
 	createClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, path: string, preferredName: string, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize>("create_cloned_voice", { cloudBaseUrl, cloudApiKey, path, preferredName, targetModel }, options),
-	listClonedVoices: (cloudBaseUrl: string | null, cloudApiKey: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize[]>("list_cloned_voices", { cloudBaseUrl, cloudApiKey }, options),
-	deleteClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, voiceId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_cloned_voice", { cloudBaseUrl, cloudApiKey, voiceId }, options),
+	listClonedVoices: (cloudBaseUrl: string | null, cloudApiKey: string | null, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize[]>("list_cloned_voices", { cloudBaseUrl, cloudApiKey, targetModel }, options),
+	deleteClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, voiceId: string, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_cloned_voice", { cloudBaseUrl, cloudApiKey, voiceId, targetModel }, options),
+	startSystemAudioCapture: (options?: InvokeOptions) => __TAURI_INVOKE<number>("start_system_audio_capture", undefined, options),
+	stopSystemAudioCapture: (sessionId: number, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCloneSampleDto_Serialize>("stop_system_audio_capture", { sessionId }, options),
+	cancelSystemAudioCapture: (sessionId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_system_audio_capture", { sessionId }, options),
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
@@ -1490,9 +1493,24 @@ export type VocabSkill =
 "speak";
 
 /**  Metadata for a validated local reference recording. */
-export type VoiceCloneSampleDto = {
+export type VoiceCloneSampleDto = VoiceCloneSampleDto_Serialize | VoiceCloneSampleDto_Deserialize;
+
+/**  Metadata for a validated local reference recording. */
+export type VoiceCloneSampleDto_Deserialize = {
+	path: string,
 	fileName: string,
 	sizeBytes: number,
+	durationSecs?: number | null,
+	previewDataUri?: string | null,
+};
+
+/**  Metadata for a validated local reference recording. */
+export type VoiceCloneSampleDto_Serialize = {
+	path: string,
+	fileName: string,
+	sizeBytes: number,
+	durationSecs: number | null,
+	previewDataUri: string | null,
 };
 
 /**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */

@@ -62,6 +62,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::voice_clone::create_cloned_voice,
             commands::voice_clone::list_cloned_voices,
             commands::voice_clone::delete_cloned_voice,
+            commands::voice_clone::start_system_audio_capture,
+            commands::voice_clone::stop_system_audio_capture,
+            commands::voice_clone::cancel_system_audio_capture,
             commands::audio::resolve_tts_request,
             commands::audio::preload_tts,
             commands::audio::synthesize_tts,
@@ -155,6 +158,7 @@ pub fn run() {
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             app.manage(AppState::new(app)?);
+            app.manage(nihonco_audio::loopback::SystemAudioCapture::default());
             app.manage(shortcuts::Shortcuts::default());
             shortcuts::Shortcuts::init(app.handle())?;
             builder.mount_events(app);
