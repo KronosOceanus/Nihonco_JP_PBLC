@@ -313,6 +313,7 @@ impl AsrEngine for CloudAiAsrEngine {
                 start_ms: 0,
                 end_ms: duration_ms,
                 text: text.clone(),
+                intonation: None,
             }]
         };
 

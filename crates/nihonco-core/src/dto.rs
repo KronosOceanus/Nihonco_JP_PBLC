@@ -310,6 +310,8 @@ pub struct AsrConfig {
     pub provider_mode: AsrProviderMode,
     #[serde(default)]
     pub reazon_variant: ReazonModelVariant,
+    #[serde(default = "default_true")]
+    pub reazon_vad_enabled: bool,
     pub backend_preference: AsrBackendPreference,
     pub model_id: String,
     pub language: String,
@@ -327,6 +329,7 @@ impl Default for AsrConfig {
         Self {
             provider_mode: AsrProviderMode::default(),
             reazon_variant: ReazonModelVariant::default(),
+            reazon_vad_enabled: true,
             backend_preference: AsrBackendPreference::Auto,
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
@@ -1072,10 +1075,21 @@ pub struct AsrTranscribeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
+pub enum AsrIntonationHint {
+    Rising,
+    Emphatic,
+    VeryEmphatic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
 pub struct AsrSegment {
     pub start_ms: u32,
     pub end_ms: u32,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intonation: Option<AsrIntonationHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1471,10 +1485,12 @@ pub enum AssetKind {
     WhisperModel,
     ReazonSpeechModel,
     SherpaOnnxRuntime,
+    SileroVadModel,
     VoicevoxVvm,
     // Retained for deserializing legacy asset kinds.
     CudaPack,
     LinderaDict,
+    OpenJtalkDict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

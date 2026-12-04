@@ -6,7 +6,7 @@ use nihonco_core::dto::VoiceCloneSampleDto;
 use nihonco_core::{CoreError, CoreResult};
 
 #[cfg(any(windows, test))]
-const OUTPUT_RATE: u32 = 24_000;
+const MAX_OUTPUT_RATE: u32 = 48_000;
 #[cfg(any(windows, test))]
 const MAX_SECONDS: u32 = 25;
 
@@ -24,14 +24,21 @@ fn recording_wav(samples: &[f32], sample_rate: u32) -> CoreResult<(Vec<u8>, f32)
             "录制时间不足 3 秒，请重新录制 5–20 秒。".into(),
         ));
     }
-    let mono = crate::wav::resample_mono(samples, sample_rate, OUTPUT_RATE);
-    if !mono.iter().any(|sample| sample.abs() >= 1e-4) {
+    if !samples.iter().any(|sample| sample.abs() >= 1e-4) {
         return Err(CoreError::Audio(
             "未检测到电脑发声，请播放音频后重新录制。".into(),
         ));
     }
-    let seconds = mono.len() as f32 / OUTPUT_RATE as f32;
-    Ok((crate::wav::encode_wav_pcm16(&mono, OUTPUT_RATE), seconds))
+    let output_rate = sample_rate.min(MAX_OUTPUT_RATE);
+    let resampled;
+    let mono = if output_rate == sample_rate {
+        samples
+    } else {
+        resampled = crate::wav::resample_mono(samples, sample_rate, output_rate);
+        &resampled
+    };
+    let seconds = mono.len() as f32 / output_rate as f32;
+    Ok((crate::wav::encode_wav_pcm16(mono, output_rate), seconds))
 }
 
 #[cfg(windows)]
@@ -371,16 +378,25 @@ mod tests {
     }
 
     #[test]
-    fn resamples_and_encodes_mono_pcm16_at_24_khz() {
-        let (wav, seconds) = recording_wav(&vec![0.25; 48_000 * 3], 48_000).unwrap();
-        assert_eq!(seconds, 3.0);
-        assert_eq!(&wav[20..24], &[1, 0, 1, 0]);
-        assert_eq!(&wav[34..36], &16u16.to_le_bytes());
-        let decoded = crate::wav::decode_wav(&wav).unwrap();
-        assert_eq!(decoded.sample_rate, 24_000);
-        assert_eq!(decoded.channels, 1);
-        assert_eq!(decoded.samples.len(), 24_000 * 3);
-        assert!((decoded.samples[24_000] - 0.25).abs() < 1e-4);
+    fn keeps_native_rates_through_48_khz_and_caps_higher_rates() {
+        for (input_rate, output_rate) in [(44_100, 44_100), (48_000, 48_000), (96_000, 48_000)] {
+            let mut samples = vec![0.25; input_rate * 3];
+            samples[input_rate] = -0.5;
+            let (wav, seconds) = recording_wav(&samples, input_rate as u32).unwrap();
+            assert_eq!(seconds, 3.0);
+            assert_eq!(&wav[20..24], &[1, 0, 1, 0]);
+            assert_eq!(&wav[34..36], &16u16.to_le_bytes());
+            let decoded = crate::wav::decode_wav(&wav).unwrap();
+            assert_eq!(decoded.sample_rate, output_rate as u32);
+            assert_eq!(decoded.channels, 1);
+            assert_eq!(decoded.samples.len(), output_rate * 3);
+            if input_rate == output_rate {
+                assert_eq!(
+                    wav,
+                    crate::wav::encode_wav_pcm16(&samples, input_rate as u32)
+                );
+            }
+        }
     }
 
     #[test]
@@ -397,9 +413,9 @@ mod tests {
 
     #[test]
     fn caps_wav_at_25_seconds_below_upload_limit() {
-        let (wav, seconds) = recording_wav(&vec![0.25; 26 * 24_000], 24_000).unwrap();
+        let (wav, seconds) = recording_wav(&vec![0.25; 26 * 48_000], 48_000).unwrap();
         assert_eq!(seconds, 25.0);
-        assert_eq!(wav.len(), 44 + 25 * 24_000 * 2);
+        assert_eq!(wav.len(), 44 + 25 * 48_000 * 2);
     }
 
     #[cfg(windows)]
@@ -474,13 +490,15 @@ mod tests {
             .expect("save actual loopback audio");
         tone.pause().unwrap();
         let wav = crate::wav::decode_wav(&std::fs::read(&sample.path).unwrap()).unwrap();
-        assert_eq!((wav.sample_rate, wav.channels), (OUTPUT_RATE, 1));
+        let output_rate = config.sample_rate.0.min(MAX_OUTPUT_RATE);
+        assert_eq!((wav.sample_rate, wav.channels), (output_rate, 1));
         assert!(sample.duration_secs.unwrap() >= 4.0);
         assert!(sample
             .preview_data_uri
             .unwrap()
             .starts_with("data:audio/wav;base64,"));
-        let crossings = wav.samples[24_000..48_000]
+        let second = output_rate as usize;
+        let crossings = wav.samples[second..2 * second]
             .windows(2)
             .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
             .count();
@@ -519,7 +537,7 @@ mod tests {
             .stop(id, temp.path())
             .expect("collect automatically stopped recording");
         assert_eq!(capped.duration_secs, Some(25.0));
-        assert_eq!(capped.size_bytes, 1_200_044);
+        assert_eq!(capped.size_bytes, 44 + 25 * output_rate * 2);
         assert!(mic.status().unwrap().stream_open);
         eprintln!(
             "Automatic stop: exactly 25.00 s, {} bytes; microphone still open.",

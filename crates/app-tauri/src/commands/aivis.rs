@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use nihonco_core::dto::AivisConfig;
+use crate::window;
+use nihonco_core::dto::{AivisConfig, AppConfig};
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use serde::Serialize;
 use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
@@ -21,8 +22,15 @@ pub(crate) fn get_aivis_status(state: State<'_, AppState>) -> AivisStatus {
 pub(crate) async fn start_aivis_engine(
     app: AppHandle,
     config: AivisConfig,
+    warmup_speaker_id: Option<u32>,
 ) -> Result<AivisStatus, ApiError> {
-    worker(move || Ok(app.state::<AppState>().aivis.start(&config))).await
+    worker(move || {
+        Ok(app
+            .state::<AppState>()
+            .aivis
+            .start(&config, warmup_speaker_id))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -51,6 +59,46 @@ pub(crate) async fn pick_aivis_engine_directory(
                 Ok(directory.to_string_lossy().into_owned())
             })
             .transpose()
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_aivis_engine(
+    app: AppHandle,
+    clear_user_cache: bool,
+) -> Result<AppConfig, ApiError> {
+    worker(move || {
+        let roaming = app
+            .path()
+            .data_dir()
+            .map_err(|error| CoreError::Asset(error.to_string()))?;
+        let cfg = app
+            .state::<AppState>()
+            .delete_aivis_engine(&roaming, clear_user_cache)?;
+        let _ = app.emit(window::PET_CONFIG_UPDATED, ());
+        Ok(cfg)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn is_aivis_engine_managed(
+    app: AppHandle,
+    directory: String,
+) -> Result<bool, ApiError> {
+    worker(move || {
+        let base = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| CoreError::Asset(error.to_string()))?;
+        Ok(aivis_runtime::managed_engine_version(
+            &base.join("aivis-engine"),
+            Path::new(&directory),
+        )?
+        .is_some())
     })
     .await
 }

@@ -62,7 +62,7 @@ pub struct AppState {
     tts_idle_secs: Arc<AtomicU32>,
     tts_cache: Mutex<HashMap<String, TtsSynthesisResponse>>,
     voice_sample_cache: Mutex<()>,
-    tokenizer_ready: bool,
+    tokenizer_ready: AtomicBool,
 }
 
 impl AppState {
@@ -156,7 +156,7 @@ impl AppState {
             tts_idle_secs,
             tts_cache: Mutex::new(HashMap::new()),
             voice_sample_cache: Mutex::new(()),
-            tokenizer_ready,
+            tokenizer_ready: AtomicBool::new(tokenizer_ready),
         })
     }
 
@@ -249,8 +249,7 @@ impl AppState {
 
     pub fn health(&self) -> CoreResult<AppHealth> {
         let mut health = self.core.health()?;
-        health.tokenizer_ready =
-            self.tokenizer_ready || managed_ipadic_dir(&self.user_data.join("assets")).is_some();
+        health.tokenizer_ready = self.tokenizer_ready.load(Ordering::Relaxed);
         Ok(health)
     }
 
@@ -350,18 +349,34 @@ impl AppState {
         Ok(summary)
     }
 
+    pub(crate) fn set_pet_visible(&self, visible: bool) -> CoreResult<()> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        self.aivis
+            .set_pet_visible(visible, &self.core.get_config()?.tts);
+        Ok(())
+    }
+
+    pub(crate) fn check_tts_ready(&self, tts: &TtsConfig) -> CoreResult<()> {
+        if self.aivis.is_starting_for_tts(tts) {
+            return Err(CoreError::TtsStarting);
+        }
+        Ok(())
+    }
+
     /// Synthesizes TTS audio, transparently serving fixed phrases (such as the 13 touch reactions)
     /// from an in-memory + on-disk cache keyed by TTS engine configuration signature + text + parameters.
     pub(crate) fn synthesize_tts_cached(
         &self,
         req: &TtsRequest,
     ) -> CoreResult<TtsSynthesisResponse> {
-        if !req.use_cache {
-            return self.core.synthesize_tts(req);
-        }
         // Config and engine are published together under config_write.
         let config_guard = self.config_write.lock().map_err(config_lock_error)?;
         let cfg = self.core.get_config()?;
+        self.check_tts_ready(&cfg.tts)?;
+        if !req.use_cache {
+            drop(config_guard);
+            return self.core.synthesize_tts(req);
+        }
         let engine_id = self.core.health()?.tts_engine_id;
         let generation = TTS_CACHE_GENERATION.load(Ordering::Relaxed);
         let cache_key = tts_cache_key(&cfg.tts, &cfg.llm.base_url, &engine_id, req);
@@ -463,9 +478,12 @@ impl AppState {
         match kind {
             AssetKind::WhisperModel
             | AssetKind::ReazonSpeechModel
-            | AssetKind::SherpaOnnxRuntime => self.user_data.join("models"),
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel => self.user_data.join("models"),
             AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
-            AssetKind::CudaPack | AssetKind::LinderaDict => self.user_data.join("assets"),
+            AssetKind::CudaPack | AssetKind::LinderaDict | AssetKind::OpenJtalkDict => {
+                self.user_data.join("assets")
+            }
         }
     }
 
@@ -480,8 +498,9 @@ impl AppState {
             if kind == AssetKind::LinderaDict {
                 let mut item = definition.manifest;
                 let installed = managed_ipadic_dir(&dir).or_else(|| {
-                    self.tokenizer_ready
-                        .then(|| self.runtime_root.join("lindera-ipadic"))
+                    let fallback = self.runtime_root.join("lindera-ipadic");
+                    (self.tokenizer_ready.load(Ordering::Relaxed) && fallback.is_dir())
+                        .then_some(fallback)
                 });
                 item.status = if installed.is_some() {
                     AssetStatus::Installed
@@ -489,6 +508,20 @@ impl AppState {
                     AssetStatus::NotInstalled
                 };
                 item.local_path = installed.map(|path| path.to_string_lossy().into_owned());
+                items.push(item);
+                continue;
+            }
+            if kind == AssetKind::OpenJtalkDict {
+                let mut item = definition.manifest;
+                let path = dir.join(OPEN_JTALK_DIR);
+                item.status = if open_jtalk_installed(&path) {
+                    AssetStatus::Installed
+                } else if path.exists() {
+                    AssetStatus::Error
+                } else {
+                    AssetStatus::NotInstalled
+                };
+                item.local_path = Some(path.to_string_lossy().into_owned());
                 items.push(item);
                 continue;
             }
@@ -520,9 +553,54 @@ impl AppState {
         let previous = managed_ipadic_dir(&root);
         let tokenizer = install_ipadic_archive(archive, &root, cancelled)?;
         self.core.set_tokenizer(Arc::new(tokenizer))?;
+        self.tokenizer_ready.store(true, Ordering::Relaxed);
         if let Some(previous) = previous {
             // An in-flight tokenizer can still have files mapped on Windows.
             let _ = fs::remove_dir_all(previous);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_open_jtalk(
+        &self,
+        archive: &Path,
+        cancelled: &AtomicBool,
+    ) -> CoreResult<()> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let directory = self.asset_destination(AssetKind::OpenJtalkDict);
+        let target = directory.join(OPEN_JTALK_DIR);
+        if open_jtalk_installed(&target) {
+            return Ok(());
+        }
+        checked_managed_removal(&self.user_data, &target)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".open-jtalk-")
+            .tempdir_in(directory)?;
+        let files = stage.path().join(OPEN_JTALK_DIR);
+        fs::create_dir(&files)?;
+        for name in OPEN_JTALK_FILES {
+            let member = format!("{OPEN_JTALK_DIR}/{name}");
+            stream_dictionary_tar(archive, Some(&member), |output| {
+                write_dictionary_file(output, &files.join(name), cancelled)
+            })?;
+        }
+        check_ipadic_cancelled(cancelled)?;
+        let previous = stage.path().join("previous");
+        let replacing = target.exists();
+        if replacing {
+            fs::rename(&target, &previous)?;
+        }
+        if let Err(error) = fs::rename(files, &target) {
+            if replacing {
+                if let Err(restore) = fs::rename(&previous, &target) {
+                    let backup = stage.keep();
+                    return Err(CoreError::Asset(format!(
+                        "词典安装失败：{error}，恢复失败：{restore}。旧文件保留在 {}",
+                        backup.display()
+                    )));
+                }
+            }
+            return Err(error.into());
         }
         Ok(())
     }
@@ -538,7 +616,7 @@ impl AppState {
     fn begin_asset_operation(&self, id: String, cancellable: bool) -> CoreResult<AssetDownload> {
         let mut downloads = self.downloads.lock().map_err(asset_lock_error)?;
         let Entry::Vacant(entry) = downloads.entry(id.clone()) else {
-            return Err(CoreError::Asset(format!("资源正在下载或导入：{id}")));
+            return Err(CoreError::Asset("该资源正在下载或导入中，请先取消".into()));
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         entry.insert(cancellable.then(|| cancelled.clone()));
@@ -579,6 +657,147 @@ impl AppState {
         )
     }
 
+    pub(crate) fn delete_asset(&self, definition: &AssetDefinition) -> CoreResult<AppConfig> {
+        let asset = &definition.manifest;
+        if asset.kind == AssetKind::VoicevoxVvm {
+            return self.delete_voicevox_pack(definition);
+        }
+        let _operation = self.begin_asset_operation(asset.id.clone(), false)?;
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        let root = self.asset_destination(asset.kind);
+        let name = asset
+            .local_path
+            .as_deref()
+            .ok_or_else(|| CoreError::Asset("资源缺少托管文件名".into()))?;
+        let managed_file = |path: &Path| checked_managed_removal(&self.user_data, path);
+        match asset.kind {
+            AssetKind::OpenJtalkDict => {
+                let directory = root.join(OPEN_JTALK_DIR);
+                if !managed_file(&directory)? {
+                    return Err(CoreError::NotFound("Nihonco 托管目录内没有此词典".into()));
+                }
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+                    self.core.set_tts_engine(Arc::new(MockTtsEngine))?;
+                    self.invalidate_tts_cache();
+                }
+                let removal = remove_resource_path(&directory);
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+                    if let Ok(engine) = self.open_builtin_tts_engine() {
+                        self.core.set_tts_engine(engine)?;
+                    }
+                }
+                removal?;
+            }
+            AssetKind::LinderaDict => {
+                let marker = root.join(IPADIC_ACTIVE);
+                managed_file(&marker)?;
+                let directory = managed_ipadic_dir(&root).ok_or_else(|| {
+                    CoreError::NotFound("Nihonco 托管目录内没有已安装的 IPADIC 词典".into())
+                })?;
+                managed_file(&directory)?;
+                let previous = self.core.replace_tokenizer(Arc::new(MockTokenizer))?;
+                // Older tasks can still have an Arc to the mmap-backed tokenizer.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Arc::strong_count(&previous) > 1 {
+                    if Instant::now() >= deadline {
+                        self.core.set_tokenizer(previous)?;
+                        return Err(CoreError::Asset("词典仍在使用中，请稍后重试删除".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(previous);
+                self.tokenizer_ready.store(false, Ordering::Relaxed);
+                if let Err(error) = remove_resource_path(&directory) {
+                    if let Ok(tokenizer) = open_lindera(&root, &self.runtime_root) {
+                        self.core.set_tokenizer(Arc::new(tokenizer))?;
+                        self.tokenizer_ready.store(true, Ordering::Relaxed);
+                    }
+                    return Err(error);
+                }
+                remove_if_present(&marker)?;
+            }
+            AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel
+            | AssetKind::WhisperModel => {
+                let mut paths = vec![root.join(name)];
+                if let Some(directory) = assets::asr_archive_dir(asset.kind) {
+                    paths.push(root.join(directory));
+                }
+                if asset.kind == AssetKind::ReazonSpeechModel {
+                    let (variant, other) = if asset.id == ReazonModelVariant::Int8.asset_id() {
+                        (ReazonModelVariant::Int8, ReazonModelVariant::Fp32)
+                    } else {
+                        (ReazonModelVariant::Fp32, ReazonModelVariant::Int8)
+                    };
+                    let legacy = root.join(assets::REAZON_MODEL_DIR);
+                    let [encoder, decoder, joiner, tokens] =
+                        assets::reazon_model_filenames(variant);
+                    let model_files = [encoder, decoder, joiner].map(|name| legacy.join(name));
+                    if model_files
+                        .iter()
+                        .any(|file| fs::symlink_metadata(file).is_ok())
+                    {
+                        paths.extend(model_files);
+                        let [encoder, decoder, joiner, _] = assets::reazon_model_filenames(other);
+                        if ![encoder, decoder, joiner]
+                            .iter()
+                            .any(|name| fs::symlink_metadata(legacy.join(name)).is_ok())
+                        {
+                            paths.push(legacy.join(tokens));
+                        }
+                    }
+                }
+                let mut exists = false;
+                for path in &paths {
+                    exists |= managed_file(path)?;
+                }
+                if !exists {
+                    return Err(CoreError::NotFound("Nihonco 托管目录内没有此资源".into()));
+                }
+                self.core.set_asr_engine(Arc::new(MockAsrEngine))?;
+                let removal = paths.iter().try_for_each(|path| remove_resource_path(path));
+                let reload = self.reload_asr_after_removal(&mut cfg);
+                removal?;
+                reload?;
+            }
+            _ => return Err(CoreError::InvalidInput("此资源无法从资源中心删除".into())),
+        }
+        Ok(cfg)
+    }
+
+    fn reload_asr_after_removal(&self, cfg: &mut AppConfig) -> CoreResult<()> {
+        let mut next = cfg.asr.clone();
+        if next.provider_mode == AsrProviderMode::ReazonSpeechLocal
+            && !reazon_assets_installed(&self.user_data, next.reazon_variant)
+        {
+            let other = match next.reazon_variant {
+                ReazonModelVariant::Int8 => ReazonModelVariant::Fp32,
+                ReazonModelVariant::Fp32 => ReazonModelVariant::Int8,
+            };
+            if reazon_assets_installed(&self.user_data, other) {
+                next.reazon_variant = other;
+            }
+        }
+        match open_asr(&self.runtime_root, &self.user_data, &next, &cfg.llm) {
+            Ok(engine) => {
+                self.core.set_asr_engine(engine)?;
+                if next.reazon_variant != cfg.asr.reazon_variant {
+                    cfg.asr = next;
+                    config::save(&self.config_path, cfg)?;
+                    self.core.update_config(cfg.clone())?;
+                }
+            }
+            Err(error) => {
+                warn_mock("ASR", &error);
+                self.core
+                    .set_asr_engine(Arc::new(UnavailableAsr::new(next.provider_mode, error)))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn delete_voicevox_pack(
         &self,
         definition: &AssetDefinition,
@@ -603,8 +822,15 @@ impl AppState {
         let dir = self.asset_destination(AssetKind::VoicevoxVvm);
         let pack = dir.join(name);
         let staged = dir.join(format!("{name}.delete.part"));
-        remove_if_present(&dir.join(format!("{name}.part")))?;
-        remove_if_present(&dir.join(format!("{name}.import.part")))?;
+        checked_managed_removal(&self.user_data, &pack)?;
+        checked_managed_removal(&self.user_data, &staged)?;
+        for path in [
+            dir.join(format!("{name}.part")),
+            dir.join(format!("{name}.import.part")),
+        ] {
+            checked_managed_removal(&self.user_data, &path)?;
+            remove_if_present(&path)?;
+        }
         if !pack.is_file() {
             return Err(CoreError::NotFound(format!("语音包 {name} 尚未下载")));
         }
@@ -686,7 +912,9 @@ impl AppState {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {
-            AssetKind::ReazonSpeechModel | AssetKind::SherpaOnnxRuntime
+            AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel
                 if cfg.asr.provider_mode == AsrProviderMode::ReazonSpeechLocal =>
             {
                 match open_asr(&self.runtime_root, &self.user_data, &cfg.asr, &cfg.llm) {
@@ -709,7 +937,9 @@ impl AppState {
                     cfg.asr.backend_preference,
                 )?))
             }
-            AssetKind::VoicevoxVvm if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin => {
+            AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin =>
+            {
                 let engine = open_voicevox(
                     &self.runtime_root,
                     &self.user_data,
@@ -775,6 +1005,26 @@ impl AppState {
         Ok(rates)
     }
 
+    pub(crate) fn delete_aivis_engine(
+        &self,
+        roaming: &Path,
+        clear_user_cache: bool,
+    ) -> CoreResult<AppConfig> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        self.aivis.uninstall(
+            &self.user_data.join("aivis-engine"),
+            roaming,
+            cfg.tts.aivis.engine_dir.as_deref().map(Path::new),
+            clear_user_cache,
+        )?;
+        cfg.tts.aivis.engine_dir = None;
+        cfg.tts.aivis.auto_start = false;
+        config::save(&self.config_path, &cfg)?;
+        self.invalidate_tts_cache();
+        self.core.update_config(cfg)
+    }
+
     pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
         let config = self.write_config(|current| match scope {
             None => {
@@ -793,6 +1043,10 @@ impl AppState {
             }
             Some("tts") => {
                 current.tts = next.tts;
+                Ok(())
+            }
+            Some("aivisDirectory") => {
+                current.tts.aivis.engine_dir = next.tts.aivis.engine_dir;
                 Ok(())
             }
             Some("voice") => {
@@ -816,6 +1070,7 @@ impl AppState {
                 current.tts.cloud_voice = next.tts.cloud_voice;
                 current.asr.provider_mode = next.asr.provider_mode;
                 current.asr.reazon_variant = next.asr.reazon_variant;
+                current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
                 current.asr.backend_preference = next.asr.backend_preference;
                 current.asr.language = next.asr.language;
                 current.asr.hotwords = next.asr.hotwords;
@@ -1040,7 +1295,9 @@ impl AppState {
                 }
             }
             AsrProviderMode::ReazonSpeechLocal
-                if switching_mode || current.reazon_variant != next.reazon_variant =>
+                if switching_mode
+                    || current.reazon_variant != next.reazon_variant
+                    || current.reazon_vad_enabled != next.reazon_vad_enabled =>
             {
                 match open_asr(&self.runtime_root, &self.user_data, next, llm) {
                     Ok(engine) => engine,
@@ -1142,6 +1399,49 @@ fn clear_partial_files(
     Ok(())
 }
 
+pub(crate) fn checked_managed_removal(base: &Path, path: &Path) -> CoreResult<bool> {
+    let invalid = || CoreError::Asset("拒绝删除托管目录之外或经过链接的资源".into());
+    let relative = path.strip_prefix(base).map_err(|_| invalid())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let mut current = base.to_path_buf();
+    let mut components = relative.components().peekable();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata)
+                if is_link(&metadata) || (components.peek().is_some() && !metadata.is_dir()) =>
+            {
+                return Err(invalid())
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        match components.next() {
+            Some(std::path::Component::Normal(name)) => current.push(name),
+            Some(_) => return Err(invalid()),
+            None => return Ok(true),
+        }
+    }
+}
+
+pub(crate) fn remove_resource_path(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_link(&metadata) => {
+            Err(CoreError::Asset("拒绝删除已被替换为链接的资源".into()))
+        }
+        Ok(metadata) if metadata.is_dir() => Ok(fs::remove_dir_all(path)?),
+        Ok(_) => Ok(fs::remove_file(path)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn remove_if_present(path: &Path) -> CoreResult<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1182,6 +1482,28 @@ impl Drop for AssetDownload {
 
 fn asset_lock_error(error: impl std::fmt::Display) -> CoreError {
     CoreError::Asset(format!("locking asset downloads: {error}"))
+}
+
+const OPEN_JTALK_DIR: &str = "open_jtalk_dic_utf_8-1.11";
+const OPEN_JTALK_FILES: [&str; 9] = [
+    "char.bin",
+    "COPYING",
+    "left-id.def",
+    "matrix.bin",
+    "pos-id.def",
+    "rewrite.def",
+    "right-id.def",
+    "sys.dic",
+    "unk.dic",
+];
+
+fn open_jtalk_installed(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata))
+        && OPEN_JTALK_FILES.iter().all(|name| {
+            fs::symlink_metadata(path.join(name)).is_ok_and(|metadata| {
+                metadata.is_file() && !is_link(&metadata) && metadata.len() > 0
+            })
+        })
 }
 
 const IPADIC_FILES: [&str; 9] = [
@@ -1253,7 +1575,7 @@ fn install_ipadic_archive(
             .collect::<Vec<_>>();
         for (index, name) in ipadic_members(&entries)? {
             let entry = zip.by_index(*index).map_err(ipadic_zip_error)?;
-            write_ipadic_file(entry, &staging.path().join(name), cancelled)?;
+            write_dictionary_file(entry, &staging.path().join(name), cancelled)?;
         }
     }
 
@@ -1313,7 +1635,11 @@ fn check_ipadic_cancelled(cancelled: &AtomicBool) -> CoreResult<()> {
     Ok(())
 }
 
-fn write_ipadic_file(mut input: impl Read, path: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+fn write_dictionary_file(
+    mut input: impl Read,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<()> {
     const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
     let mut output = fs::File::options()
         .create_new(true)
@@ -1329,12 +1655,12 @@ fn write_ipadic_file(mut input: impl Read, path: &Path, cancelled: &AtomicBool) 
         }
         written += count as u64;
         if written > MAX_FILE_BYTES {
-            return Err(CoreError::Asset("IPADIC 词典文件过大".into()));
+            return Err(CoreError::Asset("词典文件过大".into()));
         }
         output.write_all(&buffer[..count])?;
     }
     if written == 0 {
-        return Err(CoreError::Asset("IPADIC 词典文件为空".into()));
+        return Err(CoreError::Asset("词典文件为空".into()));
     }
     output.sync_all()?;
     Ok(())
@@ -1346,7 +1672,7 @@ fn extract_ipadic_tar(
     cancelled: &AtomicBool,
 ) -> CoreResult<()> {
     // Only stream explicitly selected members. The system tar never writes file paths.
-    let listing = stream_ipadic_tar(archive, None, |output| {
+    let listing = stream_dictionary_tar(archive, None, |output| {
         const LIMIT: u64 = 1024 * 1024;
         let mut listing = String::new();
         output.take(LIMIT + 1).read_to_string(&mut listing)?;
@@ -1374,14 +1700,14 @@ fn extract_ipadic_tar(
         .collect::<Vec<_>>();
     for (member, name) in ipadic_members(&entries)? {
         check_ipadic_cancelled(cancelled)?;
-        stream_ipadic_tar(archive, Some(member), |output| {
-            write_ipadic_file(output, &destination.join(name), cancelled)
+        stream_dictionary_tar(archive, Some(member), |output| {
+            write_dictionary_file(output, &destination.join(name), cancelled)
         })?;
     }
     Ok(())
 }
 
-fn stream_ipadic_tar<T>(
+fn stream_dictionary_tar<T>(
     archive: &Path,
     member: Option<&str>,
     consume: impl FnOnce(std::process::ChildStdout) -> CoreResult<T>,
@@ -1408,7 +1734,7 @@ fn stream_ipadic_tar<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| CoreError::Asset(format!("无法启动系统 tar 来导入 IPADIC：{error}")))?;
+        .map_err(|error| CoreError::Asset(format!("无法启动系统 tar 来导入词典：{error}")))?;
     let output = child.stdout.take().expect("stdout configured as a pipe");
     let result = consume(output);
     if result.is_err() {
@@ -1417,9 +1743,7 @@ fn stream_ipadic_tar<T>(
     let status = child.wait()?;
     let value = result?;
     if !status.success() {
-        return Err(CoreError::Asset(format!(
-            "无法读取 IPADIC .tar.gz：{status}"
-        )));
+        return Err(CoreError::Asset(format!("无法读取词典 .tar.gz：{status}")));
     }
     Ok(value)
 }
@@ -1632,10 +1956,23 @@ fn open_asr(
                 ));
             }
             let (model, runtime) = reazon_dirs(data_dir, asr.reazon_variant);
+            let vad = if asr.reazon_vad_enabled {
+                let definitions = assets::asr_asset_definitions();
+                let definition = definitions
+                    .iter()
+                    .find(|entry| entry.manifest.kind == AssetKind::SileroVadModel);
+                definition
+                    .and_then(|entry| scan_asset(data_dir.join("models"), entry).ok())
+                    .filter(|asset| asset.status == AssetStatus::Installed)
+                    .and_then(|asset| asset.local_path.map(PathBuf::from))
+            } else {
+                None
+            };
             Ok(Arc::new(ReazonSpeechEngine::new(
                 &model,
                 &runtime,
                 asr.reazon_variant,
+                vad.as_deref(),
             )?))
         }
         AsrProviderMode::CloudAi => Ok(Arc::new(open_cloud_asr(asr, llm)?)),
@@ -1742,6 +2079,14 @@ fn open_voicevox(
 ) -> CoreResult<Arc<IdleVoicevox>> {
     let mut config = VoicevoxConfig::from_runtime_root(root.join("voicevox"));
     config.vvm_dir = select_vvm_dir(config.vvm_dir, user_vvm_dir(user_data))?;
+    let managed_dict = user_data.join("assets").join(OPEN_JTALK_DIR);
+    if open_jtalk_installed(&managed_dict) {
+        config.open_jtalk_dict_dir = managed_dict;
+    } else if !config.open_jtalk_dict_dir.is_dir() {
+        return Err(CoreError::Tts(
+            "请在资源中心安装 VOICEVOX 日语读音词典（Open JTalk）。".into(),
+        ));
+    }
     let engine = VoicevoxCoreEngine::new(config)?;
 
     let tts = Arc::new(IdleVoicevox {

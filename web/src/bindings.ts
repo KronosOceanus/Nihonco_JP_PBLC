@@ -35,8 +35,10 @@ export const commands = {
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
 	beginBubbleDrag: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("begin_bubble_drag", undefined, options),
 	getAivisStatus: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("get_aivis_status", undefined, options),
-	startAivisEngine: (config: AivisConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("start_aivis_engine", { config }, options),
+	startAivisEngine: (config: AivisConfig_Deserialize, warmupSpeakerId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("start_aivis_engine", { config, warmupSpeakerId }, options),
 	stopAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("stop_aivis_engine", undefined, options),
+	deleteAivisEngine: (clearUserCache: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_aivis_engine", { clearUserCache }, options),
+	isAivisEngineManaged: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("is_aivis_engine_managed", { directory }, options),
 	pickAivisEngineDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_engine_directory", undefined, options),
 	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AivmxImport>("import_aivmx", { externalUrl, path }, options),
 	downloadAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", undefined, options),
@@ -94,6 +96,7 @@ export const commands = {
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
 	deleteVoicevoxPack: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_voicevox_pack", { assetId }, options),
+	deleteAsset: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_asset", { assetId }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
 	importDroppedResources: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<DroppedImportReport_Serialize>("import_dropped_resources", { paths }, options),
@@ -253,6 +256,7 @@ export type AsrConfig = AsrConfig_Serialize | AsrConfig_Deserialize;
 export type AsrConfig_Deserialize = {
 	providerMode?: AsrProviderMode,
 	reazonVariant?: ReazonModelVariant,
+	reazonVadEnabled?: boolean,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -265,6 +269,7 @@ export type AsrConfig_Deserialize = {
 export type AsrConfig_Serialize = {
 	providerMode: AsrProviderMode,
 	reazonVariant: ReazonModelVariant,
+	reazonVadEnabled: boolean,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -273,6 +278,8 @@ export type AsrConfig_Serialize = {
 	cloudApiKey: string | null,
 	cloudModel: string | null,
 };
+
+export type AsrIntonationHint = "rising" | "emphatic" | "veryEmphatic";
 
 export type AsrOptions = AsrOptions_Serialize | AsrOptions_Deserialize;
 
@@ -296,22 +303,32 @@ export type AsrResult = AsrResult_Serialize | AsrResult_Deserialize;
 
 export type AsrResult_Deserialize = {
 	text: string,
-	segments: AsrSegment[],
+	segments: AsrSegment_Deserialize[],
 	backend: AsrBackendInfo_Deserialize,
 	elapsedMs: number,
 };
 
 export type AsrResult_Serialize = {
 	text: string,
-	segments: AsrSegment[],
+	segments: AsrSegment_Serialize[],
 	backend: AsrBackendInfo_Serialize,
 	elapsedMs: number,
 };
 
-export type AsrSegment = {
+export type AsrSegment = AsrSegment_Serialize | AsrSegment_Deserialize;
+
+export type AsrSegment_Deserialize = {
 	startMs: number,
 	endMs: number,
 	text: string,
+	intonation?: AsrIntonationHint | null,
+};
+
+export type AsrSegment_Serialize = {
+	startMs: number,
+	endMs: number,
+	text: string,
+	intonation?: AsrIntonationHint,
 };
 
 /**  Study-specific ASR post-processing and language-locking mode. */
@@ -350,7 +367,7 @@ export type AsrTranscribeRequest_Serialize = {
 	options: AsrOptions_Serialize,
 };
 
-export type AssetKind = "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "voicevoxVvm" | "cudaPack" | "linderaDict";
+export type AssetKind = "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "openJtalkDict";
 
 export type AssetManifestItem = AssetManifestItem_Serialize | AssetManifestItem_Deserialize;
 

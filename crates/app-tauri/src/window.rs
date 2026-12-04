@@ -189,6 +189,9 @@ pub fn show_pet(app: &AppHandle) -> tauri::Result<()> {
     pet.unminimize()?;
     pet.show()?;
     pet.set_focus()?;
+    app.state::<AppState>()
+        .set_pet_visible(true)
+        .map_err(io::Error::other)?;
     sync_bubble_visibility_with_pet(app, true)
 }
 
@@ -199,6 +202,9 @@ pub fn reveal_pet(app: &AppHandle) -> tauri::Result<()> {
     }
     if !pet.is_visible()? {
         pet.show()?;
+        app.state::<AppState>()
+            .set_pet_visible(true)
+            .map_err(io::Error::other)?;
     }
     sync_bubble_visibility_with_pet(app, true)
 }
@@ -206,7 +212,11 @@ pub fn reveal_pet(app: &AppHandle) -> tauri::Result<()> {
 pub fn hide_pet(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
     let _ = sync_bubble_visibility_with_pet(app, false);
-    pet.hide()
+    pet.hide()?;
+    app.state::<AppState>()
+        .set_pet_visible(false)
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
@@ -1008,8 +1018,7 @@ fn remember_geometry(
             if let Err(err) = event_writer.flush(&window) {
                 eprintln!("Could not record pet geometry: {err}");
             }
-            let _ = sync_bubble_visibility_with_pet(&app, false);
-            if let Err(err) = window.hide() {
+            if let Err(err) = hide_pet(&app) {
                 eprintln!("Could not hide the pet window: {err}");
             }
         }

@@ -48,6 +48,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::aivis::get_aivis_status,
             commands::aivis::start_aivis_engine,
             commands::aivis::stop_aivis_engine,
+            commands::aivis::delete_aivis_engine,
+            commands::aivis::is_aivis_engine_managed,
             commands::aivis::pick_aivis_engine_directory,
             commands::aivis::import_aivmx,
             commands::aivis::download_aivis_engine,
@@ -101,6 +103,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::assets::list_asset_manifest,
             commands::assets::download_asset,
             commands::assets::delete_voicevox_pack,
+            commands::assets::delete_asset,
             commands::assets::cancel_asset_download,
             commands::assets::import_local_asset,
             commands::assets::import_dropped_resources,
@@ -167,7 +170,7 @@ pub fn run() {
                 .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
             let state = app.state::<AppState>();
-            state.aivis.reconcile(None, &state.core.get_config()?.tts);
+            state.set_pet_visible(true)?;
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -9,8 +9,8 @@ use base64::Engine as _;
 use crate::assets;
 use crate::data::StaticData;
 use crate::dto::{
-    AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult,
-    AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest,
+    AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions,
+    AsrResult, AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest,
     ChatTurnResponse, CompanionMode, JpReadingAssistMode, ListModelsRequest, ListModelsResponse,
     LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
     PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
@@ -146,6 +146,7 @@ impl AsrEngine for MockAsrEngine {
                 start_ms: 0,
                 end_ms: duration_ms,
                 text: "こんにちは、今日も日本語を勉強しましょう。".to_string(),
+                intonation: None,
             }],
             backend: self.active_backend(),
             elapsed_ms: 5,
@@ -445,12 +446,18 @@ impl CoreService {
     }
 
     pub fn set_tokenizer(&self, tokenizer: Arc<dyn Tokenizer>) -> CoreResult<()> {
+        self.replace_tokenizer(tokenizer).map(drop)
+    }
+
+    pub fn replace_tokenizer(
+        &self,
+        tokenizer: Arc<dyn Tokenizer>,
+    ) -> CoreResult<Arc<dyn Tokenizer>> {
         let mut guard = self
             .tokenizer
             .write()
             .map_err(|e| CoreError::Tokenizer(e.to_string()))?;
-        *guard = tokenizer;
-        Ok(())
+        Ok(std::mem::replace(&mut *guard, tokenizer))
     }
 
     pub fn health(&self) -> CoreResult<AppHealth> {
@@ -575,12 +582,11 @@ impl CoreService {
             AsrStudyMode::None => {}
         }
 
-        let asr = self
+        let mut result = self
             .asr
             .read()
             .map_err(|e| CoreError::Asr(e.to_string()))?
-            .clone();
-        let mut result = asr.transcribe(&pcm_16k, &effective_opts)?;
+            .transcribe(&pcm_16k, &effective_opts)?;
 
         if effective_opts.study_mode == AsrStudyMode::JpKana {
             let trimmed = result.text.trim();
@@ -1347,9 +1353,6 @@ fn inspect_wav_header(wav: &[u8]) -> (u32, u32) {
 }
 
 fn punctuate_ja_asr_result(result: &mut AsrResult) {
-    if result.segments.len() <= 1 {
-        return;
-    }
     let mut joined = String::with_capacity(result.text.len() + result.segments.len() * 3);
     let mut remaining = result.text.as_str();
     let mut prev_end_ms: Option<u32> = None;
@@ -1358,18 +1361,13 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
         if piece.is_empty() {
             continue;
         }
-        let after_whitespace = remaining.trim_start();
-        let Some(after_piece) = after_whitespace.strip_prefix(piece) else {
+        let Some(after_piece) = remaining.trim_start().strip_prefix(piece) else {
             // Only insert punctuation where the segments align to the original transcript.
             return;
         };
         if let Some(prev_end) = prev_end_ms {
             let gap_ms = seg.start_ms.saturating_sub(prev_end);
-            let ends_punct = joined
-                .chars()
-                .next_back()
-                .is_some_and(|ch| "。！？!?、,…".contains(ch));
-            if !ends_punct {
+            if !ends_asr_punctuation(&joined) {
                 if gap_ms >= 650 {
                     joined.push('。');
                 } else if gap_ms >= 260 {
@@ -1379,6 +1377,11 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
         }
         let consumed = remaining.len() - after_piece.len();
         joined.push_str(&remaining[..consumed]);
+        if !ends_asr_punctuation(piece) {
+            if let Some(mark) = ja_asr_terminal_mark(piece, seg.intonation.as_ref()) {
+                joined.push(mark);
+            }
+        }
         remaining = after_piece;
         prev_end_ms = Some(seg.end_ms);
     }
@@ -1386,6 +1389,48 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
         joined.push_str(remaining);
         result.text = joined;
     }
+}
+
+fn ends_asr_punctuation(text: &str) -> bool {
+    text.ends_with(['。', '！', '？', '!', '?', '、', ',', '…', '.'])
+}
+
+fn ja_asr_terminal_mark(text: &str, intonation: Option<&AsrIntonationHint>) -> Option<char> {
+    let has_suffix = |suffixes: &[&str]| suffixes.iter().any(|suffix| text.ends_with(suffix));
+    let non_question = has_suffix(&["とか", "かどうか", "というか", "なんか"]);
+    let chars = text.chars().count();
+    if !non_question
+        && (has_suffix(&[
+            "ですか",
+            "ますか",
+            "でしょうか",
+            "ませんか",
+            "かな",
+            "かしら",
+            "っけ",
+            "のか",
+        ]) || (chars >= 2 && matches!(intonation, Some(AsrIntonationHint::Rising))))
+    {
+        return Some('？');
+    }
+    let emphatic = matches!(
+        intonation,
+        Some(AsrIntonationHint::Emphatic | AsrIntonationHint::VeryEmphatic)
+    );
+    let strong_ending = has_suffix(&[
+        "ぞ",
+        "ぜ",
+        "しろ",
+        "やめろ",
+        "だめだ",
+        "すごい",
+        "やばい",
+        "ありがとう",
+        "おはよう",
+    ]);
+    let very_loud_short =
+        (2..=8).contains(&chars) && matches!(intonation, Some(AsrIntonationHint::VeryEmphatic));
+    (emphatic && strong_ending || very_loud_short).then_some('！')
 }
 
 fn decode_wav_or_pcm16_to_f32(raw: &[u8]) -> CoreResult<Vec<f32>> {
@@ -1640,13 +1685,59 @@ mod tests {
             backend: MockAsrEngine.active_backend(),
             elapsed_ms: 100,
             segments: vec![
-                AsrSegment { text: "おはよう".into(), start_ms: 0, end_ms: 600 },
-                AsrSegment { text: "今日は暑いね".into(), start_ms: 950, end_ms: 1800 },
-                AsrSegment { text: "また明日".into(), start_ms: 2600, end_ms: 3200 },
+                AsrSegment {
+                    text: "おはよう".into(),
+                    start_ms: 0,
+                    end_ms: 600,
+                    intonation: None,
+                },
+                AsrSegment {
+                    text: "今日は暑いね".into(),
+                    start_ms: 950,
+                    end_ms: 1800,
+                    intonation: None,
+                },
+                AsrSegment {
+                    text: "また明日".into(),
+                    start_ms: 2600,
+                    end_ms: 3200,
+                    intonation: None,
+                },
             ],
         };
         punctuate_ja_asr_result(&mut res);
         assert_eq!(res.text, "おはよう、今日は暑いね。また明日");
+    }
+
+    #[test]
+    fn japanese_asr_terminal_marks_require_grammar_or_clear_prosody() {
+        use AsrIntonationHint::{Emphatic, Rising, VeryEmphatic};
+        for (text, intonation, expected) in [
+            ("そうですか", None, "そうですか？"),
+            ("行きます", Some(Rising), "行きます？"),
+            ("あ", Some(Rising), "あ"),
+            ("映画とか", Some(Rising), "映画とか"),
+            ("行くかどうか", Some(Rising), "行くかどうか"),
+            ("ありがとう", None, "ありがとう"),
+            ("行ってきました", Some(Emphatic), "行ってきました"),
+            ("やめろ", Some(Emphatic), "やめろ！"),
+            ("待って", Some(VeryEmphatic), "待って！"),
+            ("そうですか！", Some(Rising), "そうですか！"),
+        ] {
+            let mut result = AsrResult {
+                text: text.into(),
+                backend: MockAsrEngine.active_backend(),
+                elapsed_ms: 0,
+                segments: vec![AsrSegment {
+                    start_ms: 0,
+                    end_ms: 600,
+                    text: text.into(),
+                    intonation,
+                }],
+            };
+            punctuate_ja_asr_result(&mut result);
+            assert_eq!(result.text, expected);
+        }
     }
 
     #[test]
@@ -1661,16 +1752,19 @@ mod tests {
                     text: "昨日".into(),
                     start_ms: 0,
                     end_ms: 400,
+                    intonation: None,
                 },
                 AsrSegment {
                     text: " 学校に行きます".into(),
                     start_ms: 700,
                     end_ms: 1_600,
+                    intonation: None,
                 },
                 AsrSegment {
                     text: "それから、図書館に寄りました。".into(),
                     start_ms: 2_300,
                     end_ms: 3_600,
+                    intonation: None,
                 },
             ],
         };

@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use sevenz_rust2::{ArchiveReader, Password};
 use sha2::{Digest, Sha256};
 use tauri::async_runtime::spawn_blocking;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
+
+use crate::runtime::{checked_managed_removal, remove_resource_path};
 
 pub(crate) const WEBSITE: &str = "https://aivis-project.com/";
 pub(crate) const RELEASES: &str = "https://github.com/Aivis-Project/AivisSpeech-Engine/releases";
@@ -26,9 +28,9 @@ const RELEASE_API: &str =
     "https://api.github.com/repos/Aivis-Project/AivisSpeech-Engine/releases/latest";
 const PORTABLE_PREFIX: &str = "AivisSpeech-Engine-Windows-x64-";
 const PROBE_INTERVAL: Duration = Duration::from_millis(400);
-const START_TIMEOUT: Duration = Duration::from_secs(300);
+const START_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(any(windows, test))]
-const RECENT_LOG_LINES: usize = 20;
+const RECENT_LOG_LINES: usize = 40;
 type EngineLogs = Arc<Mutex<VecDeque<String>>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, specta::Type)]
@@ -179,6 +181,31 @@ pub(crate) fn engine_directory(path: &Path) -> CoreResult<PathBuf> {
     )))
 }
 
+pub(crate) fn managed_engine_version(root: &Path, directory: &Path) -> CoreResult<Option<PathBuf>> {
+    let Some(base) = root.parent() else {
+        return Ok(None);
+    };
+    if !checked_managed_removal(base, root)? {
+        return Ok(None);
+    }
+    let root = root.canonicalize()?;
+    let directory = match directory.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(Component::Normal(version)) = directory
+        .strip_prefix(&root)
+        .ok()
+        .and_then(|path| path.components().next())
+    else {
+        return Ok(None);
+    };
+    let version = root.join(version);
+    checked_managed_removal(&root, &version)?;
+    Ok(Some(version))
+}
+
 fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
@@ -223,6 +250,7 @@ pub(crate) struct AivisRuntime {
 struct ProcessState {
     generation: u64,
     closed: bool,
+    pet_visible: bool,
     status: AivisStatus,
     logs: EngineLogs,
     http_proxy: Option<String>,
@@ -263,6 +291,7 @@ impl ProcessState {
     fn ready(&mut self, version: String) {
         self.status.phase = AivisPhase::Running;
         self.status.version = Some(version);
+        self.status.message = None;
     }
 }
 
@@ -293,6 +322,19 @@ impl AivisRuntime {
         state.snapshot()
     }
 
+    pub(crate) fn is_starting_for_tts(&self, tts: &TtsConfig) -> bool {
+        if tts.mode != TtsProviderMode::ExternalHttp {
+            return false;
+        }
+        let mut state = self.process();
+        state.check_child();
+        let port = state
+            .child
+            .as_ref()
+            .map_or(tts.aivis.port, |(launch, _)| launch.port);
+        state.status.phase == AivisPhase::Starting && endpoint_matches(tts, port)
+    }
+
     pub(crate) fn stop(&self) -> AivisStatus {
         let mut state = self.process();
         state.stop();
@@ -300,10 +342,34 @@ impl AivisRuntime {
     }
 
     pub(crate) fn shutdown(&self) {
-        let mut state = self.process();
-        state.closed = true;
-        state.stop();
+        {
+            let mut state = self.process();
+            state.closed = true;
+            state.stop();
+        }
         self.cancel_download();
+    }
+
+    pub(crate) fn set_pet_visible(self: &Arc<Self>, visible: bool, tts: &TtsConfig) {
+        {
+            let mut state = self.process();
+            if state.pet_visible == visible {
+                return;
+            }
+            state.pet_visible = visible;
+            if !visible
+                && auto_start(tts)
+                && state
+                    .child
+                    .as_ref()
+                    .is_some_and(|(launch, _)| endpoint_matches(tts, launch.port))
+            {
+                state.stop();
+            }
+        }
+        if visible {
+            self.reconcile(None, tts);
+        }
     }
 
     pub(crate) fn reconcile(self: &Arc<Self>, previous: Option<&TtsConfig>, next: &TtsConfig) {
@@ -311,8 +377,10 @@ impl AivisRuntime {
             let changed = previous.is_none_or(|old| !auto_start(old) || old.aivis != next.aivis);
             if changed {
                 let runtime = self.clone();
-                if let Some((generation, port)) = runtime.begin_start(&next.aivis) {
-                    spawn_blocking(move || runtime.wait_ready(generation, port));
+                if let Some((generation, port, speaker)) =
+                    runtime.begin_start(&next.aivis, Some(next.speaker_id), true)
+                {
+                    spawn_blocking(move || runtime.wait_ready(generation, port, speaker));
                 }
             }
         } else if let Some(previous) = previous {
@@ -329,17 +397,28 @@ impl AivisRuntime {
         }
     }
 
-    pub(crate) fn start(&self, config: &AivisConfig) -> AivisStatus {
-        if let Some((generation, port)) = self.begin_start(config) {
-            self.wait_ready(generation, port)
+    pub(crate) fn start(
+        &self,
+        config: &AivisConfig,
+        warmup_speaker_id: Option<u32>,
+    ) -> AivisStatus {
+        if let Some((generation, port, speaker)) =
+            self.begin_start(config, warmup_speaker_id, false)
+        {
+            self.wait_ready(generation, port, speaker)
         } else {
             self.status()
         }
     }
 
-    fn begin_start(&self, config: &AivisConfig) -> Option<(u64, u16)> {
+    fn begin_start(
+        &self,
+        config: &AivisConfig,
+        warmup_speaker_id: Option<u32>,
+        automatic: bool,
+    ) -> Option<(u64, u16, Option<u32>)> {
         let mut state = self.process();
-        if state.closed {
+        if state.closed || (automatic && !state.pet_visible) {
             return None;
         }
         state.check_child();
@@ -358,8 +437,7 @@ impl AivisRuntime {
             .as_ref()
             .is_some_and(|(current, _)| current == &launch)
         {
-            return (state.status.phase == AivisPhase::Starting)
-                .then_some((state.generation, launch.port));
+            return None;
         }
         state.stop();
         state.status.endpoint = Some(endpoint(launch.port));
@@ -373,7 +451,7 @@ impl AivisRuntime {
                 let port = launch.port;
                 state.child = Some((launch, child));
                 state.status.phase = AivisPhase::Starting;
-                Some((state.generation, port))
+                Some((state.generation, port, warmup_speaker_id))
             }
             Err(error) => {
                 state.fail(format!(
@@ -385,7 +463,12 @@ impl AivisRuntime {
         }
     }
 
-    fn wait_ready(&self, generation: u64, port: u16) -> AivisStatus {
+    fn wait_ready(
+        &self,
+        generation: u64,
+        port: u16,
+        warmup_speaker_id: Option<u32>,
+    ) -> AivisStatus {
         let deadline = Instant::now() + START_TIMEOUT;
         let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(endpoint(port)));
         loop {
@@ -398,25 +481,101 @@ impl AivisRuntime {
                 }
                 if deadline.saturating_duration_since(attempt) < PROBE_INTERVAL {
                     state.fail(
-                        "AivisSpeech 在 300 秒内未就绪。请查看引擎日志，确认声线下载进度和网络连接。".into(),
+                        "AivisSpeech 在 600 秒内未就绪。请查看引擎日志，确认声线下载进度和网络连接。".into(),
                     );
                     return state.snapshot();
                 }
             }
-            let version = engine
-                .as_ref()
-                .ok()
-                .and_then(|engine| engine.probe_version().ok());
-            if let Some(version) = version {
-                let mut state = self.process();
-                state.check_child();
-                if state.generation == generation && state.status.phase == AivisPhase::Starting {
-                    state.ready(version);
+            if let Ok(engine) = &engine {
+                if let Ok(version) = engine.probe_version() {
+                    return self.finish_start(generation, version, engine, warmup_speaker_id);
                 }
-                return state.snapshot();
             }
             std::thread::sleep(PROBE_INTERVAL.saturating_sub(attempt.elapsed()));
         }
+    }
+
+    fn finish_start(
+        &self,
+        generation: u64,
+        version: String,
+        engine: &ExternalHttpTtsEngine,
+        warmup_speaker_id: Option<u32>,
+    ) -> AivisStatus {
+        if let Some(speaker) = warmup_speaker_id {
+            {
+                let mut state = self.process();
+                state.check_child();
+                if state.generation != generation || state.status.phase != AivisPhase::Starting {
+                    return state.snapshot();
+                }
+                state.status.message = Some("引擎已响应，正在预热当前声线…".into());
+            }
+            if let Err(error) = engine.initialize_speaker(speaker) {
+                tracing::warn!(%error, speaker, "AivisSpeech 声线预热失败");
+            }
+        }
+        let mut state = self.process();
+        state.check_child();
+        if state.generation == generation && state.status.phase == AivisPhase::Starting {
+            state.ready(version);
+        }
+        state.snapshot()
+    }
+
+    pub(crate) fn uninstall(
+        &self,
+        root: &Path,
+        roaming: &Path,
+        directory: Option<&Path>,
+        clear_user_cache: bool,
+    ) -> CoreResult<()> {
+        let download = self.download.lock().unwrap();
+        if download.is_some() {
+            return Err(CoreError::Asset(
+                "AivisSpeech 正在下载，请先取消下载".into(),
+            ));
+        }
+        let mut state = self.process();
+        if let Some((launch, child)) = &state.child {
+            child.terminate_and_wait()?;
+            #[cfg(windows)]
+            process::set_gpu_preference(&launch.directory.join("run.exe"), false);
+            #[cfg(not(windows))]
+            let _ = launch;
+        }
+        state.stop();
+        if let Some(directory) = directory {
+            #[cfg(windows)]
+            {
+                let installed =
+                    engine_directory(directory).unwrap_or_else(|_| directory.to_path_buf());
+                process::set_gpu_preference(&installed.join("run.exe"), false);
+            }
+            if let Some(version) = managed_engine_version(root, directory)? {
+                remove_resource_path(&version)?;
+                match fs::remove_dir(root) {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if clear_user_cache {
+            let cache = roaming.join("AivisSpeech-Engine");
+            let paths = [cache.join("BertModelCaches"), cache.join("Models")];
+            for path in &paths {
+                checked_managed_removal(roaming, path)?;
+            }
+            for path in &paths {
+                remove_resource_path(path)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn cancel_download(&self) {
@@ -595,23 +754,91 @@ impl PortableRelease {
     }
 }
 
+enum GithubError {
+    Network(reqwest::Error),
+    Local(CoreError),
+}
+
+impl From<reqwest::Error> for GithubError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Network(error)
+    }
+}
+
+impl From<io::Error> for GithubError {
+    fn from(error: io::Error) -> Self {
+        Self::Local(error.into())
+    }
+}
+
+fn github_connection_error(error: reqwest::Error) -> CoreError {
+    let reason = if let Some(status) = error.status() {
+        format!("HTTP {status}")
+    } else if error.is_timeout() {
+        "请求超时".into()
+    } else if error.is_connect() {
+        "网络连接或 TLS 握手失败".into()
+    } else {
+        "网络响应中断".into()
+    };
+    CoreError::AssetNetwork(format!(
+        "连接 GitHub 失败（{reason}），请检查网络或代理设置后重试。"
+    ))
+}
+
+const GITHUB_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+async fn retry_github_error(
+    error: reqwest::Error,
+    delays: &mut std::array::IntoIter<Duration, 2>,
+) -> CoreResult<()> {
+    let retryable = error.status().map_or_else(
+        || error.is_connect() || error.is_timeout() || error.is_body() || error.is_request(),
+        |status| status.is_server_error() || matches!(status.as_u16(), 408 | 429),
+    );
+    if let Some(delay) = delays.next().filter(|_| retryable) {
+        // The download supervisor also listens for cancellation during this backoff.
+        tokio::time::sleep(delay).await;
+        Ok(())
+    } else {
+        Err(github_connection_error(error))
+    }
+}
+
+async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
+    let mut delays = GITHUB_BACKOFF.into_iter();
+    loop {
+        let attempt: reqwest::Result<_> = async {
+            client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await
+        }
+        .await;
+        match attempt {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(error) => retry_github_error(error, &mut delays).await?,
+        }
+    }
+}
+
 async fn latest_release(network: &NetworkConfig) -> CoreResult<(PortableRelease, Client)> {
     let mut client = Client::builder()
         .user_agent("Nihonco-AivisSpeech")
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30));
     if let Some(proxy) = &network.http_proxy {
-        client = client.proxy(reqwest::Proxy::all(proxy).map_err(download_error)?);
+        client = client.proxy(reqwest::Proxy::all(proxy).map_err(|_| {
+            CoreError::AssetNetwork("GitHub 下载代理地址无效，请检查网络或代理设置。".into())
+        })?);
     }
-    let client = client.build().map_err(download_error)?;
-    let api = client
-        .get(RELEASE_API)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    if let Ok(response) = api {
-        let data: ReleaseResponse =
-            serde_json::from_slice(&response.bytes().await.map_err(download_error)?)?;
+    let client = client.build().map_err(github_connection_error)?;
+    let api = github_bytes(&client, RELEASE_API).await;
+    if let Ok(bytes) = api {
+        let data: ReleaseResponse = serde_json::from_slice(&bytes)?;
         return Ok((
             PortableRelease::from_assets(data.tag_name, data.assets)?,
             client,
@@ -657,22 +884,13 @@ fn release_assets_from_html(html: &str, tag: &str) -> Vec<ReleaseAsset> {
 }
 
 async fn github_page(client: &Client, network: &NetworkConfig, url: &str) -> CoreResult<String> {
-    let result = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    let response = match result {
-        Ok(response) => response,
-        Err(_) if network.github_proxy_prefix.is_some() => client
-            .get(github_url(network, url))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(download_error)?,
-        Err(err) => return Err(download_error(err)),
+    let bytes = match github_bytes(client, url).await {
+        Err(_) if network.github_proxy_prefix.is_some() => {
+            github_bytes(client, &github_url(network, url)).await?
+        }
+        result => result?,
     };
-    response.text().await.map_err(download_error)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn github_url(network: &NetworkConfig, url: &str) -> String {
@@ -704,47 +922,59 @@ async fn download_parts(
     ));
     for part in &release.parts {
         let source = format!("{RELEASES}/download/{}/{}", release.tag, part.name);
-        let mut response = client
-            .get(github_url(network, &source))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(download_error)?;
-        let expected = part.size.or_else(|| response.content_length());
-        let total = total.or_else(|| (release.parts.len() == 1).then_some(expected).flatten());
-        let mut hasher = Sha256::new();
-        let mut received = 0;
-        while let Some(chunk) = response.chunk().await.map_err(download_error)? {
-            file.write_all(&chunk).await?;
-            hasher.update(&chunk);
-            received += chunk.len() as u64;
-            downloaded += chunk.len() as u64;
-            if last_update.elapsed() >= Duration::from_millis(200) {
-                progress(AivisDownloadProgress::new(
-                    AivisDownloadPhase::Downloading,
-                    downloaded,
-                    total,
-                ));
-                last_update = Instant::now();
+        let url = github_url(network, &source);
+        let mut delays = GITHUB_BACKOFF.into_iter();
+        let (received, part_total) = loop {
+            let attempt = async {
+                let mut response = client.get(&url).send().await?.error_for_status()?;
+                // Restart only this part after an interrupted response.
+                file.set_len(downloaded).await?;
+                file.seek(io::SeekFrom::Start(downloaded)).await?;
+                let expected = part.size.or_else(|| response.content_length());
+                let part_total =
+                    total.or_else(|| (release.parts.len() == 1).then_some(expected).flatten());
+                let mut hasher = Sha256::new();
+                let mut received = 0;
+                while let Some(chunk) = response.chunk().await? {
+                    file.write_all(&chunk).await?;
+                    hasher.update(&chunk);
+                    received += chunk.len() as u64;
+                    if last_update.elapsed() >= Duration::from_millis(200) {
+                        progress(AivisDownloadProgress::new(
+                            AivisDownloadPhase::Downloading,
+                            downloaded + received,
+                            part_total,
+                        ));
+                        last_update = Instant::now();
+                    }
+                }
+                let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+                if received == 0
+                    || expected.is_some_and(|size| size != received)
+                    || part
+                        .digest
+                        .as_ref()
+                        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest))
+                {
+                    return Err(GithubError::Local(download_error(format!(
+                        "AivisSpeech 文件校验失败：{}",
+                        part.name
+                    ))));
+                }
+                Ok((received, part_total))
             }
-        }
-        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-        if received == 0
-            || expected.is_some_and(|size| size != received)
-            || part
-                .digest
-                .as_ref()
-                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest))
-        {
-            return Err(download_error(format!(
-                "AivisSpeech 文件校验失败：{}",
-                part.name
-            )));
-        }
+            .await;
+            match attempt {
+                Ok(value) => break value,
+                Err(GithubError::Local(error)) => return Err(error),
+                Err(GithubError::Network(error)) => retry_github_error(error, &mut delays).await?,
+            }
+        };
+        downloaded += received;
         progress(AivisDownloadProgress::new(
             AivisDownloadPhase::Downloading,
             downloaded,
-            total,
+            part_total,
         ));
     }
     file.flush().await?;
@@ -839,11 +1069,17 @@ mod process {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{
-        DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::JobObjects::{
-        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
@@ -855,6 +1091,55 @@ mod process {
 
     use super::{capture_logs, EngineLogs, Launch};
 
+    fn gpu_value_name(path: &Path) -> Vec<u16> {
+        let path: Vec<_> = path.as_os_str().encode_wide().collect();
+        let verbatim: Vec<_> = r"\\?\".encode_utf16().collect();
+        let unc: Vec<_> = r"\\?\UNC\".encode_utf16().collect();
+        if let Some(tail) = path.strip_prefix(unc.as_slice()) {
+            return r"\\"
+                .encode_utf16()
+                .chain(tail.iter().copied())
+                .chain([0])
+                .collect();
+        }
+        path.strip_prefix(verbatim.as_slice())
+            .unwrap_or(&path)
+            .iter()
+            .copied()
+            .chain([0])
+            .collect()
+    }
+
+    pub(super) fn set_gpu_preference(executable: &Path, high_performance: bool) {
+        let executable = executable
+            .canonicalize()
+            .unwrap_or_else(|_| executable.to_path_buf());
+        let name = gpu_value_name(&executable);
+        let key: Vec<_> = r"Software\Microsoft\DirectX\UserGpuPreferences"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let preference: Vec<_> = "GpuPreference=2;".encode_utf16().chain([0]).collect();
+        // SAFETY: All strings include the terminating NUL and the data size is in bytes.
+        let status = unsafe {
+            if high_performance {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_SZ,
+                    preference.as_ptr().cast(),
+                    (preference.len() * size_of::<u16>()) as u32,
+                )
+            } else {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
+            }
+        };
+        if status != ERROR_SUCCESS && (high_performance || status != ERROR_FILE_NOT_FOUND) {
+            tracing::warn!(status, path = %executable.display(), "无法更新 AivisSpeech GPU 首选项");
+        }
+    }
+
     fn environment(http_proxy: Option<&str>) -> Vec<u16> {
         let mut variables: Vec<_> = std::env::vars_os().collect();
         let mut set = |name: &str, value: &str| {
@@ -862,6 +1147,7 @@ mod process {
             variables.push((OsString::from(name), OsString::from(value)));
         };
         set("HF_ENDPOINT", "https://hf-mirror.com");
+        set("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
         set("NO_PROXY", "127.0.0.1,localhost,::1");
         set("PYTHONUNBUFFERED", "1");
         set("PYTHONIOENCODING", "utf-8");
@@ -964,8 +1250,10 @@ mod process {
 
     impl EngineProcess {
         pub(super) fn spawn(launch: &Launch, logs: EngineLogs) -> io::Result<Self> {
+            let executable = launch.directory.join("run.exe");
+            set_gpu_preference(&executable, launch.use_gpu);
             Self::spawn_exe(
-                &launch.directory.join("run.exe"),
+                &executable,
                 &launch.directory,
                 &launch.args().join(" "),
                 launch.http_proxy.as_deref(),
@@ -1066,6 +1354,44 @@ mod process {
             Ok(engine)
         }
 
+        pub(super) fn terminate_and_wait(&self) -> io::Result<()> {
+            let Some(job) = self.job.as_ref() else {
+                return Ok(());
+            };
+            let job = job.as_raw_handle();
+            // SAFETY: The job is still owned and terminating it includes all descendants.
+            if unsafe { TerminateJobObject(job, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                // SAFETY: The output buffer has the layout and length for this information class.
+                if unsafe {
+                    QueryInformationJobObject(
+                        job,
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of_val(&accounting) as u32,
+                        null_mut(),
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if accounting.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "AivisSpeech 进程仍未退出",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
         pub(super) fn exit_code(&self) -> io::Result<Option<u32>> {
             // SAFETY: The owned process handle has SYNCHRONIZE and query rights.
             match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
@@ -1085,7 +1411,8 @@ mod process {
 
     impl Drop for EngineProcess {
         fn drop(&mut self) {
-            // Closing the only job handle also terminates any descendants of run.exe.
+            // Wait for descendants as well as the root process before releasing the job.
+            let _ = self.terminate_and_wait();
             drop(self.job.take());
             // SAFETY: The process handle remains owned throughout the bounded wait.
             unsafe { WaitForSingleObject(self.process.as_raw_handle(), 2000) };
@@ -1095,6 +1422,24 @@ mod process {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn gpu_registry_paths_use_standard_windows_prefixes() {
+            for (input, expected) in [
+                (
+                    r"\\?\C:\Users\test\aivis-engine\1.3.1\run.exe",
+                    r"C:\Users\test\aivis-engine\1.3.1\run.exe",
+                ),
+                (r"\\?\UNC\server\share\run.exe", r"\\server\share\run.exe"),
+            ] {
+                let value = gpu_value_name(Path::new(input));
+                assert_eq!(value.last(), Some(&0));
+                assert_eq!(
+                    String::from_utf16(&value[..value.len() - 1]).unwrap(),
+                    expected
+                );
+            }
+        }
 
         #[test]
         fn closing_the_job_terminates_a_live_windows_process() {
@@ -1140,6 +1485,10 @@ mod process {
                 "https://hf-mirror.com"
             );
             assert_eq!(
+                std::env::var("HF_HUB_DISABLE_SYMLINKS_WARNING").unwrap(),
+                "1"
+            );
+            assert_eq!(
                 std::env::var("NO_PROXY").unwrap(),
                 "127.0.0.1,localhost,::1"
             );
@@ -1173,6 +1522,10 @@ mod process {
         pub(super) fn exit_code(&self) -> io::Result<Option<u32>> {
             Ok(None)
         }
+
+        pub(super) fn terminate_and_wait(&self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
 
@@ -1181,9 +1534,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recent_logs_keep_the_latest_twenty_lines_in_failure_status() {
+    fn recent_logs_keep_the_latest_forty_lines_in_failure_status() {
         let runtime = AivisRuntime::default();
-        let input = (0..25)
+        let input = (0..45)
             .map(|index| format!("日志 {index}"))
             .collect::<Vec<_>>()
             .join("\r");
@@ -1193,9 +1546,9 @@ mod tests {
             state.fail("startup failed".into());
         }
         let logs = runtime.status().recent_logs;
-        assert_eq!(logs.len(), 20);
+        assert_eq!(logs.len(), 40);
         assert_eq!(logs.first().map(String::as_str), Some("日志 5"));
-        assert_eq!(logs.last().map(String::as_str), Some("日志 24"));
+        assert_eq!(logs.last().map(String::as_str), Some("日志 44"));
         assert!(runtime.stop().recent_logs.is_empty());
     }
 
@@ -1285,17 +1638,41 @@ mod tests {
     }
 
     #[test]
+    fn startup_guard_only_matches_external_tts_at_the_managed_endpoint() {
+        let runtime = AivisRuntime::default();
+        let mut tts = TtsConfig {
+            external_url: Some(endpoint(10101)),
+            ..TtsConfig::default()
+        };
+        runtime.process().status.phase = AivisPhase::Starting;
+        assert!(!runtime.is_starting_for_tts(&tts));
+        tts.mode = TtsProviderMode::ExternalHttp;
+        assert!(runtime.is_starting_for_tts(&tts));
+        for url in [
+            "http://127.0.0.1:50021",
+            "https://example.com:10101",
+            "http://[::1]:10101",
+        ] {
+            tts.external_url = Some(url.into());
+            assert!(!runtime.is_starting_for_tts(&tts));
+        }
+        tts.external_url = Some(endpoint(10101));
+        runtime.process().ready("1.3.1".into());
+        assert!(!runtime.is_starting_for_tts(&tts));
+    }
+
+    #[test]
     fn tracks_failure_and_ignores_start_after_shutdown() {
         let runtime = AivisRuntime::default();
         assert_eq!(runtime.status().phase, AivisPhase::Stopped);
         assert_eq!(
-            runtime.start(&AivisConfig::default()).phase,
+            runtime.start(&AivisConfig::default(), None).phase,
             AivisPhase::Failed
         );
         assert_eq!(runtime.stop().phase, AivisPhase::Stopped);
         runtime.shutdown();
         assert_eq!(
-            runtime.start(&AivisConfig::default()).phase,
+            runtime.start(&AivisConfig::default(), None).phase,
             AivisPhase::Stopped
         );
     }
@@ -1312,7 +1689,7 @@ mod tests {
         let previous_generation = runtime.process().generation;
         runtime.stop();
         assert_eq!(
-            runtime.wait_ready(previous_generation, 10101).phase,
+            runtime.wait_ready(previous_generation, 10101, None).phase,
             AivisPhase::Stopped
         );
         assert!(runtime.status().version.is_none());

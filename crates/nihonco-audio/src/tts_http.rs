@@ -27,7 +27,7 @@ impl ExternalHttpTtsConfig {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            timeout_secs: 30,
+            timeout_secs: 45,
             postprocess_wav: true,
         }
     }
@@ -122,6 +122,20 @@ impl ExternalHttpTtsEngine {
         Ok(version)
     }
 
+    pub fn initialize_speaker(&self, speaker_id: u32) -> CoreResult<()> {
+        let mut url = self.endpoint("initialize_speaker")?;
+        url.query_pairs_mut()
+            .append_pair("speaker", &speaker_id.to_string());
+        let response = self
+            .client
+            .post(url)
+            .timeout(Duration::from_secs(45))
+            .send()
+            .map_err(|error| synthesis_request_error("POST /initialize_speaker", error))?;
+        require_success(response, "/initialize_speaker")?;
+        Ok(())
+    }
+
     pub fn install_aivmx(&self, path: &Path) -> CoreResult<()> {
         if !path
             .extension()
@@ -151,6 +165,14 @@ fn is_loopback(url: &Url) -> bool {
         Some(Host::Ipv4(host)) => host.is_loopback(),
         Some(Host::Ipv6(host)) => host.is_loopback(),
         None => false,
+    }
+}
+
+fn synthesis_request_error(step: &str, error: reqwest::Error) -> CoreError {
+    if error.is_timeout() {
+        CoreError::Tts("外部配音引擎响应超时。若勾选了 GPU（DirectML）加速但电脑无独立显卡或驱动不兼容，建议取消勾选 GPU 后重启引擎改用 CPU。".into())
+    } else {
+        CoreError::Tts(format!("{step} failed: {error}"))
     }
 }
 
@@ -222,14 +244,15 @@ impl TtsEngine for ExternalHttpTtsEngine {
             .append_pair("text", text)
             .append_pair("speaker", &req.speaker_id.to_string());
 
-        let q_resp =
-            self.client.post(query_url).send().map_err(|e| {
-                CoreError::Tts(format!("external TTS POST /audio_query failed: {e}"))
-            })?;
+        let q_resp = self
+            .client
+            .post(query_url)
+            .send()
+            .map_err(|error| synthesis_request_error("POST /audio_query", error))?;
         let q_status = q_resp.status();
         let q_body = q_resp
             .text()
-            .map_err(|e| CoreError::Tts(format!("failed reading /audio_query body: {e}")))?;
+            .map_err(|error| synthesis_request_error("读取 /audio_query 响应", error))?;
         if !q_status.is_success() {
             return Err(CoreError::Tts(format!(
                 "external TTS /audio_query returned HTTP {q_status}: {q_body}"
@@ -251,10 +274,12 @@ impl TtsEngine for ExternalHttpTtsEngine {
             .header("Content-Type", "application/json")
             .body(patched_query)
             .send()
-            .map_err(|e| CoreError::Tts(format!("external TTS POST /synthesis failed: {e}")))?;
+            .map_err(|error| synthesis_request_error("POST /synthesis", error))?;
         let s_status = s_resp.status();
         if !s_status.is_success() {
-            let body = s_resp.text().unwrap_or_default();
+            let body = s_resp
+                .text()
+                .map_err(|error| synthesis_request_error("读取 /synthesis 响应", error))?;
             return Err(CoreError::Tts(format!(
                 "external TTS /synthesis returned HTTP {s_status}: {body}"
             )));
@@ -262,7 +287,7 @@ impl TtsEngine for ExternalHttpTtsEngine {
 
         let raw_wav = s_resp
             .bytes()
-            .map_err(|e| CoreError::Tts(format!("failed reading /synthesis WAV bytes: {e}")))?
+            .map_err(|error| synthesis_request_error("读取 /synthesis 音频", error))?
             .to_vec();
 
         if self.postprocess_wav {
@@ -426,6 +451,27 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("503"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn initializes_the_selected_speaker() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )))
+        .unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, target, _, _) = read_http_request(&mut stream);
+            assert_eq!(
+                (method.as_str(), target.as_str()),
+                ("POST", "/initialize_speaker?speaker=888")
+            );
+            write_http_response(&mut stream, "204 No Content", "application/json", b"");
+        });
+        engine.initialize_speaker(888).unwrap();
         server.join().unwrap();
     }
 

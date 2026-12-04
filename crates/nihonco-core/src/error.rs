@@ -21,6 +21,9 @@ pub enum CoreError {
     #[error("TTS error: {0}")]
     Tts(String),
 
+    #[error("配音引擎正在启动或预热声线中，请稍候片刻再试。")]
+    TtsStarting,
+
     #[error("tokenizer error: {0}")]
     Tokenizer(String),
 
@@ -29,6 +32,9 @@ pub enum CoreError {
 
     #[error("asset download or verification error: {0}")]
     Asset(String),
+
+    #[error("{0}")]
+    AssetNetwork(String),
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -65,9 +71,10 @@ impl From<CoreError> for ApiError {
             CoreError::Audio(_) => "AUDIO_ERROR",
             CoreError::Asr(_) => "ASR_ERROR",
             CoreError::Tts(_) => "TTS_ERROR",
+            CoreError::TtsStarting => "TTS_STARTING",
             CoreError::Tokenizer(_) => "TOKENIZER_ERROR",
             CoreError::Llm(_) => "LLM_ERROR",
-            CoreError::Asset(_) => "ASSET_ERROR",
+            CoreError::Asset(_) | CoreError::AssetNetwork(_) => "ASSET_ERROR",
             CoreError::InvalidInput(_) => "INVALID_INPUT",
             CoreError::NotFound(_) => "NOT_FOUND",
             CoreError::NotImplemented(_) => "NOT_IMPLEMENTED",

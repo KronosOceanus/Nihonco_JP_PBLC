@@ -202,6 +202,10 @@ async function reportUnavailableVoice(kind: VoiceResource): Promise<never> {
   throw new Error(kind === "whisperModel" ? "语音识别暂时不可用，请检查语音设置。" : "本地配音暂时不可用，请检查语音设置。");
 }
 
+function isTtsStarting(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "TTS_STARTING";
+}
+
 async function synthesizeSpeech(runtime: Session, request: Parameters<typeof commands.synthesizeTts>[0]) {
   const speech = await commands.synthesizeTts(request);
   if (runtime.config?.tts.mode === "voicevoxBuiltin" && speech.engineId === "mock-tts") {
@@ -322,6 +326,7 @@ export function PetPage() {
   const [chatMaxWidth, setChatMaxWidth] = useState<number>(360);
   const [auxWidths, setAuxWidths] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
   const [selectedMode, setMode] = useState<AppMode>("chat");
@@ -430,6 +435,7 @@ export function PetPage() {
     if (screenReply) {
       return {
         kind: "screenPeek",
+        statusText: voiceNotice || undefined,
         replyJp: screenReply.replyJp,
         replyZh: screenReply.replyZh,
         ruby: furigana ? screenReply.ruby : undefined,
@@ -443,6 +449,7 @@ export function PetPage() {
       const showCorrection = !chatOnly && (reply.mode === "explain" || config?.companionMode === "studyOnly");
       return {
         kind: "chat",
+        statusText: voiceNotice || undefined,
         replyJp: reply.response.replyJp,
         replyZh: reply.response.replyZh,
         ruby: furigana ? reply.response.ruby : undefined,
@@ -460,6 +467,7 @@ export function PetPage() {
     if (touchReaction) {
       return {
         kind: "touch",
+        statusText: voiceNotice || undefined,
         replyJp: touchReaction.jp,
         replyZh: touchReaction.zh,
         canReplay: !!touchReaction.jp.trim(),
@@ -467,7 +475,7 @@ export function PetPage() {
       };
     }
     return { kind: "empty" };
-  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, config?.companionMode, furigana, transcript, touchReaction, bubbleReplaying]);
+  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, config?.companionMode, furigana, transcript, touchReaction, bubbleReplaying, voiceNotice]);
 
   useEffect(() => {
     latestBubblePayload.current = bubblePayload;
@@ -968,6 +976,7 @@ export function PetPage() {
     setScreenReply(undefined);
     setTranscript("");
     setError("");
+    setVoiceNotice("");
     setTouchReaction(reaction);
 
     touchBusyRef.current = true;
@@ -997,8 +1006,10 @@ export function PetPage() {
           return;
         }
         await runtime.player.playWavBase64(speech.wavBase64);
-      } catch {
-        // Best-effort touch voice; bubble text remains visible even if TTS fails.
+      } catch (failure) {
+        if (runtime.alive && !runtime.turn && voiceRevision === touchVoiceRevision.current && isTtsStarting(failure)) {
+          setVoiceNotice("配音引擎正在启动或预热声线中，请稍候~");
+        }
       } finally {
         touchBusyRef.current = false;
         if (runtime.alive) setTouchTtsBusy(false);
@@ -1076,6 +1087,7 @@ export function PetPage() {
     runtime.player.stop();
     wakeAvatar(runtime);
     setError("");
+    setVoiceNotice("");
     if (turn.mode === "chat" || turn.mode === "explain") {
       setTranscript(text);
       setReply(undefined);
@@ -1084,9 +1096,14 @@ export function PetPage() {
     setStage(turn.stage);
   }
 
-  function reportVoiceFailure(failure: unknown) {
-    if (failure instanceof MissingVoiceModel) setResourceHint(failure);
-    else setError(errorMessage(failure));
+  function reportVoiceFailure(failure: unknown, touch = false) {
+    if (isTtsStarting(failure)) {
+      setVoiceNotice(touch ? "配音引擎正在启动或预热声线中，请稍候~" : "配音引擎启动中，本次先以文字回复");
+    } else if (failure instanceof MissingVoiceModel) {
+      setResourceHint(failure);
+    } else {
+      setError(errorMessage(failure));
+    }
   }
 
   function endTurn(runtime: Session) {
@@ -1492,6 +1509,7 @@ export function PetPage() {
     const sceneId = options?.sceneIdOverride !== undefined ? options.sceneIdOverride : activeScene;
 
     setTurnStage(turn, "playing");
+    setVoiceNotice("");
     const ruby = speechRuby(text, sentences, options?.expectedRuby);
     const wavs: string[] = [];
     const voiceRevision = touchVoiceRevision.current;
@@ -1531,7 +1549,7 @@ export function PetPage() {
       if (turn.studyReject) {
         turn.studyReject(failure);
       } else {
-        reportVoiceFailure(failure);
+        reportVoiceFailure(failure, turn.touchReplay);
       }
       runtime.avatar.setExpression("neutral");
     } finally {

@@ -319,6 +319,7 @@ function BubbleMessage({ content, lookup, speak }: {
         <JapaneseText text={replyJp ?? statusText ?? ""} ruby={ruby} showFurigana onLookup={lookup} />
       </p>}
       {replyZh && <p className="bubble-translation">{replyZh}</p>}
+      {(kind !== "touch" || replyJp) && statusText && <p className="bubble-badge" role="status">{statusText}</p>}
     </div>}
     {kind === "chat" && showCorrection && correction && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
       <strong>语法纠错</strong>

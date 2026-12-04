@@ -46,7 +46,9 @@ pub async fn download_asset(
             terms_accepted,
         };
         let download = state.begin_download(asset_id.clone())?;
-        if kind == AssetKind::WhisperModel && !network.prefer_hf_mirror {
+        if matches!(kind, AssetKind::WhisperModel | AssetKind::SileroVadModel)
+            && !network.prefer_hf_mirror
+        {
             definition.sources.reverse();
         }
         let mut last_progress = None::<Instant>;
@@ -75,7 +77,9 @@ pub async fn download_asset(
         }
         let archive =
             assets::download_asset(&definition, &options, &download.cancelled, |event| {
-                if kind == AssetKind::LinderaDict && event.stage == "complete" {
+                if matches!(kind, AssetKind::LinderaDict | AssetKind::OpenJtalkDict)
+                    && event.stage == "complete"
+                {
                     progress(&DownloadProgressEvent {
                         stage: "verifying".into(),
                         ..event.clone()
@@ -84,8 +88,12 @@ pub async fn download_asset(
                     progress(event);
                 }
             })?;
-        if kind == AssetKind::LinderaDict {
-            state.install_ipadic(&archive, &download.cancelled)?;
+        if matches!(kind, AssetKind::LinderaDict | AssetKind::OpenJtalkDict) {
+            if kind == AssetKind::LinderaDict {
+                state.install_ipadic(&archive, &download.cancelled)?;
+            } else {
+                state.install_open_jtalk(&archive, &download.cancelled)?;
+            }
             let _ = fs::remove_file(&archive);
             progress(&DownloadProgressEvent {
                 asset_id,
@@ -132,7 +140,12 @@ pub async fn import_local_asset(
         }
         let destination = state.asset_destination(kind);
         let archive = assets::import_local_asset(source_path, &definition, destination)?;
-        install_asr_archive(kind, &archive, &AtomicBool::new(false))?;
+        if kind == AssetKind::OpenJtalkDict {
+            state.install_open_jtalk(&archive, &AtomicBool::new(false))?;
+            let _ = fs::remove_file(&archive);
+        } else {
+            install_asr_archive(kind, &archive, &AtomicBool::new(false))?;
+        }
         Ok(reload_engine(&app, kind))
     })
     .await
@@ -141,11 +154,35 @@ pub async fn import_local_asset(
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_voicevox_pack(app: AppHandle, asset_id: String) -> Result<AppConfig, ApiError> {
+    let definition = asset_definition(&asset_id)?;
+    if definition.manifest.kind != AssetKind::VoicevoxVvm {
+        return Err(CoreError::InvalidInput("只能删除内置目录中的 VOICEVOX 语音包".into()).into());
+    }
+    remove_asset(app, definition).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_asset(app: AppHandle, asset_id: String) -> Result<AppConfig, ApiError> {
+    remove_asset(app, asset_definition(&asset_id)?).await
+}
+
+async fn remove_asset(app: AppHandle, definition: AssetDefinition) -> Result<AppConfig, ApiError> {
     asset_worker(move || {
-        let definition = asset_definition(&asset_id)?;
-        let config = app.state::<AppState>().delete_voicevox_pack(&definition)?;
-        let _ = app.emit("voicevox-catalog-updated", ());
-        let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
+        let config = app.state::<AppState>().delete_asset(&definition)?;
+        match definition.manifest.kind {
+            AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict => {
+                let _ = app.emit("voicevox-catalog-updated", ());
+            }
+            AssetKind::WhisperModel
+            | AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel => {
+                let _ = app.emit(crate::runtime::ASR_ENGINE_UPDATED, ());
+            }
+            _ => {}
+        }
+        let _ = app.emit(window::PET_CONFIG_UPDATED, ());
         Ok(config)
     })
     .await
@@ -171,7 +208,7 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
     match app.state::<AppState>().reload_asset_engine(kind) {
         Ok(()) => {
             let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
-            if kind == AssetKind::VoicevoxVvm {
+            if matches!(kind, AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict) {
                 let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
             }
             if matches!(
@@ -179,6 +216,7 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
                 AssetKind::WhisperModel
                     | AssetKind::ReazonSpeechModel
                     | AssetKind::SherpaOnnxRuntime
+                    | AssetKind::SileroVadModel
             ) {
                 let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
                 let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());

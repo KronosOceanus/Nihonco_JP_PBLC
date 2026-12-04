@@ -115,12 +115,16 @@ fn regular_nonempty_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
 }
 
+pub fn reazon_model_filenames(variant: ReazonModelVariant) -> [&'static str; 4] {
+    manifest::reazon_files(variant).map(|(name, _, _)| name)
+}
+
 /// Returns exactly the encoder, decoder, joiner, and tokens for the selected precision.
 pub fn reazon_model_files(dir: &Path, variant: ReazonModelVariant) -> CoreResult<[PathBuf; 4]> {
     if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(asset_error("请在资源中心下载所选 ReazonSpeech 模型"));
     }
-    let paths = manifest::reazon_files(variant).map(|(name, _, _)| dir.join(name));
+    let paths = reazon_model_filenames(variant).map(|name| dir.join(name));
     if let Some(missing) = paths.iter().find(|path| !regular_nonempty_file(path)) {
         return Err(asset_error(format!(
             "ReazonSpeech 模型缺少 {}",
@@ -130,10 +134,10 @@ pub fn reazon_model_files(dir: &Path, variant: ReazonModelVariant) -> CoreResult
     Ok(paths)
 }
 
-/// Older releases installed the complete int8 set under the upstream archive name.
+/// Older releases installed models under the shared upstream archive name.
 pub fn reazon_model_dir(root: &Path, variant: ReazonModelVariant) -> PathBuf {
     let managed = root.join(variant.asset_id());
-    if variant == ReazonModelVariant::Int8 && reazon_model_files(&managed, variant).is_err() {
+    if reazon_model_files(&managed, variant).is_err() {
         let legacy = root.join(REAZON_MODEL_DIR);
         if reazon_model_files(&legacy, variant).is_ok() {
             return legacy;

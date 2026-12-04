@@ -98,6 +98,7 @@ pub async fn preview_tts(
 ) -> Result<String, ApiError> {
     audio_worker(move || {
         let state = app.state::<AppState>();
+        state.check_tts_ready(&tts)?;
         let text = sample_text
             .as_deref()
             .map(str::trim)
@@ -173,11 +174,15 @@ pub async fn preview_tts(
 #[tauri::command]
 #[specta::specta]
 pub async fn resolve_tts_request(
-    state: State<'_, AppState>,
+    app: AppHandle,
     req: TtsResolveRequest,
 ) -> Result<TtsRequest, ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || core.resolve_tts_request(&req)).await
+    audio_worker(move || {
+        let state = app.state::<AppState>();
+        state.check_tts_ready(&state.core.get_config()?.tts)?;
+        state.core.resolve_tts_request(&req)
+    })
+    .await
 }
 
 #[tauri::command]

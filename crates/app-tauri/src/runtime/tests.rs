@@ -56,7 +56,7 @@ fn app_state(dir: &Path) -> AppState {
         voice_sample_cache: Mutex::new(()),
         screen_peek: Default::default(),
         aivis: Arc::default(),
-        tokenizer_ready: false,
+        tokenizer_ready: AtomicBool::new(false),
     }
 }
 
@@ -305,6 +305,124 @@ fn asset_scan_checks_managed_files_and_local_import() {
         whisper.local_path.as_deref(),
         models.join(WHISPER_MODEL).to_str()
     );
+}
+
+#[test]
+fn asset_removal_refuses_active_operations_and_preserves_other_legacy_precision() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let models = state.asset_destination(AssetKind::ReazonSpeechModel);
+    let legacy = models.join(assets::REAZON_MODEL_DIR);
+    fs::create_dir_all(&legacy).unwrap();
+    let int8 = ReazonModelVariant::Int8;
+    let fp32 = ReazonModelVariant::Fp32;
+    let set_up = |variant, directory: &Path| {
+        fs::create_dir_all(directory).unwrap();
+        for name in assets::reazon_model_filenames(variant) {
+            fs::write(directory.join(name), b"model").unwrap();
+        }
+    };
+    set_up(int8, &legacy);
+    set_up(fp32, &legacy);
+    set_up(int8, &models.join(int8.asset_id()));
+    let definition = |variant: ReazonModelVariant| {
+        assets::asr_asset_definitions()
+            .into_iter()
+            .find(|entry| entry.manifest.id == variant.asset_id())
+            .unwrap()
+    };
+    let download = state.begin_download(int8.asset_id().into()).unwrap();
+    assert!(state
+        .delete_asset(&definition(int8))
+        .unwrap_err()
+        .to_string()
+        .contains("请先取消"));
+    assert!(assets::reazon_model_files(&legacy, int8).is_ok());
+    drop(download);
+    state.delete_asset(&definition(int8)).unwrap();
+    assert!(!models.join(int8.asset_id()).exists());
+    assert!(assets::reazon_model_files(&legacy, int8).is_err());
+    assert!(assets::reazon_model_files(&legacy, fp32).is_ok());
+    state.delete_asset(&definition(fp32)).unwrap();
+    assert!(!legacy.join("tokens.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn resource_removal_rejects_links_to_external_directories() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let outside = dir.0.join("external");
+    let models = state.asset_destination(AssetKind::ReazonSpeechModel);
+    let target = models.join(ReazonModelVariant::Int8.asset_id());
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&models).unwrap();
+    let marker = outside.join("keep.txt");
+    fs::write(&marker, b"keep").unwrap();
+    // Directory symlinks require Developer Mode on some Windows test hosts.
+    if std::os::windows::fs::symlink_dir(&outside, &target).is_ok() {
+        assert!(checked_managed_removal(&state.user_data, &target).is_err());
+    }
+    assert!(checked_managed_removal(
+        &state.user_data,
+        &models.join("..").join("..").join("external")
+    )
+    .is_err());
+    assert_eq!(fs::read(marker).unwrap(), b"keep");
+}
+
+#[test]
+#[ignore = "requires the official Open JTalk archive"]
+fn official_open_jtalk_archive_installs_as_a_managed_asset() {
+    let archive = PathBuf::from(std::env::var_os("NIHONCO_OPEN_JTALK_SMOKE_ARCHIVE").unwrap());
+    let temp = TestDir::new();
+    let state = app_state(&temp.0);
+    let definition = assets::builtin_asset_definitions()
+        .into_iter()
+        .find(|entry| entry.manifest.kind == AssetKind::OpenJtalkDict)
+        .unwrap();
+    let directory = state.asset_destination(AssetKind::OpenJtalkDict);
+    let archive = assets::import_local_asset(&archive, &definition, &directory).unwrap();
+    state
+        .install_open_jtalk(&archive, &AtomicBool::new(false))
+        .unwrap();
+    assert!(open_jtalk_installed(&directory.join(OPEN_JTALK_DIR)));
+    state.delete_asset(&definition).unwrap();
+    assert!(!directory.join(OPEN_JTALK_DIR).exists());
+}
+
+#[test]
+fn aivis_uninstall_only_removes_managed_versions_and_opted_in_caches() {
+    let temp = TestDir::new();
+    let state = app_state(&temp.0);
+    let roaming = temp.0.join("roaming");
+    let cache = roaming.join("AivisSpeech-Engine");
+    let bert = cache.join("BertModelCaches");
+    let voices = cache.join("Models");
+    let outside = temp.0.join("external");
+    let root = state.user_data.join("aivis-engine");
+    let managed = root.join("1.3.1");
+    let other = root.join("1.3.0");
+    for path in [&bert, &voices, &outside, &managed, &other] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("keep.txt"), b"test").unwrap();
+    }
+    let link = |path: &Path| {
+        let mut cfg = state.core.get_config().unwrap();
+        cfg.tts.aivis.engine_dir = Some(path.to_string_lossy().into_owned());
+        cfg.tts.aivis.auto_start = true;
+        state.core.update_config(cfg).unwrap();
+    };
+    link(&outside);
+    let saved = state.delete_aivis_engine(&roaming, false).unwrap();
+    assert!(saved.tts.aivis.engine_dir.is_none() && !saved.tts.aivis.auto_start);
+    assert!(outside.join("keep.txt").is_file());
+    assert!(bert.is_dir() && voices.is_dir() && managed.is_dir());
+    link(&managed);
+    let saved = state.delete_aivis_engine(&roaming, true).unwrap();
+    assert!(saved.tts.aivis.engine_dir.is_none());
+    assert!(!managed.exists() && !bert.exists() && !voices.exists());
+    assert!(outside.is_dir() && other.is_dir());
 }
 
 #[test]

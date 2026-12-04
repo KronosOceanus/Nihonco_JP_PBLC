@@ -103,7 +103,7 @@ pub(super) fn reazon_definition(variant: ReazonModelVariant) -> AssetDefinition 
     }
 }
 
-/// Folder-based ASR assets managed by the desktop installer.
+/// ASR assets managed by the desktop installer.
 pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
     let mut definitions = [ReazonModelVariant::Int8, ReazonModelVariant::Fp32]
         .map(reazon_definition)
@@ -125,6 +125,24 @@ pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
             sources: vec![format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/v{SHERPA_ONNX_VERSION}/{SHERPA_RUNTIME_DIR}.tar.bz2")],
         });
     }
+    definitions.push(AssetDefinition {
+        manifest: AssetManifestItem {
+            id: "silero-vad".into(),
+            kind: AssetKind::SileroVadModel,
+            name: "Silero VAD 抗噪人声分段模型".into(),
+            version: "5.1".into(),
+            size_bytes: 1_807_522,
+            sha256: "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28".into(),
+            terms_url: None,
+            requires_terms_accept: false,
+            status: AssetStatus::NotInstalled,
+            local_path: Some("silero_vad.onnx".into()),
+        },
+        sources: vec![
+            "https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx".into(),
+            "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad.onnx".into(),
+        ],
+    });
     definitions
 }
 
@@ -154,7 +172,7 @@ fn reazon_manifest_matches_the_per_file_digests() {
         assert_eq!(runtime.manifest.size_bytes, 19_023_935);
         assert!(runtime.sources[0].ends_with(runtime.manifest.local_path.as_deref().unwrap()));
     } else {
-        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions.len(), 3);
     }
 }
 
@@ -266,6 +284,24 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
             },
             sources: vec![
                 "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.16.4/24.vvm".into(),
+            ],
+        },
+        AssetDefinition {
+            manifest: AssetManifestItem {
+                id: "open-jtalk-dict".into(),
+                kind: AssetKind::OpenJtalkDict,
+                name: "VOICEVOX 日语读音词典（Open JTalk）".into(),
+                version: "1.11".into(),
+                size_bytes: 23_646_843,
+                sha256: "fe6ba0e43542cef98339abdffd903e062008ea170b04e7e2a35da805902f382a".into(),
+                terms_url: None,
+                requires_terms_accept: false,
+                status: AssetStatus::NotInstalled,
+                local_path: Some("open_jtalk_dic_utf_8-1.11.tar.gz".into()),
+            },
+            sources: vec![
+                "https://github.com/r9y9/open_jtalk/releases/download/v1.11.1/open_jtalk_dic_utf_8-1.11.tar.gz".into(),
+                "https://downloads.sourceforge.net/project/open-jtalk/Dictionary/open_jtalk_dic-1.11/open_jtalk_dic_utf_8-1.11.tar.gz".into(),
             ],
         },
         AssetDefinition {

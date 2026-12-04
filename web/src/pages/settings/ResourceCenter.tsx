@@ -1,6 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { commands, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle } from "./PathPicker";
 import { ResourceDropZone } from "./ResourceDropZone";
@@ -12,9 +12,11 @@ const assetStatuses = {
 const actionStyle = fieldStyle + " bg-white disabled:opacity-40";
 const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
   reazonSpeechModel: "把日语录音离线转成文字，安装后搭配 sherpa-onnx 运行库使用。",
+  sileroVadModel: "为 ReazonSpeech 提供抗噪人声切段，防止说话停顿时吞掉前半句并减少背景键盘/风扇干扰。",
   sherpaOnnxRuntime: "在 Windows x64 上运行 ReazonSpeech 所需的组件，安装后才能用已下载的日语模型识别录音。",
   whisperModel: "离线识别日语、中文等多种语言。安装后可在语音设置中切换到 Whisper。",
   voicevoxVvm: "给桌宠增加对应角色的本地日语配音和语气，下载后可在语音设置中选用。",
+  openJtalkDict: "为 VOICEVOX 生成日语读音，新装应用使用内置配音前需要安装。",
   linderaDict: "把日语句子拆成单词并补上汉字读音，装好后可离线分词和标注假名。",
 };
 const reazonPurposes: Record<string, string> = {
@@ -35,11 +37,11 @@ function AivisVoiceLibrary({ children }: { children: ReactNode }) {
   return <div className="rounded-lg border border-slate-200 p-3">
     <div className="flex flex-wrap items-baseline justify-between gap-x-3">
       <h4 className="font-medium">AivisSpeech 本地高表现力引擎</h4>
-      <span className="text-slate-600">便携版约 220 MB</span>
+      <span className="text-slate-600">便携包约 220 MB（解压约 1.7 GB）</span>
     </div>
     <p className="mt-1 text-slate-600">基于 Style-BERT-VITS2 的本地日语配音引擎，可让桌宠读出更丰富的情绪，也支持导入社区 .aivmx 声线。</p>
     <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 font-medium text-amber-950">
-      首次启动引擎会自动联网下载默认声线（约 100 MB）；也可提前拖入本地 .aivmx 文件跳过下载。
+      首次启动会自动联网下载默认声线及日语 BERT/读音模型（合计约 1.2 GB，加上解压后的引擎总占用约 3 GB，首次启动需 2–5 分钟；缓存完成后后续启动约十余秒，运行期间常驻内存约 2.2–2.6 GB）。
     </p>
     <a href={url} className="mt-2 inline-block text-teal-800 underline" onClick={(event) => {
       event.preventDefault();
@@ -67,19 +69,22 @@ function CopyPathButton({ path }: { path: string }) {
   </>;
 }
 
-function AssetRow({ item, resources, v1WhisperCandidate }: {
+function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
   item: AssetManifestItem;
   resources: VoiceAssets;
   v1WhisperCandidate?: string | null;
+  onDeleted: (config: AppConfig_Serialize) => void;
 }) {
   const [importing, setImporting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [status, setStatus] = useState<{ text: string; failed?: boolean }>();
   const downloading = resources.downloads[item.id]?.running ?? false;
   const installed = item.status === "installed";
   const statusLabel = installed && item.kind === "voicevoxVvm" ? "已下载" : assetStatuses[item.status];
 
   async function importFile(path: string) {
-    if (importing || downloading) return;
+    if (importing || downloading || deleting) return;
     setImporting(true);
     setStatus(undefined);
     try {
@@ -93,6 +98,23 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
     } finally {
       await resources.refresh();
       setImporting(false);
+    }
+  }
+
+  async function remove() {
+    if (importing || downloading || deleting || !installed) return;
+    setDeleting(true);
+    setStatus(undefined);
+    try {
+      const config = await commands.deleteAsset(item.id);
+      onDeleted(config);
+      setConfirmDelete(false);
+      setStatus({ text: "资源已删除" });
+    } catch (failure) {
+      setStatus({ text: errorMessage(failure), failed: true });
+    } finally {
+      await resources.refresh();
+      setDeleting(false);
     }
   }
 
@@ -116,26 +138,37 @@ function AssetRow({ item, resources, v1WhisperCandidate }: {
       disabled={importing || downloading} onClick={() => void importFile(v1WhisperCandidate)}>
       检测到 V1 已有 Whisper 模型，一键复用
     </button>}
-    <AssetDownloadControls item={item} resources={resources} disabled={importing}
+    <AssetDownloadControls item={item} resources={resources} disabled={importing || deleting}
       label={item.id === "reazonspeech-ja-int8" ? "下载轻量版 / 续传" :
         item.id === "reazonspeech-ja-fp32" ? "下载全量版 / 续传" : undefined} />
     {item.kind !== "reazonSpeechModel" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
         ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
-        disabled={importing || downloading} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
+        disabled={importing || downloading || deleting} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
         {importing ? "正在导入…" : item.kind === "linderaDict" ? "导入本地词典（.tar.gz / .zip）" : "本地已有？浏览导入…"}
       </BrowseButton>
     </div>}
+    {installed && !downloading && !importing && (confirmDelete
+      ? <div className="flex flex-wrap items-center gap-2">
+        <span>确认删除「{item.name}」？删除后可随时重新下载。</span>
+        <button type="button" className={`${actionStyle} text-red-800`} disabled={deleting}
+          onClick={() => void remove()}>{deleting ? "正在删除…" : "确认删除"}</button>
+        <button type="button" className={actionStyle} disabled={deleting}
+          onClick={() => setConfirmDelete(false)}>取消</button>
+      </div>
+      : <button type="button" className={`${actionStyle} text-red-800`} disabled={deleting}
+        onClick={() => setConfirmDelete(true)}>删除</button>)}
     {status && <p role="status" className={status.failed ? "text-red-800" : "text-slate-700"}>{status.text}</p>}
   </li>;
 }
 
-export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivis }: {
+export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivis, onAssetDeleted }: {
   resources: VoiceAssets;
   dragging?: boolean;
   dropBusy?: boolean;
   dropReport?: DroppedImportReport_Serialize | null;
   aivis?: ReactNode;
+  onAssetDeleted: (config: AppConfig_Serialize) => void;
 }) {
   const [paths, setPaths] = useState<AssetPathsDto_Serialize>();
   const [pathsError, setPathsError] = useState("");
@@ -160,7 +193,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
   }
 
   const rows = (kind: AssetManifestItem["kind"]) => resources.assets.filter((item) => item.kind === kind)
-    .map((item) => <AssetRow key={item.id} item={item} resources={resources}
+    .map((item) => <AssetRow key={item.id} item={item} resources={resources} onDeleted={onAssetDeleted}
       v1WhisperCandidate={item.id === "whisper-ggml-small-q5_1" ? paths?.v1WhisperCandidate : undefined} />);
   return <section id="resources" aria-labelledby="resources-heading" className="rounded-xl bg-white p-4 border border-slate-200">
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -181,7 +214,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
     {(pathsError || openError) && <p role="status" className="mb-2 text-sm text-red-800">{pathsError || openError}</p>}
     {resources.scanStatus && <p role="status" className="mb-2 text-sm">{resources.scanStatus}</p>}
     <ResourceGroup id="resources-asr" title="日语语音识别">
-      <ul className="space-y-2">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("whisperModel")}</ul>
+      <ul className="space-y-2">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("sileroVadModel")}{rows("whisperModel")}</ul>
     </ResourceGroup>
     <ResourceGroup id="resources-tts" title="本地配音（TTS）">
       <details className="rounded-lg border border-slate-200 p-3">
@@ -190,6 +223,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
         <button type="button" className={`${actionStyle} my-2`} onClick={() => void openDirectory("vvms")}>打开语音包目录</button>
         <ul className="space-y-2">{rows("voicevoxVvm")}</ul>
       </details>
+      <ul className="space-y-2">{rows("openJtalkDict")}</ul>
       <AivisVoiceLibrary>{aivis}</AivisVoiceLibrary>
     </ResourceGroup>
     <ResourceGroup id="resources-dictionary" title="日语注音词典">

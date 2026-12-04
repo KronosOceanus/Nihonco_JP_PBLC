@@ -18,7 +18,7 @@ const CUSTOMIZATION_PATH: &str = "/api/v1/services/audio/tts/customization";
 const DEFAULT_TARGET_MODEL: &str = "qwen-audio-3.1-tts-flash";
 const MAX_AUDIO_BYTES: u32 = 7 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
-const TOKEN_PLAN_ERROR: &str = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（例如您的业务空间通用地址 https://llm-xxx.cn-beijing.maas.aliyuncs.com/...）和百炼通用 API Key。";
+const TOKEN_PLAN_ERROR: &str = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（如业务空间通用地址 https://llm-xxx.<地域>.maas.aliyuncs.com/... 或标准通用地址 https://dashscope.aliyuncs.com）和百炼通用 API Key。";
 
 pub struct VoiceCloneClient {
     client: Client,

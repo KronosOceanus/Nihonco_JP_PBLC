@@ -22,14 +22,14 @@ const MOCK_TIMEOUT: Duration = Duration::from_secs(5);
 #[test]
 fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     let definitions = builtin_asset_definitions();
-    assert_eq!(definitions.len(), 7);
+    assert_eq!(definitions.len(), 8);
     let mut ids = std::collections::HashSet::new();
     let mut filenames = std::collections::HashSet::new();
     for definition in &definitions {
         assert!(ids.insert(&definition.manifest.id));
         assert!(filenames.insert(definition.manifest.local_path.as_deref().unwrap()));
     }
-    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic"] {
+    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic", "open-jtalk-dict"] {
         assert!(ids.contains(&id.to_string()));
     }
 

@@ -3,6 +3,7 @@
 use std::ffi::{c_char, CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,23 +16,19 @@ use nihonco_core::assets::{
     asr_archive_dir, asr_archive_is_installed, reazon_model_files, SHERPA_ONNX_VERSION,
 };
 use nihonco_core::dto::{
-    AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult, AsrSegment, AssetKind,
-    ReazonModelVariant,
+    AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions, AsrResult, AsrSegment,
+    AsrStudyMode, AssetKind, ReazonModelVariant,
 };
 use nihonco_core::traits::AsrEngine;
 use nihonco_core::{CoreError, CoreResult};
 
 const SAMPLE_RATE: i32 = 16_000;
 const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1_000;
-const MIN_AUDIO_SAMPLES: usize = 1_600;
 const ENERGY_WINDOW: usize = 320;
 const MIN_SPEECH_RMS: f32 = 0.001;
-const TRIM_PADDING: usize = 1_920;
-const PAUSE_MS: u32 = 260;
-const PAUSE_CONTEXT_SAMPLES: usize = 120 * SAMPLES_PER_MS;
-const MIN_SPEECH_WINDOWS: usize = 2;
-const MIN_QUIET_WINDOWS: usize = 5;
-const ZIPFORMER_FRAME_MS: u32 = 40;
+const EDGE_PADDING: usize = 100 * SAMPLES_PER_MS;
+const MIN_PAUSE_SAMPLES: usize = 300 * SAMPLES_PER_MS;
+const VAD_WINDOW: usize = 512;
 
 // Layouts from include/sherpa-onnx/c-api/c-api.h in the v1.12.29
 // win-x64-shared-MT-Release-no-tts release. Even unused models are inline in the ABI.
@@ -190,6 +187,35 @@ struct OfflineRecognizerResult {
     segment_count: i32,
 }
 
+// Silero and Ten VAD have separate C types with the same layout in v1.12.29.
+#[repr(C)]
+struct VadDetectorModelConfig {
+    model: *const c_char,
+    threshold: f32,
+    min_silence_duration: f32,
+    min_speech_duration: f32,
+    window_size: i32,
+    max_speech_duration: f32,
+}
+
+#[repr(C)]
+struct VadModelConfig {
+    silero_vad: VadDetectorModelConfig,
+    sample_rate: i32,
+    num_threads: i32,
+    provider: *const c_char,
+    debug: i32,
+    ten_vad: VadDetectorModelConfig,
+}
+
+#[repr(C)]
+struct SpeechSegment {
+    start: i32,
+    samples: *mut f32,
+    n: i32,
+}
+
+enum VoiceActivityDetector {}
 enum OfflineRecognizer {}
 enum OfflineStream {}
 
@@ -206,7 +232,7 @@ struct SherpaApi {
     get_result: unsafe extern "C" fn(*const OfflineStream) -> *const OfflineRecognizerResult,
     destroy_result: Destroy<OfflineRecognizerResult>,
     // Drop the C API before its dependencies.
-    _library: Library,
+    library: Library,
     _providers: Option<Library>,
     _onnxruntime: Library,
 }
@@ -249,7 +275,7 @@ impl SherpaApi {
                     &library,
                     b"SherpaOnnxDestroyOfflineRecognizerResult\0",
                 )?,
-                _library: library,
+                library,
                 _providers: providers,
                 _onnxruntime: onnxruntime,
             })
@@ -320,9 +346,110 @@ impl<T> Drop for Handle<T> {
 // and every per-call stream/result is freed before releasing that mutex.
 unsafe impl Send for Handle<OfflineRecognizer> {}
 
+struct SileroVad {
+    detector: Handle<VoiceActivityDetector>,
+    accept: unsafe extern "C" fn(*const VoiceActivityDetector, *const f32, i32),
+    empty: unsafe extern "C" fn(*const VoiceActivityDetector) -> i32,
+    front: unsafe extern "C" fn(*const VoiceActivityDetector) -> *const SpeechSegment,
+    pop: unsafe extern "C" fn(*const VoiceActivityDetector),
+    destroy_segment: Destroy<SpeechSegment>,
+    flush: unsafe extern "C" fn(*const VoiceActivityDetector),
+    reset: unsafe extern "C" fn(*const VoiceActivityDetector),
+}
+
+// SAFETY: The detector has no thread affinity and is accessed only under the session mutex.
+unsafe impl Send for SileroVad {}
+
+impl SileroVad {
+    fn new(library: &Library, path: &Path) -> CoreResult<Self> {
+        let path = CString::new(
+            path.to_str()
+                .ok_or_else(|| CoreError::Asr("Silero VAD 模型路径须使用 UTF-8".into()))?,
+        )
+        .map_err(|_| CoreError::Asr("Silero VAD 模型路径包含 NUL".into()))?;
+        // SAFETY: The loader checks the DLL version. The config strings stay alive
+        // through creation and the native detector is destroyed before the DLL.
+        unsafe {
+            let create: unsafe extern "C" fn(
+                *const VadModelConfig,
+                f32,
+            ) -> *const VoiceActivityDetector =
+                load_symbol(library, b"SherpaOnnxCreateVoiceActivityDetector\0")?;
+            let destroy = load_symbol(library, b"SherpaOnnxDestroyVoiceActivityDetector\0")?;
+            let mut config: VadModelConfig = std::mem::zeroed();
+            config.silero_vad = VadDetectorModelConfig {
+                model: path.as_ptr(),
+                threshold: 0.35,
+                min_silence_duration: 0.30,
+                min_speech_duration: 0.12,
+                window_size: VAD_WINDOW as i32,
+                max_speech_duration: 15.0,
+            };
+            config.sample_rate = SAMPLE_RATE;
+            config.num_threads = 1;
+            config.provider = c"cpu".as_ptr();
+            Ok(Self {
+                detector: Handle::new(create(&config, 60.0), destroy, "无法初始化 Silero VAD。")?,
+                accept: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorAcceptWaveform\0")?,
+                empty: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorEmpty\0")?,
+                front: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorFront\0")?,
+                pop: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorPop\0")?,
+                destroy_segment: load_symbol(library, b"SherpaOnnxDestroySpeechSegment\0")?,
+                flush: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorFlush\0")?,
+                reset: load_symbol(library, b"SherpaOnnxVoiceActivityDetectorReset\0")?,
+            })
+        }
+    }
+
+    fn ranges(&self, samples: &[f32]) -> Vec<Range<usize>> {
+        let detector = self.detector.ptr.as_ptr();
+        let mut ranges = Vec::new();
+        let (windows, remainder) = samples.as_chunks::<VAD_WINDOW>();
+        let mut last = [0.0; VAD_WINDOW];
+        last[..remainder.len()].copy_from_slice(remainder);
+        let silence = [0.0; VAD_WINDOW];
+        // SAFETY: The session mutex guards the detector, and each accepted window lives
+        // through the C call. Drain as we go, then flush the last pending segment.
+        unsafe {
+            (self.reset)(detector);
+            for window in windows.iter().chain([&last]).chain(std::iter::repeat_n(
+                &silence,
+                MIN_PAUSE_SAMPLES.div_ceil(VAD_WINDOW) + 1,
+            )) {
+                (self.accept)(detector, window.as_ptr(), VAD_WINDOW as i32);
+                self.drain_ranges(samples.len(), &mut ranges);
+            }
+            (self.flush)(detector);
+            self.drain_ranges(samples.len(), &mut ranges);
+        }
+        ranges
+    }
+
+    unsafe fn drain_ranges(&self, len: usize, ranges: &mut Vec<Range<usize>>) {
+        let detector = self.detector.ptr.as_ptr();
+        while (self.empty)(detector) == 0 {
+            let ptr = (self.front)(detector);
+            if let Some(segment) = ptr.as_ref() {
+                let start = segment.start.max(0) as usize;
+                let end = (start + segment.n.max(0) as usize).min(len);
+                if start < end {
+                    ranges.push(start..end);
+                }
+                (self.destroy_segment)(ptr);
+            }
+            (self.pop)(detector);
+        }
+    }
+}
+
+struct ReazonSession {
+    recognizer: Handle<OfflineRecognizer>,
+    vad: Option<SileroVad>,
+}
+
 pub struct ReazonSpeechEngine {
-    // The recognizer is destroyed before its DLLs are unloaded.
-    recognizer: Mutex<Handle<OfflineRecognizer>>,
+    // Native handles are destroyed before their DLLs are unloaded.
+    session: Mutex<ReazonSession>,
     api: SherpaApi,
     variant: ReazonModelVariant,
 }
@@ -332,6 +459,7 @@ impl ReazonSpeechEngine {
         model_dir: &Path,
         runtime_dir: &Path,
         variant: ReazonModelVariant,
+        vad_model_path: Option<&Path>,
     ) -> CoreResult<Self> {
         let paths = reazon_model_files(model_dir, variant)
             .map_err(|error| CoreError::Asr(error.to_string()))?;
@@ -367,8 +495,18 @@ impl ReazonSpeechEngine {
             api.destroy_recognizer,
             "无法初始化 ReazonSpeech 日语识别模型，请在资源中心检查安装。",
         )?;
+        let vad =
+            vad_model_path
+                .filter(|path| path.is_file())
+                .and_then(|path| match SileroVad::new(&api.library, path) {
+                    Ok(vad) => Some(vad),
+                    Err(error) => {
+                        tracing::warn!(%error, "无法启动 Silero VAD，使用基础音量分段");
+                        None
+                    }
+                });
         Ok(Self {
-            recognizer: Mutex::new(recognizer),
+            session: Mutex::new(ReazonSession { recognizer, vad }),
             api,
             variant,
         })
@@ -409,19 +547,60 @@ impl AsrEngine for ReazonSpeechEngine {
             backend: self.active_backend(),
             elapsed_ms: 0,
         };
-        let Some((offset, samples)) = trim_silence(pcm_16k) else {
-            return Ok(result);
-        };
-        let count = i32::try_from(samples.len())
-            .map_err(|_| CoreError::InvalidInput("ReazonSpeech 音频过长。".into()))?;
         let started = Instant::now();
-        let recognizer = self
-            .recognizer
+        // Native VAD indices are signed 32-bit sample offsets, including the final silence.
+        i32::try_from(
+            pcm_16k
+                .len()
+                .saturating_add(MIN_PAUSE_SAMPLES + 3 * VAD_WINDOW),
+        )
+        .map_err(|_| CoreError::InvalidInput("ReazonSpeech 音频过长。".into()))?;
+        let session = self
+            .session
             .lock()
             .map_err(|e| CoreError::Asr(e.to_string()))?;
+        let mut ranges = match &session.vad {
+            Some(vad) => vad.ranges(pcm_16k),
+            None => energy_ranges(pcm_16k),
+        };
+        if ranges.is_empty() {
+            ranges.extend(trim_silence(pcm_16k));
+        }
 
-        // SAFETY: The mutex guards all recognizer access. Handles keep their native
-        // objects alive through decoding and the Rust samples live through accept_waveform.
+        for (index, range) in ranges.iter().enumerate() {
+            let padded = padded_range(&ranges, index, pcm_16k.len());
+            let text = self.decode(&session.recognizer, &pcm_16k[padded])?;
+            if text.is_empty() {
+                continue;
+            }
+            let intonation =
+                if opts.study_mode == AsrStudyMode::None && language.eq_ignore_ascii_case("ja") {
+                    intonation_hint(&pcm_16k[range.clone()])
+                } else {
+                    None
+                };
+            result.text.push_str(&text);
+            // Keep acoustic boundaries for pause punctuation. Padding is only for decoding.
+            result.segments.push(AsrSegment {
+                start_ms: (range.start / SAMPLES_PER_MS) as u32,
+                end_ms: (range.end / SAMPLES_PER_MS) as u32,
+                text,
+                intonation,
+            });
+        }
+        result.elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        Ok(result)
+    }
+}
+
+impl ReazonSpeechEngine {
+    fn decode(
+        &self,
+        recognizer: &Handle<OfflineRecognizer>,
+        samples: &[f32],
+    ) -> CoreResult<String> {
+        // SAFETY: The caller holds the session mutex, and every stream and result is
+        // released before the mutex is unlocked. Native calls use live sample slices.
         unsafe {
             let recognizer = recognizer.ptr.as_ptr();
             let stream = Handle::new(
@@ -430,183 +609,167 @@ impl AsrEngine for ReazonSpeechEngine {
                 "无法创建 ReazonSpeech 音频流。",
             )?;
             let stream_ptr = stream.ptr.as_ptr();
-            (self.api.accept_waveform)(stream_ptr, SAMPLE_RATE, samples.as_ptr(), count);
+            (self.api.accept_waveform)(
+                stream_ptr,
+                SAMPLE_RATE,
+                samples.as_ptr(),
+                samples.len() as i32,
+            );
             (self.api.decode_stream)(recognizer, stream_ptr);
-            let native = Handle::new(
+            let result = Handle::new(
                 (self.api.get_result)(stream_ptr),
                 self.api.destroy_result,
                 "无法读取 ReazonSpeech 识别结果。",
             )?;
-            (result.text, result.segments) = read_result(native.ptr.as_ref(), offset, samples);
+            let text = result.ptr.as_ref().text;
+            Ok(if text.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(text).to_string_lossy().trim().to_owned()
+            })
         }
-        result.elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        Ok(result)
     }
 }
 
-fn trim_silence(samples: &[f32]) -> Option<(usize, &[f32])> {
-    if samples.len() < MIN_AUDIO_SAMPLES {
-        return None;
-    }
-    let mut speech_windows = samples
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+fn trim_silence(samples: &[f32]) -> Option<Range<usize>> {
+    let mut speech = samples
         .chunks(ENERGY_WINDOW)
         .enumerate()
-        .filter(|(_, window)| has_speech_energy(window));
-    let (first, _) = speech_windows.next()?;
-    let last = speech_windows.next_back().map_or(first, |(index, _)| index);
-    let start = (first * ENERGY_WINDOW).saturating_sub(TRIM_PADDING);
-    let end = ((last + 1) * ENERGY_WINDOW + TRIM_PADDING).min(samples.len());
-    Some((start, &samples[start..end]))
+        .filter(|(_, window)| rms(window) >= MIN_SPEECH_RMS);
+    let first = speech.next()?.0;
+    let last = speech.next_back().map_or(first, |(index, _)| index);
+    Some(first * ENERGY_WINDOW..((last + 1) * ENERGY_WINDOW).min(samples.len()))
 }
 
-fn has_speech_energy(window: &[f32]) -> bool {
-    let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
-    energy >= MIN_SPEECH_RMS.powi(2) * window.len() as f32
-}
-
-fn has_acoustic_pause(samples: &[f32], left: usize, right: usize) -> bool {
-    let start = left.saturating_sub(PAUSE_CONTEXT_SAMPLES);
-    let end = (right + PAUSE_CONTEXT_SAMPLES).min(samples.len());
-    let mut voiced_windows = 0;
-    let mut quiet_windows = 0;
-    let mut heard_speech = false;
-    let mut heard_pause = false;
-    let (windows, _) = samples[start..end].as_chunks::<ENERGY_WINDOW>();
-    for (index, window) in windows.iter().enumerate() {
-        if has_speech_energy(window) {
-            voiced_windows += 1;
-            quiet_windows = 0;
-            if voiced_windows == MIN_SPEECH_WINDOWS {
-                if heard_pause {
-                    return true;
-                }
-                heard_speech = true;
-            }
-        } else {
-            voiced_windows = 0;
-            let window_start = start + index * ENERGY_WINDOW;
-            // Only count the valley inside the token gap. Speech can extend
-            // outside it because the timestamps mark token positions.
-            if heard_speech && window_start >= left && window_start + ENERGY_WINDOW <= right {
-                quiet_windows += 1;
-                heard_pause |= quiet_windows >= MIN_QUIET_WINDOWS;
-            }
-        }
-    }
-    false
-}
-
-unsafe fn read_result(
-    result: &OfflineRecognizerResult,
-    offset: usize,
-    samples: &[f32],
-) -> (String, Vec<AsrSegment>) {
-    if result.text.is_null() {
-        return (String::new(), Vec::new());
-    }
-    let text = CStr::from_ptr(result.text)
-        .to_string_lossy()
-        .trim()
-        .to_owned();
-    if text.is_empty() {
-        return (text, Vec::new());
-    }
-    let samples_per_ms = SAMPLES_PER_MS as u64;
-    let start_ms = (offset as u64 / samples_per_ms).min(u32::MAX as u64) as u32;
-    let end_ms =
-        ((offset as u64 + samples.len() as u64) / samples_per_ms).min(u32::MAX as u64) as u32;
-    let fallback = || {
-        vec![AsrSegment {
-            start_ms,
-            end_ms,
-            text: text.clone(),
-        }]
+fn energy_ranges(samples: &[f32]) -> Vec<Range<usize>> {
+    let levels: Vec<_> = samples.chunks(ENERGY_WINDOW).map(rms).collect();
+    let mut ordered = levels.clone();
+    ordered.sort_unstable_by(f32::total_cmp);
+    let Some(&peak) = ordered.last() else {
+        return Vec::new();
     };
-    let segments = if result.count > 0
-        && !result.timestamps.is_null()
-        && !result.tokens.is_null()
-        && !result.tokens_arr.is_null()
-    {
-        let count = result.count as usize;
-        let timestamps = std::slice::from_raw_parts(result.timestamps, count);
-        let tokens = std::slice::from_raw_parts(result.tokens_arr, count);
-        let tokens: Option<Vec<_>> = tokens
-            .iter()
-            .map(|&token| (!token.is_null()).then(|| CStr::from_ptr(token).to_bytes()))
-            .collect();
-        tokens
-            .and_then(|tokens| {
-                timed_segments(&text, &tokens, timestamps, start_ms, end_ms, samples)
-            })
-            .unwrap_or_else(fallback)
-    } else {
-        fallback()
-    };
-    (text, segments)
+    let noise = ordered[ordered.len() / 10];
+    let onset = (noise * 3.0).min(peak * 0.65).max(MIN_SPEECH_RMS);
+    let sustain = (noise * 1.75).min(onset * 0.75).max(MIN_SPEECH_RMS * 0.75);
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut last_voice = 0;
+    for (index, level) in levels.into_iter().enumerate() {
+        let frame_start = index * ENERGY_WINDOW;
+        if let Some(begin) = start {
+            if level >= sustain {
+                last_voice = ((index + 1) * ENERGY_WINDOW).min(samples.len());
+            } else if frame_start + ENERGY_WINDOW - last_voice >= MIN_PAUSE_SAMPLES {
+                ranges.push(begin..last_voice);
+                start = None;
+            }
+        } else if level >= onset {
+            start = Some(frame_start);
+            last_voice = ((index + 1) * ENERGY_WINDOW).min(samples.len());
+        }
+    }
+    if let Some(begin) = start {
+        ranges.push(begin..last_voice);
+    }
+    ranges
 }
 
-fn timed_segments(
-    text: &str,
-    tokens: &[&[u8]],
-    timestamps: &[f32],
-    offset_ms: u32,
-    end_ms: u32,
-    samples: &[f32],
-) -> Option<Vec<AsrSegment>> {
-    let mut times = Vec::with_capacity(timestamps.len());
-    for &time in timestamps {
-        if !time.is_finite() || time < 0.0 {
-            return None;
-        }
-        let time = offset_ms
-            .saturating_add((time * 1_000.0).round() as u32)
-            .min(end_ms);
-        if times.last().is_some_and(|&last| time < last) {
-            return None;
-        }
-        times.push(time);
-    }
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let mut joined = String::new();
-    for (end, pair) in times.windows(2).enumerate() {
-        if pair[1] - pair[0] >= PAUSE_MS
-            && has_acoustic_pause(
-                samples,
-                (pair[0] - offset_ms) as usize * SAMPLES_PER_MS,
-                (pair[1] - offset_ms) as usize * SAMPLES_PER_MS,
-            )
-        {
-            let part = token_text(&tokens[start..=end])?;
-            joined.push_str(&part);
-            segments.push(AsrSegment {
-                start_ms: times[start],
-                end_ms: pair[0],
-                text: part,
-            });
-            start = end + 1;
-        }
-    }
-    let part = token_text(&tokens[start..])?;
-    joined.push_str(&part);
-    segments.push(AsrSegment {
-        start_ms: times[start],
-        end_ms: times.last()?.saturating_add(ZIPFORMER_FRAME_MS).min(end_ms),
-        text: part,
+fn padded_range(ranges: &[Range<usize>], index: usize, len: usize) -> Range<usize> {
+    let range = &ranges[index];
+    let start = range.start.saturating_sub(EDGE_PADDING);
+    let end = (range.end + EDGE_PADDING).min(len);
+    let start = index.checked_sub(1).map_or(start, |previous| {
+        start.max(ranges[previous].end.midpoint(range.start))
     });
-    // Some models apply text normalization after decoding. Keep the canonical text
-    // when individual token pieces can't reproduce it.
-    if joined.trim() != text {
-        return None;
-    }
-    segments.retain(|segment| !segment.text.trim().is_empty());
-    Some(segments)
+    let end = ranges
+        .get(index + 1)
+        .map_or(end, |next| end.min(range.end.midpoint(next.start)));
+    start..end
 }
 
-fn token_text(tokens: &[&[u8]]) -> Option<String> {
-    String::from_utf8(tokens.concat())
-        .ok()
-        .map(|text| text.replace('▁', " "))
+fn intonation_hint(samples: &[f32]) -> Option<AsrIntonationHint> {
+    const FRAME: usize = 30 * SAMPLES_PER_MS;
+    const STEP: usize = 10 * SAMPLES_PER_MS;
+    const TAIL: usize = 220 * SAMPLES_PER_MS;
+
+    let mut levels: Vec<_> = samples.chunks(ENERGY_WINDOW).map(rms).collect();
+    let peak = levels.iter().copied().fold(0.0, f32::max);
+    let voiced_threshold = (peak * 0.12).max(MIN_SPEECH_RMS);
+    let tail_end = ((levels
+        .iter()
+        .rposition(|&level| level >= voiced_threshold)?
+        + 1)
+        * ENERGY_WINDOW)
+        .min(samples.len());
+    let tail = &samples[tail_end.saturating_sub(TAIL)..tail_end];
+    if tail.len() >= TAIL {
+        let mut early = Vec::new();
+        let mut late = Vec::new();
+        for (index, frame) in tail.windows(FRAME).step_by(STEP).enumerate() {
+            if rms(frame) < voiced_threshold {
+                continue;
+            }
+            if let Some(pitch) = fundamental(frame) {
+                let pitches = if index * STEP + FRAME / 2 < TAIL / 2 {
+                    &mut early
+                } else {
+                    &mut late
+                };
+                pitches.push(pitch);
+            }
+        }
+        if early.len() >= 4 && late.len() >= 4 && median(&mut late) / median(&mut early) >= 1.18 {
+            return Some(AsrIntonationHint::Rising);
+        }
+    }
+
+    levels.retain(|&level| level >= voiced_threshold);
+    let typical = median(&mut levels);
+    let tail_loudness = rms(tail);
+    if tail_loudness >= 0.17 && peak >= 0.29 && tail_loudness >= 1.55 * typical {
+        Some(AsrIntonationHint::VeryEmphatic)
+    } else if tail_loudness >= 0.085 && peak >= 0.14 && tail_loudness >= 1.35 * typical {
+        Some(AsrIntonationHint::Emphatic)
+    } else {
+        None
+    }
+}
+
+fn median(values: &mut [f32]) -> f32 {
+    values.sort_unstable_by(f32::total_cmp);
+    values[values.len() / 2]
+}
+
+fn fundamental(frame: &[f32]) -> Option<f32> {
+    const MIN_LAG: usize = (SAMPLE_RATE as usize).div_ceil(450);
+    const MAX_LAG: usize = SAMPLE_RATE as usize / 85;
+    let mean = frame.iter().sum::<f32>() / frame.len() as f32;
+    let mut scores = [0.0; MAX_LAG + 2];
+    for (lag, score) in scores.iter_mut().enumerate().skip(MIN_LAG - 1) {
+        let (mut cross, mut left, mut right) = (0.0, 0.0, 0.0);
+        for (&a, &b) in frame.iter().zip(&frame[lag..]) {
+            let (a, b) = (a - mean, b - mean);
+            cross += a * b;
+            left += a * a;
+            right += b * b;
+        }
+        *score = cross / (left * right).sqrt().max(f32::MIN_POSITIVE);
+    }
+    let best = scores[MIN_LAG..=MAX_LAG]
+        .iter()
+        .copied()
+        .fold(0.0, f32::max);
+    // Prefer the first strong local peak to avoid selecting a multiple of the period.
+    let lag = (MIN_LAG..=MAX_LAG).find(|&lag| {
+        scores[lag] >= 0.65_f32.max(best * 0.92)
+            && scores[lag] >= scores[lag - 1]
+            && scores[lag] > scores[lag + 1]
+    })?;
+    Some(SAMPLE_RATE as f32 / lag as f32)
 }
 
 /// Installs an already verified official archive in its managed directory.
@@ -764,67 +927,82 @@ mod tests {
     }
 
     #[test]
-    fn trims_short_speech_with_120ms_padding() {
-        let mut pcm = vec![0.0001; 16_000];
-        assert!(trim_silence(&[0.08; 320]).is_none());
-        assert!(trim_silence(&pcm).is_none());
-        pcm[4_800..6_400].fill(0.05);
-        let (offset, trimmed) = trim_silence(&pcm).unwrap();
-        assert_eq!(offset, 2_880);
-        assert_eq!(trimmed, &pcm[2_880..8_320]);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn vad_abi_matches_windows_release_header() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<VadDetectorModelConfig>(), 32);
+        assert_eq!(offset_of!(VadDetectorModelConfig, model), 0);
+        assert_eq!(offset_of!(VadDetectorModelConfig, threshold), 8);
+        assert_eq!(offset_of!(VadDetectorModelConfig, min_silence_duration), 12);
+        assert_eq!(offset_of!(VadDetectorModelConfig, min_speech_duration), 16);
+        assert_eq!(offset_of!(VadDetectorModelConfig, window_size), 20);
+        assert_eq!(offset_of!(VadDetectorModelConfig, max_speech_duration), 24);
+        assert_eq!(size_of::<VadModelConfig>(), 88);
+        assert_eq!(offset_of!(VadModelConfig, silero_vad), 0);
+        assert_eq!(offset_of!(VadModelConfig, sample_rate), 32);
+        assert_eq!(offset_of!(VadModelConfig, num_threads), 36);
+        assert_eq!(offset_of!(VadModelConfig, provider), 40);
+        assert_eq!(offset_of!(VadModelConfig, debug), 48);
+        assert_eq!(offset_of!(VadModelConfig, ten_vad), 56);
+        assert_eq!(size_of::<SpeechSegment>(), 24);
+        assert_eq!(offset_of!(SpeechSegment, start), 0);
+        assert_eq!(offset_of!(SpeechSegment, samples), 8);
+        assert_eq!(offset_of!(SpeechSegment, n), 16);
     }
 
     #[test]
-    fn segments_keep_the_recording_offset_and_exact_pause_threshold() {
-        let tokens = ["読", "む", "話", "す"].map(str::as_bytes);
-        let mut samples = vec![0.05; 780 * SAMPLES_PER_MS];
-        samples[160 * SAMPLES_PER_MS..360 * SAMPLES_PER_MS].fill(0.0001);
-        let segments = timed_segments(
-            "読む話す",
-            &tokens,
-            &[0.04, 0.10, 0.36, 0.44],
-            120,
-            900,
-            &samples,
-        )
-        .unwrap();
-        assert_eq!(segments.len(), 2);
-        assert_eq!(
-            (
-                segments[0].text.as_str(),
-                segments[0].start_ms,
-                segments[0].end_ms
-            ),
-            ("読む", 160, 220)
-        );
-        assert_eq!(
-            (
-                segments[1].text.as_str(),
-                segments[1].start_ms,
-                segments[1].end_ms
-            ),
-            ("話す", 480, 600)
-        );
-        assert!(timed_segments(
-            "読む話す",
-            &tokens,
-            &[0.0, 0.04, f32::NAN, 0.08],
-            0,
-            100,
-            &samples
-        )
-        .is_none());
+    fn energy_segmentation_splits_only_at_long_acoustic_valleys() {
+        for (pause_ms, count) in [(100, 1), (280, 1), (300, 2), (400, 2), (1_000, 2)] {
+            let mut pcm = vec![0.004; 200 * SAMPLES_PER_MS];
+            pcm.extend(std::iter::repeat_n(0.05, 420 * SAMPLES_PER_MS));
+            pcm.extend(std::iter::repeat_n(0.004, pause_ms * SAMPLES_PER_MS));
+            pcm.extend(std::iter::repeat_n(0.028, 300 * SAMPLES_PER_MS));
+            let ranges = energy_ranges(&pcm);
+            assert_eq!(ranges.len(), count, "pause {pause_ms} ms");
+            if count == 2 {
+                assert_eq!(ranges[1].start - ranges[0].end, pause_ms * SAMPLES_PER_MS);
+                assert_eq!(
+                    padded_range(&ranges, 0, pcm.len()).start,
+                    100 * SAMPLES_PER_MS
+                );
+                assert!(
+                    padded_range(&ranges, 0, pcm.len()).end
+                        < padded_range(&ranges, 1, pcm.len()).start
+                );
+            }
+        }
     }
 
     #[test]
-    fn leading_quiet_audio_does_not_split_a_word() {
-        let tokens = ["気", "象", "庁"].map(str::as_bytes);
-        let mut samples = vec![0.0001; 960 * SAMPLES_PER_MS];
-        samples[500 * SAMPLES_PER_MS..].fill(0.05);
-        let segments =
-            timed_segments("気象庁", &tokens, &[0.0, 0.48, 0.68], 0, 960, &samples).unwrap();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text, "気象庁");
+    fn trim_protects_very_short_words_and_ignores_quiet_noise() {
+        assert!(trim_silence(&[0.0001; 320]).is_none());
+        assert_eq!(trim_silence(&[0.08; 320]), Some(0..320));
+        assert_eq!(padded_range(&[0..320, 400..800], 0, 800).end, 360);
+        assert_eq!(padded_range(&[0..320, 400..800], 1, 800).start, 360);
+    }
+
+    #[test]
+    fn intonation_requires_sustained_voicing_or_loudness() {
+        let mut phase: f32 = 0.0;
+        let rise: Vec<_> = (0..3_520)
+            .map(|index| {
+                let hz = if index < 1_760 { 160.0 } else { 215.0 };
+                phase += std::f32::consts::TAU * hz / SAMPLE_RATE as f32;
+                0.07 * phase.sin()
+            })
+            .collect();
+        assert!(matches!(
+            intonation_hint(&rise),
+            Some(AsrIntonationHint::Rising)
+        ));
+        assert!(intonation_hint(&rise[1_760..]).is_none());
+        let mut emphasis = vec![0.035; 8_000];
+        emphasis.extend([0.20; 3_520]);
+        assert!(matches!(
+            intonation_hint(&emphasis),
+            Some(AsrIntonationHint::Emphatic)
+        ));
     }
 
     fn archive_bytes(entries: &[(&str, EntryType)]) -> Vec<u8> {
@@ -941,6 +1119,62 @@ mod tests {
 
     #[test]
     #[cfg(all(windows, target_arch = "x86_64"))]
+    #[ignore = "requires an installed int8 model, sherpa runtime, Silero model and Japanese WAV"]
+    fn silero_splits_repeated_speech_across_a_pause() {
+        use std::path::PathBuf;
+
+        let models = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_MODELS").unwrap());
+        let vad_path = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_VAD").unwrap());
+        let wav = fs::read(std::env::var_os("NIHONCO_REAZON_SMOKE_WAV").unwrap()).unwrap();
+        let sample = crate::wav::wav_to_16k_f32(&wav).unwrap();
+        let engine = ReazonSpeechEngine::new(
+            &models.join("reazonspeech-ja-int8"),
+            &models.join(SHERPA_RUNTIME_DIR),
+            ReazonModelVariant::Int8,
+            Some(&vad_path),
+        )
+        .unwrap();
+        // The recorded fixture itself can contain pauses. Repeat its longest phrase
+        // so the test controls the only pause inside the new recording.
+        let phrase_range = engine
+            .session
+            .lock()
+            .unwrap()
+            .vad
+            .as_ref()
+            .unwrap()
+            .ranges(&sample)
+            .into_iter()
+            .max_by_key(Range::len)
+            .unwrap();
+        let phrase = &sample[phrase_range];
+        for pause in [400, 1_000] {
+            let mut joined = vec![0.0; EDGE_PADDING];
+            joined.extend_from_slice(phrase);
+            joined.extend(std::iter::repeat_n(0.0, pause * SAMPLES_PER_MS));
+            joined.extend_from_slice(phrase);
+            joined.extend([0.0; EDGE_PADDING]);
+
+            let result = engine.transcribe(&joined, &AsrOptions::default()).unwrap();
+            assert_eq!(result.segments.len(), 2, "{:?}", result.segments);
+            assert!(result.segments[0].end_ms < result.segments[1].start_ms);
+            assert_eq!(
+                result.text,
+                result
+                    .segments
+                    .iter()
+                    .map(|seg| seg.text.as_str())
+                    .collect::<String>()
+            );
+        }
+        let silence = engine
+            .transcribe(&[0.0; 16_000], &AsrOptions::default())
+            .unwrap();
+        assert!(silence.text.is_empty() && silence.segments.is_empty());
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[ignore = "requires the extracted official releases and upstream test WAV"]
     fn official_windows_release_smoke() {
         let source =
@@ -955,7 +1189,7 @@ mod tests {
             ReazonModelVariant::Fp32,
             ReazonModelVariant::Int8,
         ] {
-            let engine = ReazonSpeechEngine::new(&source, &runtime_dir, variant).unwrap();
+            let engine = ReazonSpeechEngine::new(&source, &runtime_dir, variant, None).unwrap();
             assert!(engine.active_backend().device_name.contains(match variant {
                 ReazonModelVariant::Int8 => "int8",
                 ReazonModelVariant::Fp32 => "fp32",
@@ -966,7 +1200,6 @@ mod tests {
                 result.elapsed_ms, result.text, result.segments
             );
             assert!(result.text.contains("気象庁"), "{}", result.text);
-            assert!(result.segments.len() > 1);
             assert!(result.segments[0].text.starts_with("気象庁"));
             assert_eq!(result.backend.kind, AsrBackendKind::Cpu);
             let silence = engine.transcribe(&[0.0; 16_000], &options).unwrap();

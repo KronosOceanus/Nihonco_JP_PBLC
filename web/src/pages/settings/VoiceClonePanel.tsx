@@ -11,7 +11,7 @@ const targetModels = [
 ] as const;
 const maxRecordingSecs = 25;
 const buttonStyle = `${fieldStyle} bg-white disabled:opacity-40`;
-const tokenPlanError = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（例如您的业务空间通用地址 https://llm-xxx.cn-beijing.maas.aliyuncs.com/...）和百炼通用 API Key。";
+const tokenPlanError = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（如业务空间通用地址 https://llm-xxx.<地域>.maas.aliyuncs.com/... 或标准通用地址 https://dashscope.aliyuncs.com）和百炼通用 API Key。";
 
 export function cloneConnectionError(baseUrl: string, apiKey: string) {
   let host = "";
@@ -42,6 +42,11 @@ type VoiceClonePanelProps = {
   onChange: (patch: Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice">) => void;
 };
 
+function formatPlaybackTime(seconds: number) {
+  const whole = Math.floor(seconds);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
 export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   const [sample, setSample] = useState<VoiceCloneSampleDto>();
   const [preferredName, setPreferredName] = useState("");
@@ -59,6 +64,10 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   const operation = useRef<symbol | null>(null);
   const player = useRef<HTMLAudioElement | null>(null);
   const referencePlayer = useRef<HTMLAudioElement>(null);
+  const [referencePlaying, setReferencePlaying] = useState(false);
+  const [referenceTime, setReferenceTime] = useState(0);
+  const [referenceDuration, setReferenceDuration] = useState(0);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [capturePhase, setCapturePhase] = useState<"starting" | "recording" | "finishing">();
   const [elapsed, setElapsed] = useState(0);
   const capture = useRef<Recording | null>(null);
@@ -87,12 +96,45 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     if (recording?.id !== undefined) void commands.cancelSystemAudioCapture(recording.id).catch(() => undefined);
   }, []);
 
+  function resetReferencePlayer() {
+    const audio = referencePlayer.current;
+    if (audio) {
+      audio.pause();
+      if (audio.readyState > 0) audio.currentTime = 0;
+    }
+    setReferencePlaying(false);
+    setReferenceTime(0);
+    setReferenceDuration(0);
+    setConfirmClear(false);
+  }
+
+  async function toggleReferencePlayback() {
+    const audio = referencePlayer.current;
+    if (!audio) return;
+    if (!audio.paused) {
+      audio.pause();
+      return;
+    }
+    player.current?.pause();
+    try {
+      await audio.play();
+    } catch (failure) {
+      if (referencePlayer.current === audio) setStatus(errorMessage(failure));
+    }
+  }
+
+  function clearReference() {
+    resetReferencePlayer();
+    setSample(undefined);
+    setStatus("已清除参考音频");
+  }
+
   async function startRecording() {
     if (capture.current || operation.current) return;
     const recording: Recording = {};
     capture.current = recording;
     player.current?.pause();
-    referencePlayer.current?.pause();
+    resetReferencePlayer();
     setStatus("");
     setElapsed(0);
     setCapturePhase("starting");
@@ -173,7 +215,11 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     return run("正在校验参考音频…", async (isCurrent) => {
       const info = await commands.inspectVoiceCloneSample(path);
       if (isCurrent()) {
+        resetReferencePlayer();
         setSample(info);
+        if (referencePlayer.current && sample?.previewDataUri === info.previewDataUri) {
+          referencePlayer.current.load();
+        }
         setStatus("");
       }
     });
@@ -206,6 +252,7 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     if (connectionError || !voice.targetModel) return;
     const draft = { ...tts, cloudModel: voice.targetModel, cloudVoice: voice.voiceId };
     return run("正在生成日语试听…", async (isCurrent) => {
+      referencePlayer.current?.pause();
       player.current?.pause();
       player.current = null;
       const wav = await commands.previewTts(draft, null);
@@ -272,8 +319,44 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
               sample.durationSecs == null ? null : `${sample.durationSecs.toFixed(1)} 秒`].filter(Boolean).join(" · ") : "WAV / MP3 / M4A，最大 7 MiB"}
           </span>
         </div>
-        {sample?.previewDataUri && !capturePhase && <audio ref={referencePlayer} className="w-full" controls preload="metadata"
-          src={sample.previewDataUri} aria-label="试听录制的参考音频" />}
+        {sample && !capturePhase && <div className="grid gap-2 rounded-lg border border-slate-200 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {sample.previewDataUri && <>
+              <audio ref={referencePlayer} preload="metadata" src={sample.previewDataUri}
+                onDurationChange={(event) => {
+                  const duration = event.currentTarget.duration;
+                  setReferenceDuration(Number.isFinite(duration) ? duration : 0);
+                }}
+                onTimeUpdate={(event) => setReferenceTime(event.currentTarget.currentTime)}
+                onPlay={() => setReferencePlaying(true)}
+                onPause={() => setReferencePlaying(false)}
+                onEnded={() => setReferencePlaying(false)} />
+              <button type="button" className={buttonStyle} disabled={localDisabled}
+                onClick={() => void toggleReferencePlayback()}>{referencePlaying ? "暂停" : "播放"}</button>
+              <input type="range" className="min-w-20 flex-1 accent-teal-700"
+                aria-label="参考音频播放进度" min={0} max={referenceDuration || 1} step={0.01}
+                value={Math.min(referenceTime, referenceDuration)} disabled={!referenceDuration || localDisabled}
+                onChange={(event) => {
+                  const audio = referencePlayer.current;
+                  if (audio) {
+                    audio.currentTime = event.currentTarget.valueAsNumber;
+                    setReferenceTime(audio.currentTime);
+                  }
+                }} />
+              <span className="tabular-nums text-slate-600">
+                {formatPlaybackTime(referenceTime)} / {formatPlaybackTime(referenceDuration || sample.durationSecs || 0)}
+              </span>
+            </>}
+            <button type="button" className={`${buttonStyle} ml-auto`} disabled={localDisabled}
+              onClick={() => setConfirmClear(true)}>清除</button>
+          </div>
+          {confirmClear && <div className="flex flex-wrap items-center gap-2">
+            <span>确认清除这段参考音频？</span>
+            <button type="button" className={`${buttonStyle} text-red-800`} disabled={localDisabled}
+              onClick={clearReference}>确认清除</button>
+            <button type="button" className={buttonStyle} onClick={() => setConfirmClear(false)}>取消</button>
+          </div>}
+        </div>}
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="grid gap-1">
             音色前缀

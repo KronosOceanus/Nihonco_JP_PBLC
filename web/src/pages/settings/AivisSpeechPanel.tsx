@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { commands, type AivisDownloadProgress, type AivisStatus, type TtsConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AivisDownloadProgress, type AivisStatus, type TtsConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { formatSize } from "./VoiceAssets";
@@ -18,15 +18,17 @@ const phaseLabel = {
   failed: "启动或运行失败",
 };
 
-export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeakers }: {
+export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, refreshSpeakers }: {
   config: TtsConfig_Serialize["aivis"];
   externalUrl: string;
+  speakerId: number;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   refreshSpeakers: (url: string, builtin: boolean) => Promise<void>;
 }) {
   const [status, setStatus] = useState<AivisStatus>();
   const [operation, setOperation] = useState<"start" | "stop">();
   const [engineError, setEngineError] = useState("");
+  const [logCopyStatus, setLogCopyStatus] = useState("");
   const [modelStatus, setModelStatus] = useState("");
   const [importing, setImporting] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -78,9 +80,10 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
     const revision = ++engineOperation.current;
     setOperation(action);
     setEngineError("");
+    setLogCopyStatus("");
     try {
       if (action === "start") {
-        const next = await commands.startAivisEngine(config);
+        const next = await commands.startAivisEngine(config, speakerId);
         if (revision !== engineOperation.current) return;
         setStatus(next);
         if (next.phase === "running" && next.endpoint === managedUrl) onChange({ externalUrl: managedUrl });
@@ -165,10 +168,21 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
         前往资源中心
       </button>
     </div>
-    {(status?.phase === "starting" || status?.phase === "failed") && logs && (
+    {logs && <div className="min-w-0 rounded bg-slate-100 p-2">
+      <div className="mb-1 flex items-center justify-end gap-2">
+        {logCopyStatus && <span role="status" className="text-xs text-slate-700">{logCopyStatus}</span>}
+        <button type="button" className={buttonStyle} onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(logs);
+            setLogCopyStatus("已复制");
+          } catch (failure) {
+            setLogCopyStatus(errorMessage(failure));
+          }
+        }}>复制日志</button>
+      </div>
       <pre ref={logOutput} aria-label="AivisSpeech 引擎日志" tabIndex={0}
-        className="max-h-48 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-100 p-2 text-xs">{logs}</pre>
-    )}
+        className="max-h-48 min-w-0 cursor-text select-text overflow-auto whitespace-pre-wrap break-all text-xs">{logs}</pre>
+    </div>}
     <div className="flex flex-wrap items-center gap-3">
       <label className="flex items-center gap-2">端口
         <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required
@@ -181,18 +195,26 @@ export function AivisSpeechPanel({ config, externalUrl, onChange, refreshSpeaker
             });
           }} />
       </label>
-      <label className="inline-flex items-center gap-2">
-        <input type="checkbox" checked={config.useGpu}
-          onChange={(event) => onChange({ aivis: { ...config, useGpu: event.target.checked } })} />
-        使用 GPU
+    </div>
+    <div className="grid gap-2">
+      <label className="grid gap-1">
+        <span className="inline-flex items-center gap-2">
+          <input type="checkbox" checked={config.useGpu}
+            onChange={(event) => onChange({ aivis: { ...config, useGpu: event.target.checked } })} />
+          启用 GPU 加速（DirectML）
+        </span>
+        <span className="text-slate-600">勾选后将自动为引擎请求独显高性能模式；若无独立显卡或发声异常卡顿，请取消勾选改用 CPU。</span>
       </label>
-      <label className="inline-flex items-center gap-2">
-        <input type="checkbox" checked={config.autoStart} disabled={!validPort}
-          onChange={(event) => onChange({
-            aivis: { ...config, autoStart: event.target.checked },
-            ...(event.target.checked ? { externalUrl: managedUrl } : {}),
-          })} />
-        使用此地址时自动启动
+      <label className="grid gap-1">
+        <span className="inline-flex items-center gap-2">
+          <input type="checkbox" checked={config.autoStart} disabled={!validPort}
+            onChange={(event) => onChange({
+              aivis: { ...config, autoStart: event.target.checked },
+              ...(event.target.checked ? { externalUrl: managedUrl } : {}),
+            })} />
+          使用此外部地址时随桌宠自动启动引擎
+        </span>
+        <span className="text-slate-600">开启后打开桌宠会自动启动引擎，关闭桌宠或切回其他配音时自动停止。</span>
       </label>
     </div>
     <p className="break-all text-slate-600">{config.engineDir || "请在资源中心下载便携版或选择已解压的引擎目录。"}</p>
@@ -214,11 +236,15 @@ const downloadLabel = {
   extracting: "正在解压…",
 };
 
-export function AivisSpeechResources({ directory, onDirectory }: {
+export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
   directory: string | null;
-  onDirectory: (directory: string) => void;
+  onDirectory: (directory: string) => Promise<void>;
+  onDeleted: (config: AppConfig_Serialize) => void;
 }) {
-  const [action, setAction] = useState<"pick" | "download">();
+  const [action, setAction] = useState<"pick" | "download" | "delete">();
+  const [managed, setManaged] = useState<{ directory: string; value: boolean }>();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [clearCache, setClearCache] = useState(false);
   const [progress, setProgress] = useState<AivisDownloadProgress>();
   const [status, setStatus] = useState("");
   const [cancelling, setCancelling] = useState(false);
@@ -229,15 +255,27 @@ export function AivisSpeechResources({ directory, onDirectory }: {
     return () => { void listener.then((unlisten) => unlisten(), () => undefined); };
   }, []);
 
+  useEffect(() => {
+    if (!directory) return;
+    let active = true;
+    void commands.isAivisEngineManaged(directory).then(
+      (value) => { if (active) setManaged({ directory, value }); },
+      (failure) => { if (active) setStatus(errorMessage(failure)); },
+    );
+    return () => { active = false; };
+  }, [directory]);
+
   async function select(source: "pick" | "download") {
+    setConfirmDelete(false);
+    setClearCache(false);
     setAction(source);
     setProgress(undefined);
     setStatus("");
     try {
       const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine();
       if (directory) {
-        onDirectory(directory);
-        setStatus("引擎目录已选定，请应用语音设置以保存。");
+        await onDirectory(directory);
+        setStatus("已保存引擎目录。");
       }
     } catch (failure) {
       setStatus(errorMessage(failure));
@@ -257,7 +295,24 @@ export function AivisSpeechResources({ directory, onDirectory }: {
     }
   }
 
+  async function remove() {
+    setAction("delete");
+    setStatus("");
+    try {
+      const config = await commands.deleteAivisEngine(clearCache);
+      onDeleted(config);
+      setConfirmDelete(false);
+      setClearCache(false);
+      setStatus(external ? "已解除引擎关联。" : "引擎已卸载。");
+    } catch (failure) {
+      setStatus(errorMessage(failure));
+    } finally {
+      setAction(undefined);
+    }
+  }
+
   const downloading = action === "download";
+  const external = managed?.directory === directory && managed.value === false;
   const total = progress?.totalBytes ?? 0;
   const downloaded = progress?.downloadedBytes ?? 0;
 
@@ -271,11 +326,32 @@ export function AivisSpeechResources({ directory, onDirectory }: {
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("pick")}>选择本地引擎目录</button>
       {downloading && <button type="button" className={buttonStyle} disabled={cancelling}
         onClick={() => void cancel()}>{cancelling ? "正在取消…" : "取消下载"}</button>}
+      {directory && !downloading && <button type="button" className={`${buttonStyle} text-red-800`}
+        disabled={!!action || confirmDelete} onClick={() => {
+          setClearCache(false);
+          setConfirmDelete(true);
+        }}>卸载引擎</button>}
       <button type="button" className={buttonStyle}
         onClick={() => void commands.openAivisWebsite(false).catch((failure) => setStatus(errorMessage(failure)))}>官网</button>
       <button type="button" className={buttonStyle}
         onClick={() => void commands.openAivisWebsite(true).catch((failure) => setStatus(errorMessage(failure)))}>发布页</button>
     </div>
+    {directory && external && <p className="text-slate-600">仅取消关联，不会删除原目录文件。</p>}
+    {directory && confirmDelete && <div className="grid gap-2">
+      <p>确认卸载 AivisSpeech 引擎？</p>
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={clearCache} disabled={!!action}
+          onChange={(event) => setClearCache(event.target.checked)} />
+        同时清理 AivisSpeech 默认声线与 BERT 模型缓存（约 1.2 GB）
+      </label>
+      {clearCache && <p className="text-slate-600">缓存目录内已导入的声线也会一并清理。</p>}
+      <div className="flex gap-2">
+        <button type="button" className={`${buttonStyle} text-red-800`} disabled={!!action}
+          onClick={() => void remove()}>{action === "delete" ? "正在卸载…" : "确认卸载"}</button>
+        <button type="button" className={buttonStyle} disabled={!!action}
+          onClick={() => setConfirmDelete(false)}>取消</button>
+      </div>
+    </div>}
     {downloading && <div className="grid gap-1">
       <span role="status">{downloadLabel[progress?.phase ?? "resolving"]}
         {progress?.phase === "downloading" && ` ${formatSize(downloaded)}${total ? ` / ${formatSize(total)}` : ""}`}

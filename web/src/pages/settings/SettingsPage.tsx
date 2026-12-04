@@ -452,21 +452,31 @@ export function SettingsPage() {
     }
   }
 
-  async function deleteVoicePack(assetId: string) {
-    if (saving) return;
-    setSaving(true);
-    setVoicePackStatus("");
-    try {
-      const saved = await commands.deleteVoicevoxPack(assetId);
-      setConfig(saved);
-      setTtsDraft(saved.tts);
-      setVoicePackStatus("语音包已删除，声线列表已刷新");
-      await resources.refresh();
-    } catch (failure) {
-      setVoicePackStatus(errorMessage(failure));
-    } finally {
-      setSaving(false);
-    }
+  function applyResourceConfig(saved: AppConfig_Serialize) {
+    setConfig(saved);
+    setAsrDraft((draft) => draft && config?.asr.reazonVariant !== saved.asr.reazonVariant
+      ? { ...draft, reazonVariant: saved.asr.reazonVariant } : draft);
+    setTtsDraft((draft) => {
+      if (!draft) return draft;
+      const changedVoice = config?.tts.speakerId !== saved.tts.speakerId || config?.tts.vvmFile !== saved.tts.vvmFile;
+      const changedEngine = config?.tts.aivis.engineDir !== saved.tts.aivis.engineDir
+        || config?.tts.aivis.autoStart !== saved.tts.aivis.autoStart;
+      return {
+        ...draft,
+        ...(changedVoice ? { speakerId: saved.tts.speakerId, vvmFile: saved.tts.vvmFile } : {}),
+        ...(changedEngine ? {
+          aivis: { ...draft.aivis, engineDir: saved.tts.aivis.engineDir, autoStart: saved.tts.aivis.autoStart },
+        } : {}),
+      };
+    });
+  }
+
+  async function saveAivisDirectory(engineDir: string) {
+    const current = await commands.getConfig();
+    const saved = await commands.updateConfig({
+      ...current, tts: { ...current.tts, aivis: { ...current.tts.aivis, engineDir } },
+    }, "aivisDirectory");
+    applyResourceConfig(saved);
   }
 
   const patchTts = useCallback((patch: Partial<TtsConfig_Serialize>) => {
@@ -705,7 +715,7 @@ export function SettingsPage() {
           </div>
           <fieldset disabled={!config || saving} className="grid gap-3">
             {ttsDraft && config && <TtsSettingsFields tts={ttsDraft} llm={config.llm} resources={resources}
-              onChange={patchTts} onApplyVoice={applyCurrentVoice} onDeletePack={deleteVoicePack} packStatus={voicePackStatus} />}
+              onChange={patchTts} onApplyVoice={applyCurrentVoice} packStatus={voicePackStatus} />}
           </fieldset>
           {asrDraft && <fieldset disabled={saving} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             <legend className="px-1 font-medium">语音识别（ASR）</legend>
@@ -756,6 +766,24 @@ export function SettingsPage() {
                     </span>
                   </button>;
                 })}
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input type="checkbox" checked={asrDraft.reazonVadEnabled}
+                    onChange={(event) => patchAsr({ reazonVadEnabled: event.target.checked })} />
+                  抗噪人声分段（Silero VAD）
+                </label>
+                <p className="text-slate-600">过滤键盘和风扇底噪，在停顿处精准切段，防止吞掉前半句。</p>
+                {resources.assets.some((item) => item.id === "silero-vad" && item.status === "installed")
+                  ? <p className="text-slate-600">已就绪（约 1.8 MB）</p>
+                  : <div className="flex flex-wrap items-center gap-2 text-slate-600">
+                    <span>未下载（当前自动回退为基础音量分段）</span>
+                    <button type="button" className="font-medium text-teal-800 underline"
+                      onClick={() => {
+                        document.getElementById("silero-vad")?.focus({ preventScroll: true });
+                        scrollToGeneralSection("silero-vad");
+                      }}>前往资源中心下载</button>
+                  </div>}
               </div>
               {!resources.assets.some((item) => item.kind === "sherpaOnnxRuntime" && item.status === "installed") &&
                 <p className="text-slate-600 sm:col-span-2">
@@ -901,8 +929,9 @@ export function SettingsPage() {
       {/* Leave enough space for the last anchor to reach the sticky navigation. */}
       <div className="min-h-[calc(100dvh-5.5rem)] [&>#resources]:scroll-mt-16">
         <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport}
-          aivis={ttsDraft && <AivisSpeechResources directory={ttsDraft.aivis.engineDir}
-            onDirectory={(engineDir) => setTtsDraft((draft) => draft && { ...draft, aivis: { ...draft.aivis, engineDir } })} />} />
+          onAssetDeleted={applyResourceConfig}
+          aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir}
+            onDirectory={saveAivisDirectory} onDeleted={applyResourceConfig} />} />
       </div>
       </div>
       <div hidden={section !== "progress"}><StudyProgress active={section === "progress"} importRevision={importRevision} /></div>

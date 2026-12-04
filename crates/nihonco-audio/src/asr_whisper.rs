@@ -584,6 +584,7 @@ impl AsrEngine for WhisperDynamicEngine {
                     start_ms: t0_ms,
                     end_ms: t1_ms,
                     text: seg_text,
+                    intonation: None,
                 });
             }
         }

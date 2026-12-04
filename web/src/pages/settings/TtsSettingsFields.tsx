@@ -74,13 +74,12 @@ function VoiceOptions({ speakers, styleLabel }: {
   ));
 }
 
-export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice, onDeletePack, packStatus }: {
+export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice, packStatus }: {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   onApplyVoice: () => Promise<void>;
-  onDeletePack: (assetId: string) => Promise<void>;
   packStatus: string;
 }) {
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
@@ -91,7 +90,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const [showKey, setShowKey] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [previewStatus, setPreviewStatus] = useState("");
-  const [confirmPack, setConfirmPack] = useState<string>();
   const [sample, setSample] = useState<SamplePlayback>();
   const samplePlayer = useRef<HTMLAudioElement>(null);
   const sampleRequest = useRef(0);
@@ -220,7 +218,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
     clearSpeakers();
     setPreviewStatus("");
     setSample(undefined);
-    setConfirmPack(undefined);
     onChange({ mode });
   }
 
@@ -308,8 +305,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const personasByName = new Map(personas.map((persona) => [persona.speakerName.normalize("NFKC"), persona]));
   const character = speakers.find(({ styles }) => styles.some(({ id }) => id === tts.speakerId));
   const selectedPersona = character && personasByName.get(character.name.normalize("NFKC"));
-  const pack = resources.assets.find((asset) => asset.id === selectedPersona?.assetId && asset.status === "installed");
-  const packCharacters = personas.filter(({ assetId }) => assetId === pack?.id).map(({ speakerName }) => speakerName);
   const nextStyle = external && !hasSpeaker ? styles[0]?.id : undefined;
   useEffect(() => {
     if (nextStyle !== undefined) onChange({ speakerId: nextStyle });
@@ -363,7 +358,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               onChange({ externalUrl: "http://127.0.0.1:50021" });
             }}>填入 VOICEVOX (127.0.0.1:50021)</button>
           </div>
-          <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} onChange={(patch) => {
+          <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} speakerId={tts.speakerId} onChange={(patch) => {
             if (patch.externalUrl !== undefined && patch.externalUrl !== tts.externalUrl) clearSpeakers();
             onChange(patch);
           }} refreshSpeakers={refreshSpeakers} />
@@ -379,7 +374,6 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
                 const style = speaker?.styles.find(({ name }) => name === "ノーマル") ?? speaker?.styles[0];
                 if (speaker && style) {
                   const persona = personasByName.get(speaker.name.normalize("NFKC"));
-                  setConfirmPack(undefined);
                   onChange({ speakerId: style.id, ...(persona ? { vvmFile: persona.vvmFile } : {}) });
                 }
               }}>
@@ -412,22 +406,8 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
             <div className="flex flex-wrap gap-2">
               <button type="button" className={`${fieldStyle} text-teal-800 disabled:opacity-40`}
                 disabled={!character || loading} onClick={() => void onApplyVoice()}>应用当前声线</button>
-              <button type="button" className={`${fieldStyle} text-red-800 disabled:opacity-40`}
-                disabled={!pack || loading || resources.downloads[pack.id]?.running}
-                onClick={() => setConfirmPack(pack?.id)}>删除当前语音包</button>
             </div>
             {packStatus && <p role="status" className="text-slate-700">{packStatus}</p>}
-            {pack && confirmPack === pack.id && <div role="alertdialog" aria-label="确认删除语音包"
-              className="grid gap-2 rounded-lg border border-red-200 bg-red-50 p-3">
-              <p>删除 <strong>{selectedPersona?.vvmFile}</strong> 将一并移除 {packCharacters.join("、")} 并释放磁盘空间。</p>
-              <div className="flex gap-2">
-                <button type="button" className={`${fieldStyle} text-red-800`} onClick={() => {
-                  setConfirmPack(undefined);
-                  void onDeletePack(pack.id);
-                }}>确认删除</button>
-                <button type="button" className={fieldStyle} onClick={() => setConfirmPack(undefined)}>取消</button>
-              </div>
-            </div>}
             <details className="rounded-lg border border-slate-200 p-3">
               <summary className="cursor-pointer font-medium">查看未下载的官方声线（{notDownloadedCount} 个）</summary>
               {packsToDownload.length ? <ul className="mt-2 space-y-2">
