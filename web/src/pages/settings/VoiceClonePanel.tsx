@@ -55,7 +55,10 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   const [customModel, setCustomModel] = useState(() => modelOption === "custom" ? initialTarget : "");
   const targetModel = modelOption === "custom" ? customModel.trim() : modelOption;
   const qwenAudioEnrollment = /^(qwen-audio-|cosyvoice)/i.test(targetModel);
-  const prefixHint = qwenAudioEnrollment ? "1–10 个英文字母或数字" : "1–16 个英文字母、数字或下划线";
+  const maxPrefixLen = qwenAudioEnrollment ? 10 : 16;
+  const prefixPlaceholder = qwenAudioEnrollment ? "此处必填，仅支持字母和数字" : "此处必填，仅支持字母、数字和下划线";
+  const prefixRuleHint = qwenAudioEnrollment ? "1–10 个英文字母或数字" : "1–16 个英文字母、数字或下划线";
+  const [prefixOverflow, setPrefixOverflow] = useState(false);
   const validPrefix = (qwenAudioEnrollment ? /^[A-Za-z0-9]{1,10}$/ : /^[A-Za-z0-9_]{1,16}$/).test(preferredName);
   const [voices, setVoices] = useState<ClonedVoiceDto[]>();
   const [busy, setBusy] = useState(false);
@@ -360,10 +363,24 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="grid gap-1">
             音色前缀
-            <input className={fieldStyle} value={preferredName} maxLength={qwenAudioEnrollment ? 10 : 16} spellCheck={false}
-              placeholder={prefixHint} disabled={localDisabled}
-              onChange={(event) => setPreferredName(event.target.value)} />
-            {preferredName && !validPrefix && <span className="text-xs text-red-800">前缀须为 {prefixHint}。</span>}
+            <input className={fieldStyle} value={preferredName} spellCheck={false}
+              placeholder={prefixPlaceholder} disabled={localDisabled}
+              onChange={(event) => {
+                const raw = event.target.value;
+                if (raw.length > maxPrefixLen) {
+                  setPrefixOverflow(true);
+                  setPreferredName(raw.slice(0, maxPrefixLen));
+                } else {
+                  setPrefixOverflow(false);
+                  setPreferredName(raw);
+                }
+              }} />
+            {(prefixOverflow || preferredName.length > maxPrefixLen) && (
+              <span className="text-xs text-red-800">已超出最大长度（最多 {maxPrefixLen} 个字符）。</span>
+            )}
+            {preferredName && preferredName.length <= maxPrefixLen && !validPrefix && (
+              <span className="text-xs text-red-800">仅支持 {prefixRuleHint}。</span>
+            )}
           </label>
           <label className="grid gap-1">
             目标模型

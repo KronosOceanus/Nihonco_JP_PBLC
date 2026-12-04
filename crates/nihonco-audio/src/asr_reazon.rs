@@ -26,8 +26,11 @@ const SAMPLE_RATE: i32 = 16_000;
 const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1_000;
 const ENERGY_WINDOW: usize = 320;
 const MIN_SPEECH_RMS: f32 = 0.001;
-const EDGE_PADDING: usize = 100 * SAMPLES_PER_MS;
-const MIN_PAUSE_SAMPLES: usize = 300 * SAMPLES_PER_MS;
+const EDGE_PADDING: usize = 140 * SAMPLES_PER_MS;
+const MIN_PAUSE_SAMPLES: usize = 360 * SAMPLES_PER_MS;
+// Official reazonspeech.k2.asr (PAD_SECONDS = 0.9) pads both sides with 0.9s silence
+// so Zipformer's receptive field never drops the opening syllables of a segment.
+const MODEL_PAD_SAMPLES: usize = 900 * SAMPLES_PER_MS;
 const VAD_WINDOW: usize = 512;
 
 // Layouts from include/sherpa-onnx/c-api/c-api.h in the v1.12.29
@@ -379,9 +382,9 @@ impl SileroVad {
             let mut config: VadModelConfig = std::mem::zeroed();
             config.silero_vad = VadDetectorModelConfig {
                 model: path.as_ptr(),
-                threshold: 0.35,
-                min_silence_duration: 0.30,
-                min_speech_duration: 0.12,
+                threshold: 0.30,
+                min_silence_duration: 0.36,
+                min_speech_duration: 0.10,
                 window_size: VAD_WINDOW as i32,
                 max_speech_duration: 15.0,
             };
@@ -548,11 +551,11 @@ impl AsrEngine for ReazonSpeechEngine {
             elapsed_ms: 0,
         };
         let started = Instant::now();
-        // Native VAD indices are signed 32-bit sample offsets, including the final silence.
+        // Native VAD and padded recognizer indices are signed 32-bit sample offsets.
         i32::try_from(
             pcm_16k
                 .len()
-                .saturating_add(MIN_PAUSE_SAMPLES + 3 * VAD_WINDOW),
+                .saturating_add(MIN_PAUSE_SAMPLES + 3 * VAD_WINDOW + 2 * MODEL_PAD_SAMPLES),
         )
         .map_err(|_| CoreError::InvalidInput("ReazonSpeech 音频过长。".into()))?;
         let session = self
@@ -599,6 +602,10 @@ impl ReazonSpeechEngine {
         recognizer: &Handle<OfflineRecognizer>,
         samples: &[f32],
     ) -> CoreResult<String> {
+        let mut padded = Vec::with_capacity(MODEL_PAD_SAMPLES + samples.len() + MODEL_PAD_SAMPLES);
+        padded.resize(MODEL_PAD_SAMPLES, 0.0);
+        padded.extend_from_slice(samples);
+        padded.resize(padded.len() + MODEL_PAD_SAMPLES, 0.0);
         // SAFETY: The caller holds the session mutex, and every stream and result is
         // released before the mutex is unlocked. Native calls use live sample slices.
         unsafe {
@@ -612,8 +619,8 @@ impl ReazonSpeechEngine {
             (self.api.accept_waveform)(
                 stream_ptr,
                 SAMPLE_RATE,
-                samples.as_ptr(),
-                samples.len() as i32,
+                padded.as_ptr(),
+                padded.len() as i32,
             );
             (self.api.decode_stream)(recognizer, stream_ptr);
             let result = Handle::new(
@@ -953,7 +960,7 @@ mod tests {
 
     #[test]
     fn energy_segmentation_splits_only_at_long_acoustic_valleys() {
-        for (pause_ms, count) in [(100, 1), (280, 1), (300, 2), (400, 2), (1_000, 2)] {
+        for (pause_ms, count) in [(100, 1), (340, 1), (360, 2), (400, 2), (1_000, 2)] {
             let mut pcm = vec![0.004; 200 * SAMPLES_PER_MS];
             pcm.extend(std::iter::repeat_n(0.05, 420 * SAMPLES_PER_MS));
             pcm.extend(std::iter::repeat_n(0.004, pause_ms * SAMPLES_PER_MS));
@@ -964,7 +971,7 @@ mod tests {
                 assert_eq!(ranges[1].start - ranges[0].end, pause_ms * SAMPLES_PER_MS);
                 assert_eq!(
                     padded_range(&ranges, 0, pcm.len()).start,
-                    100 * SAMPLES_PER_MS
+                    (200 * SAMPLES_PER_MS) - EDGE_PADDING
                 );
                 assert!(
                     padded_range(&ranges, 0, pcm.len()).end
