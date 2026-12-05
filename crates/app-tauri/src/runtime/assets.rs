@@ -1,0 +1,1069 @@
+use std::collections::{hash_map::Entry, HashMap};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nihonco_audio::tokenizer::LinderaTokenizer;
+use nihonco_audio::tts_voicevox::VoicevoxConfig;
+use nihonco_core::assets::{self, AssetDefinition};
+use nihonco_core::config;
+use nihonco_core::dto::{
+    AppConfig, AsrProviderMode, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
+    ReazonModelVariant, TtsConfig, TtsProviderMode,
+};
+use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
+use nihonco_core::traits::{Tokenizer, TtsEngine};
+use nihonco_core::{CoreError, CoreResult};
+
+use super::voice::{
+    available_speaker, open_asr, open_voicevox, open_whisper, reazon_assets_installed, warn_mock,
+    whisper_dev_model_dir, UnavailableAsr,
+};
+use super::{config_lock_error, open_directory_in_explorer, AppState};
+use crate::commands::dto::CacheClearSummaryDto;
+
+pub(super) const WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
+const WHISPER_MODEL_EXPECTED_BYTES: u64 = 190_085_487;
+
+pub(super) type AssetOperations = HashMap<String, Option<Arc<AtomicBool>>>;
+
+pub struct AssetDownload {
+    id: String,
+    pub cancelled: Arc<AtomicBool>,
+    downloads: Arc<Mutex<AssetOperations>>,
+}
+
+impl Drop for AssetDownload {
+    fn drop(&mut self) {
+        if let Ok(mut downloads) = self.downloads.lock() {
+            downloads.remove(&self.id);
+        }
+    }
+}
+
+impl AppState {
+    pub fn asset_paths(&self) -> AssetPathsDto {
+        let data_dir = self
+            .config_path
+            .parent()
+            .unwrap_or(&self.user_data)
+            .to_path_buf();
+        let models_dir = self.user_data.join("models");
+        let vvms_dir = user_vvm_dir(&self.user_data);
+        let assets_dir = self.user_data.join("assets");
+        let v1_whisper_candidate = self
+            .detect_v1_whisper_candidate()
+            .map(|p| p.to_string_lossy().into_owned());
+        AssetPathsDto {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            models_dir: models_dir.to_string_lossy().into_owned(),
+            vvms_dir: vvms_dir.to_string_lossy().into_owned(),
+            assets_dir: assets_dir.to_string_lossy().into_owned(),
+            v1_whisper_candidate,
+        }
+    }
+
+    fn detect_v1_whisper_candidate(&self) -> Option<PathBuf> {
+        let target = self.user_data.join("models").join(WHISPER_MODEL);
+        if target.is_file() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        #[cfg(windows)]
+        {
+            if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                candidates.push(roaming.join("Nihonco").join("models").join(WHISPER_MODEL));
+                candidates.push(
+                    roaming
+                        .join("Nihonco")
+                        .join("data")
+                        .join("models")
+                        .join(WHISPER_MODEL),
+                );
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                candidates.push(local.join("Nihonco").join("models").join(WHISPER_MODEL));
+            }
+            candidates.push(PathBuf::from(r"C:\nihonco\.whisper\models").join(WHISPER_MODEL));
+        }
+        candidates.into_iter().find(|path| {
+            fs::metadata(path)
+                .map(|m| m.is_file() && m.len() == WHISPER_MODEL_EXPECTED_BYTES)
+                .unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn open_models_dir(&self, subdir: Option<&str>) -> CoreResult<()> {
+        let dir = match subdir.map(str::trim) {
+            Some("vvms") => user_vvm_dir(&self.user_data),
+            Some("assets") => self.user_data.join("assets"),
+            Some("data") => self
+                .config_path
+                .parent()
+                .unwrap_or(&self.user_data)
+                .to_path_buf(),
+            _ => self.user_data.join("models"),
+        };
+        fs::create_dir_all(&dir)?;
+        open_directory_in_explorer(&dir)
+    }
+
+    pub(crate) fn clear_app_cache(&self) -> CoreResult<CacheClearSummaryDto> {
+        let enrich_entries = self.store.clear_enrich_cache()?;
+        let downloads = self.downloads.lock().map_err(asset_lock_error)?;
+        let mut protected = Vec::new();
+        for definition in assets::builtin_asset_definitions()
+            .into_iter()
+            .chain(assets::asr_asset_definitions())
+        {
+            let asset = definition.manifest;
+            if downloads.contains_key(&asset.id) && asset.kind == AssetKind::ReazonSpeechModel {
+                let variant = if asset.id == ReazonModelVariant::Int8.asset_id() {
+                    ReazonModelVariant::Int8
+                } else {
+                    ReazonModelVariant::Fp32
+                };
+                protected.push(assets::reazon_download_dir(
+                    &self.asset_destination(asset.kind),
+                    variant,
+                ));
+                continue;
+            }
+            if let Some(name) = asset
+                .local_path
+                .filter(|_| downloads.contains_key(&asset.id))
+            {
+                let dir = self.asset_destination(asset.kind);
+                if asset.kind == AssetKind::LinderaDict {
+                    protected.push(dir.join("lindera-ipadic.tar.gz.import.part"));
+                }
+                protected.extend([
+                    dir.join(format!("{name}.part")),
+                    dir.join(format!("{name}.import.part")),
+                    dir.join(format!("{name}.delete.part")),
+                ]);
+            }
+        }
+
+        let mut summary = CacheClearSummaryDto {
+            enrichEntries: enrich_entries as f64,
+            ..Default::default()
+        };
+        if let Ok(mut cache) = self.tts_cache.lock() {
+            cache.clear();
+        }
+        let _samples = self.voice_sample_cache.lock().map_err(asset_lock_error)?;
+        let tts_cache_dir = self.user_data.join("tts-cache");
+        if tts_cache_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&tts_cache_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && fs::remove_file(&path).is_ok() {
+                        summary.partialFiles += 1.0;
+                    }
+                }
+            }
+        }
+        let sample_dir = tts_cache_dir.join("samples");
+        if let Ok(entries) = fs::read_dir(sample_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && fs::remove_file(entry.path()).is_ok()
+                {
+                    summary.partialFiles += 1.0;
+                }
+            }
+        }
+        clear_partial_files(&self.user_data, &protected, &mut summary)?;
+        Ok(summary)
+    }
+
+    pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
+        match kind {
+            AssetKind::WhisperModel
+            | AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel => self.user_data.join("models"),
+            AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
+            AssetKind::CudaPack | AssetKind::LinderaDict | AssetKind::OpenJtalkDict => {
+                self.user_data.join("assets")
+            }
+        }
+    }
+
+    pub fn scan_asset_manifest(&self) -> CoreResult<Vec<AssetManifestItem>> {
+        let mut items = assets::scan_definitions(
+            self.user_data.join("models"),
+            &assets::asr_asset_definitions(),
+        )?;
+        for definition in assets::builtin_asset_definitions() {
+            let kind = definition.manifest.kind;
+            let dir = self.asset_destination(kind);
+            if kind == AssetKind::LinderaDict {
+                let mut item = definition.manifest;
+                let installed = managed_ipadic_dir(&dir).or_else(|| {
+                    let fallback = self.runtime_root.join("lindera-ipadic");
+                    (self.tokenizer_ready.load(Ordering::Relaxed) && fallback.is_dir())
+                        .then_some(fallback)
+                });
+                item.status = if installed.is_some() {
+                    AssetStatus::Installed
+                } else {
+                    AssetStatus::NotInstalled
+                };
+                item.local_path = installed.map(|path| path.to_string_lossy().into_owned());
+                items.push(item);
+                continue;
+            }
+            if kind == AssetKind::OpenJtalkDict {
+                let mut item = definition.manifest;
+                let path = dir.join(OPEN_JTALK_DIR);
+                item.status = if open_jtalk_installed(&path) {
+                    AssetStatus::Installed
+                } else if path.exists() {
+                    AssetStatus::Error
+                } else {
+                    AssetStatus::NotInstalled
+                };
+                item.local_path = Some(path.to_string_lossy().into_owned());
+                items.push(item);
+                continue;
+            }
+            let mut item = scan_asset(dir, &definition)?;
+            if item.status == AssetStatus::NotInstalled {
+                let fallback = match kind {
+                    AssetKind::VoicevoxVvm => Some(
+                        VoicevoxConfig::from_runtime_root(self.runtime_root.join("voicevox"))
+                            .vvm_dir,
+                    ),
+                    AssetKind::WhisperModel => whisper_dev_model_dir(),
+                    _ => None,
+                };
+                if let Some(dir) = fallback {
+                    let existing = scan_asset(dir, &definition)?;
+                    if existing.status != AssetStatus::NotInstalled {
+                        item = existing;
+                    }
+                }
+            }
+            items.push(item);
+        }
+        Ok(items)
+    }
+
+    pub(crate) fn install_ipadic(&self, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+        let root = self.asset_destination(AssetKind::LinderaDict);
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let previous = managed_ipadic_dir(&root);
+        let tokenizer = install_ipadic_archive(archive, &root, cancelled)?;
+        self.core.set_tokenizer(Arc::new(tokenizer))?;
+        self.tokenizer_ready.store(true, Ordering::Relaxed);
+        if let Some(previous) = previous {
+            // An in-flight tokenizer can still have files mapped on Windows.
+            let _ = fs::remove_dir_all(previous);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_open_jtalk(
+        &self,
+        archive: &Path,
+        cancelled: &AtomicBool,
+    ) -> CoreResult<()> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let directory = self.asset_destination(AssetKind::OpenJtalkDict);
+        let target = directory.join(OPEN_JTALK_DIR);
+        if open_jtalk_installed(&target) {
+            return Ok(());
+        }
+        checked_managed_removal(&self.user_data, &target)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".open-jtalk-")
+            .tempdir_in(directory)?;
+        let files = stage.path().join(OPEN_JTALK_DIR);
+        fs::create_dir(&files)?;
+        for name in OPEN_JTALK_FILES {
+            let member = format!("{OPEN_JTALK_DIR}/{name}");
+            stream_dictionary_tar(archive, Some(&member), |output| {
+                write_dictionary_file(output, &files.join(name), cancelled)
+            })?;
+        }
+        check_ipadic_cancelled(cancelled)?;
+        let previous = stage.path().join("previous");
+        let replacing = target.exists();
+        if replacing {
+            fs::rename(&target, &previous)?;
+        }
+        if let Err(error) = fs::rename(files, &target) {
+            if replacing {
+                if let Err(restore) = fs::rename(&previous, &target) {
+                    let backup = stage.keep();
+                    return Err(CoreError::Asset(format!(
+                        "词典安装失败：{error}，恢复失败：{restore}。旧文件保留在 {}",
+                        backup.display()
+                    )));
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub fn begin_download(&self, id: String) -> CoreResult<super::AssetDownload> {
+        self.begin_asset_operation(id, true)
+    }
+
+    pub(crate) fn begin_asset_import(&self, id: String) -> CoreResult<AssetDownload> {
+        self.begin_asset_operation(id, false)
+    }
+
+    pub(super) fn begin_asset_operation(
+        &self,
+        id: String,
+        cancellable: bool,
+    ) -> CoreResult<AssetDownload> {
+        let mut downloads = self.downloads.lock().map_err(asset_lock_error)?;
+        let Entry::Vacant(entry) = downloads.entry(id.clone()) else {
+            return Err(CoreError::Asset("该资源正在下载或导入中，请先取消".into()));
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        entry.insert(cancellable.then(|| cancelled.clone()));
+        Ok(AssetDownload {
+            id,
+            cancelled,
+            downloads: self.downloads.clone(),
+        })
+    }
+
+    pub fn cancel_download(&self, id: &str) -> CoreResult<bool> {
+        let downloads = self.downloads.lock().map_err(asset_lock_error)?;
+        Ok(downloads
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_some_and(|token| {
+                token.store(true, Ordering::Relaxed);
+                true
+            }))
+    }
+
+    pub(crate) fn fetch_voice_sample(
+        &self,
+        speaker: &str,
+        progress: impl FnMut(&nihonco_core::dto::VoiceSampleProgress),
+    ) -> CoreResult<(Vec<u8>, bool)> {
+        let _samples = self.voice_sample_cache.lock().map_err(asset_lock_error)?;
+        let network = self.core.get_config()?.network;
+        assets::fetch_voice_sample(
+            speaker,
+            assets::DownloadOptions {
+                destination_dir: self.user_data.join("tts-cache").join("samples"),
+                http_proxy: network.http_proxy,
+                github_proxy_prefix: network.github_proxy_prefix,
+                terms_accepted: false,
+            },
+            progress,
+        )
+    }
+
+    pub(crate) fn delete_asset(&self, definition: &AssetDefinition) -> CoreResult<AppConfig> {
+        let asset = &definition.manifest;
+        if asset.kind == AssetKind::VoicevoxVvm {
+            return self.delete_voicevox_pack(definition);
+        }
+        let _operation = self.begin_asset_operation(asset.id.clone(), false)?;
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        let root = self.asset_destination(asset.kind);
+        let name = asset
+            .local_path
+            .as_deref()
+            .ok_or_else(|| CoreError::Asset("资源缺少托管文件名".into()))?;
+        let managed_file = |path: &Path| checked_managed_removal(&self.user_data, path);
+        match asset.kind {
+            AssetKind::OpenJtalkDict => {
+                let directory = root.join(OPEN_JTALK_DIR);
+                if !managed_file(&directory)? {
+                    return Err(CoreError::NotFound("Nihonco 托管目录内没有此词典".into()));
+                }
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+                    self.core.set_tts_engine(Arc::new(MockTtsEngine))?;
+                    self.invalidate_tts_cache();
+                }
+                let removal = remove_resource_path(&directory);
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin {
+                    if let Ok(engine) = self.open_builtin_tts_engine() {
+                        self.core.set_tts_engine(engine)?;
+                    }
+                }
+                removal?;
+            }
+            AssetKind::LinderaDict => {
+                let marker = root.join(IPADIC_ACTIVE);
+                managed_file(&marker)?;
+                let directory = managed_ipadic_dir(&root).ok_or_else(|| {
+                    CoreError::NotFound("Nihonco 托管目录内没有已安装的 IPADIC 词典".into())
+                })?;
+                managed_file(&directory)?;
+                let previous = self.core.replace_tokenizer(Arc::new(MockTokenizer))?;
+                // Older tasks can still have an Arc to the mmap-backed tokenizer.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Arc::strong_count(&previous) > 1 {
+                    if Instant::now() >= deadline {
+                        self.core.set_tokenizer(previous)?;
+                        return Err(CoreError::Asset("词典仍在使用中，请稍后重试删除".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(previous);
+                self.tokenizer_ready.store(false, Ordering::Relaxed);
+                if let Err(error) = remove_resource_path(&directory) {
+                    if let Ok(tokenizer) = open_lindera(&root, &self.runtime_root) {
+                        self.core.set_tokenizer(Arc::new(tokenizer))?;
+                        self.tokenizer_ready.store(true, Ordering::Relaxed);
+                    }
+                    return Err(error);
+                }
+                remove_if_present(&marker)?;
+            }
+            AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel
+            | AssetKind::WhisperModel => {
+                let mut paths = vec![root.join(name)];
+                if let Some(directory) = assets::asr_archive_dir(asset.kind) {
+                    paths.push(root.join(directory));
+                }
+                if asset.kind == AssetKind::ReazonSpeechModel {
+                    let (variant, other) = if asset.id == ReazonModelVariant::Int8.asset_id() {
+                        (ReazonModelVariant::Int8, ReazonModelVariant::Fp32)
+                    } else {
+                        (ReazonModelVariant::Fp32, ReazonModelVariant::Int8)
+                    };
+                    let legacy = root.join(assets::REAZON_MODEL_DIR);
+                    let [encoder, decoder, joiner, tokens] =
+                        assets::reazon_model_filenames(variant);
+                    let model_files = [encoder, decoder, joiner].map(|name| legacy.join(name));
+                    if model_files
+                        .iter()
+                        .any(|file| fs::symlink_metadata(file).is_ok())
+                    {
+                        paths.extend(model_files);
+                        let [encoder, decoder, joiner, _] = assets::reazon_model_filenames(other);
+                        if ![encoder, decoder, joiner]
+                            .iter()
+                            .any(|name| fs::symlink_metadata(legacy.join(name)).is_ok())
+                        {
+                            paths.push(legacy.join(tokens));
+                        }
+                    }
+                }
+                let mut exists = false;
+                for path in &paths {
+                    exists |= managed_file(path)?;
+                }
+                if !exists {
+                    return Err(CoreError::NotFound("Nihonco 托管目录内没有此资源".into()));
+                }
+                self.core.set_asr_engine(Arc::new(MockAsrEngine))?;
+                let removal = paths.iter().try_for_each(|path| remove_resource_path(path));
+                let reload = self.reload_asr_after_removal(&mut cfg);
+                removal?;
+                reload?;
+            }
+            _ => return Err(CoreError::InvalidInput("此资源无法从资源中心删除".into())),
+        }
+        Ok(cfg)
+    }
+
+    fn reload_asr_after_removal(&self, cfg: &mut AppConfig) -> CoreResult<()> {
+        let mut next = cfg.asr.clone();
+        if next.provider_mode == AsrProviderMode::ReazonSpeechLocal
+            && !reazon_assets_installed(&self.user_data, next.reazon_variant)
+        {
+            let other = match next.reazon_variant {
+                ReazonModelVariant::Int8 => ReazonModelVariant::Fp32,
+                ReazonModelVariant::Fp32 => ReazonModelVariant::Int8,
+            };
+            if reazon_assets_installed(&self.user_data, other) {
+                next.reazon_variant = other;
+            }
+        }
+        match open_asr(&self.runtime_root, &self.user_data, &next, &cfg.llm) {
+            Ok(engine) => {
+                self.core.set_asr_engine(engine)?;
+                if next.reazon_variant != cfg.asr.reazon_variant {
+                    cfg.asr = next;
+                    config::save(&self.config_path, cfg)?;
+                    self.core.update_config(cfg.clone())?;
+                }
+            }
+            Err(error) => {
+                warn_mock("ASR", &error);
+                self.core
+                    .set_asr_engine(Arc::new(UnavailableAsr::new(next.provider_mode, error)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_voicevox_pack(
+        &self,
+        definition: &AssetDefinition,
+    ) -> CoreResult<AppConfig> {
+        let asset = &definition.manifest;
+        if asset.kind != AssetKind::VoicevoxVvm {
+            return Err(CoreError::InvalidInput(
+                "只能删除内置目录中的 VOICEVOX 语音包".into(),
+            ));
+        }
+        let name = asset
+            .local_path
+            .as_deref()
+            .ok_or_else(|| CoreError::Asset("语音包缺少文件名".into()))?;
+        let _operation = self.begin_asset_operation(asset.id.clone(), false)?;
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        let local_voice = cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin;
+        if local_voice {
+            self.core.unload_idle_tts()?;
+        }
+        let dir = self.asset_destination(AssetKind::VoicevoxVvm);
+        let pack = dir.join(name);
+        let staged = dir.join(format!("{name}.delete.part"));
+        checked_managed_removal(&self.user_data, &pack)?;
+        checked_managed_removal(&self.user_data, &staged)?;
+        for path in [
+            dir.join(format!("{name}.part")),
+            dir.join(format!("{name}.import.part")),
+        ] {
+            checked_managed_removal(&self.user_data, &path)?;
+            remove_if_present(&path)?;
+        }
+        if !pack.is_file() {
+            return Err(CoreError::NotFound(format!("语音包 {name} 尚未下载")));
+        }
+        if staged.exists() {
+            return Err(CoreError::Asset(format!(
+                "语音包 {name} 有未完成的删除操作"
+            )));
+        }
+        fs::rename(&pack, &staged)?;
+        let refresh = (|| {
+            if !local_voice {
+                return Ok(());
+            }
+            let opened = self.open_builtin_tts_engine();
+            let engine = match opened {
+                Ok(engine) => {
+                    let speakers = engine.list_speakers()?;
+                    cfg.tts.speaker_id = available_speaker(&speakers, cfg.tts.speaker_id)?;
+                    if let Some(persona) =
+                        assets::builtin_voice_personas()
+                            .into_iter()
+                            .find(|persona| {
+                                speakers.iter().any(|speaker| {
+                                    speaker.name == persona.speaker_name
+                                        && speaker
+                                            .styles
+                                            .iter()
+                                            .any(|style| style.id == cfg.tts.speaker_id)
+                                })
+                            })
+                    {
+                        cfg.tts.vvm_file = persona.vvm_file;
+                    }
+                    engine
+                }
+                Err(error) => {
+                    warn_mock("TTS", &error);
+                    cfg.tts.speaker_id = TtsConfig::default().speaker_id;
+                    cfg.tts.vvm_file = TtsConfig::default().vvm_file;
+                    Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
+                }
+            };
+            config::save(&self.config_path, &cfg)?;
+            self.core.update_config(cfg.clone())?;
+            self.core.set_tts_engine(engine)?;
+            self.invalidate_tts_cache();
+            Ok(())
+        })();
+        if let Err(error) = refresh {
+            fs::rename(&staged, &pack)?;
+            return Err(error);
+        }
+        fs::remove_file(staged)?;
+        if local_voice {
+            self.preload_builtin_voice(&cfg.tts);
+        }
+        Ok(cfg)
+    }
+
+    pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<()> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        match kind {
+            AssetKind::ReazonSpeechModel
+            | AssetKind::SherpaOnnxRuntime
+            | AssetKind::SileroVadModel
+                if cfg.asr.provider_mode == AsrProviderMode::ReazonSpeechLocal =>
+            {
+                match open_asr(&self.runtime_root, &self.user_data, &cfg.asr, &cfg.llm) {
+                    Ok(engine) => self.core.set_asr_engine(engine),
+                    Err(error)
+                        if !reazon_assets_installed(&self.user_data, cfg.asr.reazon_variant) =>
+                    {
+                        self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
+                            cfg.asr.provider_mode,
+                            error,
+                        )))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
+                self.core.set_asr_engine(Arc::new(open_whisper(
+                    &self.runtime_root,
+                    &self.user_data,
+                    cfg.asr.backend_preference,
+                )?))
+            }
+            AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict
+                if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin =>
+            {
+                let engine = open_voicevox(
+                    &self.runtime_root,
+                    &self.user_data,
+                    self.tts_idle_secs.clone(),
+                )?;
+                let speaker = available_speaker(&engine.list_speakers()?, cfg.tts.speaker_id)?;
+                if speaker != cfg.tts.speaker_id {
+                    cfg.tts.speaker_id = speaker;
+                    config::save(&self.config_path, &cfg)?;
+                    self.core.update_config(cfg)?;
+                }
+                self.core.set_tts_engine(engine)?;
+                self.invalidate_tts_cache();
+                self.preload_builtin_voice(&self.core.get_config()?.tts);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn delete_aivis_engine(
+        &self,
+        roaming: &Path,
+        clear_user_cache: bool,
+    ) -> CoreResult<AppConfig> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut cfg = self.core.get_config()?;
+        self.aivis.uninstall(
+            &self.user_data.join("aivis-engine"),
+            roaming,
+            cfg.tts.aivis.engine_dir.as_deref().map(Path::new),
+            clear_user_cache,
+        )?;
+        cfg.tts.aivis.engine_dir = None;
+        cfg.tts.aivis.auto_start = false;
+        config::save(&self.config_path, &cfg)?;
+        self.invalidate_tts_cache();
+        self.core.update_config(cfg)
+    }
+}
+
+fn clear_partial_files(
+    dir: &Path,
+    protected: &[PathBuf],
+    summary: &mut CacheClearSummaryDto,
+) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() || is_link(&metadata) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link(&metadata) {
+            continue;
+        }
+        if protected
+            .iter()
+            .any(|active| same_asset_path(active, &path))
+        {
+            continue;
+        }
+        if metadata.is_dir() {
+            clear_partial_files(&path, protected, summary)?;
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        {
+            fs::remove_file(path)?;
+            summary.partialFiles += 1.0;
+            summary.freedBytes += metadata.len() as f64;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_managed_removal(base: &Path, path: &Path) -> CoreResult<bool> {
+    let invalid = || CoreError::Asset("拒绝删除托管目录之外或经过链接的资源".into());
+    let relative = path.strip_prefix(base).map_err(|_| invalid())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let mut current = base.to_path_buf();
+    let mut components = relative.components().peekable();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata)
+                if is_link(&metadata) || (components.peek().is_some() && !metadata.is_dir()) =>
+            {
+                return Err(invalid())
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        match components.next() {
+            Some(std::path::Component::Normal(name)) => current.push(name),
+            Some(_) => return Err(invalid()),
+            None => return Ok(true),
+        }
+    }
+}
+
+pub(crate) fn remove_resource_path(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_link(&metadata) => {
+            Err(CoreError::Asset("拒绝删除已被替换为链接的资源".into()))
+        }
+        Ok(metadata) if metadata.is_dir() => Ok(fs::remove_dir_all(path)?),
+        Ok(_) => Ok(fs::remove_file(path)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_if_present(path: &Path) -> CoreResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn same_asset_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    return left.as_os_str().eq_ignore_ascii_case(right.as_os_str());
+    #[cfg(not(windows))]
+    return left == right;
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn asset_lock_error(error: impl std::fmt::Display) -> CoreError {
+    CoreError::Asset(format!("locking asset downloads: {error}"))
+}
+
+pub(super) const OPEN_JTALK_DIR: &str = "open_jtalk_dic_utf_8-1.11";
+const OPEN_JTALK_FILES: [&str; 9] = [
+    "char.bin",
+    "COPYING",
+    "left-id.def",
+    "matrix.bin",
+    "pos-id.def",
+    "rewrite.def",
+    "right-id.def",
+    "sys.dic",
+    "unk.dic",
+];
+
+pub(super) fn open_jtalk_installed(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata))
+        && OPEN_JTALK_FILES.iter().all(|name| {
+            fs::symlink_metadata(path.join(name)).is_ok_and(|metadata| {
+                metadata.is_file() && !is_link(&metadata) && metadata.len() > 0
+            })
+        })
+}
+
+const IPADIC_FILES: [&str; 9] = [
+    "char_def.bin",
+    "matrix.mtx",
+    "dict.trie",
+    "dict.valsidx",
+    "dict.vals",
+    "dict.wordsidx",
+    "dict.words",
+    "unk.bin",
+    "metadata.json",
+];
+const IPADIC_ACTIVE: &str = "lindera-ipadic.active";
+
+pub(super) fn managed_ipadic_dir(root: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(root.join(IPADIC_ACTIVE)).ok()?;
+    let name = name.trim();
+    if !name.starts_with("lindera-ipadic-")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let path = root.join(name);
+    (fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+        && IPADIC_FILES.iter().all(|file| {
+            fs::symlink_metadata(path.join(file))
+                .is_ok_and(|meta| meta.is_file() && meta.len() != 0)
+        }))
+    .then_some(path)
+}
+
+pub(super) fn open_lindera(managed: &Path, runtime: &Path) -> CoreResult<LinderaTokenizer> {
+    if let Some(dir) = managed_ipadic_dir(managed) {
+        match LinderaTokenizer::from_dir(dir) {
+            Ok(tokenizer) => return Ok(tokenizer),
+            Err(error) => warn_mock("managed tokenizer", &error),
+        }
+    }
+    LinderaTokenizer::from_dir(runtime.join("lindera-ipadic"))
+}
+
+pub(super) fn install_ipadic_archive(
+    archive: &Path,
+    root: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<LinderaTokenizer> {
+    check_ipadic_cancelled(cancelled)?;
+    fs::create_dir_all(root)?;
+    let staging = tempfile::Builder::new()
+        .prefix("lindera-ipadic-")
+        .tempdir_in(root)?;
+    let mut magic = [0; 2];
+    fs::File::open(archive)?.read_exact(&mut magic)?;
+    if magic == [0x1f, 0x8b] {
+        extract_ipadic_tar(archive, staging.path(), cancelled)?;
+    } else {
+        let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(ipadic_zip_error)?;
+        let entries = (0..zip.len())
+            .filter_map(|index| {
+                let entry = zip.by_index(index).ok()?;
+                if !entry.is_file() || entry.is_symlink() {
+                    return None;
+                }
+                Some((index, entry.enclosed_name()?))
+            })
+            .collect::<Vec<_>>();
+        for (index, name) in ipadic_members(&entries)? {
+            let entry = zip.by_index(*index).map_err(ipadic_zip_error)?;
+            write_dictionary_file(entry, &staging.path().join(name), cancelled)?;
+        }
+    }
+
+    let tokenizer = LinderaTokenizer::from_dir(staging.path())?;
+    tokenizer.tokenize("日本語を勉強します。")?;
+    check_ipadic_cancelled(cancelled)?;
+    let mut marker = tempfile::NamedTempFile::new_in(root)?;
+    let stage = staging
+        .path()
+        .file_name()
+        .ok_or_else(|| CoreError::Asset("IPADIC 安装目录无效".into()))?;
+    writeln!(marker, "{}", stage.to_string_lossy())?;
+    marker.as_file().sync_all()?;
+    marker
+        .persist(root.join(IPADIC_ACTIVE))
+        .map_err(|error| error.error)?;
+    let _ = staging.keep();
+    Ok(tokenizer)
+}
+
+fn ipadic_members<T>(entries: &[(T, PathBuf)]) -> CoreResult<Vec<(&T, &'static str)>> {
+    let mut candidates = entries.iter().filter_map(|(_, path)| {
+        (path.file_name()? == "metadata.json")
+            .then(|| path.parent())
+            .flatten()
+    });
+    let parent = candidates
+        .find(|parent| {
+            IPADIC_FILES.iter().all(|name| {
+                let target = parent.join(name);
+                entries.iter().any(|(_, path)| path == &target)
+            })
+        })
+        .ok_or_else(|| CoreError::Asset("压缩包缺少完整的 Lindera IPADIC 二进制词典".into()))?;
+    let mut members = Vec::new();
+    for name in IPADIC_FILES.into_iter().chain(["NOTICE.txt"]) {
+        let expected = parent.join(name);
+        let mut matching = entries.iter().filter(|(_, path)| path == &expected);
+        if let Some((entry, _)) = matching.next() {
+            if matching.next().is_some() {
+                return Err(CoreError::Asset(format!("IPADIC 压缩包含重复文件：{name}")));
+            }
+            members.push((entry, name));
+        }
+    }
+    Ok(members)
+}
+
+fn ipadic_zip_error(error: zip::result::ZipError) -> CoreError {
+    CoreError::Asset(format!("无法读取 IPADIC ZIP：{error}"))
+}
+
+fn check_ipadic_cancelled(cancelled: &AtomicBool) -> CoreResult<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CoreError::Asset("download cancelled".into()));
+    }
+    Ok(())
+}
+
+fn write_dictionary_file(
+    mut input: impl Read,
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<()> {
+    const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let mut output = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    let mut buffer = [0; 64 * 1024];
+    let mut written = 0;
+    loop {
+        check_ipadic_cancelled(cancelled)?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        written += count as u64;
+        if written > MAX_FILE_BYTES {
+            return Err(CoreError::Asset("词典文件过大".into()));
+        }
+        output.write_all(&buffer[..count])?;
+    }
+    if written == 0 {
+        return Err(CoreError::Asset("词典文件为空".into()));
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+fn extract_ipadic_tar(
+    archive: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<()> {
+    // Only stream explicitly selected members. The system tar never writes file paths.
+    let listing = stream_dictionary_tar(archive, None, |output| {
+        const LIMIT: u64 = 1024 * 1024;
+        let mut listing = String::new();
+        output.take(LIMIT + 1).read_to_string(&mut listing)?;
+        if listing.len() as u64 > LIMIT {
+            return Err(CoreError::Asset("IPADIC 压缩包文件列表过大".into()));
+        }
+        Ok(listing)
+    })?;
+    let entries = listing
+        .lines()
+        .filter_map(|name| {
+            let path = Path::new(name);
+            if name.contains(['\\', ':'])
+                || path.components().any(|part| {
+                    !matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return None;
+            }
+            Some((name, path.to_path_buf()))
+        })
+        .collect::<Vec<_>>();
+    for (member, name) in ipadic_members(&entries)? {
+        check_ipadic_cancelled(cancelled)?;
+        stream_dictionary_tar(archive, Some(member), |output| {
+            write_dictionary_file(output, &destination.join(name), cancelled)
+        })?;
+    }
+    Ok(())
+}
+
+fn stream_dictionary_tar<T>(
+    archive: &Path,
+    member: Option<&str>,
+    consume: impl FnOnce(std::process::ChildStdout) -> CoreResult<T>,
+) -> CoreResult<T> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let windows = std::env::var_os("SystemRoot")
+            .ok_or_else(|| CoreError::Asset("未找到 Windows tar.exe".into()))?;
+        let mut command = Command::new(PathBuf::from(windows).join("System32").join("tar.exe"));
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new("tar");
+    if let Some(member) = member {
+        command.arg("-xOf").arg(archive).arg("--").arg(member);
+    } else {
+        command.arg("-tf").arg(archive);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| CoreError::Asset(format!("无法启动系统 tar 来导入词典：{error}")))?;
+    let output = child.stdout.take().expect("stdout configured as a pipe");
+    let result = consume(output);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let value = result?;
+    if !status.success() {
+        return Err(CoreError::Asset(format!("无法读取词典 .tar.gz：{status}")));
+    }
+    Ok(value)
+}
+
+pub(super) fn scan_asset(
+    dir: PathBuf,
+    definition: &AssetDefinition,
+) -> CoreResult<AssetManifestItem> {
+    assets::scan_definitions(dir, std::slice::from_ref(definition))?
+        .pop()
+        .ok_or_else(|| CoreError::Asset("asset definition missing from scan".into()))
+}
+
+pub(super) fn user_vvm_dir(user_data: &Path) -> PathBuf {
+    user_data.join("models").join("vvms")
+}

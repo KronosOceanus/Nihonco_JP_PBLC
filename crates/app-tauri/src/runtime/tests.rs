@@ -2,8 +2,22 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
-use nihonco_core::assets::DownloadOptions;
-use nihonco_core::dto::{AsrBackendKind, WordProgress, WordStage};
+use std::fs;
+use std::time::Duration;
+
+#[cfg(windows)]
+use nihonco_audio::tts_voicevox::VoicevoxConfig;
+use nihonco_core::assets::{self, DownloadOptions};
+use nihonco_core::dto::{
+    AsrBackendKind, AssetKind, AssetStatus, ReazonModelVariant, WordProgress, WordStage,
+};
+use nihonco_core::service::MockAsrEngine;
+use nihonco_core::traits::StudyStore;
+
+#[cfg(windows)]
+use super::assets::user_vvm_dir;
+use super::assets::{open_jtalk_installed, OPEN_JTALK_DIR, WHISPER_MODEL};
+use super::voice::select_vvm_dir;
 
 use super::*;
 
