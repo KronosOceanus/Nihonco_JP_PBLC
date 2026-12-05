@@ -26,13 +26,13 @@ fn apply(
 #[test]
 fn durable_summary_ahead_of_prefix_stays_out_of_live_context() {
     let store = SqliteStudyStore::open_in_memory().unwrap();
-    let mut h = ChatHistory::new(None, false);
+    let mut h = ChatHistory::new(None, false, None);
     for n in 1..=10 {
         chat(&mut h, &format!("月曜日の話{n}"));
     }
-    let restart = h.snapshot(SessionSummaryKind::Restart).unwrap();
+    let restart = h.snapshot(SessionSummaryKind::Restart, &Default::default()).unwrap();
     assert!(apply(&mut h, &store, restart, "第十輪までの確定事項。"));
-    let prefix = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let prefix = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     assert!(prefix.chunk.previous.is_none());
     assert_eq!(prefix.coverage.covered_turn_seq, 4);
     assert!(apply(&mut h, &store, prefix, "第四輪までの話。"));
@@ -42,11 +42,11 @@ fn durable_summary_ahead_of_prefix_stays_out_of_live_context() {
         chat(&mut h, "新しい発言。");
     }
     // The allowed prefix now ends exactly at the durable row. Promote it locally.
-    let adopt = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let adopt = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     assert_eq!(adopt.batch_size(), 0);
     assert_eq!(adopt.coverage.covered_turn_seq, 10);
     assert!(
-        h.apply(adopt.generate(Default::default()).unwrap(), &store, 43)
+        h.apply(adopt.generate().unwrap(), &store, 43)
             .unwrap()
     );
     assert!(h.prompt_context().0.unwrap().contains("第十輪"));
@@ -56,13 +56,13 @@ fn durable_summary_ahead_of_prefix_stays_out_of_live_context() {
 #[test]
 fn stale_live_candidate_cannot_advance_disk_past_an_intervening_restart_save() {
     let store = SqliteStudyStore::open_in_memory().unwrap();
-    let mut h = ChatHistory::new(None, false);
+    let mut h = ChatHistory::new(None, false, None);
     chat(&mut h, "最初の合意。");
-    let restart = h.snapshot(SessionSummaryKind::Restart).unwrap();
+    let restart = h.snapshot(SessionSummaryKind::Restart, &Default::default()).unwrap();
     for _ in 2..=10 {
         chat(&mut h, "後の話題。");
     }
-    let stale_prefix = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let stale_prefix = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     assert_eq!(stale_prefix.coverage.covered_turn_seq, 4);
     assert!(apply(&mut h, &store, restart, "保管した固有の合意。"));
     assert!(!apply(&mut h, &store, stale_prefix, "古い候補。"));
@@ -74,7 +74,7 @@ fn stale_live_candidate_cannot_advance_disk_past_an_intervening_restart_save() {
             .covered_turn_seq,
         1
     );
-    let fresh = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let fresh = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     assert_eq!(
         fresh.chunk.previous.as_deref(),
         Some("保管した固有の合意。")
@@ -84,14 +84,14 @@ fn stale_live_candidate_cannot_advance_disk_past_an_intervening_restart_save() {
 
 #[test]
 fn partial_oversize_prefix_finishes_its_original_target_below_trigger() {
-    let mut h = ChatHistory::new(None, false);
+    let mut h = ChatHistory::new(None, false, None);
     let store = SqliteStudyStore::open_in_memory().unwrap();
     let big = "🦅\u{0000}\\\"".repeat(1300);
     h.push_turn(TurnSource::Chat, &big, &big, &big, false);
     for n in 2..=10 {
         chat(&mut h, &format!("続き{n}"));
     }
-    let first = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let first = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     let input = first.chunk.to_json();
     assert!(input.chars().count() <= HISTORY_CHARS);
     assert!(input.chars().count() > HISTORY_CHARS - 30);
@@ -102,7 +102,7 @@ fn partial_oversize_prefix_finishes_its_original_target_below_trigger() {
     assert!(sent.user.len() < big.len());
     assert_eq!(first.coverage.covered_turn_seq, 1);
     assert!(apply(&mut h, &store, first, "早期の話題。"));
-    let rest = h.snapshot(SessionSummaryKind::Prefix).unwrap();
+    let rest = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
     assert_eq!(rest.chunk.turns.len(), 3);
     assert_eq!(rest.coverage.covered_turn_seq, 4);
     assert!(apply(&mut h, &store, rest, "第4輪までの話題。"));

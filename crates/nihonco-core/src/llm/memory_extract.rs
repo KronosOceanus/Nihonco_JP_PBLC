@@ -53,6 +53,7 @@ pub enum MemoryExtractionStart {
 /// Diagnostics and scheduling inputs with no conversation content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryWorkStatus {
+    pub summary_privacy_revision: u64,
     pub generation: u64,
     pub prefix_summary_due: bool,
     pub restart_summary_due: bool,

@@ -42,7 +42,7 @@ fn summary_reply(text: &str) -> Reply {
 
 fn save_summary(core: &CoreService, kind: SessionSummaryKind) {
     let snapshot = core.snapshot_session_summary(kind).unwrap();
-    let update = snapshot.generate(core.get_config().unwrap().llm).unwrap();
+    let update = snapshot.generate().unwrap();
     assert!(core.apply_session_summary(update).unwrap());
 }
 

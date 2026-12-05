@@ -49,12 +49,17 @@ pub async fn update_config(
     scope: Option<String>,
 ) -> Result<AppConfig, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
+        let generation = app.state::<AppState>().core.chat_generation();
         let config = match scope.as_deref() {
             scope @ (None | Some("shortcuts")) => app
                 .state::<Shortcuts>()
                 .update_config(&app, config, scope)?,
             scope => app.state::<AppState>().update_config(config, scope)?,
         };
+        let current = app.state::<AppState>().core.chat_generation();
+        if current != generation {
+            app.emit("chat-history-cleared", current.to_string()).map_err(window_error)?;
+        }
         if matches!(scope.as_deref(), None | Some("companionMode" | "petUi")) {
             window::notify_pet_ui_config(&app).map_err(window_error)?;
         } else if !matches!(scope.as_deref(), Some("shortcuts" | "memory")) {

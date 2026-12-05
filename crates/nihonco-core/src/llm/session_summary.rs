@@ -99,6 +99,9 @@ pub(crate) struct ChatHistory {
     pub(crate) auto_peek_revision: u64,
     turns: VecDeque<HistoryTurn>,
     session_id: String,
+    origin: Option<String>,
+    pub(crate) privacy_revision: u64,
+    privacy_check_pending: bool,
     next_seq: u64,
     private_terms: memory_privacy::PrivateTerms,
     // Each summary and its coverage cursor advance together.
@@ -109,10 +112,10 @@ pub(crate) struct ChatHistory {
 }
 
 impl ChatHistory {
-    pub(crate) fn new(persisted: Option<ChatSessionSummary>, auto_extract_memory: bool) -> Self {
+    pub(crate) fn new(persisted: Option<ChatSessionSummary>, auto_extract_memory: bool, origin: Option<String>) -> Self {
         let persisted = persisted
             .filter(|row| {
-                !row.session_id.trim().is_empty()
+                origin.as_ref().is_some_and(|site| row.session_id.split_once('|').is_some_and(|(owner, _)| owner == site))
                     && !row.summary_text.trim().is_empty()
                     && !memory_privacy::sensitive(&row.summary_text)
                     && (1..i64::MAX as u64).contains(&row.covered_turn_seq)
@@ -123,7 +126,7 @@ impl ChatHistory {
             });
         let session_id = persisted
             .as_ref()
-            .map_or_else(new_session_id, |row| row.session_id.clone());
+            .map_or_else(|| new_session_id(origin.as_deref()), |row| row.session_id.clone());
         Self {
             scene: None,
             generation: 0,
@@ -132,6 +135,9 @@ impl ChatHistory {
             recent_memory_users: RecentUsers::new(auto_extract_memory),
             turns: VecDeque::new(),
             session_id,
+            origin,
+            privacy_revision: 0,
+            privacy_check_pending: false,
             next_seq: covered(&persisted) + 1,
             private_terms: Default::default(),
             active_summary: persisted.clone(),
@@ -150,8 +156,55 @@ impl ChatHistory {
         self.persisted_summary = None;
         self.pending_prefix_end = 0;
         self.generation = self.generation.wrapping_add(1);
-        self.session_id = new_session_id();
+        self.session_id = new_session_id(self.origin.as_deref());
+        self.privacy_check_pending = false;
         self.next_seq = 1;
+        Ok(())
+    }
+
+    pub(crate) fn switch_origin(&mut self, origin: Option<String>, auto: bool, store: &dyn StudyStore) {
+        self.recent_memory_users.clear();
+        let mut next = Self::new(store.get_chat_session_summary().unwrap_or_default(), auto, origin);
+        next.generation = self.generation.wrapping_add(1);
+        next.scene = self.scene;
+        next.private_terms = std::mem::take(&mut self.private_terms);
+        next.privacy_check_pending = self.privacy_check_pending;
+        *self = next;
+    }
+
+    pub(crate) fn observe_privacy(&mut self, texts: &[&str], store: &dyn StudyStore) -> CoreResult<()> {
+        let mut changed = false;
+        for text in texts {
+            changed |= self.private_terms.observe(text);
+        }
+        if changed {
+            self.privacy_revision = self.privacy_revision.wrapping_add(1);
+            self.privacy_check_pending = true;
+            self.recent_memory_users.recheck_privacy(&self.private_terms);
+            for turn in &mut self.turns {
+                if turn.source == TurnSource::Chat && self.private_terms.matches(&turn.user) {
+                    turn.source = TurnSource::Private;
+                }
+            }
+            if self.active_summary.as_ref().is_some_and(|row| self.private_terms.matches(&row.summary_text)) {
+                self.active_summary = None;
+                self.pending_prefix_end = 0;
+            }
+        }
+        if self.privacy_check_pending {
+            // The single restart slot can still belong to the previous receiver.
+            if let Some(row) = self.persisted_summary.as_ref() {
+                if self.private_terms.matches(&row.summary_text) {
+                    store.invalidate_chat_session_summary(row)?;
+                    self.persisted_summary = None;
+                }
+            } else if let Some(row) = store.get_chat_session_summary()? {
+                if self.private_terms.matches(&row.summary_text) {
+                    store.invalidate_chat_session_summary(&row)?;
+                }
+            }
+            self.privacy_check_pending = false;
+        }
         Ok(())
     }
 
@@ -164,19 +217,6 @@ impl ChatHistory {
     ) {
         if self.generation != admission.generation {
             return;
-        }
-        let mut newly_private = false;
-        for text in [user, &response.reply_jp, &response.reply_zh] {
-            newly_private |= self.private_terms.observe(text);
-        }
-        if newly_private {
-            self.recent_memory_users
-                .recheck_privacy(&self.private_terms);
-            for turn in &mut self.turns {
-                if turn.source == TurnSource::Chat && self.private_terms.matches(&turn.user) {
-                    turn.source = TurnSource::Private;
-                }
-            }
         }
         let private_user = memory_privacy::sensitive(user) || self.private_terms.matches(user);
         let source = if private_user {
@@ -317,6 +357,7 @@ impl ChatHistory {
     }
 
     pub(crate) fn summary_due(&self, kind: SessionSummaryKind) -> bool {
+        if self.privacy_check_pending { return false; }
         match kind {
             SessionSummaryKind::Prefix => self.prefix_turn_count() != 0,
             SessionSummaryKind::Restart => self
@@ -326,7 +367,8 @@ impl ChatHistory {
         }
     }
 
-    pub(crate) fn snapshot(&self, kind: SessionSummaryKind) -> Option<SessionSummarySnapshot> {
+    pub(crate) fn snapshot(&self, kind: SessionSummaryKind, config: &LlmConfig) -> Option<SessionSummarySnapshot> {
+        if self.privacy_check_pending { return None; }
         let active = covered(&self.active_summary);
         let persisted = covered(&self.persisted_summary);
         let (summary_version, target_end) = match kind {
@@ -362,10 +404,12 @@ impl ChatHistory {
             covered_turn_seq = turn.seq;
         }
         Some(SessionSummarySnapshot {
+            config: config.clone(),
             permit: self.recent_memory_users.send_permit(false),
             coverage: Coverage {
                 kind,
                 generation: self.generation,
+                privacy_revision: self.privacy_revision,
                 session_id: self.session_id.clone(),
                 summary_version,
                 persisted_version: persisted,
@@ -407,6 +451,7 @@ impl ChatHistory {
         let Coverage {
             kind,
             generation,
+            privacy_revision,
             session_id,
             summary_version,
             persisted_version,
@@ -417,7 +462,7 @@ impl ChatHistory {
             SessionSummaryKind::Prefix => covered(&self.active_summary),
             SessionSummaryKind::Restart => covered(&self.persisted_summary),
         };
-        if generation != self.generation
+        if self.privacy_check_pending || privacy_revision != self.privacy_revision || generation != self.generation
             || session_id != self.session_id
             || current_version != summary_version
             || covered_turn_seq <= current_version
@@ -485,13 +530,13 @@ fn bounded_json_string(text: &str, mut budget: usize) -> &str {
     text
 }
 
-fn new_session_id() -> String {
+fn new_session_id(origin: Option<&str>) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let seq = SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("chat-{}-{nanos}-{seq}", std::process::id())
+    format!("{}|chat-{}-{nanos}-{seq}", origin.unwrap_or(""), std::process::id())
 }
 
 /// Which conversation cursor a summary should advance.
@@ -507,6 +552,7 @@ pub enum SessionSummaryKind {
 struct Coverage {
     kind: SessionSummaryKind,
     generation: u64,
+    privacy_revision: u64,
     session_id: String,
     summary_version: u64,
     persisted_version: u64,
@@ -527,6 +573,7 @@ struct SummaryTurn {
 
 /// An owned input for a summary request. No service or database lock travels with it.
 pub struct SessionSummarySnapshot {
+    config: LlmConfig,
     permit: super::client::MemorySendPermit,
     coverage: Coverage,
     private_terms: memory_privacy::PrivateTerms,
@@ -540,12 +587,19 @@ pub struct SessionSummaryUpdate {
 }
 
 impl SessionSummarySnapshot {
+    #[cfg(test)]
+    pub(super) fn generate_with_config(mut self, config: LlmConfig) -> CoreResult<SessionSummaryUpdate> {
+        self.config = config;
+        self.generate()
+    }
+
     pub fn batch_size(&self) -> usize {
         self.chunk.turns.len()
     }
 
     /// Call on a blocking worker without holding a conversation or database lock.
-    pub fn generate(self, mut config: LlmConfig) -> CoreResult<SessionSummaryUpdate> {
+    pub fn generate(self) -> CoreResult<SessionSummaryUpdate> {
+        let mut config = self.config;
         #[derive(Deserialize)]
         struct Output {
             summary: String,

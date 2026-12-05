@@ -552,6 +552,10 @@ pub(crate) fn canonical_base_url(raw: &str) -> CoreResult<Url> {
 }
 
 impl LlmConfig {
+    pub(crate) fn receiver_origin(&self) -> Option<String> {
+        canonical_base_url(&self.base_url).ok().map(|url| url.origin().ascii_serialization())
+    }
+
     /// Resolve an optional provider override against the main credential's HTTP origin.
     pub fn provider_connection<'a>(&'a self, address: Option<&'a str>, key: Option<&'a str>) -> (&'a str, &'a str) {
         let address = address.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(self.base_url.trim());

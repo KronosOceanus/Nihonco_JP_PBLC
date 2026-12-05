@@ -353,6 +353,12 @@ impl StudyStore for InMemoryStudyStore {
         Ok(true)
     }
 
+    fn invalidate_chat_session_summary(&self, row: &ChatSessionSummary) -> CoreResult<()> {
+        let mut saved = self.chat_session_summary.write().map_err(|e| CoreError::Storage(e.to_string()))?;
+        if saved.as_ref() == Some(row) { *saved = None; }
+        Ok(())
+    }
+
     fn clear_chat_session_summary(&self) -> CoreResult<()> {
         *self
             .chat_session_summary

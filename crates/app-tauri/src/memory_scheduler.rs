@@ -111,6 +111,7 @@ struct JobState {
 struct Schedule {
     jobs: [JobState; 3],
     version: Option<(u64, u64)>,
+    summary_privacy_revision: u64,
     sequence: u64,
 }
 
@@ -128,6 +129,11 @@ impl Schedule {
                 self.jobs[Job::AutoExtract as usize] = JobState::default();
             }
             _ => {}
+        }
+        if self.summary_privacy_revision != status.summary_privacy_revision {
+            self.jobs[Job::Prefix as usize] = JobState::default();
+            self.jobs[Job::Restart as usize] = JobState::default();
+            self.summary_privacy_revision = status.summary_privacy_revision;
         }
         self.version = Some(version);
         let Some(idle_since) = idle_since else {
@@ -356,7 +362,6 @@ impl MemoryScheduler {
                 let Some(snapshot) = core.snapshot_session_summary(kind) else {
                     return Ok(None);
                 };
-                let config = core.get_config()?.llm;
                 if core.memory_work_status()?.generation != idle.generation
                     || !scheduler.admits_request(Some(idle.since))
                 {
@@ -367,7 +372,7 @@ impl MemoryScheduler {
                     batch_size = snapshot.batch_size(),
                     "background memory request"
                 );
-                snapshot.generate(config).map(Some)
+                snapshot.generate().map(Some)
             })
             .await?
         else {

@@ -15,10 +15,11 @@ impl CoreService {
         &self,
         kind: SessionSummaryKind,
     ) -> Option<SessionSummarySnapshot> {
+        let config = self.config.read().unwrap_or_else(|err| err.into_inner());
         self.history
             .read()
             .unwrap_or_else(|err| err.into_inner())
-            .snapshot(kind)
+            .snapshot(kind, &config.llm)
     }
 
     /// Commit a generated summary if the conversation and its cursor still match the snapshot.
@@ -42,6 +43,7 @@ impl CoreService {
     pub fn memory_work_status(&self) -> CoreResult<MemoryWorkStatus> {
         let history = self.history.read().unwrap_or_else(|err| err.into_inner());
         Ok(MemoryWorkStatus {
+            summary_privacy_revision: history.privacy_revision,
             generation: history.generation,
             prefix_summary_due: history.summary_due(SessionSummaryKind::Prefix),
             restart_summary_due: history.summary_due(SessionSummaryKind::Restart),

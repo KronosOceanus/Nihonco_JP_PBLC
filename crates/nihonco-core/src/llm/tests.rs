@@ -1,3 +1,5 @@
+#[path = "memory_boundary_tests.rs"]
+mod memory_boundary_tests;
 #[path = "foreground_admission_tests.rs"]
 mod foreground_admission_tests;
 #[path = "memory_privacy_tests.rs"]
@@ -86,6 +88,10 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
 
 fn mock_http(replies: Vec<Reply>) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    mock_http_on(listener, replies)
+}
+
+fn mock_http_on(listener: TcpListener, replies: Vec<Reply>) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
     let base = format!("http://{}/gateway/v1/", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {

@@ -43,7 +43,7 @@ fn foreground_retries_and_results_follow_capture_admission() {
                         .run_chat_turn(&request("以前の相談です。"))
                         .map(|_| ())
                 } else {
-                    let admission = worker.admit_screen_peek(0, change == "auto").unwrap();
+                    let admission = worker.admit_screen_peek(worker.chat_generation(), change == "auto").unwrap();
                     worker
                         .run_captured_screen_peek(
                             &ScreenPeekRequest {
@@ -111,7 +111,7 @@ fn foreground_retries_and_results_follow_capture_admission() {
                     std::io::ErrorKind::WouldBlock
                 );
             }
-            let (url, probe) = mock_http(vec![Reply::completion("はい。")]);
+            let (url, probe) = mock_http_on(listener.try_clone().unwrap(), vec![Reply::completion("はい。")]);
             cfg.llm = config(url);
             core.update_config(cfg).unwrap();
             core.run_chat_turn(&request("続けましょう。")).unwrap();

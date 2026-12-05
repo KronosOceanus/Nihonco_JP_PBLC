@@ -290,7 +290,7 @@ impl AppState {
             tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config_with_asr(next, asr)?;
-        if current.auto_extract_memory != config.auto_extract_memory {
+        if current.auto_extract_memory != config.auto_extract_memory || current.llm.base_url != config.llm.base_url {
             self.memory_scheduler.notify();
         }
         if let Some(engine) = tts {

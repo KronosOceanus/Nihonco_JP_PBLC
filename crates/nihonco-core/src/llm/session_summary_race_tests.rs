@@ -68,7 +68,7 @@ fn slow_restart_summary_keeps_new_turn_and_cannot_write_after_clear() {
             )
             .unwrap();
         });
-        let request = thread::spawn(move || snapshot.generate(cfg));
+        let request = thread::spawn(move || snapshot.generate_with_config(cfg));
         let received = started.recv_timeout(Duration::from_secs(5)).unwrap();
         let input = received["messages"][1]["content"].as_str().unwrap();
         if clear {
@@ -117,7 +117,7 @@ fn generate(
 ) -> CoreResult<SessionSummaryUpdate> {
     let snapshot = core.snapshot_session_summary(kind).unwrap();
     let (base, server) = mock_http(vec![reply]);
-    let result = snapshot.generate(config(base));
+    let result = snapshot.generate_with_config(config(base));
     server.join().unwrap();
     result
 }

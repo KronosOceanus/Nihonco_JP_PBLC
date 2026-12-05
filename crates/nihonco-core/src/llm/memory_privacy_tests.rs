@@ -35,7 +35,7 @@ fn summary(c: &CoreService) -> CoreResult<bool> {
     let snap = c
         .snapshot_session_summary(SessionSummaryKind::Restart)
         .unwrap();
-    c.apply_session_summary(snap.generate(c.get_config()?.llm)?)
+    c.apply_session_summary(snap.generate()?)
 }
 
 #[test]

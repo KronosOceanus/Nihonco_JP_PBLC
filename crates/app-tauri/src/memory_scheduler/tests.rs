@@ -2,6 +2,7 @@ use super::*;
 
 fn status(prefix: bool, restart: bool, pending: usize) -> MemoryWorkStatus {
     MemoryWorkStatus {
+        summary_privacy_revision: 0,
         prefix_summary_due: prefix,
         restart_summary_due: restart,
         auto_extract_pending: pending,

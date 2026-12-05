@@ -345,12 +345,8 @@ fn gated_extraction(
         release_rx.recv_timeout(Duration::from_secs(4)).unwrap();
         write!(stream, "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.status, reply.body.len(), reply.body).unwrap();
     });
-    let original = core.get_config().unwrap();
-    let mut extraction = original.clone();
-    extraction.llm = config(base);
-    core.update_config(extraction).unwrap();
-    let snapshot = start(core, kind);
-    core.update_config(original).unwrap();
+    let mut snapshot = start(core, kind);
+    *snapshot.config = config(base);
     (snapshot, seen_rx, release_tx, server)
 }
 

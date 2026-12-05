@@ -78,6 +78,7 @@ impl CoreService {
         let history = ChatHistory::new(
             store.get_chat_session_summary().unwrap_or_default(),
             config.auto_extract_memory,
+            config.llm.receiver_origin(),
         );
         Self {
             config: RwLock::new(config),
@@ -151,6 +152,9 @@ impl CoreService {
             self.set_asr_engine(engine)?;
         }
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
+        if guard.llm.receiver_origin() != next.llm.receiver_origin() {
+            history.switch_origin(next.llm.receiver_origin(), next.auto_extract_memory, self.store.as_ref());
+        }
         if guard.auto_extract_memory != next.auto_extract_memory {
             history.recent_memory_users.set_auto_enabled(next.auto_extract_memory);
         }

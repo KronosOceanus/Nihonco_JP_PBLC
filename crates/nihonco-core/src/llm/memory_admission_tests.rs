@@ -40,7 +40,8 @@ fn admission_before_enable_stays_manual_and_admission_before_clear_cannot_start(
 
 #[test]
 fn stale_snapshots_are_rejected_before_the_first_post() {
-    let (chat_url, chat_server) = mock_http(vec![Reply::completion("了解です。")]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (chat_url, chat_server) = mock_http_on(listener.try_clone().unwrap(), vec![Reply::completion("了解です。")]);
     let core = CoreService::with_mocks();
     let mut cfg = core.get_config().unwrap();
     cfg.llm = config(chat_url);
@@ -50,9 +51,7 @@ fn stale_snapshots_are_rejected_before_the_first_post() {
         .unwrap();
     chat_server.join().unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.llm = config(format!("http://{}/v1", listener.local_addr().unwrap()));
-    core.update_config(cfg.clone()).unwrap();
+    listener.set_nonblocking(false).unwrap();
     let summary = core
         .snapshot_session_summary(SessionSummaryKind::Restart)
         .unwrap();
@@ -78,7 +77,7 @@ fn stale_snapshots_are_rejected_before_the_first_post() {
     };
     core.clear_chat_history().unwrap();
     assert!(matches!(
-        summary.generate(cfg.llm),
+        summary.generate(),
         Err(crate::CoreError::InvalidInput(_))
     ));
     assert!(matches!(
@@ -100,6 +99,7 @@ fn clear_rejects_slow_chat_and_screen_peek_after_new_chat_commits() {
         let mut cfg = core.get_config().unwrap();
         cfg.llm = config(format!("http://{}/v1", listener.local_addr().unwrap()));
         core.update_config(cfg.clone()).unwrap();
+        let generation = core.chat_generation();
         let stale_core = core.clone();
         let old = thread::spawn(move || {
             if screen {
@@ -107,7 +107,7 @@ fn clear_rejects_slow_chat_and_screen_peek_after_new_chat_commits() {
                     image_base64_jpeg: base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]),
                     window_title: None,
                     user_hint: None,
-                }, 0).map(|reply| reply.reply_jp)
+                }, generation).map(|reply| reply.reply_jp)
             } else {
                 stale_core.run_chat_turn(&request("以前の相談です。")).map(|reply| reply.reply_jp)
             }
@@ -115,8 +115,8 @@ fn clear_rejects_slow_chat_and_screen_peek_after_new_chat_commits() {
         let (mut stream, _) = listener.accept().unwrap();
         read_request(&mut stream);
         let cleared = core.clear_chat_history().unwrap();
-        assert_eq!(cleared, 1);
-        let (endpoint, server) = mock_http(vec![Reply::completion("分かりました。"), Reply::completion("はい。")]);
+        assert_eq!(cleared, generation + 1);
+        let (endpoint, server) = mock_http_on(listener.try_clone().unwrap(), vec![Reply::completion("分かりました。"), Reply::completion("はい。")]);
         cfg.llm = config(endpoint);
         core.update_config(cfg).unwrap();
         core.run_chat_turn(&request("新しい相談です。")).unwrap();
@@ -136,7 +136,8 @@ fn clear_rejects_slow_chat_and_screen_peek_after_new_chat_commits() {
 #[test]
 fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
     for is_extract in [true, false] {
-        let (chat_url, chat_server) = mock_http(vec![Reply::completion("了解です。")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (chat_url, chat_server) = mock_http_on(listener.try_clone().unwrap(), vec![Reply::completion("了解です。")]);
         let core = CoreService::with_mocks();
         let mut cfg = core.get_config().unwrap();
         cfg.llm = config(chat_url);
@@ -146,9 +147,7 @@ fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
             .unwrap();
         chat_server.join().unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        cfg.llm = config(format!("http://{}/v1", listener.local_addr().unwrap()));
-        core.update_config(cfg.clone()).unwrap();
+        listener.set_nonblocking(false).unwrap();
         let job = if is_extract {
             let MemoryExtractionStart::Ready(snapshot) = core
                 .snapshot_memory_extraction(MemoryExtractionKind::Auto)
@@ -161,8 +160,7 @@ fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
             let snapshot = core
                 .snapshot_session_summary(SessionSummaryKind::Restart)
                 .unwrap();
-            let llm = cfg.llm.clone();
-            thread::spawn(move || snapshot.generate(llm).err().unwrap())
+            thread::spawn(move || snapshot.generate().err().unwrap())
         };
         // Keep the first response pending until consent or the conversation is revoked.
         let (mut stream, _) = listener.accept().unwrap();

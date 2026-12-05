@@ -151,10 +151,11 @@ impl CoreService {
         let is_japanese_input = !suspect_chinese && !chinese_audio;
         let scene = admission.scene;
         let (summary, recent_turns) = {
-            let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+            let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
             if history.generation != admission.generation {
                 return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
             }
+            history.observe_privacy(&[user_text], self.store.as_ref())?;
             history.prompt_context()
         };
         let effective_mode = match cfg.companion_mode {
@@ -331,6 +332,7 @@ impl CoreService {
             if history.generation != admission.generation {
                 return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
             }
+            history.observe_privacy(&[&response.reply_jp, &response.reply_zh], self.store.as_ref())?;
             history.record(admission, user_text, &response, screen_context);
         }
         let log = LogEntry {

@@ -73,6 +73,7 @@ impl AppState {
             }
             fs::copy(database, pending.join("nihonco.db"))?;
             verify_empty_wal(wal)?;
+            self.store.verify_summary_revocation_flushed()?;
             fs::rename(&pending, &backup)?;
             Ok(())
         })();

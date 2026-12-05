@@ -7,7 +7,7 @@ fn capture_save(core: &CoreService, kind: SessionSummaryKind, summary: &str) -> 
     let (base, server) = mock_http(vec![Reply::completion(
         &json!({"summary":summary}).to_string(),
     )]);
-    let update = snap.generate(config(base)).unwrap();
+    let update = snap.generate_with_config(config(base)).unwrap();
     let requests = server.join().unwrap();
     let encoded = requests[0].1["messages"][1]["content"].as_str().unwrap();
     let chars = encoded.chars().count();

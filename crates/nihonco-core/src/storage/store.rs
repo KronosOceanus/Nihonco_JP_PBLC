@@ -124,6 +124,35 @@ impl SqliteStudyStore {
         self.path.as_deref()
     }
 
+    fn summary_revocation_marker(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".summary-revoked");
+            PathBuf::from(name)
+        })
+    }
+
+    /// The backup contains only the main database. A pending out-of-band revocation
+    /// must be applied before that database can be published on its own.
+    pub fn verify_summary_revocation_flushed(&self) -> CoreResult<()> {
+        if let Some(marker) = self.summary_revocation_marker() {
+            if marker.try_exists()? {
+                return Err(CoreError::Storage("续聊摘要作废尚未写回数据库，请恢复数据库写权限后重试".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_summary_revocation(&self, conn: &Connection) -> CoreResult<()> {
+        if let Some(marker) = self.summary_revocation_marker() {
+            if marker.try_exists()? {
+                conn.execute("DELETE FROM chat_session_summary WHERE id=1", []).map_err(storage_err)?;
+                fs::remove_file(marker)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Current `PRAGMA user_version` (the applied schema version).
     pub fn schema_version(&self) -> CoreResult<u32> {
         self.with_conn(|conn| {
@@ -215,6 +244,7 @@ impl SqliteStudyStore {
     /// Truncates the WAL file (used before backups / app shutdown).
     pub fn checkpoint(&self) -> CoreResult<()> {
         self.with_conn(|conn| {
+            self.flush_summary_revocation(conn)?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .map_err(storage_err)
         })
@@ -651,6 +681,7 @@ impl StudyStore for SqliteStudyStore {
 
     fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
         self.with_conn(|conn| {
+            self.flush_summary_revocation(conn)?;
             conn.query_row(GET_CHAT_SESSION_SUMMARY_SQL, [], |row| {
                 let seq: i64 = row.get(2)?;
                 let covered_turn_seq = u64::try_from(seq)
@@ -672,6 +703,7 @@ impl StudyStore for SqliteStudyStore {
             CoreError::Storage("chat session summary sequence is out of range".into())
         })?;
         self.with_conn(|conn| {
+            self.flush_summary_revocation(conn)?;
             // A single statement checks the existing row and replaces it atomically.
             let changed = conn
                 .execute(
@@ -688,8 +720,29 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
+    fn invalidate_chat_session_summary(&self, row: &ChatSessionSummary) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            let seq = i64::try_from(row.covered_turn_seq).map_err(|e| CoreError::Storage(e.to_string()))?;
+            let version = params![row.session_id, seq, row.updated_at_ms];
+            let condition = "DELETE FROM chat_session_summary WHERE id=1 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3";
+            if conn.execute(condition, version).is_err() {
+                // An undeletable row can still be made ineligible for restoration.
+                if let Err(error) = conn.execute("UPDATE chat_session_summary SET summary_text='', covered_turn_seq=0 WHERE id=1 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3", version) {
+                    // Even a read-only/locked DB can have a writable parent directory.
+                    // No conversation text or private value is needed to deny restoration.
+                    if let Some(marker) = self.summary_revocation_marker() {
+                        fs::File::create(marker)?.sync_all()?;
+                    }
+                    return Err(storage_err(error));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn clear_chat_session_summary(&self) -> CoreResult<()> {
         self.with_conn(|conn| {
+            self.flush_summary_revocation(conn)?;
             conn.execute("DELETE FROM chat_session_summary WHERE id = 1", [])
                 .map_err(storage_err)?;
             Ok(())
