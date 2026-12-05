@@ -109,6 +109,7 @@ pub struct CloudAiTtsEngine {
     cloned_voice: bool,
     postprocess_wav: bool,
     client: Client,
+    audio_download: Client,
 }
 
 #[derive(Serialize)]
@@ -200,13 +201,16 @@ impl CloudAiTtsEngine {
 
         let dashscope_mode = is_dashscope_tts(&parsed, &model);
 
-        let mut builder = Client::builder().timeout(config.timeout).redirect(reqwest::redirect::Policy::none());
-        if is_loopback(&parsed) {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))?;
+        let build = |redirects| {
+            let mut builder = Client::builder().timeout(config.timeout).redirect(redirects);
+            if is_loopback(&parsed) {
+                builder = builder.no_proxy();
+            }
+            builder.build().map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))
+        };
+        let client = build(crate::credential_redirects())?;
+        // The provider's audio download carries no authorization and may redirect to a CDN.
+        let audio_download = if dashscope_mode { build(reqwest::redirect::Policy::default())? } else { client.clone() };
 
         Ok(Self {
             base_url,
@@ -217,6 +221,7 @@ impl CloudAiTtsEngine {
             cloned_voice,
             postprocess_wav: config.postprocess_wav,
             client,
+            audio_download,
         })
     }
 
@@ -358,7 +363,7 @@ impl CloudAiTtsEngine {
             .filter(|s| !s.is_empty())
         {
             let audio_resp = self
-                .client
+                .audio_download
                 .get(url)
                 .send()
                 .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
@@ -1000,13 +1005,26 @@ mod tests {
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
             }
-            // Request 2: GET /result.wav -> returns WAV bytes
+            // The anonymous download can redirect to another origin.
+            let cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut redirect, _) = listener.accept().unwrap();
+            let mut headers = BufReader::new(redirect.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(headers.read_line(&mut line).unwrap() > 0);
+                if line.trim().is_empty() { break; }
+                assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+            }
+            write!(redirect, "HTTP/1.1 302 Found\r\nLocation: http://{}/audio.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", cdn.local_addr().unwrap()).unwrap();
+            // Request 3: anonymous GET at the download origin.
             {
-                let (mut stream, _) = listener.accept().unwrap();
+                let (mut stream, _) = cdn.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
                     if line.trim().is_empty() {
                         break;
                     }

@@ -114,7 +114,7 @@ export function SettingsPage() {
   const patchAsr = (patch: Partial<AsrConfig_Serialize>) => setAsrDraft((previous) => previous && { ...previous, ...patch });
   const asrModels = useProviderModels("asr", reuseAsrLlm ? config?.llm.baseUrl ?? "" : asrDraft?.cloudBaseUrl ?? "",
     reuseAsrLlm ? "" : asrDraft?.cloudApiKey ?? "", config?.llm.timeoutSecs ?? 30,
-    reuseAsrLlm ? undefined : (cloudBaseUrl) => patchAsr({ cloudBaseUrl }));
+    reuseAsrLlm ? undefined : (cloudBaseUrl) => patchAsr({ cloudBaseUrl }), config?.llm);
 
   const refreshHealth = useCallback(async () => {
     const revision = ++healthRevision.current;

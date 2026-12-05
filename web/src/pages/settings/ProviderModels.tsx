@@ -1,11 +1,13 @@
+import { providerDraftKey } from "./providerDraftKey";
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { commands, type ProviderModelItem_Serialize, type ProviderModelKind, type ReasoningEffort } from "../../bindings";
 import { fieldStyle } from "./PathPicker";
 
 export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiKey: string,
-  timeoutSecs: number, onNormalize?: (url: string) => void) {
+  timeoutSecs: number, onNormalize?: (url: string) => void, main?: { baseUrl: string; apiKey: string }) {
   const endpoint = useRef("");
-  const identity = JSON.stringify([baseUrl.trim(), apiKey.trim()]);
+  const effectiveKey = main ? providerDraftKey(main, baseUrl, apiKey) : apiKey.trim();
+  const identity = JSON.stringify([baseUrl.trim(), effectiveKey]);
   endpoint.current = identity;
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ identity: string; models: ProviderModelItem_Serialize[]; status: string }>();
@@ -21,7 +23,7 @@ export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiK
       const resolved = response.resolvedBaseUrl;
       if (response.urlNormalized) onNormalize?.(resolved);
       setResult({
-        identity: response.urlNormalized && onNormalize ? JSON.stringify([resolved, apiKey.trim()]) : identity,
+        identity: response.urlNormalized && onNormalize ? JSON.stringify([resolved, effectiveKey]) : identity,
         models: [...response.models].sort((a, b) => Number(b.recommended) - Number(a.recommended)),
         status: [
           response.urlNormalized ? `${onNormalize ? "已自动补齐为" : "已通过以下地址检测"} ${resolved}` : "",

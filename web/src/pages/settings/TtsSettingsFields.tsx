@@ -118,7 +118,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const qwenVoices = qwenAudio ? qwenAudioVoices : cosyVoice ? cosyVoiceJaVoices : qwenTtsVoices;
   const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloning ? "" : cloudBaseUrl,
-    cloning ? "" : cloudTts.cloudApiKey ?? "", llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
+    cloning ? "" : cloudTts.cloudApiKey ?? "", llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }), llm);
 
   function changeCloudVoiceMode(mode: CloudVoiceMode) {
     if (mode === cloudVoiceMode) return;

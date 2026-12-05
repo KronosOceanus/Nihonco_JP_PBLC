@@ -21,7 +21,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
 
   const models = useProviderModels("vision", reuseLlm ? "" : draft.visionBaseUrl?.trim() || llm.baseUrl,
     reuseLlm ? "" : draft.visionApiKey?.trim() || "", llm.timeoutSecs,
-    (visionBaseUrl) => patch({ visionBaseUrl }));
+    (visionBaseUrl) => patch({ visionBaseUrl }), llm);
 
   function addKeyword() {
     const value = keyword.trim();

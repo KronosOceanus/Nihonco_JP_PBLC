@@ -22,3 +22,78 @@ pub mod voice_clone;
 pub mod wav;
 
 pub use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
+
+/// Audio POSTs may follow the provider's same-origin redirects with their credential and payload.
+fn credential_redirects() -> reqwest::redirect::Policy {
+    use reqwest::redirect::Policy;
+    Policy::custom(|attempt| {
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|url| url.origin() == attempt.url().origin())
+        {
+            Policy::default().redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn credential_redirect_stops_at_an_origin_change() {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", a.local_addr().unwrap());
+        let next = [
+            format!("{origin}/same"),
+            format!("http://{}/cross", b.local_addr().unwrap()),
+        ];
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(super::credential_redirects())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let task =
+            std::thread::spawn(move || client.post(origin).bearer_auth("synthetic-main").send());
+        a.set_nonblocking(true).unwrap();
+        for destination in next {
+            let (mut stream, _) = loop {
+                match a.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !task.is_finished() => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("missing same-origin request: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            let headers: Vec<_> = reader
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|s| !s.is_empty())
+                .collect();
+            assert!(headers
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("authorization: Bearer synthetic-main")));
+            write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        assert_eq!(task.join().unwrap().unwrap().status().as_u16(), 307);
+        b.set_nonblocking(true).unwrap();
+        assert_eq!(
+            b.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        println!("authorized redirect requests: A=2 B=0");
+    }
+}

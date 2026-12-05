@@ -450,8 +450,21 @@ mod tests {
             listener.local_addr().unwrap()
         ))
         .unwrap();
+        let request = receive_clone_request(listener, status, response, API_KEY);
+        (
+            VoiceCloneClient::with_endpoint(endpoint, API_KEY).unwrap(),
+            request,
+        )
+    }
+
+    fn receive_clone_request(
+        listener: TcpListener,
+        status: &str,
+        response: Value,
+        expected_key: &'static str,
+    ) -> JoinHandle<Value> {
         let status = status.to_owned();
-        let request = thread::spawn(move || {
+        thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept mock client");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -475,7 +488,7 @@ mod tests {
                 if name.eq_ignore_ascii_case("content-length") {
                     content_length = Some(value.trim().parse::<usize>().unwrap());
                 } else if name.eq_ignore_ascii_case("authorization") {
-                    authorized = value.trim() == format!("Bearer {API_KEY}");
+                    authorized = value.trim() == format!("Bearer {expected_key}");
                 }
             }
             assert!(authorized);
@@ -494,11 +507,75 @@ mod tests {
             )
             .unwrap();
             result
-        });
-        (
-            VoiceCloneClient::with_endpoint(endpoint, API_KEY).unwrap(),
-            request,
-        )
+        })
+    }
+
+    #[test]
+    fn clone_origin_upload_counts() {
+        use nihonco_core::dto::LlmConfig;
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let main = LlmConfig {
+            base_url: format!(
+                "http://dashscope.aliyuncs.com:{}/v1",
+                a.local_addr().unwrap().port()
+            ),
+            api_key: API_KEY.into(),
+            ..Default::default()
+        };
+        let sample = Sample::new("wav", WAV_HEADER);
+        let mut counts = [0; 3];
+        for (i, host, socket, dedicated, expected) in [
+            (0, "dashscope.aliyuncs.com", &a, None, API_KEY),
+            (
+                1,
+                "dashscope-intl.aliyuncs.com",
+                &b,
+                Some("synthetic-dedicated"),
+                "synthetic-dedicated",
+            ),
+            (2, "dashscope-intl.aliyuncs.com", &b, None, ""),
+        ] {
+            let addr = socket.local_addr().unwrap();
+            let target = format!("http://{host}:{}/compatible-mode/v1", addr.port());
+            let (base, key) = main.provider_connection(Some(&target), dedicated);
+            let client = VoiceCloneClient::new(base, key);
+            if i == 2 {
+                assert!(client.is_err());
+            } else {
+                let mut client = client.unwrap();
+                // Keep the production allowlist, URL and authentication path. Route only DNS to the fixture.
+                client.client = Client::builder()
+                    .no_proxy()
+                    .resolve(host, addr)
+                    .redirect(Policy::none())
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                let request = receive_clone_request(
+                    socket.try_clone().unwrap(),
+                    "200 OK",
+                    json!({"output":{"voice":"voice-a"}}),
+                    expected,
+                );
+                client.create(&sample.0, "fixture", None).unwrap();
+                assert!(request
+                    .join()
+                    .unwrap()
+                    .to_string()
+                    .contains("data:audio/wav;base64,"));
+                counts[i] += 1;
+            }
+        }
+        for socket in [a, b] {
+            socket.set_nonblocking(true).unwrap();
+            assert_eq!(
+                socket.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        assert_eq!(counts, [1, 1, 0]);
+        println!("clone POST same=1 cross-dedicated=1 cross-missing=0 cross-main=0");
     }
 
     #[test]

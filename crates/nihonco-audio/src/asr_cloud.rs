@@ -104,7 +104,7 @@ impl CloudAiAsrEngine {
             model = DEFAULT_DASHSCOPE_ASR_MODEL.to_string();
         }
 
-        let mut builder = Client::builder().timeout(config.timeout).redirect(reqwest::redirect::Policy::none());
+        let mut builder = Client::builder().timeout(config.timeout).redirect(crate::credential_redirects());
         if is_loopback(&parsed) {
             builder = builder.no_proxy();
         }
