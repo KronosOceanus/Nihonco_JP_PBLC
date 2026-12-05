@@ -369,7 +369,7 @@ export function BubblePage() {
   const isPreviewSample = Boolean(preview && content.kind === "empty");
   const renderedContent = isPreviewSample ? previewContent : content;
   const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
-  const compact = !lookup && !error && (renderedContent.kind === "touch" ||
+  const compact = !lookup && !error && (renderedContent.isStartupGreeting || renderedContent.kind === "touch" ||
     (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
 
   useEffect(() => {

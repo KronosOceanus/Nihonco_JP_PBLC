@@ -77,7 +77,7 @@ interface Session {
   avatarHit?: AvatarHit;
   clearing: boolean;
   turn: Turn | null;
-  greetingWav?: string;
+  startupGreeting?: { wav?: string };
 }
 
 interface RecordGesture {
@@ -311,10 +311,10 @@ function holdPetExpression(runtime: Session, revision: number | undefined) {
 }
 
 function playGreetingIfReady(runtime: Session) {
-  if (!runtime.alive || runtime.turn || runtime.clearing || !runtime.greetingWav ||
+  if (!runtime.alive || runtime.turn || runtime.clearing || !runtime.startupGreeting?.wav ||
       !runtime.config?.tts.startupGreeting || !runtime.player.unlocked) return Promise.resolve();
-  const wav = runtime.greetingWav;
-  runtime.greetingWav = undefined;
+  const wav = runtime.startupGreeting.wav;
+  runtime.startupGreeting = undefined;
   setPetExpression(runtime, "neutral");
   return runtime.player.playWavBase64(wav);
 }
@@ -390,7 +390,11 @@ export function PetPage() {
   const [input, setInput] = useState("");
   const [furigana, setFurigana] = useState(true);
   const [clearing, setClearing] = useState(false);
-  const [reply, setReply] = useState<{ effectiveMode: ChatMode; response: ChatTurnResponse_Serialize }>();
+  const [reply, setReply] = useState<{
+    effectiveMode: ChatMode;
+    response: ChatTurnResponse_Serialize;
+    isStartupGreeting?: boolean;
+  }>();
   const [screenReply, setScreenReply] = useState<ScreenPeekResponse>();
   const [touchReaction, setTouchReaction] = useState<TouchReaction>();
   const [peeking, setPeeking] = useState(false);
@@ -506,6 +510,7 @@ export function PetPage() {
       const showCorrection = !chatOnly && reply.effectiveMode === "explain";
       return {
         kind: "chat",
+        isStartupGreeting: reply.isStartupGreeting,
         statusText: voiceNotice || undefined,
         replyJp: reply.response.replyJp,
         replyZh: reply.response.replyZh,
@@ -537,6 +542,12 @@ export function PetPage() {
     }
     return { kind: "empty" };
   }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, furigana, transcript, touchReaction, bubbleReplaying, voiceNotice]);
+
+  useLayoutEffect(() => {
+    const runtime = session.current;
+    if (!runtime || !bubblePayload.isStartupGreeting) return;
+    return () => { runtime.startupGreeting = undefined; };
+  }, [bubblePayload.isStartupGreeting]);
 
   useEffect(() => {
     latestBubblePayload.current = bubblePayload;
@@ -662,6 +673,7 @@ export function PetPage() {
       alive: true,
       avatar: fallback,
       player: new AvatarAudioPlayer(),
+      startupGreeting: {},
       config: null,
       offsetY: 0,
       zoomScale: 1,
@@ -763,15 +775,17 @@ export function PetPage() {
           console.error(failure);
         }
       }
-      if (!runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
+      const greeting = runtime.startupGreeting;
+      if (!greeting || !runtime.alive || !tts.startupGreeting || !runtime.config?.tts.startupGreeting) return;
       const statusAtRequest = aivisStatus;
       let wav: string;
       try {
         const request = await commands.resolveTtsRequest({ text: greetingJp, mode: "chat", sceneId: null, expression: null });
+        if (!runtime.alive || runtime.startupGreeting !== greeting) return;
         wav = await synthesizeSpeech(runtime, request);
       } catch (failure) {
         const currentTts = runtime.config?.tts;
-        if (!runtime.alive || !currentTts?.startupGreeting) return;
+        if (!runtime.alive || runtime.startupGreeting !== greeting || !currentTts?.startupGreeting) return;
         if (isManagedAivisTts(currentTts) && (isTtsStarting(failure)
           || (currentTts.aivis.autoStart && isAivisConnectionError(errorMessage(failure))))) {
           deferredStartupGreeting = true;
@@ -791,8 +805,8 @@ export function PetPage() {
         throw failure;
       }
       await avatarReady;
-      if (!runtime.alive || !runtime.config?.tts.startupGreeting) return;
-      runtime.greetingWav = wav;
+      if (!runtime.alive || runtime.startupGreeting !== greeting || !runtime.config?.tts.startupGreeting) return;
+      greeting.wav = wav;
       if (!runtime.turn && await runtime.player.tryStartupUnlock()) await playGreetingIfReady(runtime);
     };
 
@@ -832,7 +846,7 @@ export function PetPage() {
             aivisReadyNoticeTimer = undefined;
             if (runtime.alive) setVoiceNotice((current) => current === "配音引擎已启动" ? "" : current);
           }, 4000);
-          const replayGreeting = deferredStartupGreeting && tts.startupGreeting;
+          const replayGreeting = deferredStartupGreeting && tts.startupGreeting && runtime.startupGreeting;
           deferredStartupGreeting = false;
           if (replayGreeting) playStartupVoice(tts);
         }
@@ -878,6 +892,7 @@ export function PetPage() {
           }
         }
         if (previous && !sameVoice(previous, config)) {
+          runtime.startupGreeting = undefined;
           touchVoiceRevision.current++;
           lastBubbleAudioRef.current = undefined;
           if (touchBusyRef.current || runtime.turn?.touchReplay) runtime.player.stop();
@@ -901,7 +916,7 @@ export function PetPage() {
         if (avatarGesture.current?.button !== 2 && !runtime.offsetSaving) {
           setAvatarOffset(runtime, config.avatar.offsetY ?? 0);
         }
-        if (!config.tts.startupGreeting) runtime.greetingWav = undefined;
+        if (!config.tts.startupGreeting) runtime.startupGreeting = undefined;
         const { mode, cubismCorePath, live2dModelPath, scale } = config.avatar;
         const nextAvatar = JSON.stringify([mode, cubismCorePath, live2dModelPath, scale]);
         if (nextAvatar !== avatarKey) {
@@ -924,6 +939,7 @@ export function PetPage() {
               (config.companionMode === "chatOnly" || config.mode === "chat" || config.mode === "explain")) {
             const now = Date.now();
             setReply({
+              isStartupGreeting: true,
               effectiveMode: "chat",
               response: {
                 turnId: `greeting-${now}`, createdAtMs: now, replyJp: greetingJp, replyZh: greetingZh,
@@ -1280,6 +1296,7 @@ export function PetPage() {
   }
 
   function beginTurn(runtime: Session, turn: Turn, text = "") {
+    runtime.startupGreeting = undefined;
     autoPeekGenerationRef.current++;
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
@@ -1312,9 +1329,6 @@ export function PetPage() {
     runtime.turn = null;
     lastInteractionEndedAt.current = performance.now();
     setStage("idle");
-    void playGreetingIfReady(runtime).catch((failure) => {
-      if (runtime.alive && !runtime.turn) setError(errorMessage(failure));
-    });
   }
 
   async function startRecording(studyCapture?: {
@@ -1663,6 +1677,7 @@ export function PetPage() {
       return;
     }
     speakLockRef.current = true;
+    runtime.startupGreeting = undefined;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "playing", mode: speechMode, requestedEnd: null, touchReplay: options?.preserveTouchBubble };
     if (options?.preserveTouchBubble || options?.bubbleKey) {

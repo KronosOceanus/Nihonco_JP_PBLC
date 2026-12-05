@@ -14,6 +14,7 @@ export type BubbleInteractionPayload = { active: boolean };
 
 export type BubbleContentPayload = {
   kind: "empty" | "status" | "chat" | "screenPeek" | "touch";
+  isStartupGreeting?: boolean;
   statusText?: string;
   isError?: boolean;
   replyJp?: string;
