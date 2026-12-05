@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::dto::{
-    LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, VocabSkill, WordProgress, WordStage,
+    ChatSessionSummary, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, VocabSkill,
+    WordProgress, WordStage,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::traits::StudyStore;
@@ -562,6 +563,52 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
+    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
+        self.with_conn(|conn| {
+            conn.query_row(GET_CHAT_SESSION_SUMMARY_SQL, [], |row| {
+                let seq: i64 = row.get(2)?;
+                let covered_turn_seq = u64::try_from(seq)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, seq))?;
+                Ok(ChatSessionSummary {
+                    session_id: row.get(0)?,
+                    summary_text: row.get(1)?,
+                    covered_turn_seq,
+                    updated_at_ms: row.get(3)?,
+                })
+            })
+            .optional()
+            .map_err(storage_err)
+        })
+    }
+
+    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool> {
+        let covered_turn_seq = i64::try_from(summary.covered_turn_seq)
+            .map_err(|_| CoreError::Storage("chat session summary sequence is out of range".into()))?;
+        self.with_conn(|conn| {
+            // A single statement checks the existing row and replaces it atomically.
+            let changed = conn
+                .execute(
+                    UPSERT_CHAT_SESSION_SUMMARY_SQL,
+                    params![
+                        summary.session_id.as_str(),
+                        summary.summary_text.as_str(),
+                        covered_turn_seq,
+                        summary.updated_at_ms,
+                    ],
+                )
+                .map_err(storage_err)?;
+            Ok(changed != 0)
+        })
+    }
+
+    fn clear_chat_session_summary(&self) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM chat_session_summary WHERE id = 1", [])
+                .map_err(storage_err)?;
+            Ok(())
+        })
+    }
+
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -777,6 +824,24 @@ ON CONFLICT(id) DO UPDATE SET
     summary = excluded.summary,
     tags_json = excluded.tags_json,
     created_at_ms = excluded.created_at_ms
+"#;
+
+const GET_CHAT_SESSION_SUMMARY_SQL: &str = r#"
+SELECT session_id, summary_text, covered_turn_seq, updated_at_ms
+FROM chat_session_summary
+WHERE id = 1
+"#;
+
+const UPSERT_CHAT_SESSION_SUMMARY_SQL: &str = r#"
+INSERT INTO chat_session_summary (id, session_id, summary_text, covered_turn_seq, updated_at_ms)
+VALUES (1, ?1, ?2, ?3, ?4)
+ON CONFLICT(id) DO UPDATE SET
+    session_id       = excluded.session_id,
+    summary_text     = excluded.summary_text,
+    covered_turn_seq = excluded.covered_turn_seq,
+    updated_at_ms    = excluded.updated_at_ms
+WHERE excluded.session_id <> chat_session_summary.session_id
+   OR excluded.covered_turn_seq > chat_session_summary.covered_turn_seq
 "#;
 
 const LIST_RECENT_LOGS_SQL: &str = r#"

@@ -3,8 +3,12 @@ use std::thread;
 
 use rusqlite::Connection;
 
+use super::schema::MIGRATIONS;
 use super::{latest_schema_version, AsrLogEntry, BatchKind, DailyBatchRecord, SqliteStudyStore};
-use crate::dto::{LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, WordProgress, WordStage};
+use crate::dto::{
+    ChatSessionSummary, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, WordProgress,
+    WordStage,
+};
 use crate::error::CoreError;
 use crate::test_support::TempDir;
 use crate::traits::StudyStore;
@@ -88,7 +92,7 @@ fn schema_is_created_with_wal_and_foreign_keys() {
     assert!(store.foreign_keys_enabled().expect("foreign keys pragma"));
     assert_eq!(
         store.applied_migration_versions().expect("migrations"),
-        vec![1, 2]
+        vec![1, 2, 3]
     );
 
     let tables = store.table_names().expect("table names");
@@ -98,6 +102,7 @@ fn schema_is_created_with_wal_and_foreign_keys() {
         "pattern_progress",
         "memory_profile",
         "memory_episodes",
+        "chat_session_summary",
         "enrich_cache",
         "conv_logs",
         "asr_logs",
@@ -126,10 +131,13 @@ fn migrations_are_idempotent_and_preserve_data() {
 
     for _ in 0..2 {
         let store = SqliteStudyStore::open(&path).expect("reopen store");
-        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            latest_schema_version()
+        );
         assert_eq!(
             store.applied_migration_versions().expect("migrations"),
-            vec![1, 2]
+            vec![1, 2, 3]
         );
         assert_eq!(store.count_words().expect("count"), 1);
         assert_eq!(
@@ -144,12 +152,92 @@ fn migrations_are_idempotent_and_preserve_data() {
 }
 
 #[test]
+fn v2_database_migrates_to_v3_and_backup_restores_session_summary() {
+    let dir = TempDir::new("storage-v2-v3-backup");
+    let path = dir.join("nihonco.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 2) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        // Freeze the v2 history markers so the fixture detects changes to either migration.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_migrations (
+                version       INTEGER NOT NULL PRIMARY KEY,
+                name          TEXT    NOT NULL,
+                checksum      TEXT    NOT NULL,
+                applied_at_ms INTEGER NOT NULL DEFAULT 0
+            ) STRICT;
+            INSERT INTO schema_migrations (version, name, checksum) VALUES
+                (1, 'initial_schema', 'cb52dd7217151e4e'),
+                (2, 'vocab_four_step_progress', 'df3671b5314910da');
+            PRAGMA user_version = 2;
+            INSERT INTO memory_profile
+                (id, user_name, jlpt_target, interests_json, notes_json, updated_at_ms)
+            VALUES (1, 'Kai', 'N2', '["料理"]', '["Likes cats"]', 100);
+            INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
+            VALUES ('e1', 'Visited Kyoto', '["travel"]', 200);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let migrated = SqliteStudyStore::open(&path).expect("upgrade to v3");
+    assert!(migrated.get_chat_session_summary().unwrap().is_none());
+    let summary = ChatSessionSummary {
+        session_id: "session-1".into(),
+        summary_text: "Agreed to meet at Kyoto Station".into(),
+        covered_turn_seq: 14,
+        updated_at_ms: 300,
+    };
+    assert!(migrated
+        .save_chat_session_summary_if_newer(&summary)
+        .unwrap());
+    assert_eq!(
+        migrated.get_chat_session_summary().unwrap(),
+        Some(summary.clone())
+    );
+
+    // The desktop backup checkpoints the live store and copies only the main database file.
+    let backup = dir.join("backup.db");
+    migrated.checkpoint().expect("checkpoint for backup");
+    std::fs::copy(&path, &backup).expect("copy database to backup");
+    migrated.clear_chat_session_summary().unwrap();
+    let restored = dir.join("restored.db");
+    std::fs::copy(backup, &restored).expect("restore database from backup");
+    let restored = SqliteStudyStore::open(restored).expect("open restored database");
+    restored.integrity_check().unwrap();
+    assert_eq!(restored.get_chat_session_summary().unwrap(), Some(summary));
+
+    for store in [&migrated, &restored] {
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.applied_migration_versions().unwrap(), [1, 2, 3]);
+        let profile = store.get_memory_profile().unwrap();
+        assert_eq!(profile.user_name.as_deref(), Some("Kai"));
+        assert_eq!(profile.jlpt_target.as_deref(), Some("N2"));
+        assert_eq!(profile.interests, ["料理"]);
+        assert_eq!(profile.notes, ["Likes cats"]);
+        assert_eq!(profile.updated_at_ms, 100);
+        let episodes = store.list_memory_episodes(10).unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].id, "e1");
+        assert_eq!(episodes[0].summary, "Visited Kyoto");
+        assert_eq!(episodes[0].tags, ["travel"]);
+        assert_eq!(episodes[0].created_at_ms, 200);
+    }
+}
+
+#[test]
 fn migration_checksum_tampering_is_detected() {
     let dir = TempDir::new("storage-checksum");
     let path = dir.join("nihonco.db");
     {
         let store = SqliteStudyStore::open(&path).expect("store opens");
-        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(
+            store.schema_version().expect("schema version"),
+            latest_schema_version()
+        );
     }
 
     {
@@ -254,8 +342,8 @@ fn concurrent_first_opens_apply_migration_once() {
                 scope.spawn(|| {
                     start.wait();
                     let store = SqliteStudyStore::open(&path).unwrap();
-                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1, 2]);
-                    assert_eq!(store.schema_version().unwrap(), 2);
+                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1, 2, 3]);
+                    assert_eq!(store.schema_version().unwrap(), latest_schema_version());
                     assert_eq!(store.journal_mode().unwrap(), "wal");
                 });
             }
@@ -509,6 +597,75 @@ fn memory_episodes_are_newest_first_and_limited() {
         created_at_ms: 400,
     };
     assert!(store.append_memory_episode(&duplicate).is_err());
+}
+
+#[test]
+fn chat_session_summary_saves_only_newer_coverage_for_the_same_session() {
+    let dir = TempDir::new("storage-session-summary");
+    let path = dir.join("nihonco.db");
+    let first = SqliteStudyStore::open(&path).unwrap();
+    let second = SqliteStudyStore::open(&path).unwrap();
+    let initial = ChatSessionSummary {
+        session_id: "session-1".into(),
+        summary_text: "Initial summary".into(),
+        covered_turn_seq: 3,
+        updated_at_ms: 100,
+    };
+    assert!(first.save_chat_session_summary_if_newer(&initial).unwrap());
+    assert_eq!(
+        second.get_chat_session_summary().unwrap(),
+        Some(initial.clone())
+    );
+
+    let newest = ChatSessionSummary {
+        summary_text: "Newest summary".into(),
+        covered_turn_seq: 5,
+        updated_at_ms: 90,
+        ..initial.clone()
+    };
+    let intermediate = ChatSessionSummary {
+        summary_text: "Intermediate summary".into(),
+        covered_turn_seq: 4,
+        updated_at_ms: 110,
+        ..initial.clone()
+    };
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            assert!(first.save_chat_session_summary_if_newer(&newest).unwrap());
+        });
+        scope.spawn(|| {
+            start.wait();
+            second
+                .save_chat_session_summary_if_newer(&intermediate)
+                .unwrap();
+        });
+    });
+    for stale_seq in [4, 5] {
+        let stale = ChatSessionSummary {
+            summary_text: "Stale summary".into(),
+            covered_turn_seq: stale_seq,
+            updated_at_ms: 120,
+            ..initial.clone()
+        };
+        assert!(!second.save_chat_session_summary_if_newer(&stale).unwrap());
+    }
+    assert_eq!(first.get_chat_session_summary().unwrap(), Some(newest));
+
+    let replacement = ChatSessionSummary {
+        session_id: "session-2".into(),
+        summary_text: "New session summary".into(),
+        covered_turn_seq: 1,
+        updated_at_ms: 130,
+    };
+    assert!(second
+        .save_chat_session_summary_if_newer(&replacement)
+        .unwrap());
+    assert_eq!(first.get_chat_session_summary().unwrap(), Some(replacement));
+    first.clear_chat_session_summary().unwrap();
+    first.clear_chat_session_summary().unwrap();
+    assert!(second.get_chat_session_summary().unwrap().is_none());
 }
 
 #[test]

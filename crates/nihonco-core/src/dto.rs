@@ -1476,6 +1476,15 @@ pub struct MemoryEpisode {
     pub created_at_ms: i64,
 }
 
+/// Summary of completed chat turns for resuming a conversation after restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionSummary {
+    pub session_id: String,
+    pub summary_text: String,
+    pub covered_turn_seq: u64,
+    pub updated_at_ms: i64,
+}
+
 // ============================================================================
 // Assets & Resource Center
 // ============================================================================

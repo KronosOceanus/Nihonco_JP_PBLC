@@ -1,6 +1,6 @@
 use crate::dto::{
-    AsrBackendInfo, AsrOptions, AsrResult, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry,
-    RubySpan, SpeakerInfo, Token, TtsRequest, WordProgress,
+    AsrBackendInfo, AsrOptions, AsrResult, ChatSessionSummary, LogEntry, MemoryEpisode,
+    MemoryProfile, PatternEntry, RubySpan, SpeakerInfo, Token, TtsRequest, WordProgress,
 };
 use crate::error::CoreResult;
 
@@ -54,6 +54,10 @@ pub trait StudyStore: Send + Sync {
     fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()>;
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>>;
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()>;
+    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>>;
+    /// Atomically save a new session or advance the current session's covered turn sequence.
+    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool>;
+    fn clear_chat_session_summary(&self) -> CoreResult<()>;
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>>;
     fn append_log(&self, entry: &LogEntry) -> CoreResult<()>;
 }

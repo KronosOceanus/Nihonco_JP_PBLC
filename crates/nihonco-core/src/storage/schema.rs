@@ -132,6 +132,17 @@ ALTER TABLE word_progress ADD COLUMN listen_ok     INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE word_progress ADD COLUMN speak_ok      INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Version 3: one persisted summary for resuming the current chat session.
+const CHAT_SESSION_SUMMARY_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_session_summary (
+    id               INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    session_id       TEXT    NOT NULL DEFAULT '',
+    summary_text     TEXT    NOT NULL DEFAULT '',
+    covered_turn_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+"#;
+
 pub(crate) struct Migration {
     pub(crate) version: u32,
     pub(crate) name: &'static str,
@@ -149,10 +160,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "vocab_four_step_progress",
         sql: VOCAB_FOUR_STEP_MIGRATION,
     },
+    Migration {
+        version: 3,
+        name: "chat_session_summary",
+        sql: CHAT_SESSION_SUMMARY_MIGRATION,
+    },
 ];
 
 /// Highest schema version known to this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 2;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 3;
 
 /// Returns the highest schema version this build can migrate to.
 pub fn latest_schema_version() -> u32 {

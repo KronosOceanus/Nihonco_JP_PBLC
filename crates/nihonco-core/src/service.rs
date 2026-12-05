@@ -10,13 +10,13 @@ use crate::assets;
 use crate::data::StaticData;
 use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions,
-    AsrResult, AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem, ChatTurnRequest,
-    ChatTurnResponse, CompanionMode, JpReadingAssistMode, ListModelsRequest, ListModelsResponse,
-    LlmTestResult, LogEntry, LookupResult, MemoryEpisode, MemoryProfile, PatternAnswerRequest,
-    PatternAnswerResult, PatternDailyBatch, PatternEntry, RubySpan, ScreenPeekRequest,
-    ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest, TtsResolveRequest,
-    TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest, VocabAnswerResult,
-    VocabDailyBatch, VocabDrillMode, VoicePersonaInfo, WordProgress,
+    AsrResult, AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem,
+    ChatSessionSummary, ChatTurnRequest, ChatTurnResponse, CompanionMode, JpReadingAssistMode,
+    ListModelsRequest, ListModelsResponse, LlmTestResult, LogEntry, LookupResult, MemoryEpisode,
+    MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch, PatternEntry,
+    RubySpan, ScreenPeekRequest, ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest,
+    TtsResolveRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest,
+    VocabAnswerResult, VocabDailyBatch, VocabDrillMode, VoicePersonaInfo, WordProgress,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -186,6 +186,7 @@ pub struct InMemoryStudyStore {
     patterns: RwLock<Vec<PatternEntry>>,
     profile: RwLock<MemoryProfile>,
     episodes: RwLock<Vec<MemoryEpisode>>,
+    chat_session_summary: RwLock<Option<ChatSessionSummary>>,
     logs: RwLock<Vec<LogEntry>>,
 }
 
@@ -202,6 +203,7 @@ impl Default for InMemoryStudyStore {
                 updated_at_ms: now_ms(),
             }),
             episodes: RwLock::new(Vec::new()),
+            chat_session_summary: RwLock::new(None),
             logs: RwLock::new(Vec::new()),
         }
     }
@@ -300,6 +302,35 @@ impl StudyStore for InMemoryStudyStore {
             }
         }
         guard.push(episode.clone());
+        Ok(())
+    }
+
+    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
+        self.chat_session_summary
+            .read()
+            .map(|summary| summary.clone())
+            .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+
+    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool> {
+        let mut current = self
+            .chat_session_summary
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if current.as_ref().is_some_and(|row| {
+            row.session_id == summary.session_id && row.covered_turn_seq >= summary.covered_turn_seq
+        }) {
+            return Ok(false);
+        }
+        *current = Some(summary.clone());
+        Ok(true)
+    }
+
+    fn clear_chat_session_summary(&self) -> CoreResult<()> {
+        *self
+            .chat_session_summary
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))? = None;
         Ok(())
     }
 
