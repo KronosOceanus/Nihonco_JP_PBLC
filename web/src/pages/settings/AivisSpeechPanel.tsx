@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { commands, type AppConfig_Serialize, type AivisDownloadProgress, type AivisStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
+import { useSettingsNav } from "./settingsNav";
 import { formatSize } from "./VoiceAssets";
 
 const buttonStyle = fieldStyle + " bg-white disabled:opacity-40";
@@ -46,6 +47,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
   const [advancedOpen, setAdvancedOpen] = useState(port !== defaultPort);
   const managedUrl = `http://127.0.0.1:${port}`;
   const validPort = Number.isInteger(port) && port >= 1 && port <= 65535;
+  const navigate = useSettingsNav();
 
   useEffect(() => {
     let active = true;
@@ -182,7 +184,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
         : <button type="button" className={buttonStyle} disabled={operation === "stop" || importing || !config.engineDir || !validPort}
             onClick={() => void toggleEngine("start")}>启动引擎</button>}
       <button type="button" className={buttonStyle}
-        onClick={() => document.getElementById("aivis-resources")?.scrollIntoView({ behavior: "smooth" })}>
+        onClick={() => navigate("aivis-resources")}>
         前往资源中心
       </button>
     </div>
@@ -336,9 +338,9 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
   const downloaded = progress?.downloadedBytes ?? 0;
 
   return <section id="aivis-resources" aria-labelledby="aivis-resources-heading"
-    className="mt-3 grid scroll-mt-16 gap-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    tabIndex={-1} className="mt-3 grid scroll-mt-6 gap-2 outline-none rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h3 id="aivis-resources-heading" className="font-semibold">AivisSpeech Engine</h3>
-    <p className="text-slate-600">Windows x64 日语配音引擎。下载后可在「语音设置」的外部配音模式中启动。</p>
+    <p className="text-slate-600">Windows x64 日语配音引擎。下载后可在「语音与配音」的外部配音模式中启动。</p>
     {directory && <p className="break-all text-slate-700">{directory}</p>}
     <div className="flex flex-wrap gap-2">
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("download")}>下载官方便携版</button>

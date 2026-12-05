@@ -47,7 +47,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
   }
 
   return (
-    <section id="screen-peek" className="mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4">
+    <section id="screen-peek" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">屏幕陪伴（一起看）</h2>
       <form className="grid gap-3 text-sm" onSubmit={(event) => void submit(event)}>
         <fieldset className="grid gap-3" disabled={saving}>

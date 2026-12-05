@@ -64,7 +64,7 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
   }
 
   return (
-    <section id="shortcuts" className="mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4">
+    <section id="shortcuts" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">全局快捷键</h2>
       <form className="space-y-3 text-sm" onSubmit={(event) => void save(event)}>
         <fieldset className="grid gap-3 sm:grid-cols-3" disabled={!draft || busy}>

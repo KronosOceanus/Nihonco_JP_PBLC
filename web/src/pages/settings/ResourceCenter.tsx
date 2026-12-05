@@ -4,6 +4,7 @@ import { commands, type AppConfig_Serialize, type AssetManifestItem, type AssetP
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle } from "./PathPicker";
 import { ResourceDropZone } from "./ResourceDropZone";
+import { useSettingsNav } from "./settingsNav";
 import { AssetDownloadControls, type VoiceAssets } from "./VoiceAssets";
 
 const assetStatuses = {
@@ -118,7 +119,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     }
   }
 
-  return <li id={item.id} tabIndex={-1} className="scroll-mt-20 space-y-2 rounded-lg border border-slate-200 p-3">
+  return <li id={item.id} tabIndex={-1} className="scroll-mt-6 space-y-2 rounded-lg border border-slate-200 p-3">
 
     <div className="flex flex-wrap items-baseline justify-between gap-x-3">
       <h4 className="font-medium">{item.name}</h4>
@@ -173,6 +174,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
   const [paths, setPaths] = useState<AssetPathsDto_Serialize>();
   const [pathsError, setPathsError] = useState("");
   const [openError, setOpenError] = useState("");
+  const navigate = useSettingsNav();
   const loadPaths = useCallback(async () => {
     try {
       setPaths(await commands.getAssetPaths());
@@ -195,7 +197,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
   const rows = (kind: AssetManifestItem["kind"]) => resources.assets.filter((item) => item.kind === kind)
     .map((item) => <AssetRow key={item.id} item={item} resources={resources} onDeleted={onAssetDeleted}
       v1WhisperCandidate={item.id === "whisper-ggml-small-q5_1" ? paths?.v1WhisperCandidate : undefined} />);
-  return <section id="resources" aria-labelledby="resources-heading" className="rounded-xl bg-white p-4 border border-slate-200">
+  return <section id="resources" tabIndex={-1} aria-labelledby="resources-heading" className="scroll-mt-6 rounded-xl bg-white p-4 border border-slate-200 outline-none">
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
       <h2 id="resources-heading" className="font-semibold">资源中心</h2>
       <button type="button" className={actionStyle} onClick={() => void Promise.all([resources.refresh(), loadPaths()])}>重新扫描</button>
@@ -247,7 +249,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
         </div>
         <a href="#avatar" className="inline-block text-teal-800 underline" onClick={(event) => {
           event.preventDefault();
-          document.getElementById("avatar")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          navigate("avatar");
         }}>下载与导入 Live2D</a>
       </div>
     </ResourceGroup>

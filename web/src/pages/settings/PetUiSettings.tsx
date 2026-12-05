@@ -183,7 +183,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
     }
   }
 
-  return <section id="pet-ui" className="mb-6 scroll-mt-16 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+  return <section id="pet-ui" className="scroll-mt-6 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h2 className="text-base font-semibold">桌宠互动</h2>
     <label className="grid max-w-xs gap-1">
       陪伴模式
