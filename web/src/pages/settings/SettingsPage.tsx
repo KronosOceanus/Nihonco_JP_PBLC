@@ -737,7 +737,7 @@ export function SettingsPage() {
                 onSubmit={(event) => void saveNetwork(event)} />
               <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport}
                 onAssetDeleted={applyResourceConfig}
-                aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir} mirrorConfigured={!!config.network.githubProxyPrefix}
+                aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir}
                   onDirectory={saveAivisDirectory} onDeleted={applyResourceConfig} />} />
             </SettingsSection>
 

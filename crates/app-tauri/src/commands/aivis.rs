@@ -8,7 +8,7 @@ use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::aivis_runtime::{self, AivisStatus};
+use crate::aivis_runtime::{self, AivisDownloadMode, AivisInstallation, AivisStatus};
 use crate::{runtime::open_external_tts, AppState};
 
 #[tauri::command]
@@ -56,7 +56,7 @@ pub(crate) async fn pick_aivis_engine_directory(
                     .into_path()
                     .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
                 let directory = aivis_runtime::engine_directory(&path)?;
-                app.state::<AppState>().aivis.verified_version(&directory)?;
+                app.state::<AppState>().aivis.installation(&directory)?;
                 Ok(directory.to_string_lossy().into_owned())
             })
             .transpose()
@@ -106,14 +106,14 @@ pub(crate) async fn is_aivis_engine_managed(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn verified_aivis_version(
+pub(crate) async fn get_aivis_installation(
     app: AppHandle,
     directory: String,
-) -> Result<String, ApiError> {
+) -> Result<AivisInstallation, ApiError> {
     worker(move || {
         app.state::<AppState>()
             .aivis
-            .verified_version(Path::new(&directory))
+            .installation(Path::new(&directory))
     })
     .await
 }
@@ -177,7 +177,7 @@ pub(crate) async fn import_aivmx(
 #[specta::specta]
 pub(crate) async fn download_aivis_engine(
     app: AppHandle,
-    official_direct: Option<bool>,
+    mode: AivisDownloadMode,
 ) -> Result<String, ApiError> {
     let root = app
         .path()
@@ -188,14 +188,9 @@ pub(crate) async fn download_aivis_engine(
     let network = state.core.get_config()?.network;
     let directory = state
         .aivis
-        .download(
-            &root,
-            network,
-            official_direct.unwrap_or(false),
-            |progress| {
-                let _ = app.emit("aivis-download-progress", progress);
-            },
-        )
+        .download(&root, network, mode, |progress| {
+            let _ = app.emit("aivis-download-progress", progress);
+        })
         .await?;
     Ok(directory.to_string_lossy().into_owned())
 }

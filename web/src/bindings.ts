@@ -33,10 +33,10 @@ export const commands = {
 	stopAivisEngine: (options?: InvokeOptions) => __TAURI_INVOKE<AivisStatus_Serialize>("stop_aivis_engine", undefined, options),
 	deleteAivisEngine: (clearUserCache: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_aivis_engine", { clearUserCache }, options),
 	isAivisEngineManaged: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("is_aivis_engine_managed", { directory }, options),
-	verifiedAivisVersion: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("verified_aivis_version", { directory }, options),
+	getAivisInstallation: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<AivisInstallation>("get_aivis_installation", { directory }, options),
 	pickAivisEngineDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_engine_directory", undefined, options),
 	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AivmxImport>("import_aivmx", { externalUrl, path }, options),
-	downloadAivisEngine: (officialDirect: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", { officialDirect }, options),
+	downloadAivisEngine: (mode: AivisDownloadMode, options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", { mode }, options),
 	cancelAivisDownload: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_aivis_download", undefined, options),
 	openAivisWebsite: (releases: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_aivis_website", { releases }, options),
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
@@ -125,6 +125,8 @@ export type AivisConfig_Serialize = {
 	useGpu: boolean,
 };
 
+export type AivisDownloadMode = "official" | "compatible";
+
 export type AivisDownloadPhase = "resolving" | "downloading" | "extracting";
 
 export type AivisDownloadProgress = AivisDownloadProgress_Serialize | AivisDownloadProgress_Deserialize;
@@ -139,6 +141,11 @@ export type AivisDownloadProgress_Serialize = {
 	phase: AivisDownloadPhase,
 	downloadedBytes: number | null,
 	totalBytes: number | null,
+};
+
+export type AivisInstallation = {
+	mode: AivisDownloadMode,
+	version: string,
 };
 
 export type AivisPhase = "stopped" | "starting" | "running" | "failed";

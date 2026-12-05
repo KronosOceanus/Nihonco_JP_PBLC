@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { commands, type AppConfig_Serialize, type AivisDownloadProgress, type AivisStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AivisDownloadMode, type AivisDownloadProgress, type AivisStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { useSettingsNav } from "./settingsNav";
@@ -258,14 +258,14 @@ const downloadLabel = {
   extracting: "正在解压…",
 };
 
-export function AivisSpeechResources({ directory, mirrorConfigured, onDirectory, onDeleted }: {
-  mirrorConfigured: boolean;
+export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
   directory: string | null;
   onDirectory: (directory: string) => Promise<void>;
   onDeleted: (config: AppConfig_Serialize) => void;
 }) {
-  const [action, setAction] = useState<"pick" | "official" | "mirror" | "delete">();
-  const [proof, setProof] = useState<{ directory: string; text: string }>();
+  const [action, setAction] = useState<"pick" | AivisDownloadMode | "delete">();
+  const [installation, setInstallation] = useState<{ directory: string; text: string }>();
+  const [selectionRevision, setSelectionRevision] = useState(0);
   const [managed, setManaged] = useState<{ directory: string; value: boolean }>();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [clearCache, setClearCache] = useState(false);
@@ -282,28 +282,32 @@ export function AivisSpeechResources({ directory, mirrorConfigured, onDirectory,
   useEffect(() => {
     if (!directory) return;
     let active = true;
-    void commands.verifiedAivisVersion(directory).then(
-      version => { if (active) setProof({ directory, text: `已证实官方来源 · ${version}` }); },
-      () => { if (active) setProof({ directory, text: '来源待核 · 请点击「官方下载」重新核验或获取副本。' }); },
+    void commands.getAivisInstallation(directory).then(
+      ({ mode, version }) => {
+        const label = mode === "official" ? "已证实官方来源" : "兼容下载";
+        if (active) setInstallation({ directory, text: `${label} · ${version}` });
+      },
+      failure => { if (active) setInstallation({ directory, text: errorMessage(failure) }); },
     );
     void commands.isAivisEngineManaged(directory).then(
       (value) => { if (active) setManaged({ directory, value }); },
       (failure) => { if (active) setStatus(errorMessage(failure)); },
     );
     return () => { active = false; };
-  }, [directory]);
+  }, [directory, selectionRevision]);
 
-  async function select(source: "pick" | "official" | "mirror") {
+  async function select(source: "pick" | AivisDownloadMode) {
     setConfirmDelete(false);
     setClearCache(false);
     setAction(source);
     setProgress(undefined);
     setStatus("");
     try {
-      const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine(source === "official");
+      const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine(source);
       if (directory) {
         await onDirectory(directory);
-        setProof({ directory, text: '已证实官方来源' });
+        setInstallation(undefined);
+        setSelectionRevision(revision => revision + 1);
         setStatus("已保存引擎目录。");
       }
     } catch (failure) {
@@ -340,7 +344,7 @@ export function AivisSpeechResources({ directory, mirrorConfigured, onDirectory,
     }
   }
 
-  const downloading = action === "official" || action === "mirror";
+  const downloading = action === "official" || action === "compatible";
   const external = managed?.directory === directory && managed.value === false;
   const total = progress?.totalBytes ?? 0;
   const downloaded = progress?.downloadedBytes ?? 0;
@@ -349,11 +353,12 @@ export function AivisSpeechResources({ directory, mirrorConfigured, onDirectory,
     tabIndex={-1} className="mt-3 grid scroll-mt-6 gap-2 outline-none rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h3 id="aivis-resources-heading" className="font-semibold">AivisSpeech Engine</h3>
     <p className="text-slate-600">Windows x64 日语配音引擎。下载后可在「语音与配音」的外部配音模式中启动。</p>
-    {directory && <p className="break-all text-slate-700">{directory} · {proof?.directory === directory ? proof.text : '正在核验来源…'}</p>}
+    {directory && <p className="break-all text-slate-700">{directory}
+      {installation?.directory === directory && ` · ${installation.text}`}</p>}
     <div className="flex flex-wrap gap-2">
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("official")}>官方下载</button>
-      {mirrorConfigured && <button type="button" className={buttonStyle} disabled={!!action}
-        onClick={() => void select("mirror")}>镜像下载（已校验版本）</button>}
+      <button type="button" className={buttonStyle} disabled={!!action}
+        onClick={() => void select("compatible")}>兼容下载</button>
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("pick")}>选择本地引擎目录</button>
       {downloading && <button type="button" className={buttonStyle} disabled={cancelling}
         onClick={() => void cancel()}>{cancelling ? "正在取消…" : "取消下载"}</button>}

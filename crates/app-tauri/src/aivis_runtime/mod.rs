@@ -1,5 +1,6 @@
 //! On-demand AivisSpeech portable installation and process supervision.
 
+mod compatibility;
 mod download;
 mod models;
 mod process;
@@ -59,6 +60,19 @@ pub(crate) enum AivisDownloadPhase {
     Resolving,
     Downloading,
     Extracting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AivisDownloadMode {
+    Official,
+    Compatible,
+}
+
+#[derive(Serialize, specta::Type)]
+pub(crate) struct AivisInstallation {
+    mode: AivisDownloadMode,
+    version: String,
 }
 
 #[derive(Clone, Serialize, specta::Type)]
@@ -205,9 +219,23 @@ impl AivisRuntime {
             .ok_or_else(provenance::pending)
     }
 
-    pub(crate) fn verified_version(&self, directory: &Path) -> CoreResult<String> {
+    pub(crate) fn installation(&self, directory: &Path) -> CoreResult<AivisInstallation> {
         let directory = engine_directory(directory)?;
-        Ok(provenance::verified(self.proof_store()?, &directory, || false)?.tag)
+        self.installation_at(&directory)
+    }
+
+    fn installation_at(&self, directory: &Path) -> CoreResult<AivisInstallation> {
+        let store = self.proof_store()?;
+        if let Some(version) = compatibility::version(store, directory)? {
+            return Ok(AivisInstallation {
+                mode: AivisDownloadMode::Compatible,
+                version,
+            });
+        }
+        Ok(AivisInstallation {
+            mode: AivisDownloadMode::Official,
+            version: provenance::verified(store, directory, || false)?.tag,
+        })
     }
 
     pub(crate) fn set_http_proxy(&self, http_proxy: Option<String>) {
@@ -384,7 +412,7 @@ impl AivisRuntime {
                 state.status.message = None;
                 return None;
             }
-            if let Err(error) = self.verified_version(&launch.directory) {
+            if let Err(error) = self.installation_at(&launch.directory) {
                 if state.child.is_some() {
                     state.status.message = Some(error.to_string());
                 } else {
@@ -393,26 +421,40 @@ impl AivisRuntime {
                 }
                 return None;
             }
-            state.stop();
-            state.status.endpoint = Some(endpoint(launch.port));
+            // A different port can be checked and launched while the current engine is still live.
+            if state
+                .child
+                .as_ref()
+                .is_some_and(|(current, _)| current.port == launch.port)
+            {
+                state.stop();
+            }
+            let logs = EngineLogs::default();
             let process = (|| -> io::Result<_> {
                 // A user-managed server on this port belongs to the user, so leave it alone.
                 TcpListener::bind(("127.0.0.1", launch.port))?;
-                process::EngineProcess::spawn(&launch, state.logs.clone())
+                process::EngineProcess::spawn(&launch, logs.clone())
             })();
             match process {
                 Ok(child) => {
                     let port = launch.port;
+                    state.stop();
+                    state.status.endpoint = Some(endpoint(port));
+                    state.logs = logs;
                     state.child = Some((launch, child));
                     state.started_automatically = automatic;
                     state.status.phase = AivisPhase::Starting;
                     Some((state.generation, port, warmup_speaker_id))
                 }
                 Err(error) => {
-                    state.fail(format!(
-                        "无法启动 AivisSpeech，端口 {}：{error}",
-                        launch.port
-                    ));
+                    let message = format!("无法启动 AivisSpeech，端口 {}：{error}", launch.port);
+                    if state.child.is_some() {
+                        state.status.message = Some(message);
+                    } else {
+                        state.stop();
+                        state.status.endpoint = Some(endpoint(launch.port));
+                        state.fail(message);
+                    }
                     None
                 }
             }
@@ -560,7 +602,11 @@ impl AivisRuntime {
                     process::set_gpu_preference(&installed.join("run.exe"), false);
                 }
                 if let Some(version) = managed_engine_version(root, directory)? {
+                    let installed = engine_directory(directory).ok();
                     remove_resource_path(&version)?;
+                    if let (Some(store), Some(installed)) = (&self.proof_directory, installed) {
+                        compatibility::forget(store, &installed);
+                    }
                     match fs::remove_dir(root) {
                         Ok(()) => {}
                         Err(error)

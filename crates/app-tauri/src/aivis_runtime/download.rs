@@ -15,7 +15,10 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use super::provenance::{self, Origin};
-use super::{engine_directory, AivisDownloadPhase, AivisDownloadProgress, AivisRuntime, RELEASES};
+use super::{
+    compatibility, engine_directory, AivisDownloadMode, AivisDownloadPhase, AivisDownloadProgress,
+    AivisRuntime, RELEASES,
+};
 
 const REPOSITORY: &str = "/Aivis-Project/AivisSpeech-Engine/releases";
 const RELEASE_API: &str =
@@ -32,15 +35,12 @@ impl AivisRuntime {
     pub(crate) async fn download(
         &self,
         root: &Path,
-        mut network: NetworkConfig,
-        official_direct: bool,
+        network: NetworkConfig,
+        mode: AivisDownloadMode,
         progress: impl Fn(AivisDownloadProgress) + Send + Sync,
     ) -> CoreResult<PathBuf> {
         if !cfg!(all(windows, target_arch = "x86_64")) {
-            return Err(download_error("官方便携包需要 Windows x64"));
-        }
-        if official_direct {
-            network.github_proxy_prefix = None;
+            return Err(download_error("AivisSpeech 便携包需要 Windows x64"));
         }
         let (sender, mut cancel) = watch::channel(false);
         {
@@ -59,7 +59,7 @@ impl AivisRuntime {
         let (release, client) = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
-            release = download_release(&network) => release?,
+            release = download_release(&network, mode) => release?,
         };
 
         install_release(
@@ -67,7 +67,10 @@ impl AivisRuntime {
             self.proof_store()?,
             release,
             &client,
-            |name| github_url(&network, &format!("{RELEASES}/download/{name}")),
+            |name| {
+                let url = format!("{RELEASES}/download/{name}");
+                github_url(mirror_prefix(&network, mode), &url)
+            },
             cancel,
             &progress,
         )
@@ -84,28 +87,15 @@ async fn install_release(
     mut cancel: watch::Receiver<bool>,
     progress: &impl Fn(AivisDownloadProgress),
 ) -> CoreResult<PathBuf> {
-    let origin = release.origin();
     fs::create_dir_all(root)?;
-    let slot = |index| version_slot(root, &release.tag, index);
-    let mut index = 0;
-    while slot(index).try_exists()? {
-        if *cancel.borrow() {
-            return Err(download_error("AivisSpeech 下载已取消"));
-        }
-        if let Ok(dir) = engine_directory(&slot(index)) {
-            if provenance::verified(store, &dir, || *cancel.borrow())
-                .ok()
-                .as_ref()
-                == Some(&origin)
-            {
-                return Ok(dir);
-            }
-        }
-        index += 1;
+    let root = root.canonicalize()?;
+    let origin = release.origin();
+    if let Some(dir) = reusable_installation(&root, store, &release, origin.as_ref(), &cancel)? {
+        return Ok(dir);
     }
     let stage = tempfile::Builder::new()
         .prefix(".aivis-download-")
-        .tempdir_in(root)?;
+        .tempdir_in(&root)?;
     let archive_path = stage.path().join("portable.archive");
     if *cancel.borrow() {
         return Err(download_error("AivisSpeech 下载已取消"));
@@ -122,41 +112,48 @@ async fn install_release(
         Some(size),
     ));
     let store = store.to_owned();
-    let root = root.to_owned();
     spawn_blocking(move || {
         let extract = stage.path().join("engine");
-        extract_archive(&archive_path, &extract, release.zip, &cancel)?;
-        let engine = engine_directory(&extract)?;
-        let digest = provenance::fingerprint(&engine, || *cancel.borrow())?;
-        if *cancel.borrow() {
-            return Err(download_error("AivisSpeech 下载已取消"));
+        if let Err(error) = extract_archive(&archive_path, &extract, release.zip, &cancel) {
+            check_cancelled(&cancel)?;
+            return Err(download_error(format!(
+                "无法解压 AivisSpeech 便携包：{error}"
+            )));
         }
-        provenance::record(&store, &digest, &origin)?;
+        let engine = engine_directory(&extract)?;
+        if let Some(origin) = &origin {
+            let digest = provenance::fingerprint(&engine, || *cancel.borrow())?;
+            check_cancelled(&cancel)?;
+            provenance::record(&store, &digest, origin)?;
+        }
+        if let Some(dir) = reusable_installation(&root, &store, &release, origin.as_ref(), &cancel)?
+        {
+            return Ok(dir);
+        }
+        let compatible = origin.is_none();
         for index in 0.. {
-            if *cancel.borrow() {
-                return Err(download_error("AivisSpeech 下载已取消"));
-            }
-            let slot = version_slot(&root, &release.tag, index);
+            check_cancelled(&cancel)?;
+            let slot = root.join(release.slot_name(index));
             match fs::create_dir(&slot) {
                 Ok(()) => {
                     let target = slot.join("Windows-x64");
-                    if let Err(err) = fs::rename(&engine, &target) {
-                        let _ = fs::remove_dir(&slot);
-                        return Err(err.into());
-                    }
-                    return Ok(target.canonicalize()?);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if let Ok(existing) = engine_directory(&slot) {
-                        if provenance::verified(&store, &existing, || *cancel.borrow())
-                            .ok()
-                            .as_ref()
-                            == Some(&origin)
-                        {
-                            return Ok(existing);
+                    let published = (|| {
+                        if compatible {
+                            compatibility::remember(&store, &target, &release.tag)?;
                         }
+                        check_cancelled(&cancel)?;
+                        fs::rename(&engine, &target)?;
+                        Ok(target.clone())
+                    })();
+                    if published.is_err() {
+                        if compatible {
+                            compatibility::forget(&store, &target);
+                        }
+                        let _ = fs::remove_dir(&slot);
                     }
+                    return published;
                 }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err.into()),
             }
         }
@@ -166,12 +163,77 @@ async fn install_release(
     .map_err(download_error)?
 }
 
-fn version_slot(root: &Path, tag: &str, index: usize) -> PathBuf {
-    if index == 0 {
-        root.join(tag)
-    } else {
-        root.join(format!("{tag}-verified-{index}"))
+fn reusable_installation(
+    root: &Path,
+    store: &Path,
+    release: &PortableRelease,
+    origin: Option<&Origin>,
+    cancel: &watch::Receiver<bool>,
+) -> CoreResult<Option<PathBuf>> {
+    let primary = release.slot_name(0);
+    let suffix_prefix = release.indexed_slot_prefix();
+    let mut slots = Vec::new();
+    for entry in fs::read_dir(root)? {
+        check_cancelled(cancel)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let index = if name == primary {
+            Some(0)
+        } else {
+            name.strip_prefix(&suffix_prefix)
+                .and_then(|suffix| suffix.parse().ok())
+        };
+        if let Some(index) = index {
+            slots.push((index, entry.path()));
+        }
     }
+    slots.sort_unstable();
+    for (_, slot) in slots {
+        check_cancelled(cancel)?;
+        let Ok(dir) = engine_directory(&slot) else {
+            continue;
+        };
+        if !dir.starts_with(&slot) {
+            continue;
+        }
+        let compatible_version = compatibility::version(store, &dir)?;
+        let matches = match origin {
+            Some(origin) => {
+                compatible_version.is_none()
+                    && provenance::verified(store, &dir, || *cancel.borrow())
+                        .ok()
+                        .as_ref()
+                        == Some(origin)
+            }
+            None => compatible_version.as_deref() == Some(release.tag.as_str()),
+        };
+        check_cancelled(cancel)?;
+        if matches {
+            return Ok(Some(dir));
+        }
+    }
+    if origin.is_none() {
+        // The pre-audit installer put run.exe directly under the tag directory.
+        let legacy = root.join(&release.tag);
+        if engine_directory(&legacy).is_ok_and(|dir| dir == legacy)
+            && crate::runtime::checked_managed_removal(root, &legacy.join("run.exe"))
+                .unwrap_or(false)
+        {
+            check_cancelled(cancel)?;
+            compatibility::remember(store, &legacy, &release.tag)?;
+            return Ok(Some(legacy));
+        }
+    }
+    check_cancelled(cancel)?;
+    Ok(None)
+}
+
+fn check_cancelled(cancel: &watch::Receiver<bool>) -> CoreResult<()> {
+    if *cancel.borrow() {
+        return Err(download_error("AivisSpeech 下载已取消"));
+    }
+    Ok(())
 }
 struct DownloadGuard<'a>(&'a Mutex<Option<watch::Sender<bool>>>);
 
@@ -198,11 +260,36 @@ struct PortableRelease {
     tag: String,
     parts: Vec<ReleaseAsset>,
     zip: bool,
+    mode: AivisDownloadMode,
+}
+
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('.')
+        && !tag.ends_with('.')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 impl PortableRelease {
-    fn origin(&self) -> Origin {
-        Origin {
+    fn slot_name(&self, index: usize) -> String {
+        match (self.mode, index) {
+            (AivisDownloadMode::Official, 0) => self.tag.clone(),
+            (AivisDownloadMode::Compatible, 0) => format!("@compatible-{}", self.tag),
+            (_, _) => format!("{}{index}", self.indexed_slot_prefix()),
+        }
+    }
+
+    fn indexed_slot_prefix(&self) -> String {
+        match self.mode {
+            AivisDownloadMode::Official => format!("{}-verified-", self.tag),
+            AivisDownloadMode::Compatible => format!("@compatible-{}@", self.tag),
+        }
+    }
+
+    fn origin(&self) -> Option<Origin> {
+        (self.mode == AivisDownloadMode::Official).then(|| Origin {
             tag: self.tag.clone(),
             parts: self
                 .parts
@@ -217,15 +304,14 @@ impl PortableRelease {
                     )
                 })
                 .collect(),
-        }
+        })
     }
-    fn from_assets(tag: String, assets: Vec<ReleaseAsset>) -> CoreResult<Self> {
-        if tag.is_empty()
-            || tag.starts_with('.')
-            || !tag
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        {
+    fn from_assets(
+        tag: String,
+        assets: Vec<ReleaseAsset>,
+        mode: AivisDownloadMode,
+    ) -> CoreResult<Self> {
+        if !valid_tag(&tag) {
             return Err(download_error("无效的 AivisSpeech Release 版本"));
         }
         let prefix = format!("{PORTABLE_PREFIX}{tag}");
@@ -253,10 +339,12 @@ impl PortableRelease {
             .enumerate()
             .any(|(index, part)| part.name != format!("{split_prefix}{:03}", index + 1))
         {
-            return Err(download_error("AivisSpeech 官方便携包分卷不齐"));
+            return Err(download_error("AivisSpeech 便携包分卷不齐"));
         }
-        for part in &parts {
-            if !part
+        for part in &mut parts {
+            if mode == AivisDownloadMode::Compatible {
+                part.digest = None;
+            } else if !part
                 .digest
                 .as_deref()
                 .and_then(|value| value.strip_prefix("sha256:"))
@@ -270,9 +358,14 @@ impl PortableRelease {
         }
         let first = parts
             .first()
-            .ok_or_else(|| download_error("官方 Release 中没有 Windows x64 便携包"))?;
+            .ok_or_else(|| download_error("AivisSpeech Release 中没有 Windows x64 便携包"))?;
         let zip = first.name == zip_name;
-        Ok(Self { tag, parts, zip })
+        Ok(Self {
+            tag,
+            parts,
+            zip,
+            mode,
+        })
     }
 }
 
@@ -327,7 +420,7 @@ async fn retry_github_error(
     }
 }
 
-async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
+async fn github_bytes(client: &Client, url: &str, mode: AivisDownloadMode) -> CoreResult<Vec<u8>> {
     let mut delays = GITHUB_BACKOFF.into_iter();
     loop {
         let attempt: reqwest::Result<_> = async {
@@ -337,7 +430,10 @@ async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
         .await;
         match attempt {
             Ok((location, bytes)) => {
-                if location.origin() != reqwest::Url::parse(url).map_err(download_error)?.origin() {
+                if mode == AivisDownloadMode::Official
+                    && location.origin()
+                        != reqwest::Url::parse(url).map_err(download_error)?.origin()
+                {
                     return Err(download_error("官方元数据重定向至其他站点"));
                 }
                 return Ok(bytes.to_vec());
@@ -347,11 +443,10 @@ async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
     }
 }
 
-// Refresh from the official expanded_assets page when changing the mirror-mode version.
-// https://github.com/Aivis-Project/AivisSpeech-Engine/releases/expanded_assets/1.3.1
-const MIRROR_RELEASE: &str = include_str!("download/windows-x64-release.json");
-
-async fn download_release(network: &NetworkConfig) -> CoreResult<(PortableRelease, Client)> {
+async fn download_release(
+    network: &NetworkConfig,
+    mode: AivisDownloadMode,
+) -> CoreResult<(PortableRelease, Client)> {
     let mut client = Client::builder()
         .user_agent("Nihonco-AivisSpeech")
         .connect_timeout(Duration::from_secs(15))
@@ -362,8 +457,14 @@ async fn download_release(network: &NetworkConfig) -> CoreResult<(PortableReleas
         })?);
     }
     let client = client.build().map_err(github_connection_error)?;
-    let pinned = network.github_proxy_prefix.as_ref().map(|_| MIRROR_RELEASE);
-    let release = resolve_release(&client, RELEASE_API, RELEASES, pinned).await?;
+    let release = resolve_release(
+        &client,
+        RELEASE_API,
+        RELEASES,
+        mirror_prefix(network, mode),
+        mode,
+    )
+    .await?;
     Ok((release, client))
 }
 
@@ -371,47 +472,97 @@ async fn resolve_release(
     client: &Client,
     api_url: &str,
     releases: &str,
-    pinned_manifest: Option<&str>,
+    mirror: Option<&str>,
+    mode: AivisDownloadMode,
 ) -> CoreResult<PortableRelease> {
-    if let Some(pinned_manifest) = pinned_manifest {
-        let data: ReleaseResponse = serde_json::from_str(pinned_manifest)?;
-        return PortableRelease::from_assets(data.tag_name, data.assets);
-    }
-    let api = github_bytes(client, api_url).await;
-    if let Ok(bytes) = api {
-        let data: ReleaseResponse = serde_json::from_slice(&bytes)?;
-        return PortableRelease::from_assets(data.tag_name, data.assets);
+    if let Ok(bytes) = github_bytes(client, api_url, mode).await {
+        let release = (|| {
+            let data: ReleaseResponse = serde_json::from_slice(&bytes)?;
+            PortableRelease::from_assets(data.tag_name, data.assets, mode)
+        })();
+        if release.is_ok() || mode == AivisDownloadMode::Official {
+            return release;
+        }
     }
 
     // The public REST API shares an unauthenticated rate limit across a proxy's users.
-    let latest = github_page(client, &format!("{releases}/latest")).await?;
-    let expanded_prefix = format!("{releases}/expanded_assets/");
-    let tag = latest
-        .split_once(&format!("src=\"{expanded_prefix}"))
-        .and_then(|(_, rest)| rest.split('"').next())
-        .filter(|tag| {
-            !tag.is_empty()
-                && tag
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        })
-        .ok_or_else(|| download_error("无法识别 AivisSpeech 最新 Release 版本"))?;
-    let expanded = github_page(client, &format!("{expanded_prefix}{tag}")).await?;
-    let assets = release_assets_from_html(&expanded, tag);
-    PortableRelease::from_assets(tag.into(), assets)
+    let latest = format!("{releases}/latest");
+    let (tag, mirrored_latest) = match (page_tag(client, &latest, releases, mode).await, mirror) {
+        (Err(_), Some(mirror)) => (
+            page_tag(client, &github_url(Some(mirror), &latest), releases, mode).await?,
+            true,
+        ),
+        (result, _) => (result?, false),
+    };
+    let expanded = format!("{releases}/expanded_assets/{tag}");
+    let mirror_expanded = mirror.map(|prefix| github_url(Some(prefix), &expanded));
+    let (first, fallback) = match (mirrored_latest, mirror_expanded.as_deref()) {
+        (true, Some(mirror)) => (mirror, Some(expanded.as_str())),
+        (_, mirror) => (expanded.as_str(), mirror),
+    };
+    match (page_release(client, first, &tag, mode).await, fallback) {
+        (Err(_), Some(fallback)) => page_release(client, fallback, &tag, mode).await,
+        (result, _) => result,
+    }
 }
 
-fn release_assets_from_html(html: &str, tag: &str) -> Vec<ReleaseAsset> {
+async fn page_tag(
+    client: &Client,
+    url: &str,
+    releases: &str,
+    mode: AivisDownloadMode,
+) -> CoreResult<String> {
+    let html = github_page(client, url, mode).await?;
+    let prefix = format!("{REPOSITORY}/expanded_assets/");
+    let official_prefix = format!("{releases}/expanded_assets/");
+    html.split("src=\"")
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .filter_map(|src| match mode {
+            AivisDownloadMode::Official => src.strip_prefix(&official_prefix),
+            AivisDownloadMode::Compatible => src
+                .split_once(&prefix)
+                .and_then(|(_, tag)| tag.split(['?', '#']).next()),
+        })
+        .find(|tag| valid_tag(tag))
+        .map(str::to_owned)
+        .ok_or_else(|| download_error("无法识别 AivisSpeech 最新 Release 版本"))
+}
+
+async fn page_release(
+    client: &Client,
+    url: &str,
+    tag: &str,
+    mode: AivisDownloadMode,
+) -> CoreResult<PortableRelease> {
+    let html = github_page(client, url, mode).await?;
+    let assets = release_assets_from_html(&html, tag, mode);
+    PortableRelease::from_assets(tag.into(), assets, mode)
+}
+
+fn release_assets_from_html(html: &str, tag: &str, mode: AivisDownloadMode) -> Vec<ReleaseAsset> {
     let link_prefix = format!("{REPOSITORY}/download/{tag}/");
     html.split("</li>")
         .filter_map(|row| {
-            let (_, link) = row.split_once(&format!("href=\"{link_prefix}"))?;
-            let name = link.split('"').next()?.to_string();
-            let digest = row
-                .split_once("sha256:")
-                .and_then(|(_, rest)| rest.get(..64))
-                .filter(|value| value.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|value| format!("sha256:{value}"));
+            let name = row
+                .split("href=\"")
+                .skip(1)
+                .filter_map(|part| part.split('"').next())
+                .find_map(|href| match mode {
+                    AivisDownloadMode::Official => href.strip_prefix(&link_prefix),
+                    AivisDownloadMode::Compatible => href
+                        .split_once(&link_prefix)
+                        .and_then(|(_, name)| name.split(['?', '#']).next()),
+                })?
+                .to_owned();
+            let digest = if mode == AivisDownloadMode::Official {
+                row.split_once("sha256:")
+                    .and_then(|(_, rest)| rest.get(..64))
+                    .filter(|value| value.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(|value| format!("sha256:{value}"))
+            } else {
+                None
+            };
             Some(ReleaseAsset {
                 name,
                 size: None,
@@ -421,13 +572,20 @@ fn release_assets_from_html(html: &str, tag: &str) -> Vec<ReleaseAsset> {
         .collect()
 }
 
-async fn github_page(client: &Client, url: &str) -> CoreResult<String> {
-    let bytes = github_bytes(client, url).await?;
+async fn github_page(client: &Client, url: &str, mode: AivisDownloadMode) -> CoreResult<String> {
+    let bytes = github_bytes(client, url, mode).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn github_url(network: &NetworkConfig, url: &str) -> String {
-    network.github_proxy_prefix.as_ref().map_or_else(
+fn mirror_prefix(network: &NetworkConfig, mode: AivisDownloadMode) -> Option<&str> {
+    match mode {
+        AivisDownloadMode::Official => None,
+        AivisDownloadMode::Compatible => network.github_proxy_prefix.as_deref(),
+    }
+}
+
+fn github_url(mirror: Option<&str>, url: &str) -> String {
+    mirror.map_or_else(
         || url.to_owned(),
         |prefix| format!("{}/{url}", prefix.trim_end_matches('/')),
     )
@@ -470,11 +628,13 @@ async fn download_parts(
                 let expected = part.size.or_else(|| response.content_length());
                 let part_total =
                     total.or_else(|| (release.parts.len() == 1).then_some(expected).flatten());
-                let mut hasher = Sha256::new();
+                let mut hasher = part.digest.as_ref().map(|_| Sha256::new());
                 let mut received = 0;
                 while let Some(chunk) = response.chunk().await? {
                     file.write_all(&chunk).await?;
-                    hasher.update(&chunk);
+                    if let Some(hasher) = &mut hasher {
+                        hasher.update(&chunk);
+                    }
                     received += chunk.len() as u64;
                     if last_update.elapsed() >= Duration::from_millis(200) {
                         progress(AivisDownloadProgress::new(
@@ -485,18 +645,20 @@ async fn download_parts(
                         last_update = Instant::now();
                     }
                 }
-                let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-                if received == 0
-                    || expected.is_some_and(|size| size != received)
-                    || part
-                        .digest
-                        .as_ref()
-                        .is_none_or(|expected| !expected.eq_ignore_ascii_case(&digest))
-                {
+                if received == 0 || expected.is_some_and(|size| size != received) {
                     return Err(GithubError::Local(download_error(format!(
-                        "AivisSpeech 文件校验失败：{}",
+                        "AivisSpeech 文件传输不完整：{}",
                         part.name
                     ))));
+                }
+                if let Some((expected, hasher)) = part.digest.as_ref().zip(hasher) {
+                    let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+                    if !expected.eq_ignore_ascii_case(&digest) {
+                        return Err(GithubError::Local(download_error(format!(
+                            "AivisSpeech 文件校验失败：{}",
+                            part.name
+                        ))));
+                    }
                 }
                 Ok((received, part_total))
             }
@@ -610,8 +772,12 @@ mod tests {
             "cd".repeat(32),
             "ab".repeat(32),
         );
-        let release =
-            PortableRelease::from_assets(tag.into(), release_assets_from_html(&html, tag)).unwrap();
+        let release = PortableRelease::from_assets(
+            tag.into(),
+            release_assets_from_html(&html, tag, AivisDownloadMode::Official),
+            AivisDownloadMode::Official,
+        )
+        .unwrap();
         assert!(!release.zip);
         assert_eq!(release.parts.len(), 2);
         assert_eq!(release.parts[0].name, format!("{prefix}.001"));
@@ -621,7 +787,12 @@ mod tests {
         );
         assert!(PortableRelease::from_assets(
             tag.into(),
-            release_assets_from_html(&html[..html.find("</li>").unwrap()], tag)
+            release_assets_from_html(
+                &html[..html.find("</li>").unwrap()],
+                tag,
+                AivisDownloadMode::Official,
+            ),
+            AivisDownloadMode::Official,
         )
         .is_err());
     }

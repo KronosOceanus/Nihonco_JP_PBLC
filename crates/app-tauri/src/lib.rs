@@ -47,7 +47,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::aivis::stop_aivis_engine,
             commands::aivis::delete_aivis_engine,
             commands::aivis::is_aivis_engine_managed,
-            commands::aivis::verified_aivis_version,
+            commands::aivis::get_aivis_installation,
             commands::aivis::pick_aivis_engine_directory,
             commands::aivis::import_aivmx,
             commands::aivis::download_aivis_engine,
