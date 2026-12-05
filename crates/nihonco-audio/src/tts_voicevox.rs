@@ -345,18 +345,6 @@ impl VoicevoxCoreEngine {
         unsafe { (self.syms.is_loaded_model)(guard.synth, &model_id) }
     }
 
-    /// Re-scans `vvm_dir` (e.g. after the user downloads a new `.vvm` in Settings).
-    pub fn refresh_vvm_dir(&self, vvm_dir: impl AsRef<Path>) -> CoreResult<usize> {
-        let (catalog, style_to_catalog_idx) = scan_vvm_dir(&self.syms, vvm_dir.as_ref())?;
-        let count = catalog.len();
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|e| CoreError::Tts(format!("mutex poisoned: {e}")))?;
-        guard.catalog = catalog;
-        guard.style_to_catalog_idx = style_to_catalog_idx;
-        Ok(count)
-    }
     fn ensure_model_loaded(&self, guard: &mut SynthState, speaker_id: u32) -> CoreResult<()> {
         let &catalog_idx = guard.style_to_catalog_idx.get(&speaker_id).ok_or_else(|| {
             CoreError::NotFound(format!(

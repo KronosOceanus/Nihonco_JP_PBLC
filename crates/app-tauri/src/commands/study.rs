@@ -1,5 +1,5 @@
 use nihonco_core::dto::{
-    MemoryEpisode, MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
+    MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch,
     PatternEntry, VocabAnswerRequest, VocabAnswerResult, VocabDailyBatch, VocabDrillMode,
 };
 use nihonco_core::traits::StudyStore;
@@ -86,16 +86,6 @@ pub async fn save_memory_profile(
         state.core.save_memory_profile_if_current(&profile, expected_updated_at_ms as i64)
     })
     .await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn list_memory_episodes(
-    state: State<'_, AppState>,
-    limit: u32,
-) -> Result<Vec<MemoryEpisode>, ApiError> {
-    let core = state.core.clone();
-    study_worker(move || core.list_memory_episodes(limit)).await
 }
 
 #[tauri::command]

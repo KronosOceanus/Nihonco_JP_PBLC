@@ -162,27 +162,6 @@ pub fn peak_normalize(samples: &mut [f32], target_peak: f32) {
     }
 }
 
-/// Applies raised-cosine fade-in and fade-out (`fade_ms`, typically 10ms) to prevent playback clicks/pops.
-pub fn apply_edge_fade(samples: &mut [f32], sample_rate: u32, fade_ms: f32) {
-    if samples.is_empty() || sample_rate == 0 || fade_ms <= 0.0 {
-        return;
-    }
-    let fade_samples = ((sample_rate as f32 * fade_ms / 1000.0).round() as usize)
-        .min(samples.len() / 2);
-    if fade_samples == 0 {
-        return;
-    }
-
-    let len = samples.len();
-    for i in 0..fade_samples {
-        let t = i as f32 / fade_samples as f32;
-        // Raised-cosine ramp: smooth derivative at both ends
-        let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
-        samples[i] *= gain;
-        samples[len - 1 - i] *= gain;
-    }
-}
-
 /// High-quality windowed-sinc (Lanczos-3) resampler for converting TTS/mic audio to 16kHz ASR input.
 pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if samples.is_empty() || from_rate == 0 || to_rate == 0 {
@@ -339,6 +318,19 @@ mod tests {
         // First & last samples should be faded to ~0
         assert!(decoded.samples[0].abs() < 0.01);
         assert!(decoded.samples[len - 1].abs() < 0.01);
+    }
+
+    #[test]
+    fn postprocess_preserves_ten_and_forty_five_ms_envelope() {
+        let input = encode_wav_pcm16(&[0.5; 200], 1000);
+        let wav = postprocess_tts_wav(&input).unwrap();
+        let samples = decode_wav(&wav).unwrap().samples;
+        assert_eq!(samples.len(), 200);
+        for (index, &sample) in samples.iter().enumerate() {
+            let phase = (index as f32 / 10.0).min((199 - index) as f32 / 45.0).min(1.0);
+            let expected = 0.46 * (1.0 - (std::f32::consts::PI * phase).cos());
+            assert!((sample - expected).abs() < 0.0001, "sample {index}: {sample}");
+        }
     }
 
     #[test]
