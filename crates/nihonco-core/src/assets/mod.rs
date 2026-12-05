@@ -533,6 +533,10 @@ fn build_client(
     builder.build().map_err(|e| asset_error(e.to_string()))
 }
 
+pub fn voice_sample_cache_keys() -> impl Iterator<Item = &'static str> {
+    manifest::VOICE_SAMPLES.iter().map(|entry| entry.1)
+}
+
 /// Fetches one official voice sample, verifying it before publishing the cache file.
 pub fn fetch_voice_sample(
     speaker: &str,

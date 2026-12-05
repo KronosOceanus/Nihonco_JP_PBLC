@@ -40,7 +40,7 @@ impl Live2dLibrary {
     ) -> CoreResult<T> {
         let _operation = self.lock()?;
         let core = self.directory("core")?;
-        let stage = Stage::new(&core)?;
+        let mut stage = Stage::new(&core)?;
         let staged = stage.0.join(CORE_JS);
         let metadata = regular_metadata(source)?;
         let mut budget = Budget::default();
@@ -86,11 +86,14 @@ impl Live2dLibrary {
         };
         fs::rename(&staged, &target).map_err(io_error)?;
         let saved = apply(&target);
-        if saved.is_err() {
+        if let Err(original) = &saved {
             if replacing {
-                fs::rename(&backup, &target).map_err(io_error)?;
-            } else {
-                fs::remove_file(&target).map_err(io_error)?;
+                stage.restore(&backup, &target, original)?;
+            } else if let Err(recovery) = fs::remove_file(&target) {
+                return Err(invalid(format!(
+                    "{original}；移除新 Core 失败（{}）：{recovery}",
+                    target.display()
+                )));
             }
         }
         saved
@@ -286,13 +289,13 @@ impl Live2dLibrary {
         let _operation = self.lock()?;
         let root = self.directory("models")?;
         let model = read_model(&root, id)?;
-        let stage = Stage::new(&root)?;
+        let mut stage = Stage::new(&root)?;
         let target = root.join(id);
         let removed = stage.0.join("removed");
         fs::rename(&target, &removed).map_err(io_error)?;
         let saved = apply(&model);
-        if saved.is_err() {
-            fs::rename(&removed, &target).map_err(io_error)?;
+        if let Err(original) = &saved {
+            stage.restore(&removed, &target, original)?;
         }
         saved
     }
@@ -641,16 +644,27 @@ impl Budget {
     }
 }
 
-struct Stage(PathBuf);
+struct Stage(PathBuf, bool);
 
 impl Stage {
+    fn restore(&mut self, backup: &Path, target: &Path, original: &CoreError) -> CoreResult<()> {
+        fs::rename(backup, target).map_err(|recovery| {
+            self.1 = true;
+            invalid(format!(
+                "{original}；恢复到 {} 失败：{recovery}；旧副本保留于 {}",
+                target.display(),
+                backup.display()
+            ))
+        })
+    }
+
     fn new(dir: &Path) -> CoreResult<Self> {
         static ID: AtomicU64 = AtomicU64::new(0);
         loop {
             let ticket = ID.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!(".import-{}-{ticket}", std::process::id()));
             match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self(path, false)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(io_error(error)),
             }
@@ -660,6 +674,9 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        if self.1 {
+            return;
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != io::ErrorKind::NotFound {
                 eprintln!("清理 Live2D 临时目录失败：{error}");

@@ -114,70 +114,73 @@ impl AppState {
     pub(crate) fn clear_app_cache(&self) -> CoreResult<CacheClearSummaryDto> {
         let enrich_entries = self.store.clear_enrich_cache()?;
         let downloads = self.downloads.lock().map_err(asset_lock_error)?;
-        let mut protected = Vec::new();
+        let mut summary = CacheClearSummaryDto {
+            enrichEntries: enrich_entries as f64,
+            ..Default::default()
+        };
+        let mut remove = |path: PathBuf| -> CoreResult<()> {
+            if checked_managed_removal(&self.user_data, &path)? {
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.is_file() {
+                    fs::remove_file(path)?;
+                    summary.partialFiles += 1.0;
+                    summary.freedBytes += meta.len() as f64;
+                }
+            }
+            Ok(())
+        };
         for definition in assets::builtin_asset_definitions()
             .into_iter()
             .chain(assets::asr_asset_definitions())
         {
             let asset = definition.manifest;
-            if downloads.contains_key(&asset.id) && asset.kind == AssetKind::ReazonSpeechModel {
+            if downloads.contains_key(&asset.id) {
+                continue;
+            }
+            let dir = self.asset_destination(asset.kind);
+            if asset.kind == AssetKind::ReazonSpeechModel {
                 let variant = if asset.id == ReazonModelVariant::Int8.asset_id() {
                     ReazonModelVariant::Int8
                 } else {
                     ReazonModelVariant::Fp32
                 };
-                protected.push(assets::reazon_download_dir(
-                    &self.asset_destination(asset.kind),
-                    variant,
-                ));
-                continue;
-            }
-            if let Some(name) = asset
-                .local_path
-                .filter(|_| downloads.contains_key(&asset.id))
-            {
-                let dir = self.asset_destination(asset.kind);
-                if asset.kind == AssetKind::LinderaDict {
-                    protected.push(dir.join("lindera-ipadic.tar.gz.import.part"));
+                let staging = assets::reazon_download_dir(&dir, variant).join("files");
+                for name in assets::reazon_model_filenames(variant) {
+                    remove(staging.join(format!("{name}.part")))?;
                 }
-                protected.extend([
-                    dir.join(format!("{name}.part")),
-                    dir.join(format!("{name}.import.part")),
-                    dir.join(format!("{name}.delete.part")),
-                ]);
+            } else if let Some(name) = asset.local_path {
+                remove(dir.join(format!("{name}.part")))?;
+                remove(dir.join(format!("{name}.import.part")))?;
+                if asset.kind == AssetKind::LinderaDict {
+                    remove(dir.join("lindera-ipadic.tar.gz.import.part"))?;
+                }
             }
         }
-
-        let mut summary = CacheClearSummaryDto {
-            enrichEntries: enrich_entries as f64,
-            ..Default::default()
-        };
         if let Ok(mut cache) = self.tts_cache.lock() {
             cache.clear();
         }
         let _samples = self.voice_sample_cache.lock().map_err(asset_lock_error)?;
-        let tts_cache_dir = self.user_data.join("tts-cache");
-        if tts_cache_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&tts_cache_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && fs::remove_file(&path).is_ok() {
-                        summary.partialFiles += 1.0;
-                    }
-                }
-            }
-        }
-        let sample_dir = tts_cache_dir.join("samples");
-        if let Ok(entries) = fs::read_dir(sample_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_file())
-                    && fs::remove_file(entry.path()).is_ok()
+        let cache = self.user_data.join("tts-cache");
+        if checked_managed_removal(&self.user_data, &cache)? {
+            for entry in fs::read_dir(&cache)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".tts"))
+                    .is_some_and(|key| {
+                        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
                 {
-                    summary.partialFiles += 1.0;
+                    remove(entry.path())?;
                 }
             }
+            for key in assets::voice_sample_cache_keys() {
+                let dir = cache.join("samples");
+                remove(dir.join(format!("{key}.wav")))?;
+                remove(dir.join(format!("{key}.wav.part")))?;
+            }
         }
-        clear_partial_files(&self.user_data, &protected, &mut summary)?;
         Ok(summary)
     }
 
@@ -674,50 +677,6 @@ impl AppState {
     }
 }
 
-fn clear_partial_files(
-    dir: &Path,
-    protected: &[PathBuf],
-    summary: &mut CacheClearSummaryDto,
-) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_dir() || is_link(&metadata) {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if is_link(&metadata) {
-            continue;
-        }
-        if protected
-            .iter()
-            .any(|active| same_asset_path(active, &path))
-        {
-            continue;
-        }
-        if metadata.is_dir() {
-            clear_partial_files(&path, protected, summary)?;
-        } else if metadata.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-        {
-            fs::remove_file(path)?;
-            summary.partialFiles += 1.0;
-            summary.freedBytes += metadata.len() as f64;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn checked_managed_removal(base: &Path, path: &Path) -> CoreResult<bool> {
     let invalid = || CoreError::Asset("拒绝删除托管目录之外或经过链接的资源".into());
     let relative = path.strip_prefix(base).map_err(|_| invalid())?;
@@ -767,13 +726,6 @@ fn remove_if_present(path: &Path) -> CoreResult<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
-}
-
-fn same_asset_path(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    return left.as_os_str().eq_ignore_ascii_case(right.as_os_str());
-    #[cfg(not(windows))]
-    return left == right;
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {

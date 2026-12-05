@@ -154,7 +154,7 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
     fs::create_dir_all(&vvms).unwrap();
     let active_delete = vvms.join("15.vvm.delete.part");
     let finished = models.join(WHISPER_MODEL);
-    let stale = archives.join("stale.part");
+    let stale = archives.join("open_jtalk_dic_utf_8-1.11.tar.gz.part");
     for path in [
         &active_download,
         &active_import,
@@ -195,9 +195,9 @@ fn cache_cleanup_keeps_active_downloads_imports_and_finished_assets() {
             summary.partialFiles,
             summary.freedBytes
         ),
-        (0.0, 3.0, 15.0)
+        (0.0, 2.0, 10.0)
     );
-    assert!(!active_delete.exists());
+    assert!(active_delete.is_file());
     assert!(!active_download.exists() && !active_import.exists() && finished.is_file());
 }
 
@@ -958,5 +958,105 @@ fn memory_scope_updates_and_persists_only_the_auto_extract_flag() {
     assert_eq!(serde_json::to_value(on_disk).unwrap(), expected);
 }
 
-mod outbound;
 mod backup_interleavings;
+mod outbound;
+
+#[test]
+fn cache_cleanup_preserves_installed_attachments_and_both_failed_recoveries() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::env::var_os("NIHONCO_RECOVERY_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.path().to_owned());
+    fs::create_dir_all(&root).unwrap();
+    let state = app_state(&root);
+    let script = root.join("live2dcubismcore.min.js");
+    fs::write(&script, "old inert fixture").unwrap();
+    state.live2d.import_core(&script, |_| Ok(())).unwrap();
+    fs::write(&script, "new inert fixture").unwrap();
+    let err = state
+        .live2d
+        .import_core(&script, |target| {
+            fs::remove_file(target)?;
+            fs::create_dir(target)?;
+            Err::<(), _>(CoreError::Config("fixture-save-core".into()))
+        })
+        .unwrap_err()
+        .to_string();
+    let recovery = |error: &str, label: &str| {
+        assert!(error.contains(label) && error.contains("失败："), "{error}");
+        PathBuf::from(error.split_once("旧副本保留于 ").unwrap().1)
+    };
+    let core = recovery(&err, "fixture-save-core");
+    let source = root.join("model");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("pet.model3.json"), "{}").unwrap();
+    fs::write(source.join("texture.part"), "formal attachment").unwrap();
+    let (deleted, _) = state
+        .live2d
+        .import_models(&source, |m| Ok((m[0].id.clone(), m[0].path.clone())))
+        .unwrap();
+    let installed = state
+        .live2d
+        .import_model(&source, |m| Ok(m.path.clone()))
+        .unwrap();
+    let err = state
+        .live2d
+        .delete(&deleted, |_| {
+            let blocked = state.user_data.join("live2d/models").join(&deleted);
+            fs::create_dir(&blocked)?;
+            fs::write(blocked.join("occupied"), "blocked destination")?;
+            Err::<(), _>(CoreError::Config("fixture-save-model".into()))
+        })
+        .unwrap_err()
+        .to_string();
+    let model = recovery(&err, "fixture-save-model");
+    let cache = state.user_data.join("tts-cache");
+    fs::create_dir_all(cache.join("samples")).unwrap();
+    let user = cache.join("notes.part");
+    fs::write(&user, "user file").unwrap();
+    let dir = state.asset_destination(AssetKind::WhisperModel);
+    fs::create_dir_all(&dir).unwrap();
+    let active = dir.join(format!("{WHISPER_MODEL}.part"));
+    fs::write(&active, "active").unwrap();
+    let _download = state
+        .begin_download("whisper-ggml-small-q5_1".into())
+        .unwrap();
+    let stale = dir.join("silero_vad.onnx.part");
+    let tts = cache.join(format!("{}.tts", "a".repeat(64)));
+    let sample = cache.join("samples/sayo.wav");
+    for path in [&stale, &tts, &sample] {
+        fs::write(path, "stale").unwrap();
+    }
+    let paths = [
+        (core, b"old inert fixture".as_slice()),
+        (model.join("entry"), b"pet.model3.json"),
+        (model.join("files/pet.model3.json"), b"{}"),
+        (model.join("files/texture.part"), b"formal attachment"),
+        (
+            installed.with_file_name("texture.part"),
+            b"formal attachment",
+        ),
+        (user, b"user file"),
+        (active, b"active"),
+    ];
+    let snapshot = || {
+        paths
+            .iter()
+            .map(|(p, expected)| {
+                let bytes = fs::read(p).unwrap();
+                assert_eq!(&bytes, expected);
+                hex::encode(Sha256::digest(bytes))
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let summary = state.clear_app_cache().unwrap();
+    assert_eq!((summary.partialFiles, summary.freedBytes), (3.0, 15.0));
+    assert_eq!(before, snapshot());
+    for ((p, _), digest) in paths.iter().zip(before) {
+        println!("preserved {} {digest}", p.display());
+    }
+    assert!(!stale.exists() && !tts.exists() && !sample.exists());
+    println!("removed files=3 bytes=15");
+}
