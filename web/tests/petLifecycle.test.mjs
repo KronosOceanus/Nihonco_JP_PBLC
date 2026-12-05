@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
+
+// Exercise the actual pet hooks. SSR supplies React's hook dispatcher, while the
+// test controls native IPC promises, engine notifications and audio completion.
+let vite, commands, ChatGeneration, usePetState, usePetTurns, usePetVoice, usePetChat, usePetRecording, useLive2dBridge;
+before(async () => {
+  vite = await createServer({
+    root: fileURLToPath(new URL('../', import.meta.url)), configFile: false,
+    optimizeDeps: { noDiscovery: true, include: [] }, esbuild: { jsx: 'automatic' },
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
+  });
+  ({ commands } = await vite.ssrLoadModule('/src/bindings.ts'));
+  ({ ChatGeneration } = await vite.ssrLoadModule('/src/pages/pet/chatGeneration.ts'));
+  [usePetState, usePetTurns, usePetVoice, usePetChat, usePetRecording, useLive2dBridge] = await Promise.all(
+    ['usePetState', 'usePetTurns', 'usePetVoice', 'usePetChat', 'usePetRecording', 'useLive2dBridge'].map(async (name) =>
+      (await vite.ssrLoadModule(`/src/pages/pet/${name}.ts`))[name]),
+  );
+  globalThis.window = { setTimeout, clearTimeout };
+});
+after(async () => { delete globalThis.window; await vite?.close(); });
+
+function fixture(t, options = {}) {
+  const config = { petUi: { bubble: {} }, mode: 'explain', companionMode: 'balanced', asr: { providerMode: 'cloudAi' },
+    llm: { apiKey: 'fixture' }, tts: { mode: 'externalHttp', externalUrl: 'http://localhost:10101',
+      aivis: { port: 10101, autoStart: true }, startupGreeting: true } };
+  const writes = [], audio = [], expressions = [];
+  const runtime = { config, turn: null, alive: true, generation: new ChatGeneration(),
+    expressionRevision: 0, startupGreeting: {}, avatar: { setExpression: e => expressions.push(e), playMotion() {} },
+    player: { stop() {}, unlock: async () => {}, unlocked: true, tryStartupUnlock: async () => true,
+      playWavBase64: async wav => { audio.push(wav); },
+      playSequence: async (parts, synth) => { for (const [i, part] of parts.entries()) audio.push(await synth(part, i)); return true; } } };
+  let hooks;
+  function Probe() {
+    const state = { ...usePetState(), config, mode: 'explain', ready: true, canStartTurn: true,
+      setReply: value => writes.push(typeof value === 'function' ? value(undefined) : value), ...options };
+    state.session.current = runtime;
+    const turns = usePetTurns(state);
+    const voice = usePetVoice(state, turns);
+    const chat = usePetChat(state, turns, voice);
+    hooks = { state, turns, voice, chat, bridge: useLive2dBridge(state), recording: usePetRecording(state, turns, chat.respond) };
+    return null;
+  }
+  renderToStaticMarkup(createElement(Probe));
+  const mock = (name, fn) => t.mock.method(commands, name, fn);
+  mock('getChatGeneration', async () => runtime.generation.current);
+  mock('resolveTtsRequest', async request => request);
+  mock('synthesizeTts', async request => ({ wavBase64: request.text }));
+  t.after(() => clearTimeout(runtime.expressionResetTimer));
+  return { ...hooks, mock, config, runtime, writes, audio, expressions };
+}
+
+test('clearing a pending native start drains its cancel before a new study capture', async t => {
+  const { mock, recording, runtime, turns } = fixture(t, { studyMode: 'vocab', canRecordStudy: true });
+  const first = Promise.withResolvers(), started = Promise.withResolvers();
+  const order = [];
+  mock('startMicRecording', async () => {
+    order.push('start');
+    if (order.length === 1) { started.resolve(); await first.promise; }
+  });
+  mock('cancelMicRecording', async () => { order.push('cancel'); });
+  mock('stopMicAndTranscribe', async ({studyMode}) => {
+    assert.equal(studyMode, 'jpKana'); order.push('submit');
+    return { asr: { backend: {kind: 'cpu'}, text: ' ねこ ' } };
+  });
+  const old = recording.captureStudyVoice('jpKana');
+  await started.promise;
+  turns.observeGeneration(runtime, '1');
+  const fresh = recording.captureStudyVoice('jpKana');
+  assert.equal(await old, null);
+  await flush(); assert.deepEqual(order, ['start']);
+  first.resolve(); await flush();
+  assert.equal(runtime.turn.stage, 'recording');
+  await recording.finishRecording();
+  assert.equal(await fresh, 'ねこ');
+  assert.deepEqual(order, ['start', 'cancel', 'start', 'submit']);
+});
+
+test('switching to chat only discards an in-flight learning answer and its TTS', async t => {
+  const { mock, chat, turns, runtime, config, audio, writes } = fixture(t);
+  const delayed = Promise.withResolvers();
+  const reply = text => ({ speechText: text, replyJp: text, echoJp: '学習カード', ruby: [] });
+  let count = 0;
+  mock('runChatTurn', async () => ++count === 1 ? delayed.promise : reply('新しい返事。'));
+  const old = { stage: 'processing', mode: 'explain', requestedEnd: null };
+  turns.beginTurn(runtime, old);
+  const waiting = chat.respond(runtime, old, 'old');
+  runtime.config = { ...config, companionMode: 'chatOnly' };
+  chat.applyChatConfig(runtime, config, runtime.config);
+  delayed.resolve(reply('古い返事。')); await waiting;
+  assert.equal(writes.filter(Boolean).length, 0); assert.deepEqual(audio, []);
+  turns.observeGeneration(runtime, '1');
+  const next = { stage: 'processing', mode: 'explain', requestedEnd: null };
+  turns.beginTurn(runtime, next); await chat.respond(runtime, next, 'new');
+  assert.equal(writes.at(-1).effectiveMode, 'chat'); assert.deepEqual(audio, ['新しい返事。']);
+});
+
+test('replay uses the saved effective mode, body ruby and matching cached audio', async t => {
+  const response = { speechText: '人気の店。', echoJp: '人気がない。', ruby: [{text:'人気', reading:'にんき'}, {text:'の店。'}] };
+  const { mock, voice, state, runtime, audio } = fixture(t, { mode:'chat', reply:{ effectiveMode:'explain', response } });
+  const calls = [];
+  mock('resolveTtsRequest', async req => { calls.push(req); return req; });
+  await voice.replayCurrentBubble();
+  assert.equal(calls.length, 1); assert.equal(calls[0].mode, 'explain'); assert.equal(calls[0].text, response.speechText);
+  assert.deepEqual(calls[0].expectedRuby, response.ruby);
+  const key = state.lastBubbleAudioRef.current.key;
+  runtime.config = { ...runtime.config, companionMode: 'chatOnly' };
+  await voice.replayCurrentBubble();
+  assert.equal(state.lastBubbleAudioRef.current.key, key); assert.equal(calls.length, 1);
+  assert.deepEqual(audio, [response.speechText, response.speechText]);
+});
+
+for (const interrupt of ['idle', 'mic', 'text', 'unmount']) {
+  test(`cold HTTP greeting with ${interrupt} before the engine becomes ready`, async t => {
+    const { mock, voice, runtime, config, recording, chat, audio, writes } = fixture(t, { input: '新しい話' });
+    const admit = Promise.withResolvers();
+    mock('getChatGeneration', () => admit.promise);
+    const startup = voice.attachStartupVoice(runtime, async () => {}, assert.fail);
+    t.after(() => startup.clearAivisNoticeTimer());
+    startup.receiveStatus({phase:'starting'}); startup.configure(config, null);
+    assert.equal(writes.at(-1).isStartupGreeting, true); assert.deepEqual(audio, []);
+    let pending;
+    if (interrupt === 'mic') pending = recording.startRecording();
+    if (interrupt === 'text') pending = chat.submitText({preventDefault() {}});
+    if (interrupt === 'unmount') runtime.alive = false;
+    startup.receiveStatus({phase:'running'}); startup.receiveStatus({phase:'running'});
+    await flush();
+    assert.equal(audio.length, interrupt === 'idle' ? 1 : 0);
+    runtime.alive = false; admit.resolve('0'); await pending;
+  });
+}
+
+test('clearing during study transcription settles the callback exactly once', async t => {
+  const { mock, recording, runtime, turns } = fixture(t, { studyMode: 'vocab', canRecordStudy: true });
+  const delayed = Promise.withResolvers(), started = Promise.withResolvers(), received = [];
+  mock('startMicRecording', async () => {});
+  mock('stopMicAndTranscribe', () => { started.resolve(); return delayed.promise; });
+  await recording.startRecording({ voiceMode: 'jpKana', resolve: text => received.push(text), reject: assert.fail });
+  const pending = recording.finishRecording();
+  await started.promise;
+  turns.observeGeneration(runtime, '1');
+  delayed.resolve({ asr: { backend: { kind: 'cpu' }, text: 'old' } });
+  await pending;
+  assert.deepEqual(received, [null]);
+});
+
+test('new recording and touch invalidate the previous expression hold', async t => {
+  const { mock, recording, runtime, bridge, turns } = fixture(t);
+  mock('startMicRecording', async () => {});
+  const hold = () => {
+    runtime.turn = { stage: 'playing', expressionRevision: runtime.expressionRevision };
+    turns.endTurn(runtime);
+    assert.ok(runtime.expressionResetTimer);
+  };
+  hold(); await recording.startRecording();
+  assert.equal(runtime.expressionResetTimer, undefined);
+  hold(); runtime.turn = { stage: 'recording' };
+  bridge.handleTouchReaction('tapHead');
+  assert.equal(runtime.expressionResetTimer, undefined);
+});
+
+test('avatar bridge routes native drag, wheel and mouth once and ignores late audio after disposal', async t => {
+  const { mock, runtime, state, bridge } = fixture(t);
+  const parent = new EventTarget(), doc = new EventTarget();
+  const wheel = new Event('wheel', { cancelable: true });
+  Object.assign(wheel, { deltaY: -100, deltaMode: 0, clientX: 20, clientY: 20 });
+  parent.closest = () => null;
+  const viewport = { clientWidth: 420, clientHeight: 540, parentElement: parent };
+  state.host.current = viewport;
+  globalThis.document = doc;
+  globalThis.WheelEvent = { DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  window.devicePixelRatio = 2;
+  t.after(() => { for (const k of ['document','WheelEvent','ResizeObserver','requestAnimationFrame','cancelAnimationFrame']) delete globalThis[k]; });
+  const calls = [], mouth = [];
+  let onMouth;
+  Object.assign(runtime.player, { onMouth: fn => { onMouth = fn; }, onPlaying() {} });
+  Object.assign(runtime.avatar, { mount: async () => {}, dispose() {}, hitTest: () => true, setMouth: v => mouth.push(v) });
+  runtime.zoomScale = 1; runtime.offsetY = 0; runtime.lastActivity = 0;
+  mock('zoomPetWindow', async factor => { calls.push('wheel'); return factor; });
+  mock('beginPetDrag', async (x,y) => { calls.push([x,y]); });
+  mock('setPetHoverPttActive', async () => {});
+  const attached = bridge.attachAvatar(runtime, runtime.avatar, viewport, assert.fail);
+  const down = { button: 0, clientX: 20, clientY: 20, pointerId: 1, target: parent,
+    currentTarget: { setPointerCapture() {}, hasPointerCapture: () => false }, preventDefault() {} };
+  bridge.onAvatarDown(down); bridge.onAvatarMove({ ...down, clientX: 25 });
+  await flush(); parent.dispatchEvent(wheel); await flush();
+  onMouth(0.5); assert.deepEqual(mouth, [0.5]);
+  runtime.alive = false;
+  attached.stopPolling(); attached.disconnectLayout(); attached.detachHover(); attached.dispose();
+  onMouth(1); parent.dispatchEvent(wheel); await flush();
+  assert.deepEqual(mouth, [0.5]); assert.deepEqual(calls, [[40,40], 'wheel']);
+});
+
+test('clear invalidates a manual screen capture before its response is delivered', async t => {
+  const screens = [], delayed = Promise.withResolvers(), started = Promise.withResolvers();
+  const { mock, chat, turns, runtime, audio } = fixture(t, { setScreenReply: x => screens.push(x) });
+  mock('captureAndPeekScreen', () => { started.resolve(); return delayed.promise; });
+  const pending = chat.peekScreen(false); await started.promise;
+  turns.observeGeneration(runtime,'1'); delayed.resolve({speechText:'古い画面。'}); await pending;
+  assert.equal(screens.filter(Boolean).length,0); assert.deepEqual(audio,[]);
+});

@@ -1,0 +1,260 @@
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useLayoutEffect, useRef, type PointerEvent } from "react";
+import { commands, type AsrStudyMode } from "../../bindings";
+import { errorMessage } from "../../errors";
+import type { StudyVoiceMode } from "./DailyStudy";
+import { isCurrent, micCommands, setPetExpression, type Session, type Turn } from "./petSession";
+import type { PetState } from "./usePetState";
+import type { PetTurns } from "./usePetTurns";
+import { reportUnavailableVoice } from "./usePetVoice";
+
+const HOLD_MS = 240;
+const MIC_START_TIMEOUT_MS = 12_000;
+const TRANSCRIBE_TIMEOUT_MS = 45_000;
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const id = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => { window.clearTimeout(id); resolve(value); },
+      (error) => { window.clearTimeout(id); reject(error); },
+    );
+  });
+}
+
+export function usePetRecording(state: PetState, turns: PetTurns, respond: (runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) => Promise<void>) {
+  const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
+  const {
+    setResourceHint, setMicWarmingUp, session, shortcutTurn, recordGesture, whisperWarmed, ready, micWarmingUp,
+    setError, setTranscript, setAsrElapsedMs, mode, setShowLlmSetup, sceneBusy, studyMode,
+    canRecordStudy,
+  } = state;
+
+  const { setTurnStage, beginTurn, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
+  useEffect(() => {
+    let active = true;
+    const unlisteners = [
+      listen("mic-warmup-ready", () => {
+        if (active) setMicWarmingUp(false);
+      }),
+      listen("asr-engine-updated", () => {
+        if (!active) return;
+        whisperWarmed.current = false;
+        void commands.getAppHealth().then((health) => {
+          if (active && health.asr.kind !== "mock") {
+            setResourceHint((prev) => (prev?.kind === "whisperModel" ? undefined : prev));
+          }
+        }).catch(console.error);
+      }),
+    ];
+    // Query current warmup status so mounting after startup never misses mic-warmup-ready.
+    void commands.getMicStatus().then((status) => {
+      if (active) setMicWarmingUp(!!status.warmingUp);
+    }).catch(() => {
+      if (active) setMicWarmingUp(false);
+    });
+    const fallbackTimer = window.setTimeout(() => {
+      if (active) setMicWarmingUp(false);
+    }, 8000);
+    return () => {
+      active = false;
+      window.clearTimeout(fallbackTimer);
+      for (const listener of unlisteners) void listener.then((stop) => stop(), () => undefined);
+    };
+  }, []);
+
+  async function startRecording(studyCapture?: {
+    voiceMode: StudyVoiceMode;
+    resolve: (text: string | null) => void;
+    reject: (error: unknown) => void;
+  }): Promise<void> {
+    const runtime = session.current;
+    if (!runtime?.config || micWarmingUp || runtime.clearing || runtime.pendingRecord || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
+      studyCapture?.resolve(null);
+      return;
+    }
+    if (studyMode && (!studyCapture || !canRecordStudy)) {
+      studyCapture?.resolve(null);
+      return;
+    }
+    const pending: NonNullable<Session["pendingRecord"]> = { end: null, shortcut: false };
+    runtime.startupGreeting = undefined;
+    runtime.pendingRecord = pending;
+    const admitted = await admitOperation(runtime);
+    if (runtime.pendingRecord === pending) runtime.pendingRecord = undefined;
+    if (admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || pending.end === "cancel" || (runtime.turn && runtime.turn.stage !== "playing")) {
+      studyCapture?.resolve(null);
+      return;
+    }
+    const isCloudAsr = runtime.config.asr.providerMode === "cloudAi";
+    const voiceReady = isCloudAsr
+      ? Promise.resolve()
+      : commands.getAppHealth().then((health) => {
+          if (health.asr.kind === "mock") return reportUnavailableVoice("whisperModel");
+        });
+    if (!studyMode && !runtime.config.llm.apiKey.trim()) {
+      setShowLlmSetup(true);
+      void voiceReady.catch((failure) => { if (runtime.alive) reportVoiceFailure(failure); });
+      studyCapture?.resolve(null);
+      return;
+    }
+    const unlock = runtime.player.unlock();
+    const micStart = voiceReady.then(() => {
+      if (!isCurrent(runtime, turn) || turn.requestedEnd === "cancel") {
+        throw new Error("录音已取消");
+      }
+      return withTimeout(micCommands.run(() => {
+        if (!isCurrent(runtime, turn)) throw new Error("录音已取消");
+        return commands.startMicRecording();
+      }), MIC_START_TIMEOUT_MS, "连接麦克风超时，请检查录音设备后重试");
+    });
+    const turn: Turn = {
+      stage: "starting",
+      mode,
+      requestedEnd: pending.end,
+      micStart,
+      studyVoiceMode: studyCapture?.voiceMode,
+      studyResolve: studyCapture?.resolve,
+      studyReject: studyCapture?.reject,
+    };
+    beginTurn(runtime, turn);
+    if (pending.shortcut) shortcutTurn.current = turn;
+    setPetExpression(runtime, "listening");
+    try {
+      await Promise.all([unlock, micStart]);
+      if (turn.requestedEnd === "cancel") return;
+      if (!isCurrent(runtime, turn)) return;
+      setTurnStage(turn, "recording");
+      if (turn.requestedEnd) void finishRecording(turn.requestedEnd);
+    } catch (failure) {
+      if (turn.requestedEnd === "cancel") return;
+      if (!isCurrent(runtime, turn)) return;
+      // A timed-out native start can still succeed later. Queue cleanup before another turn starts.
+      void micCommands.run(() => commands.cancelMicRecording()).catch(console.error);
+      if (turn.studyReject) {
+        turn.studyReject(failure);
+      } else {
+        reportVoiceFailure(failure);
+      }
+      setPetExpression(runtime, "neutral");
+      endTurn(runtime);
+    }
+  }
+
+  function captureStudyVoice(voiceMode: StudyVoiceMode): Promise<string | null> {
+    return new Promise<string | null>((resolve, reject) => {
+      void startRecording({ voiceMode, resolve, reject });
+    });
+  }
+
+  async function finishRecording(action: "submit" | "cancel" = "submit"): Promise<void> {
+    const runtime = session.current;
+    const turn = runtime?.turn;
+    const config = runtime?.config;
+    if (runtime?.pendingRecord) { runtime.pendingRecord.end = action; return; }
+    if (!runtime || !turn || !config) return;
+    if (turn.stage === "starting") {
+      if (action === "cancel") {
+        turn.requestedEnd = "cancel";
+        setTurnStage(turn, "processing");
+        await completeTurn(runtime, turn, async () => {
+          await turn.micStart?.catch(() => undefined);
+          if (!isCurrent(runtime, turn)) return;
+          await micCommands.run(() => commands.cancelMicRecording()).catch(() => undefined);
+          if (!isCurrent(runtime, turn)) return;
+          turn.studyResolve?.(null);
+          setPetExpression(runtime, "neutral");
+        });
+        return;
+      }
+      turn.requestedEnd = action;
+      return;
+    }
+    if (turn.stage !== "recording") return;
+    setTurnStage(turn, "processing");
+    await completeTurn(runtime, turn, async () => {
+      if (action === "cancel") {
+        await micCommands.run(() => commands.cancelMicRecording());
+        if (!isCurrent(runtime, turn)) return;
+        turn.studyResolve?.(null);
+        setPetExpression(runtime, "neutral");
+        return;
+      }
+      const studyModeOption: AsrStudyMode = turn.studyVoiceMode === "jpKana" ? "jpKana" : "none";
+      const language = turn.studyVoiceMode ? "ja" : config.asr.language;
+      const recording = await withTimeout(
+        micCommands.run(() => commands.stopMicAndTranscribe({
+          language,
+          translate: false,
+          studyMode: studyModeOption,
+        })),
+        TRANSCRIBE_TIMEOUT_MS,
+        "语音转写超时，请稍后重试或检查语音识别设置",
+      );
+      if (!isCurrent(runtime, turn)) return;
+      const { asr } = recording;
+      if (asr.backend.kind === "mock") await reportUnavailableVoice("whisperModel");
+      whisperWarmed.current = true;
+      const trimmed = asr.text.trim();
+      if (turn.studyResolve) {
+        setPetExpression(runtime, "neutral");
+        turn.studyResolve(trimmed || null);
+        return;
+      }
+      if (!trimmed) throw new Error("没有识别到内容，请再试一次");
+      setAsrElapsedMs(asr.elapsedMs);
+      setTranscript(asr.text);
+      await respond(runtime, turn, asr.text, recording.durationMs);
+    });
+  }
+
+  function onRecordDown(event: PointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0 || recordGesture.current) return;
+    const currentStage = session.current?.turn?.stage;
+    const startedTurn = !currentStage || currentStage === "playing";
+    event.currentTarget.setPointerCapture(event.pointerId);
+    recordGesture.current = { pointerId: event.pointerId, startedAt: event.timeStamp, startedTurn };
+    if (startedTurn) void startRecording();
+  }
+
+  function onRecordEnd(event: PointerEvent<HTMLButtonElement>) {
+    const gesture = recordGesture.current;
+    if (gesture?.pointerId !== event.pointerId) return;
+    recordGesture.current = null;
+    if (event.type !== "pointerup") {
+      void finishRecording("cancel");
+    } else if (!gesture.startedTurn || event.timeStamp - gesture.startedAt >= HOLD_MS) {
+      void finishRecording();
+    }
+  }
+  useLayoutEffect(() => {
+    onPushToTalk.current = (pressed) => {
+      const runtime = session.current;
+      if (!pressed) {
+        if (runtime?.pendingRecord?.shortcut || (shortcutTurn.current && runtime?.turn === shortcutTurn.current)) void finishRecording();
+        shortcutTurn.current = null;
+        return;
+      }
+      if (!ready || studyMode || micWarmingUp || !runtime || shortcutTurn.current || recordGesture.current) return;
+      const previous = runtime.turn;
+      void startRecording();
+      if (runtime.pendingRecord) runtime.pendingRecord.shortcut = true;
+      else if (runtime.turn !== previous && runtime.turn?.micStart) shortcutTurn.current = runtime.turn;
+    };
+  });
+
+  useEffect(() => {
+    let active = true;
+    const listener = listen<boolean>("pet-push-to-talk", ({ payload }) => {
+      if (active) onPushToTalk.current(payload);
+    });
+    void listener.catch((failure) => {
+      if (active) setError(errorMessage(failure));
+    });
+    return () => {
+      active = false;
+      shortcutTurn.current = null;
+      void listener.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
+  return { startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
+}
