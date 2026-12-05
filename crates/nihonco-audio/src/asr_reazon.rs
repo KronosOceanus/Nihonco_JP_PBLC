@@ -415,7 +415,7 @@ impl SileroVad {
         if uncovered.len() < EDGE_PADDING {
             return ranges;
         }
-        let peak = uncovered.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        let peak = sustained_prefix_peak(uncovered);
         if !(0.0001..0.2).contains(&peak) {
             return ranges;
         }
@@ -423,6 +423,7 @@ impl SileroVad {
         // for decoding, and keep all established boundaries after the first onset.
         let gain = (0.4 / peak).min(64.0);
         let mut prefix = self.ranges(&samples[..first.start], gain);
+        prefix.retain(|range| has_changing_spectrum(&samples[range.clone()]));
         if let Some(last) = prefix.last() {
             if first.start - last.end < MIN_PAUSE_SAMPLES
                 && first.end - last.start <= 15 * SAMPLE_RATE as usize
@@ -684,25 +685,77 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-// Only used after Silero found no speech. Preserve the soft/short-word fallback
-// unless sustained, nearly constant energy and frequent zero crossings agree.
-fn stationary_broadband_noise(samples: &[f32]) -> bool {
-    if samples.len() < SAMPLE_RATE as usize / 2 {
+// Estimate the prefix level from peaks present in three consecutive 5 ms windows.
+// A 1 ms click can dominate at most two windows, even across a window boundary.
+fn sustained_prefix_peak(samples: &[f32]) -> f32 {
+    let mut previous = [0.0_f32; 2];
+    let mut sustained = 0.0_f32;
+    for window in samples.chunks(5 * SAMPLES_PER_MS) {
+        let peak = window
+            .iter()
+            .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        sustained = sustained.max(previous[0].min(previous[1]).min(peak));
+        previous = [previous[1], peak];
+    }
+    sustained
+}
+
+// A fan can get louder and quieter while retaining the same spectral shape. The
+// normalized autocorrelation at 0.5 ms describes that shape independently of gain.
+// Apply this extra evidence requirement only to candidates found by the boosted pass.
+fn has_changing_spectrum(samples: &[f32]) -> bool {
+    const LAG: usize = 8; // 16 kHz
+    let mut correlations = Vec::new();
+    for frame in samples.as_chunks::<ENERGY_WINDOW>().0 {
+        let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+        for (&x, &y) in frame.iter().zip(&frame[LAG..]) {
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        let norm = (xx * yy).sqrt();
+        if norm > (ENERGY_WINDOW - LAG) as f32 * 1e-10 {
+            correlations.push(xy / norm);
+        }
+    }
+    if correlations.len() < 4 {
         return false;
     }
-    let (mut low, mut high) = (f32::MAX, 0.0_f32);
-    for frame in samples.as_chunks::<ENERGY_WINDOW>().0 {
-        let level = rms(frame);
-        low = low.min(level);
-        high = high.max(level);
-    }
-    high > 0.0
-        && high <= low * 1.4
-        && samples
+    correlations.sort_unstable_by(f32::total_cmp);
+    let tail = correlations.len() * 15 / 100;
+    correlations[correlations.len() - 1 - tail] - correlations[tail] >= 0.16
+}
+
+// After Silero found no speech, suppress the fallback only if every active run
+// looks like sustained broadband noise. Silence between two runs carries no
+// information about the acoustic character of either run.
+fn stationary_broadband_noise(samples: &[f32]) -> bool {
+    let frames = samples.as_chunks::<ENERGY_WINDOW>().0;
+    let mut active_samples = 0;
+    for run in frames.split(|frame| rms(frame) < MIN_SPEECH_RMS * 0.1) {
+        if run.is_empty() {
+            continue;
+        }
+        // Boundary windows may contain only part of a burst. Keep short runs
+        // eligible for decoding so a brief spoken word is not swallowed.
+        if run.len() < 5 {
+            return false;
+        }
+        let interior = &run[1..run.len() - 1];
+        let mut levels = interior.iter().map(|frame| rms(frame));
+        let first = levels.next().unwrap();
+        let (low, high) = levels.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let pcm = interior.as_flattened();
+        let crossings = pcm
             .windows(2)
             .filter(|pair| pair[0].is_sign_positive() != pair[1].is_sign_positive())
-            .count()
-            > samples.len() / 3
+            .count();
+        if high > low * 1.4 || crossings <= pcm.len() / 3 {
+            return false;
+        }
+        active_samples += run.len() * ENERGY_WINDOW;
+    }
+    active_samples >= SAMPLE_RATE as usize / 2
 }
 
 fn trim_silence(samples: &[f32]) -> Option<Range<usize>> {
@@ -1025,6 +1078,19 @@ mod tests {
     }
 
     #[test]
+    fn brief_click_cannot_mask_the_quiet_prefix_level() {
+        let mut audio = [0.0; 640];
+        audio[320..].fill(0.004);
+        for offset in [32, 72, 80] {
+            let mut clicked = audio;
+            clicked[offset..offset + 16].fill(-0.9);
+            assert_eq!(sustained_prefix_peak(&clicked), 0.004);
+        }
+        audio[80..320].fill(0.25);
+        assert_eq!(sustained_prefix_peak(&audio), 0.25);
+    }
+
+    #[test]
     fn noise_guard_preserves_short_and_voiced_fallbacks() {
         let tone: Vec<_> = (0..16_000)
             .map(|i| (i as f32 * std::f32::consts::TAU / 80.0).sin() * 0.01)
@@ -1034,6 +1100,8 @@ mod tests {
         assert!(stationary_broadband_noise(&hiss));
         assert!(!stationary_broadband_noise(&hiss[..3_200]));
         hiss[3_200..6_400].fill(0.0);
+        assert!(stationary_broadband_noise(&hiss));
+        hiss[4_160..5_440].copy_from_slice(&tone[..1_280]);
         assert!(!stationary_broadband_noise(&hiss));
     }
 

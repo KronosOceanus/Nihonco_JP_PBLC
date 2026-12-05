@@ -31,14 +31,27 @@ fn preserves_distinct_prefix_and_suffix_and_rejects_noise() {
     );
     let decode = |audio: &[f32]| engine.transcribe(audio, &AsrOptions::default()).unwrap();
 
-    for gain in [1.0_f32, 0.04, 0.012] {
-        let mut audio: Vec<_> = prefix.iter().map(|sample| sample * gain).collect();
+    for (gain, lead_samples, click_at, click_width) in [
+        (1.0_f32, 0, 0, 0),
+        (0.04, 0, 0, 0),
+        (0.012, 0, 0, 0),
+        (0.012, 0, 4_000, 1),
+        (0.012, 8_000, 1_000, 2),
+        (0.012, 8_000, 1_000, 16), // 1 ms click before speech
+    ] {
+        let mut audio = vec![0.0; lead_samples];
+        audio.extend(prefix.iter().map(|sample| sample * gain));
+        audio[click_at..click_at + click_width].fill(0.25);
         audio.resize(audio.len() + SAMPLE_RATE as usize / 2, 0.0);
         audio.extend_from_slice(&suffix);
         let text = decode(&audio).text;
         let mut remaining = text.as_str();
         for marker in ["ヤンバルクイナ", "おじいさん", "たかったのです"] {
-            assert_eq!(text.matches(marker).count(), 1, "gain={gain}: {text}");
+            assert_eq!(
+                text.matches(marker).count(),
+                1,
+                "gain={gain}, click={click_width}: {text}"
+            );
             remaining = remaining
                 .split_once(marker)
                 .unwrap_or_else(|| panic!("out of order at {marker}, gain={gain}: {text}"))
@@ -54,7 +67,9 @@ fn preserves_distinct_prefix_and_suffix_and_rejects_noise() {
             ((state >> 16) as f32 / 32768.0 - 1.0) * 0.012
         })
         .collect();
-    for audio in [&noise[..], &vec![0.0; noise.len()][..]] {
+    let mut interrupted = noise.clone();
+    interrupted[14_400..17_600].fill(0.0); // 200 ms of silence between two noise runs.
+    for audio in [&noise[..], &interrupted[..], &vec![0.0; noise.len()][..]] {
         let result = decode(audio);
         assert!(
             result.text.is_empty() && result.segments.is_empty(),
@@ -77,4 +92,50 @@ fn preserves_distinct_prefix_and_suffix_and_rejects_noise() {
     let mut prefixed = noise;
     prefixed.extend_from_slice(&suffix);
     assert_eq!(normalize_suffix(decode(&prefixed).text), clean);
+
+    for with_quiet_voice in [false, true] {
+        let mut mixed = vec![0.0; 3 * SAMPLE_RATE as usize];
+        mixed.extend(prefix.iter().map(|sample| {
+            if with_quiet_voice {
+                sample * 0.012
+            } else {
+                0.0
+            }
+        }));
+        mixed.resize(mixed.len() + SAMPLE_RATE as usize / 2, 0.0);
+        mixed.extend_from_slice(&suffix);
+        add_modulated_fan(&mut mixed);
+        let result = decode(&mixed);
+        assert!(
+            result.segments.iter().all(|s| s.start_ms >= 3_000),
+            "fan-only lead: {result:?}"
+        );
+        assert!(result.text.contains("おじいさん"), "{result:?}");
+        if !with_quiet_voice {
+            assert_eq!(normalize_suffix(result.text), clean);
+        }
+    }
+}
+
+// A low-frequency motor and its harmonic plus filtered airflow, with periodic speed changes.
+fn add_modulated_fan(audio: &mut [f32]) {
+    let mut state = 127u32;
+    let mut recent = [0.0; 20];
+    let mut fan = Vec::with_capacity(audio.len());
+    for i in 0..audio.len() {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let white = ((state >> 16) as f32 / 32768.0 - 1.0) * 3.0_f32.sqrt();
+        recent[i % 20] = white;
+        let phase = std::f32::consts::TAU * i as f32 / SAMPLE_RATE as f32;
+        let motor = (83.0 * phase).sin() + 0.3 * (166.0 * phase).sin();
+        let airflow = recent.iter().sum::<f32>() / 20.0;
+        let envelope = 0.15 + 0.85 * (0.5 + 0.5 * (0.76 * phase).sin()).powf(1.8);
+        fan.push((0.45 * motor + 1.2 * airflow + 0.09 * white) * envelope);
+    }
+    let peak = fan
+        .iter()
+        .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+    for (sample, noise) in audio.iter_mut().zip(fan) {
+        *sample += noise * 0.01 / peak;
+    }
 }
