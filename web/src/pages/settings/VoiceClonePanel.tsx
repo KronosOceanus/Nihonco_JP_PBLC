@@ -1,3 +1,4 @@
+import { providerDraftKey } from "./providerDraftKey";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { commands, type ClonedVoiceDto, type LlmConfig_Serialize, type TtsConfig_Serialize, type VoiceCloneSampleDto } from "../../bindings";
 import { errorMessage } from "../../errors";
@@ -23,7 +24,7 @@ export function cloneConnectionError(baseUrl: string, apiKey: string) {
   if (!host.endsWith(".maas.aliyuncs.com") && host !== "dashscope.aliyuncs.com" && host !== "dashscope-intl.aliyuncs.com") {
     return "请填写有效的百炼通用地址或业务空间通用地址。";
   }
-  if (!apiKey.trim()) return "请先填写百炼 API Key。语音服务密钥留空时沿用主对话密钥。";
+  if (!apiKey.trim()) return "请先填写百炼 API Key。仅同站可沿用主对话密钥。";
   return "";
 }
 
@@ -76,7 +77,7 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   const capture = useRef<Recording | null>(null);
 
   const effectiveUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl.trim();
-  const effectiveKey = tts.cloudApiKey?.trim() || llm.apiKey.trim();
+  const effectiveKey = providerDraftKey(llm, tts.cloudBaseUrl, tts.cloudApiKey);
   const connectionError = cloneConnectionError(effectiveUrl, effectiveKey);
   const localDisabled = busy || !!capturePhase;
   const disabled = localDisabled || !!connectionError;
@@ -231,7 +232,7 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   function refresh() {
     if (connectionError) return;
     return run("正在读取复刻音色…", async (isCurrent) => {
-      const list = await commands.listClonedVoices(effectiveUrl, effectiveKey, targetModel || null);
+      const list = await commands.listClonedVoices(effectiveUrl, tts.cloudApiKey ?? null, targetModel || null);
       if (isCurrent()) {
         setVoices(list);
         setConfirmDelete(undefined);
@@ -243,7 +244,7 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   function create() {
     if (connectionError || !sample || !validPrefix || !targetModel) return;
     return run("正在上传录音并复刻音色…", async (isCurrent) => {
-      const voice = await commands.createClonedVoice(effectiveUrl, effectiveKey, sample.path, preferredName, targetModel);
+      const voice = await commands.createClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, sample.path, preferredName, targetModel);
       if (isCurrent()) {
         setVoices((current) => [voice, ...(current ?? []).filter(({ voiceId }) => voiceId !== voice.voiceId)]);
         setStatus(`已创建音色 ${voice.voiceId}`);
@@ -291,7 +292,7 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     if (connectionError) return;
     setConfirmDelete(undefined);
     return run("正在删除音色…", async (isCurrent) => {
-      await commands.deleteClonedVoice(effectiveUrl, effectiveKey, voiceId, targetModel ?? null);
+      await commands.deleteClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, voiceId, targetModel ?? null);
       if (isCurrent()) {
         setVoices((current) => current?.filter((voice) => voice.voiceId !== voiceId));
         setStatus(`已删除音色 ${voiceId}`);

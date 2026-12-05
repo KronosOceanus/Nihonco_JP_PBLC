@@ -79,25 +79,7 @@ pub async fn preview_tts(
             .unwrap_or(PREVIEW_SAMPLE_JP)
             .to_string();
         match tts.mode {
-            TtsProviderMode::CloudAi => {
-                let engine = crate::runtime::open_cloud_tts(&tts, &state.core.get_config()?.llm)?;
-                let wav = engine.synthesize(&TtsRequest {
-                    text,
-                    speaker_id: 0,
-                    speed_scale: Some(tts.speed_scale),
-                    cloud_pitch_scale: Some(tts.cloud_pitch_scale),
-                    pitch_scale: None,
-                    intonation_scale: None,
-                    volume_scale: None,
-                    emotion_hint: Some(
-                        "Speak Japanese in a warm, cheerful, conversational tone.".into(),
-                    ),
-                    voice_override: tts.cloud_voice,
-                    expected_ruby: None,
-                    use_cache: false,
-                })?;
-                Ok(encode_base64(&wav))
-            }
+            TtsProviderMode::CloudAi => preview_cloud_tts(&tts, &state.core.get_config()?.llm, text),
             TtsProviderMode::ExternalHttp => {
                 let url = tts.external_url.as_deref().unwrap_or_default();
                 let engine = crate::runtime::open_external_tts(url)?;
@@ -142,6 +124,26 @@ pub async fn preview_tts(
         }
     })
     .await
+}
+
+pub(crate) fn preview_cloud_tts(tts: &TtsConfig, llm: &nihonco_core::dto::LlmConfig, text: String) -> CoreResult<String> {
+    let engine = crate::runtime::open_cloud_tts(tts, llm)?;
+    let wav = engine.synthesize(&TtsRequest {
+        text,
+        speaker_id: 0,
+        speed_scale: Some(tts.speed_scale),
+        cloud_pitch_scale: Some(tts.cloud_pitch_scale),
+        pitch_scale: None,
+        intonation_scale: None,
+        volume_scale: None,
+        emotion_hint: Some(
+            "Speak Japanese in a warm, cheerful, conversational tone.".into(),
+        ),
+        voice_override: tts.cloud_voice.clone(),
+        expected_ruby: None,
+        use_cache: false,
+    })?;
+    Ok(encode_base64(&wav))
 }
 
 #[tauri::command]

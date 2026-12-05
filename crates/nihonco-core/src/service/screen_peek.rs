@@ -37,20 +37,11 @@ impl CoreService {
         }
         let cfg = self.get_config()?;
         let mut vision = cfg.llm.clone();
-        vision.base_url = cfg
-            .screen_peek
-            .vision_base_url
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(&cfg.llm.base_url)
-            .to_owned();
-        vision.api_key = cfg
-            .screen_peek
-            .vision_api_key
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(&cfg.llm.api_key)
-            .to_owned();
+        let (address, key) = cfg.llm.provider_connection(
+            cfg.screen_peek.vision_base_url.as_deref(), cfg.screen_peek.vision_api_key.as_deref(),
+        );
+        vision.base_url = address.to_owned();
+        vision.api_key = key.to_owned();
         vision.model = cfg
             .screen_peek
             .vision_model

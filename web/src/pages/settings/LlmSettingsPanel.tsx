@@ -1,3 +1,4 @@
+import { providerDraftKey } from "./providerDraftKey";
 import type { Dispatch, FormEvent, RefObject, SetStateAction } from "react";
 import type { ReasoningEffort } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
@@ -36,7 +37,7 @@ export function LlmSettingsPanel({ draft, setDraft, disabled, models, apiKeyInpu
         <label className="grid gap-1">
           服务地址（Base URL）
           <input className={fieldStyle} type="url" required spellCheck={false}
-            value={draft.baseUrl} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} />
+            value={draft.baseUrl} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value, apiKey: providerDraftKey(draft, event.target.value, null) })} />
         </label>
         <div className="flex flex-wrap items-end gap-2">
           <label className="grid min-w-0 flex-1 gap-1">

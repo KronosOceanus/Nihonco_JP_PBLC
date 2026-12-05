@@ -158,6 +158,12 @@ impl CoreService {
     }
 
     pub fn list_provider_models(&self, req: &ListModelsRequest) -> CoreResult<ListModelsResponse> {
-        client::list_provider_models(req)
+        let mut req = req.clone();
+        if req.kind != crate::dto::ProviderModelKind::Chat {
+            let main = self.get_config()?.llm;
+            let (address, key) = main.provider_connection(Some(&req.base_url), Some(&req.api_key));
+            (req.base_url, req.api_key) = (address.to_owned(), key.to_owned());
+        }
+        client::list_provider_models(&req)
     }
 }

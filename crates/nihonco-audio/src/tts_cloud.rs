@@ -200,7 +200,7 @@ impl CloudAiTtsEngine {
 
         let dashscope_mode = is_dashscope_tts(&parsed, &model);
 
-        let mut builder = Client::builder().timeout(config.timeout);
+        let mut builder = Client::builder().timeout(config.timeout).redirect(reqwest::redirect::Policy::none());
         if is_loopback(&parsed) {
             builder = builder.no_proxy();
         }

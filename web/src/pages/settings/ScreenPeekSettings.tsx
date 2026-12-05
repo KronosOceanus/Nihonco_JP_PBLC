@@ -20,7 +20,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
   const patch = (next: Partial<ScreenPeekConfig_Serialize>) => setDraft((previous) => ({ ...previous, ...next }));
 
   const models = useProviderModels("vision", reuseLlm ? "" : draft.visionBaseUrl?.trim() || llm.baseUrl,
-    reuseLlm ? "" : draft.visionApiKey?.trim() || llm.apiKey, llm.timeoutSecs,
+    reuseLlm ? "" : draft.visionApiKey?.trim() || "", llm.timeoutSecs,
     (visionBaseUrl) => patch({ visionBaseUrl }));
 
   function addKeyword() {
@@ -104,7 +104,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
               <p className="pl-5">如果主对话模型支持看图，此处完全无需填写。</p>
             </div>
             {!reuseLlm && <>
-              <p className="text-slate-600 sm:col-span-2">地址、密钥或模型留空时会沿用对应的主对话设置。</p>
+              <p className="text-slate-600 sm:col-span-2">地址或模型留空时沿用主对话设置。仅同站可沿用主密钥，跨站请填写专用密钥。</p>
               <label className="grid gap-1">
                 视觉服务地址（Base URL）
                 <input className={fieldStyle} type="url" pattern="https?://.+" spellCheck={false}

@@ -1,3 +1,4 @@
+import { providerDraftKey } from "./providerDraftKey";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -107,7 +108,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const cloudTts = cloning && unselectedClone ? { ...tts, ...unselectedClone } : tts;
   const externalUrl = tts.externalUrl?.trim() ?? "";
   const cloudBaseUrl = cloudTts.cloudBaseUrl?.trim() || llm.baseUrl;
-  const cloudApiKey = cloudTts.cloudApiKey?.trim() || llm.apiKey;
+  const cloudApiKey = providerDraftKey(llm, cloudTts.cloudBaseUrl, cloudTts.cloudApiKey);
   const clonePreviewBlocked = cloning && (!cloudTts.cloudVoice || !!cloneConnectionError(cloudBaseUrl, cloudApiKey));
   const cloudModel = tts.cloudModel?.trim().toLowerCase() ?? "";
   const qwenAudio = cloudModel.startsWith("qwen-audio-3.");
@@ -117,7 +118,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const qwenVoices = qwenAudio ? qwenAudioVoices : cosyVoice ? cosyVoiceJaVoices : qwenTtsVoices;
   const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloning ? "" : cloudBaseUrl,
-    cloning ? "" : cloudApiKey, llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
+    cloning ? "" : cloudTts.cloudApiKey ?? "", llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }));
 
   function changeCloudVoiceMode(mode: CloudVoiceMode) {
     if (mode === cloudVoiceMode) return;
@@ -497,7 +498,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           <div className="flex items-end gap-2">
             <label className="grid min-w-0 flex-1 gap-1">
               云端语音服务密钥（API Key）
-              <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="留空沿用主对话设置"
+              <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="仅同站可沿用主密钥"
                 value={cloudTts.cloudApiKey ?? ""} onChange={(event) => changeCloudVoice({ cloudApiKey: event.target.value })} />
             </label>
             <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>

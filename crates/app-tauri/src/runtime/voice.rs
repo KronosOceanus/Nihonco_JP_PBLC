@@ -200,10 +200,8 @@ impl AppState {
                     || current.cloud_api_key != next.cloud_api_key
                     || current.cloud_model != next.cloud_model
                     || current.cloud_voice != next.cloud_voice
-                    || (uses_llm_setting(&next.cloud_base_url)
-                        && previous.llm.base_url != llm.base_url)
-                    || (uses_llm_setting(&next.cloud_api_key)
-                        && previous.llm.api_key != llm.api_key) =>
+                    || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
+                        != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
             {
                 Arc::new(open_cloud_tts(next, llm)?)
             }
@@ -254,10 +252,8 @@ impl AppState {
                     || current.cloud_base_url != next.cloud_base_url
                     || current.cloud_api_key != next.cloud_api_key
                     || current.cloud_model != next.cloud_model
-                    || (uses_llm_setting(&next.cloud_base_url)
-                        && previous.llm.base_url != llm.base_url)
-                    || (uses_llm_setting(&next.cloud_api_key)
-                        && previous.llm.api_key != llm.api_key) =>
+                    || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
+                        != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
             {
                 Arc::new(super::open_cloud_asr(next, llm)?)
             }
@@ -292,10 +288,6 @@ impl AppState {
         };
         Ok(Some(engine))
     }
-}
-
-fn uses_llm_setting(value: &Option<String>) -> bool {
-    value.as_deref().is_none_or(|value| value.trim().is_empty())
 }
 
 pub(super) fn open_whisper(
@@ -394,18 +386,9 @@ impl AsrEngine for UnavailableAsr {
 }
 
 pub fn open_cloud_asr(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<CloudAiAsrEngine> {
-    let base_url = asr
-        .cloud_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&llm.base_url);
-    let api_key = asr
-        .cloud_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&llm.api_key);
+    let (base_url, api_key) = llm.provider_connection(
+        asr.cloud_base_url.as_deref(), asr.cloud_api_key.as_deref(),
+    );
     CloudAiAsrEngine::new(CloudAiAsrConfig::new(
         base_url,
         api_key,
@@ -474,18 +457,9 @@ pub fn open_external_tts(url: &str) -> CoreResult<ExternalHttpTtsEngine> {
 }
 
 pub fn open_cloud_tts(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<CloudAiTtsEngine> {
-    let base_url = tts
-        .cloud_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&llm.base_url);
-    let api_key = tts
-        .cloud_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&llm.api_key);
+    let (base_url, api_key) = llm.provider_connection(
+        tts.cloud_base_url.as_deref(), tts.cloud_api_key.as_deref(),
+    );
     CloudAiTtsEngine::new(CloudAiTtsConfig::new(
         base_url,
         api_key,

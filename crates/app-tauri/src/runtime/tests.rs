@@ -956,3 +956,5 @@ fn memory_scope_updates_and_persists_only_the_auto_extract_flag() {
     let on_disk = config::load(&state.config_path).unwrap();
     assert_eq!(serde_json::to_value(on_disk).unwrap(), expected);
 }
+
+mod outbound;

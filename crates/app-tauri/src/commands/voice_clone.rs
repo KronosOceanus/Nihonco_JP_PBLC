@@ -100,16 +100,7 @@ fn voice_clone_client(
     cloud_api_key: Option<String>,
 ) -> CoreResult<VoiceCloneClient> {
     let llm = app.state::<AppState>().core.get_config()?.llm;
-    let base_url = cloud_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .unwrap_or(&llm.base_url);
-    let api_key = cloud_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .unwrap_or(&llm.api_key);
+    let (base_url, api_key) = llm.provider_connection(cloud_base_url.as_deref(), cloud_api_key.as_deref());
     VoiceCloneClient::new(base_url, api_key)
 }
 
