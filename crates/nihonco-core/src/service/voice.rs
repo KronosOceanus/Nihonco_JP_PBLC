@@ -13,7 +13,19 @@ use crate::jp::{lang_guard::looks_chinese, reading_assist};
 use crate::traits::{AsrEngine, Tokenizer, TtsEngine};
 use crate::voice_director;
 
+pub(super) struct AsrRoute {
+    pub(super) version: u64,
+    pub(super) engine: Arc<dyn AsrEngine>,
+}
+
 impl CoreService {
+    pub fn asr_route_version(&self) -> CoreResult<u64> {
+        self.asr
+            .read()
+            .map(|route| route.version)
+            .map_err(|e| CoreError::Asr(e.to_string()))
+    }
+
     pub fn set_tts_engine(&self, engine: Arc<dyn TtsEngine>) -> CoreResult<()> {
         let mut guard = self
             .tts
@@ -28,7 +40,8 @@ impl CoreService {
             .asr
             .write()
             .map_err(|e| CoreError::Audio(e.to_string()))?;
-        *guard = engine;
+        guard.version = guard.version.wrapping_add(1);
+        guard.engine = engine;
         Ok(())
     }
 
@@ -111,6 +124,22 @@ impl CoreService {
     }
 
     pub fn transcribe_asr(&self, req: &AsrTranscribeRequest) -> CoreResult<AsrResult> {
+        self.transcribe_on_route(req, None)
+    }
+
+    pub fn transcribe_recording(
+        &self,
+        req: &AsrTranscribeRequest,
+        recorded_version: u64,
+    ) -> CoreResult<AsrResult> {
+        self.transcribe_on_route(req, Some(recorded_version))
+    }
+
+    fn transcribe_on_route(
+        &self,
+        req: &AsrTranscribeRequest,
+        recorded_version: Option<u64>,
+    ) -> CoreResult<AsrResult> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(req.wav_base64.trim())
             .map_err(|e| CoreError::InvalidInput(format!("invalid base64 audio: {e}")))?;
@@ -127,11 +156,15 @@ impl CoreService {
             AsrStudyMode::None => {}
         }
 
-        let mut result = self
-            .asr
-            .read()
-            .map_err(|e| CoreError::Asr(e.to_string()))?
-            .transcribe(&pcm_16k, &effective_opts)?;
+        let mut result = {
+            let route = self.asr.read().map_err(|e| CoreError::Asr(e.to_string()))?;
+            if recorded_version.is_some_and(|version| version != route.version) {
+                return Err(CoreError::InvalidInput(
+                    "识别服务已更改，本段录音已丢弃，请重新录音。".into(),
+                ));
+            }
+            route.engine.transcribe(&pcm_16k, &effective_opts)?
+        };
 
         if effective_opts.study_mode == AsrStudyMode::JpKana {
             let trimmed = result.text.trim();

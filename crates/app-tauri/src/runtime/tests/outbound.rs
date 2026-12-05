@@ -120,3 +120,102 @@ fn clone_origin_credentials() {
         nihonco_audio::voice_clone::VoiceCloneClient::new(&llm.base_url, &llm.api_key).is_err()
     );
 }
+
+#[test]
+fn recording_route_requests() {
+    use nihonco_audio::mic::{CapturedAudio, NativeMicStatus};
+    use nihonco_core::dto::{AsrBackendInfo, AsrProviderMode, AsrResult};
+    struct Local(Arc<AtomicU32>);
+    impl AsrEngine for Local {
+        fn active_backend(&self) -> AsrBackendInfo {
+            MockAsrEngine.active_backend()
+        }
+        fn transcribe(&self, pcm: &[f32], options: &AsrOptions) -> CoreResult<AsrResult> {
+            assert_eq!(pcm.len(), 320);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            MockAsrEngine.transcribe(pcm, options)
+        }
+    }
+    for case in [
+        "local-cloud",
+        "cloud-cloud",
+        "away-back",
+        "cancel",
+        "local",
+        "cloud",
+    ] {
+        let dir = TestDir::new();
+        let state = app_state(&dir.0);
+        let calls = Arc::new(AtomicU32::new(0));
+        state
+            .core
+            .set_asr_engine(Arc::new(Local(calls.clone())))
+            .unwrap();
+        let a = Receiver::new();
+        let b = Receiver::new();
+        let switch = |receiver: &Receiver| {
+            state
+                .write_config(|cfg| {
+                    cfg.asr.provider_mode = AsrProviderMode::CloudAi;
+                    cfg.asr.cloud_base_url = Some(receiver.address.clone());
+                    cfg.asr.cloud_api_key = Some("synthetic-dedicated".into());
+                    Ok(())
+                })
+                .unwrap();
+        };
+        if !matches!(case, "local-cloud" | "local") {
+            switch(&a);
+        }
+        state.recording.start(&state.core, || Ok(())).unwrap();
+        match case {
+            "local-cloud" | "cloud-cloud" => switch(&b),
+            "away-back" => {
+                switch(&b);
+                switch(&a);
+            }
+            "cancel" => state.recording.cancel(|| Ok(())).unwrap(),
+            _ => {}
+        }
+        let submit = || {
+            state
+                .recording
+                .submit(&state.core, AsrOptions::default(), || {
+                    Ok((
+                        CapturedAudio {
+                            pcm_16k: vec![0.125; 320],
+                            duration_ms: 20,
+                        },
+                        NativeMicStatus {
+                            device_name: None,
+                            is_bluetooth: false,
+                            effective_mode: MicKeepAliveMode::AlwaysOn,
+                            stream_open: false,
+                            recording: false,
+                        },
+                    ))
+                })
+        };
+        let result = submit();
+        if matches!(case, "local" | "cloud") {
+            assert_eq!(result.unwrap().duration_ms, 20);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("重新录音"), "{case} {error}");
+        }
+        assert!(submit().is_err(), "consumed segment submitted twice");
+        let hits_a = a.finish();
+        let hits_b = b.finish();
+        let local = calls.load(Ordering::Relaxed);
+        assert_eq!(local, u32::from(case == "local"));
+        assert_eq!(hits_a.len(), usize::from(case == "cloud"));
+        assert!(hits_a
+            .iter()
+            .all(|(p, k)| p.ends_with("/audio/transcriptions") && k == "dedicated"));
+        assert!(hits_b.is_empty());
+        println!(
+            "segment {case}: local={local} A={} B={}",
+            hits_a.len(),
+            hits_b.len()
+        );
+    }
+}

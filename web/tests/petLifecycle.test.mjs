@@ -225,3 +225,40 @@ for (const auto of [false, true]) {
     assert.deepEqual(audio, []);
   });
 }
+
+test('a submitted conversation recording forwards one transcript and its duration', async t => {
+  const { mock, recording, writes } = fixture(t);
+  mock('startMicRecording', async () => {});
+  let transcriptions = 0;
+  mock('stopMicAndTranscribe', async opts => {
+    assert.equal(opts.studyMode, 'none');
+    transcriptions++;
+    return { asr: { backend: { kind: 'cloud' }, text: 'こんにちは。' }, durationMs: 120 };
+  });
+  const chats = [];
+  mock('runChatTurn', async req => {
+    chats.push(req);
+    return { replyJp: 'はい。', speechText: 'はい。', ruby: [] };
+  });
+  await recording.startRecording();
+  await recording.finishRecording();
+  assert.equal(transcriptions, 1);
+  assert.deepEqual(chats, [{ mode: 'explain', userText: 'こんにちは。', audioDurationMs: 120 }]);
+  assert.equal(writes.at(-1).response.replyJp, 'はい。');
+});
+
+for (const study of [false, true]) {
+  test(`route change during ${study ? 'study' : 'conversation'} recording asks for a retake`, async t => {
+    const errors = [], chats = [];
+    const { mock, recording } = fixture(t, { studyMode: study ? 'vocab' : undefined,
+      canRecordStudy: true, setError: text => { if (text) errors.push(text); } });
+    mock('startMicRecording', async () => {});
+    mock('stopMicAndTranscribe', async () => { throw new Error('识别服务已更改，本段录音已丢弃，请重新录音。'); });
+    mock('runChatTurn', async req => { chats.push(req); });
+    await recording.startRecording(study ? { voiceMode: 'jpKana', resolve: assert.fail, reject: err => errors.push(err.message) } : undefined);
+    await recording.finishRecording();
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /重新录音/);
+    assert.deepEqual(chats, []);
+  });
+}

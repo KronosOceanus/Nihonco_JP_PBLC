@@ -55,6 +55,7 @@ fn app_state(dir: &Path) -> AppState {
         )),
         store,
         mic: Arc::new(NativeMicRecorder::new(cfg.mic)),
+        recording: Arc::default(),
         mic_warming_up: Arc::new(AtomicBool::new(false)),
         memory_scheduler: Arc::default(),
         database_writes: RwLock::new(()),

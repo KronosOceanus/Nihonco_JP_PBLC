@@ -1,4 +1,4 @@
-use nihonco_audio::mic::{NativeMicStatus, ASR_SAMPLE_RATE};
+use nihonco_audio::mic::{CapturedAudio, NativeMicStatus, ASR_SAMPLE_RATE};
 use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
     AsrOptions, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan, SpeakerInfo,
@@ -79,7 +79,9 @@ pub async fn preview_tts(
             .unwrap_or(PREVIEW_SAMPLE_JP)
             .to_string();
         match tts.mode {
-            TtsProviderMode::CloudAi => preview_cloud_tts(&tts, &state.core.get_config()?.llm, text),
+            TtsProviderMode::CloudAi => {
+                preview_cloud_tts(&tts, &state.core.get_config()?.llm, text)
+            }
             TtsProviderMode::ExternalHttp => {
                 let url = tts.external_url.as_deref().unwrap_or_default();
                 let engine = crate::runtime::open_external_tts(url)?;
@@ -126,7 +128,11 @@ pub async fn preview_tts(
     .await
 }
 
-pub(crate) fn preview_cloud_tts(tts: &TtsConfig, llm: &nihonco_core::dto::LlmConfig, text: String) -> CoreResult<String> {
+pub(crate) fn preview_cloud_tts(
+    tts: &TtsConfig,
+    llm: &nihonco_core::dto::LlmConfig,
+    text: String,
+) -> CoreResult<String> {
     let engine = crate::runtime::open_cloud_tts(tts, llm)?;
     let wav = engine.synthesize(&TtsRequest {
         text,
@@ -136,9 +142,7 @@ pub(crate) fn preview_cloud_tts(tts: &TtsConfig, llm: &nihonco_core::dto::LlmCon
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
-        emotion_hint: Some(
-            "Speak Japanese in a warm, cheerful, conversational tone.".into(),
-        ),
+        emotion_hint: Some("Speak Japanese in a warm, cheerful, conversational tone.".into()),
         voice_override: tts.cloud_voice.clone(),
         expected_ruby: None,
         use_cache: false,
@@ -188,6 +192,59 @@ pub async fn get_mic_status(state: State<'_, AppState>) -> Result<MicStatusDto, 
     .await
 }
 
+/// Serialize the native capture transition and its route token, including concurrent IPC callers.
+#[derive(Default)]
+pub(crate) struct MicSegment(std::sync::Mutex<Option<u64>>);
+
+impl MicSegment {
+    pub(crate) fn start<T>(
+        &self,
+        core: &nihonco_core::CoreService,
+        start: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let mut segment = self.0.lock().map_err(|e| CoreError::Audio(e.to_string()))?;
+        let version = core.asr_route_version()?;
+        let status = start()?;
+        *segment = Some(version);
+        Ok(status)
+    }
+
+    // Both stop and cancel consume the token, even when the recorder rejects the captured samples.
+    fn end<T>(&self, finish: impl FnOnce() -> CoreResult<T>) -> CoreResult<(T, Option<u64>)> {
+        let mut segment = self.0.lock().map_err(|e| CoreError::Audio(e.to_string()))?;
+        let version = segment.take();
+        Ok((finish()?, version))
+    }
+
+    pub(crate) fn cancel<T>(&self, cancel: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
+        self.end(cancel).map(|(status, _)| status)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        core: &nihonco_core::CoreService,
+        options: AsrOptions,
+        stop: impl FnOnce() -> CoreResult<(CapturedAudio, NativeMicStatus)>,
+    ) -> CoreResult<MicTranscribeResult> {
+        let ((captured, status), version) = self.end(stop)?;
+        let version =
+            version.ok_or_else(|| CoreError::InvalidInput("录音已取消，请重新录音。".into()))?;
+        let wav = encode_wav_pcm16(&captured.pcm_16k, ASR_SAMPLE_RATE);
+        let asr = core.transcribe_recording(
+            &AsrTranscribeRequest {
+                wav_base64: encode_base64(&wav),
+                options,
+            },
+            version,
+        )?;
+        Ok(MicTranscribeResult {
+            asr,
+            duration_ms: captured.duration_ms,
+            mic_status: mic_status_dto(status, false),
+        })
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
@@ -196,11 +253,15 @@ pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatus
     }
     let mic = state.mic.clone();
     let warming = state.mic_warming_up.clone();
+    let core = state.core.clone();
+    let recording = state.recording.clone();
     audio_worker(move || {
         if warming.load(std::sync::atomic::Ordering::Acquire) {
             return Err(CoreError::Audio("语音输入正在冷启动预热，请稍候…".into()));
         }
-        mic.start_recording().map(|s| mic_status_dto(s, false))
+        recording
+            .start(&core, || mic.start_recording())
+            .map(|s| mic_status_dto(s, false))
     })
     .await
 }
@@ -213,20 +274,8 @@ pub async fn stop_mic_and_transcribe(
 ) -> Result<MicTranscribeResult, ApiError> {
     let mic = state.mic.clone();
     let core = state.core.clone();
-    audio_worker(move || {
-        let (captured, status) = mic.stop_recording()?;
-        let wav = encode_wav_pcm16(&captured.pcm_16k, ASR_SAMPLE_RATE);
-        let asr = core.transcribe_asr(&AsrTranscribeRequest {
-            wav_base64: encode_base64(&wav),
-            options,
-        })?;
-        Ok(MicTranscribeResult {
-            asr,
-            duration_ms: captured.duration_ms,
-            mic_status: mic_status_dto(status, false),
-        })
-    })
-    .await
+    let recording = state.recording.clone();
+    audio_worker(move || recording.submit(&core, options, || mic.stop_recording())).await
 }
 
 #[tauri::command]
@@ -234,9 +283,11 @@ pub async fn stop_mic_and_transcribe(
 pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
     let mic = state.mic.clone();
     let warming = state.mic_warming_up.clone();
+    let recording = state.recording.clone();
     audio_worker(move || {
         let is_warming = warming.load(std::sync::atomic::Ordering::Acquire);
-        mic.cancel_recording()
+        recording
+            .cancel(|| mic.cancel_recording())
             .map(|s| mic_status_dto(s, is_warming))
     })
     .await

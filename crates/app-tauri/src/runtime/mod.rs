@@ -43,6 +43,7 @@ pub struct AppState {
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
     pub mic: Arc<NativeMicRecorder>,
+    pub(crate) recording: Arc<crate::commands::audio::MicSegment>,
     pub(crate) mic_warming_up: Arc<AtomicBool>,
     pub(crate) screen_peek: crate::screen_peek::ScreenPeekState,
     pub(crate) aivis: Arc<AivisRuntime>,
@@ -142,6 +143,7 @@ impl AppState {
 
         Ok(Self {
             mic,
+            recording: Arc::default(),
             mic_warming_up,
             screen_peek: Default::default(),
             aivis,
@@ -287,7 +289,7 @@ impl AppState {
         let invalidate_tts =
             tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
-        let config = self.core.update_config(next)?;
+        let config = self.core.update_config_with_asr(next, asr)?;
         if current.auto_extract_memory != config.auto_extract_memory {
             self.memory_scheduler.notify();
         }
@@ -296,9 +298,6 @@ impl AppState {
         }
         if invalidate_tts {
             self.invalidate_tts_cache();
-        }
-        if let Some(engine) = asr {
-            self.core.set_asr_engine(engine)?;
         }
         if current.network.http_proxy != config.network.http_proxy {
             self.aivis.set_http_proxy(config.network.http_proxy.clone());

@@ -54,7 +54,7 @@ fn now_ms() -> i64 {
 pub struct CoreService {
     config: RwLock<AppConfig>,
     tts: RwLock<Arc<dyn TtsEngine>>,
-    asr: RwLock<Arc<dyn AsrEngine>>,
+    asr: RwLock<voice::AsrRoute>,
     tokenizer: RwLock<Arc<dyn Tokenizer>>,
     store: Arc<dyn StudyStore>,
     data: RwLock<Option<Arc<StaticData>>>,
@@ -82,7 +82,7 @@ impl CoreService {
         Self {
             config: RwLock::new(config),
             tts: RwLock::new(tts),
-            asr: RwLock::new(asr),
+            asr: RwLock::new(voice::AsrRoute { version: 0, engine: asr }),
             tokenizer: RwLock::new(tokenizer),
             store,
             data: RwLock::new(None),
@@ -113,7 +113,7 @@ impl CoreService {
             .asr
             .read()
             .map_err(|e| CoreError::Asr(e.to_string()))?
-            .active_backend();
+            .engine.active_backend();
         let tts_engine_id = self
             .tts
             .read()
@@ -139,10 +139,17 @@ impl CoreService {
     }
 
     pub fn update_config(&self, next: AppConfig) -> CoreResult<AppConfig> {
+        self.update_config_with_asr(next, None)
+    }
+
+    pub fn update_config_with_asr(&self, next: AppConfig, asr: Option<Arc<dyn AsrEngine>>) -> CoreResult<AppConfig> {
         let mut guard = self
             .config
             .write()
             .map_err(|e| CoreError::Config(e.to_string()))?;
+        if let Some(engine) = asr {
+            self.set_asr_engine(engine)?;
+        }
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
         if guard.auto_extract_memory != next.auto_extract_memory {
             history.recent_memory_users.set_auto_enabled(next.auto_extract_memory);
