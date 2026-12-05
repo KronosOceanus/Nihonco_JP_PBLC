@@ -13,7 +13,7 @@ const dangerButton = "rounded-lg border border-red-300 bg-red-600 px-3 py-1 text
 
 function importLocation(path: string) {
   const action = /\.zip$/i.test(path) ? "已解压并保存" : "已保存";
-  return `${action}到 Nihonco 本地目录，可安心删除原下载文件。`;
+  return `${action}到 Nihonco 本地目录，请保留原包及工程原件。`;
 }
 
 export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropReport, refreshToken }: {
@@ -143,7 +143,7 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
             }}>下载 Live2D Cubism SDK for Web</a>
           </p>
           <p className="text-xs text-slate-700">
-            SDK 内含 <code>live2dcubismcore.min.js</code>，可直接拖入下载的 ZIP，或点击下方按钮导入。
+            SDK 内含 <code>live2dcubismcore.min.js</code>，请点击下方「安装 Cubism Core」并选择可信的官方 SDK。
           </p>
         </li>
         <li>
@@ -162,7 +162,7 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
         supportedHint="支持 Cubism SDK ZIP、live2dcubismcore.min.js，以及 Live2D 模型 ZIP、文件夹和 .model3.json。导入的模型副本会保存到 Nihonco 本地模型库。" />
       <div className="flex flex-wrap gap-2">
         <BrowseButton disabled={disabled} options={{ title: "选择 Cubism SDK ZIP 或 Core 脚本", filters: coreFilter }}
-          onSelect={importCore} onError={reportError}>导入 Cubism Core（ZIP / .js）</BrowseButton>
+          onSelect={importCore} onError={reportError}>安装 Cubism Core（ZIP / .js）</BrowseButton>
         <BrowseButton disabled={disabled} options={{ title: "选择模型 ZIP 或 .model3.json", filters: modelFilter }}
           onSelect={importModel} onError={reportError}>导入 Live2D 模型（ZIP / JSON）</BrowseButton>
         <BrowseButton disabled={disabled} options={{ title: "选择 Live2D 模型文件夹", directory: true }}

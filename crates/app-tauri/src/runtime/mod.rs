@@ -31,7 +31,7 @@ pub use voice::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 use assets::{install_ipadic_archive, managed_ipadic_dir};
 #[cfg(test)]

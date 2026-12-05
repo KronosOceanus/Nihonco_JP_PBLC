@@ -281,7 +281,7 @@ export function SettingsPage() {
         await Promise.all([
           report.updatedLive2d && refreshAvatar(),
           // The resource refresh also refreshes engine health.
-          (report.reloadedTts || report.reloadedAsr) && refreshResources.current(),
+          report.items.some(item => item.ok && (item.kind === "whisperModel" || item.kind === "voicevoxVvm")) && refreshResources.current(),
         ]);
       } catch (failure) {
         if (active) setDropError(`拖拽导入失败 · ${errorMessage(failure)}`);

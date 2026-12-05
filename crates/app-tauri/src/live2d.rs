@@ -21,6 +21,7 @@ pub struct Live2dLibrary {
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub source_entry: PathBuf,
     pub path: PathBuf,
 }
 
@@ -228,6 +229,7 @@ impl Live2dLibrary {
                 committed_models.push(Model {
                     id,
                     name,
+                    source_entry: rel_model,
                     path: target.join("files").join(file_name),
                 });
             }
@@ -340,6 +342,7 @@ fn read_model(root: &Path, id: &str) -> CoreResult<Model> {
     }
     Ok(Model {
         id: id.to_owned(),
+        source_entry: relative,
         name,
         path,
     })
@@ -393,11 +396,18 @@ fn commit_single_stage(root: &Path, stage: Stage, model: PathBuf) -> CoreResult<
     Ok(Model {
         id,
         name,
-        path: target.join("files").join(model),
+        path: target.join("files").join(&model),
+        source_entry: model,
     })
 }
 
 fn is_skipped_authoring_entry(path: &Path) -> bool {
+    if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(CORE_JS))
+    {
+        return true;
+    }
     if path.components().any(|c| {
         c.as_os_str()
             .to_str()
@@ -405,11 +415,13 @@ fn is_skipped_authoring_entry(path: &Path) -> bool {
     }) {
         return true;
     }
-    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("cmo3")
-            || ext.eq_ignore_ascii_case("can3")
-            || ext.eq_ignore_ascii_case("cmp3")
-    })
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("cmo3")
+                || ext.eq_ignore_ascii_case("can3")
+                || ext.eq_ignore_ascii_case("cmp3")
+        })
 }
 
 fn extract_model_zip(source: &Path, destination: &Path) -> CoreResult<Vec<PathBuf>> {
@@ -467,7 +479,7 @@ fn relative_path(path: &str) -> CoreResult<PathBuf> {
     Ok(result)
 }
 
-fn safe_segment(part: &str) -> bool {
+pub(crate) fn safe_segment(part: &str) -> bool {
     if part.is_empty()
         || part.ends_with([' ', '.'])
         || part.chars().any(|ch| {
@@ -593,7 +605,7 @@ fn metadata_if_present(path: &Path) -> CoreResult<Option<Metadata>> {
     }
 }
 
-fn regular_metadata(path: &Path) -> CoreResult<Metadata> {
+pub(crate) fn regular_metadata(path: &Path) -> CoreResult<Metadata> {
     metadata_if_present(path)?
         .ok_or_else(|| invalid(format!("找不到 Live2D 路径：{}", path.display())))
 }

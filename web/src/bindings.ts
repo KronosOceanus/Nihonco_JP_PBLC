@@ -640,6 +640,7 @@ export type DroppedImportItem_Deserialize = {
 	label: string,
 	targetPath?: string | null,
 	ok: boolean,
+	skipped?: boolean,
 	message: string,
 };
 
@@ -649,6 +650,7 @@ export type DroppedImportItem_Serialize = {
 	label: string,
 	targetPath: string | null,
 	ok: boolean,
+	skipped: boolean,
 	message: string,
 };
 
@@ -658,6 +660,7 @@ export type DroppedImportReport_Deserialize = {
 	items: DroppedImportItem_Deserialize[],
 	importedCount: number,
 	failedCount: number,
+	skippedCount?: number,
 	reloadedTts: boolean,
 	reloadedAsr: boolean,
 	updatedLive2d: boolean,
@@ -667,12 +670,13 @@ export type DroppedImportReport_Serialize = {
 	items: DroppedImportItem_Serialize[],
 	importedCount: number,
 	failedCount: number,
+	skippedCount: number,
 	reloadedTts: boolean,
 	reloadedAsr: boolean,
 	updatedLive2d: boolean,
 };
 
-export type DroppedResourceKind = "live2dCore" | "live2dModel" | "whisperModel" | "voicevoxVvm" | "unknown";
+export type DroppedResourceKind = "live2dCore" | "live2dModel" | "whisperModel" | "voicevoxVvm" | "authoringFile" | "unknown";
 
 /**  Optional AI-assisted furigana and TTS reading/pausing accuracy mode. */
 export type JpReadingAssistMode = 

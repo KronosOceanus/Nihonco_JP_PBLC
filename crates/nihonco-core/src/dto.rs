@@ -1680,6 +1680,7 @@ pub enum DroppedResourceKind {
     Live2dModel,
     WhisperModel,
     VoicevoxVvm,
+    AuthoringFile,
     Unknown,
 }
 
@@ -1693,6 +1694,8 @@ pub struct DroppedImportItem {
     #[serde(default)]
     pub target_path: Option<String>,
     pub ok: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub message: String,
 }
 
@@ -1703,6 +1706,8 @@ pub struct DroppedImportReport {
     pub items: Vec<DroppedImportItem>,
     pub imported_count: u32,
     pub failed_count: u32,
+    #[serde(default)]
+    pub skipped_count: u32,
     pub reloaded_tts: bool,
     pub reloaded_asr: bool,
     pub updated_live2d: bool,

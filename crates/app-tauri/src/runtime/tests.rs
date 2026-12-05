@@ -42,7 +42,7 @@ impl Drop for TestDir {
     }
 }
 
-fn app_state(dir: &Path) -> AppState {
+pub(crate) fn app_state(dir: &Path) -> AppState {
     let cfg = AppConfig::default();
     let store = Arc::new(SqliteStudyStore::open(dir.join("nihonco.db")).unwrap());
     AppState {
