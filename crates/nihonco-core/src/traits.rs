@@ -1,6 +1,7 @@
 use crate::dto::{
     AsrBackendInfo, AsrOptions, AsrResult, ChatSessionSummary, LogEntry, MemoryEpisode,
-    MemoryProfile, PatternEntry, RubySpan, SpeakerInfo, Token, TtsRequest, WordProgress,
+    MemoryEpisodePage, MemoryProfile, PatternEntry, RubySpan, SpeakerInfo, Token, TtsRequest,
+    WordProgress,
 };
 use crate::error::CoreResult;
 
@@ -52,10 +53,17 @@ pub trait StudyStore: Send + Sync {
     fn upsert_pattern(&self, entry: &PatternEntry) -> CoreResult<()>;
     fn get_memory_profile(&self) -> CoreResult<MemoryProfile>;
     fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()>;
+    /// Save a user edit only if its revision still matches the current profile.
+    fn save_memory_profile_if_current(
+        &self,
+        profile: &MemoryProfile,
+        expected_updated_at_ms: i64,
+    ) -> CoreResult<bool>;
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>>;
+    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage>;
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()>;
     /// Apply extraction changes together or roll them all back. A profile update is
-    /// conditional on its original value still matching; duplicate episodes are ignored.
+    /// conditional on its original value still matching; episodes are deduplicated and capped.
     fn commit_memory_extraction(
         &self,
         profile: Option<(&MemoryProfile, &MemoryProfile)>,

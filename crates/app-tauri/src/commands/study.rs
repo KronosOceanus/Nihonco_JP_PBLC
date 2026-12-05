@@ -71,8 +71,21 @@ pub async fn get_memory_profile(state: State<'_, AppState>) -> Result<MemoryProf
 
 #[tauri::command]
 #[specta::specta]
-pub async fn save_memory_profile(app: AppHandle, profile: MemoryProfile) -> Result<(), ApiError> {
-    database_worker(app, move |state| state.core.save_memory_profile(&profile)).await
+pub async fn save_memory_profile(
+    app: AppHandle,
+    profile: MemoryProfile,
+    expected_updated_at_ms: f64,
+) -> Result<(), ApiError> {
+    // Profile revisions travel over IPC as JavaScript numbers.
+    if expected_updated_at_ms.fract() != 0.0
+        || !(0.0..=9_007_199_254_740_991.0).contains(&expected_updated_at_ms)
+    {
+        return Err(CoreError::InvalidInput("invalid memory profile revision".into()).into());
+    }
+    database_worker(app, move |state| {
+        state.core.save_memory_profile_if_current(&profile, expected_updated_at_ms as i64)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -83,6 +96,23 @@ pub async fn list_memory_episodes(
 ) -> Result<Vec<MemoryEpisode>, ApiError> {
     let core = state.core.clone();
     study_worker(move || core.list_memory_episodes(limit)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_memory_episodes_page(
+    state: State<'_, AppState>,
+    limit: u32,
+    offset: u32,
+) -> Result<nihonco_core::dto::MemoryEpisodePage, ApiError> {
+    let core = state.core.clone();
+    study_worker(move || core.list_memory_episodes_page(limit, offset)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_memory_episode(app: AppHandle, id: String) -> Result<bool, ApiError> {
+    database_worker(app, move |state| state.core.delete_memory_episode(&id)).await
 }
 
 #[tauri::command]

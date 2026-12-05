@@ -325,7 +325,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode",
+    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -716,7 +716,7 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="pet-ui" page={page}>
-              {config && <PetUiSettings config={config} busy={saving} hideRevision={hideRevision} save={saveConfig} />}
+              {config && <PetUiSettings config={config} active={page === "pet-ui"} busy={saving} hideRevision={hideRevision} save={saveConfig} />}
               <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
             </SettingsSection>
 
@@ -744,7 +744,12 @@ export function SettingsPage() {
                 <StudyProgress active={page === "learning" && subtabs.learning === "progress"} importRevision={importRevision} />
               </div>
               <div data-subtab={subtabKey("learning", "memory")} hidden={subtabs.learning !== "memory"}>
-                <MemorySettings active={page === "learning" && subtabs.learning === "memory"} importRevision={importRevision} />
+                <MemorySettings active={page === "learning" && subtabs.learning === "memory"} importRevision={importRevision}
+                  autoExtractMemory={config?.autoExtractMemory} configSaving={saving}
+                  onAutoExtractChange={async (enabled, report) => {
+                    if (!config || saving) return;
+                    await saveConfig({ ...config, autoExtractMemory: enabled }, "memory", report);
+                  }} />
               </div>
             </SettingsSection>
 

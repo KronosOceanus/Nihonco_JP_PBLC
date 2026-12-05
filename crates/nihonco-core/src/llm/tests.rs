@@ -760,13 +760,18 @@ fn service_sends_only_recent_turns_and_read_only_memory_and_persists_conv_logs()
     profile.interests = vec!["趣味の映画".into()];
     profile.notes = vec!["読みやすい例文".into()];
     service.save_memory_profile(&profile).unwrap();
+    let recent_base_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 1_000;
     for i in 0..7 {
         store
             .append_memory_episode(&MemoryEpisode {
                 id: format!("episode-{i}"),
                 summary: format!("背景エピソード{i}"),
                 tags: Vec::new(),
-                created_at_ms: i,
+                created_at_ms: recent_base_ms + i,
             })
             .unwrap();
     }

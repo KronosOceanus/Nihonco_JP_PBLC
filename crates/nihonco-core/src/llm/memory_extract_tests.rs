@@ -614,6 +614,104 @@ fn case_07_inflight_auto_preserves_profile_edits_and_episode_deletion() {
 }
 
 #[test]
+fn case_08_old_episodes_page_and_delete_without_prompt_injection() {
+    let (base, server) = mock_http(vec![Reply::completion("うん。"), Reply::completion("うん。")]);
+    let (core, store) = service(base);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let day = 24 * 60 * 60 * 1_000;
+    for number in 1..=32 {
+        store
+            .append_memory_episode(&MemoryEpisode {
+                id: format!("episode-{number:02}"),
+                summary: format!("老经历标记-{number:02}"),
+                tags: Vec::new(),
+                created_at_ms: now - 91 * day - number,
+            })
+            .unwrap();
+    }
+    store
+        .append_memory_episode(&MemoryEpisode {
+            id: "recent".into(),
+            summary: "近期经历标记".into(),
+            tags: Vec::new(),
+            created_at_ms: now - 89 * day,
+        })
+        .unwrap();
+
+    chat(&core, AppMode::Chat, "你好呀");
+    let page = core.list_memory_episodes_page(30, 30).unwrap();
+    assert_eq!(page.total, 33);
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(page.items[0].id, "episode-30");
+    assert!(core.delete_memory_episode(&page.items[0].id).unwrap());
+    assert!(!core.delete_memory_episode(&page.items[0].id).unwrap());
+    let page = core.list_memory_episodes_page(30, 30).unwrap();
+    assert_eq!(page.total, 32);
+    assert_eq!(page.items[0].id, "episode-31");
+    assert!(core.delete_memory_episode("recent").unwrap());
+    chat(&core, AppMode::Chat, "今天好吗");
+
+    let requests = server.join().unwrap();
+    let first = requests[0].1["messages"][0]["content"].as_str().unwrap();
+    let after_delete = requests[1].1["messages"][0]["content"].as_str().unwrap();
+    assert!(first.contains("近期经历标记"));
+    assert!(!first.contains("老经历标记"));
+    assert!(!after_delete.contains("近期经历标记"));
+    assert!(!after_delete.contains("老经历标记"));
+}
+
+#[test]
+fn case_08_delete_invalidates_rephrased_inflight_episode() {
+    let (base, server) = mock_http(vec![Reply::completion("うん。")]);
+    let (core, store) = service(base);
+    set_auto(&core, true);
+    let deleted = MemoryEpisode {
+        id: "legacy-trip".into(),
+        summary: "周六和小林去了京都".into(),
+        tags: Vec::new(),
+        created_at_ms: 0,
+    };
+    store.append_memory_episode(&deleted).unwrap();
+    chat(&core, AppMode::Chat, "星期六跟小林去京都玩");
+    let reply = Reply::completion(r#"{"patches":[{"source_index":0,"op":"add","type":"episode","data":{"summary":"星期六跟小林去京都玩"},"confidence":0.99}]}"#);
+    let (snapshot, seen, release, extraction_server) =
+        gated_extraction(&core, MemoryExtractionKind::Auto, reply);
+    let task = thread::spawn(move || snapshot.generate());
+    seen.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(core.delete_memory_episode(&deleted.id).unwrap());
+    release.send(()).unwrap();
+    assert!(core.apply_memory_extraction(task.join().unwrap().unwrap()).unwrap());
+    assert_eq!(core.list_memory_episodes_page(1, 0).unwrap().total, 0);
+    extraction_server.join().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn case_08_stale_profile_draft_cannot_erase_extracted_interests() {
+    let (base, server) = mock_http(vec![Reply::completion("うん。"), patches_one()]);
+    let (core, _) = service(base);
+    let mut draft = core.get_memory_profile().unwrap();
+    draft.user_name = Some("小林".into());
+    chat(&core, AppMode::Chat, "映画が好きです。");
+    core.extract_memory_from_recent().unwrap();
+
+    let conflict = core.save_memory_profile_if_current(&draft, draft.updated_at_ms);
+    assert!(matches!(conflict, Err(crate::CoreError::MemoryProfileConflict)));
+    let mut latest = core.get_memory_profile().unwrap();
+    assert_eq!(latest.interests, ["映画"]);
+    latest.user_name = draft.user_name;
+    core.save_memory_profile_if_current(&latest, latest.updated_at_ms).unwrap();
+    let saved = core.get_memory_profile().unwrap();
+    assert_eq!(saved.interests, ["映画"]);
+    assert_eq!(saved.user_name.as_deref(), Some("小林"));
+    assert!(saved.updated_at_ms > latest.updated_at_ms);
+    server.join().unwrap();
+}
+
+#[test]
 fn abandoned_extraction_reservation_is_released_without_consuming_turns() {
     let (base, server) = mock_http(vec![Reply::completion("うん。")]);
     let (core, _) = service(base);

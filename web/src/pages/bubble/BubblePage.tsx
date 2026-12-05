@@ -362,11 +362,12 @@ export function BubblePage() {
   const [content, setContent] = useState(emptyContent);
   const [savedAppearance, setSavedAppearance] = useState(defaultAppearance);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
   const [zoomBadge, setZoomBadge] = useState<{ percent: number; revision: number }>();
   const [lookup, setLookup] = useState<Lookup>();
   const [error, setError] = useState("");
   const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
-  const isPreviewSample = Boolean(preview && content.kind === "empty");
+  const isPreviewSample = Boolean(preview && !previewDismissed && content.kind === "empty");
   const renderedContent = isPreviewSample ? previewContent : content;
   const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
   const compact = !lookup && !error && (renderedContent.isStartupGreeting || renderedContent.kind === "touch" ||
@@ -381,6 +382,7 @@ export function BubblePage() {
     let saved = defaultAppearance;
     let configRevision = 0;
     let showingSample = false;
+    let sampleDismissed = false;
     let closing = false;
     let visibility = Promise.resolve();
     let hovered = false;
@@ -480,10 +482,10 @@ export function BubblePage() {
     }
 
     function showSample() {
-      if (showingSample || closing || !draft || current.kind !== "empty") return;
+      if (showingSample || sampleDismissed || closing || !draft || current.kind !== "empty") return;
       showingSample = true;
       queueVisibility(async () => {
-        if (!showingSample || !draft || current.kind !== "empty") return;
+        if (!showingSample || sampleDismissed || closing || !draft || current.kind !== "empty") return;
         try {
           await commands.setBubbleVisible(true);
           if (mounted) onVisibilityChange();
@@ -517,6 +519,8 @@ export function BubblePage() {
       if (closing) return;
       closing = true;
       const dismissed = current;
+      sampleDismissed = true;
+      setPreviewDismissed(true);
       showingSample = false;
       hovered = false;
       selected = false;
@@ -528,7 +532,10 @@ export function BubblePage() {
           await emitTo("pet", BUBBLE_CLOSED_EVENT);
         } finally {
           closing = false;
-          if (mounted) syncInteraction();
+          if (mounted) {
+            showSample();
+            syncInteraction();
+          }
         }
       });
     };
@@ -540,6 +547,8 @@ export function BubblePage() {
         draft = payload.active ? payload : null;
         setPreview(draft);
         if (payload.active) {
+          sampleDismissed = false;
+          setPreviewDismissed(false);
           showSample();
         } else {
           showingSample = false;

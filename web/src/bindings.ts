@@ -87,8 +87,10 @@ export const commands = {
 	getPatternDailyBatch: (options?: InvokeOptions) => __TAURI_INVOKE<PatternDailyBatch_Serialize>("get_pattern_daily_batch", undefined, options),
 	submitPatternAnswer: (req: PatternAnswerRequest, options?: InvokeOptions) => __TAURI_INVOKE<PatternAnswerResult_Serialize>("submit_pattern_answer", { req }, options),
 	getMemoryProfile: (options?: InvokeOptions) => __TAURI_INVOKE<MemoryProfile_Serialize>("get_memory_profile", undefined, options),
-	saveMemoryProfile: (profile: MemoryProfile_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_memory_profile", { profile }, options),
+	saveMemoryProfile: (profile: MemoryProfile_Deserialize, expectedUpdatedAtMs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_memory_profile", { profile, expectedUpdatedAtMs }, options),
 	listMemoryEpisodes: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<MemoryEpisode[]>("list_memory_episodes", { limit }, options),
+	listMemoryEpisodesPage: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<MemoryEpisodePage>("list_memory_episodes_page", { limit, offset }, options),
+	deleteMemoryEpisode: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_memory_episode", { id }, options),
 	extractMemoryFromRecent: (options?: InvokeOptions) => __TAURI_INVOKE<null>("extract_memory_from_recent", undefined, options),
 	listWordbook: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<WordbookPageDto_Serialize>("list_wordbook", { limit, offset }, options),
 	deleteWordbookEntry: (word: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_wordbook_entry", { word }, options),
@@ -841,6 +843,13 @@ export type MemoryEpisode = {
 	summary: string,
 	tags: string[],
 	createdAtMs: number | null,
+};
+
+export type MemoryEpisodePage = {
+	items: MemoryEpisode[],
+	total: number,
+	capacityLimit: number,
+	atCapacity: boolean,
 };
 
 export type MemoryProfile = MemoryProfile_Serialize | MemoryProfile_Deserialize;

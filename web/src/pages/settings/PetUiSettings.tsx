@@ -38,8 +38,9 @@ type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "
 type BubblePreview = BubblePreviewPayload & ({ active: false } | ({ active: true } & BubbleTheme));
 type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
 
-export function PetUiSettings({ config, busy, hideRevision, save }: {
+export function PetUiSettings({ config, active, busy, hideRevision, save }: {
   config: AppConfig_Serialize;
+  active: boolean;
   busy: boolean;
   hideRevision: number;
   save: (config: AppConfig_Serialize, scope: "petUi" | "companionMode", report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
@@ -81,6 +82,7 @@ export function PetUiSettings({ config, busy, hideRevision, save }: {
   }, [sendPreview]);
 
   useEffect(() => { endPreview(); }, [endPreview, hideRevision]);
+  useEffect(() => { if (!active) endPreview(); }, [active, endPreview]);
 
   useEffect(() => {
     let active = true;

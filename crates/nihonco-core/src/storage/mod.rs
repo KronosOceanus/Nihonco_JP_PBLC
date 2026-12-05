@@ -15,6 +15,7 @@ mod store;
 pub mod v1_import;
 
 pub use schema::latest_schema_version;
+pub(crate) use store::recent_episode_duplicate;
 pub use store::{AsrLogEntry, BatchKind, DailyBatchRecord, SqliteStudyStore};
 
 #[cfg(test)]

@@ -78,6 +78,7 @@ pub struct MemoryExtractionUpdate {
     pub(crate) profile: MemoryProfile,
     pub(crate) turn_ids: Vec<String>,
     pub(crate) patches: Vec<Patch>,
+    pub(crate) deleted_episode_ids: Arc<HashSet<String>>,
 }
 
 pub(crate) struct ExtractionLease(Arc<AtomicBool>);
@@ -227,6 +228,7 @@ impl MemoryExtractionSnapshot {
             profile,
             turn_ids: turns.into_iter().map(|turn| turn.id).collect(),
             patches,
+            deleted_episode_ids,
         })
     }
 }
@@ -695,12 +697,163 @@ pub(crate) fn extracted_episode_id(summary: &str) -> String {
     )
 }
 
+/// Compare summary content for episodes selected by the store's time window.
+pub(crate) fn episodes_are_duplicates(left: &MemoryEpisode, right: &MemoryEpisode) -> bool {
+    let left_summary = normalized(&left.summary);
+    let right_summary = normalized(&right.summary);
+    if left_summary == right_summary {
+        return !left_summary.is_empty();
+    }
+    let Some(key) = episode_key(&left_summary) else {
+        return false;
+    };
+    // Coarse dates depend on when the conversation happened. Use the same UTC
+    // day as a conservative proxy, since episode rows carry no local/source date.
+    const UTC_DAY_MS: i64 = 86_400_000;
+    let shares_date_context = matches!(key.date, EpisodeDate::Calendar { .. })
+        || left.created_at_ms.div_euclid(UTC_DAY_MS) == right.created_at_ms.div_euclid(UTC_DAY_MS);
+    shares_date_context && episode_key(&right_summary) == Some(key)
+}
+
+#[derive(PartialEq, Eq)]
+enum EpisodeDate {
+    Relative(&'static str),
+    Weekday {
+        week: &'static str,
+        day: char,
+    },
+    Calendar {
+        year: Option<u16>,
+        month: u16,
+        day: u16,
+    },
+}
+
+impl EpisodeDate {
+    fn parse(date: &regex::Captures<'_>) -> Option<Self> {
+        if let Some(relative) = date.name("relative") {
+            return Some(Self::Relative(match relative.as_str() {
+                "昨天" | "昨日" => "昨天",
+                "前天" | "前日" => "前天",
+                _ => "今天",
+            }));
+        }
+        if let Some(day) = date.name("weekday") {
+            let week = match date.name("week").map(|m| m.as_str()) {
+                Some("上") => "上",
+                Some(_) => "本",
+                None => "",
+            };
+            let day = day.as_str().chars().next()?;
+            return Some(Self::Weekday {
+                week,
+                day: if day == '天' { '日' } else { day },
+            });
+        }
+        let mut parts = date
+            .name("calendar")?
+            .as_str()
+            .trim_end_matches(['日', '号', '號'])
+            .split(['年', '月', '-']);
+        let first = parts.next()?.parse().ok()?;
+        let second = parts.next()?.parse().ok()?;
+        let (year, month, day) = match parts.next() {
+            Some(day) => (Some(first), second, day.parse().ok()?),
+            None => (None, first, second),
+        };
+        ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some(Self::Calendar {
+            year,
+            month,
+            day,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum EpisodeAction {
+    Visit,
+    Attend,
+    Watch,
+}
+
+#[derive(PartialEq, Eq)]
+struct EpisodeKey<'a> {
+    date: EpisodeDate,
+    companion: Option<&'a str>,
+    action: EpisodeAction,
+    target: &'a str,
+}
+
+fn episode_key(summary: &str) -> Option<EpisodeKey<'_>> {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:我)?(?:(?P<relative>今天|今日|昨天|昨日|前天|前日)|",
+            r"(?P<week>上|本|这|這)?(?:周|週|星期|礼拜|禮拜)(?P<weekday>[一二三四五六日天])|",
+            r"(?P<calendar>[0-9]{4}-[0-9]{2}-[0-9]{2}|",
+            r"(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}[日号號]))",
+        ))
+        .unwrap()
+    });
+    static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:我)?(?:(?:和|跟|与|與|同)(?P<companion>[\p{L}0-9·]+?)(?:一起|一同)?)?",
+            r"(?:(?P<visit>去|到|前往|游览|遊覽)|(?P<attend>参加|參加)|(?:观看|觀看|看))了?",
+            r"(?P<target>[\p{L}0-9·]+)$",
+        ))
+        .unwrap()
+    });
+    static DEFERRED_OR_NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:想|要|将|將|会|會|打算|计划|計劃|計畫|准备|準備|约好|約好|预计|預計|希望|",
+            r"可能|不|没|沒|未|又|再)(?:一起|一同)?(?:去|到|前往|游览|遊覽|参加|參加|看|观看|觀看)|",
+            r"明天|明日|后天|後天|下(?:周|週|星期|礼拜|禮拜|次|个月|個月)|",
+            r"(?:之|以|天|周|週|星期|个月|個月|年)[后後]",
+        ))
+        .unwrap()
+    });
+
+    let date = DATE.captures(summary)?;
+    let event = &summary[date.get(0)?.end()..];
+    if DEFERRED_OR_NEGATED.is_match(event) {
+        return None;
+    }
+    let event = EVENT.captures(event)?;
+    let mut target = event.name("target")?.as_str();
+    let action = if event.name("visit").is_some() {
+        target = ["游玩", "遊玩", "旅游", "旅遊", "玩"]
+            .iter()
+            .find_map(|suffix| target.strip_suffix(*suffix))
+            .unwrap_or(target);
+        EpisodeAction::Visit
+    } else if event.name("attend").is_some() {
+        EpisodeAction::Attend
+    } else {
+        EpisodeAction::Watch
+    };
+    // Require the entire extracted target and companion to agree. Tags and partial
+    // text overlap cannot supply missing evidence.
+    if target.chars().count() < 2
+        || matches!(
+            target,
+            "某地" | "这里" | "這裡" | "那里" | "那裡" | "外面" | "附近"
+        )
+    {
+        return None;
+    }
+    Some(EpisodeKey {
+        date: EpisodeDate::parse(&date)?,
+        companion: event.name("companion").map(|m| m.as_str()),
+        action,
+        target,
+    })
+}
+
 /// Build a bounded write set. The store checks the original profile and deduplicates
 /// episodes in the same transaction in which it commits the changes.
 pub(crate) fn apply(
     store: &dyn StudyStore,
     original: Option<&MemoryProfile>,
-    deleted_episode_ids: &HashSet<String>,
+    deleted_episode_ids: Option<&HashSet<String>>,
     patches: Vec<Patch>,
     now_ms: i64,
 ) -> CoreResult<()> {
@@ -719,6 +872,9 @@ pub(crate) fn apply(
                 }
             }
             Change::Episode(data) => {
+                let Some(deleted_episode_ids) = deleted_episode_ids else {
+                    continue;
+                };
                 let id = extracted_episode_id(&data.summary);
                 if !deleted_episode_ids.contains(&id) {
                     episodes.push(MemoryEpisode {
@@ -743,4 +899,112 @@ pub(crate) fn apply(
         store.commit_memory_extraction(profile, &episodes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod episode_dedup_tests {
+    use super::{MemoryEpisode, episodes_are_duplicates, extracted_episode_id};
+
+    fn episode(summary: &str, created_at_ms: i64) -> MemoryEpisode {
+        MemoryEpisode {
+            id: extracted_episode_id(summary),
+            summary: summary.to_owned(),
+            tags: vec!["京都".into(), "周末".into()],
+            created_at_ms,
+        }
+    }
+
+    fn compare(left: &str, right: &str) -> bool {
+        episodes_are_duplicates(&episode(left, 0), &episode(right, 0))
+    }
+
+    #[test]
+    fn equivalent_weekday_and_visit_paraphrases_match_without_rekeying() {
+        let first = episode("周六和小林去了京都", 0);
+        let second = episode("星期六跟小林去京都玩", 3_600_000);
+        assert_ne!(first.id, second.id);
+        assert!(episodes_are_duplicates(&first, &second));
+        assert!(episodes_are_duplicates(&second, &first));
+        assert!(compare(
+            "周六和小林去了京都",
+            "礼拜六我同小林一起去京都游玩"
+        ));
+    }
+
+    #[test]
+    fn normalized_equality_keeps_the_original_id_behavior() {
+        let first = episode(" 看了 ＡＢＣ 电影。", 0);
+        let second = episode("看了abc电影", 30 * 86_400_000);
+        assert_eq!(first.id, second.id);
+        assert!(episodes_are_duplicates(&first, &second));
+    }
+
+    #[test]
+    fn day_and_week_qualifiers_must_agree() {
+        for (left, right) in [
+            ("周六和小林去了京都", "星期日跟小林去京都玩"),
+            ("上周六和小林去了京都", "这星期六跟小林去京都玩"),
+            ("昨天和小林去了京都", "前天跟小林去京都玩"),
+            ("12月5日和小林去了京都", "12月6号跟小林去京都玩"),
+            ("2025年12月5日和小林去了京都", "2026-12-05跟小林去京都玩"),
+        ] {
+            assert!(!compare(left, right), "{left} / {right}");
+        }
+        assert!(compare("昨天和小林去了京都", "昨日跟小林去京都玩"));
+    }
+
+    #[test]
+    fn relative_dates_are_not_reused_across_recording_days() {
+        let day_ms = 86_400_000;
+        let first = episode("昨天和小林去了京都", 0);
+        let next_day = episode("昨日跟小林去京都玩", day_ms);
+        let next_week = episode("昨日跟小林去京都玩", 7 * day_ms);
+        assert!(!episodes_are_duplicates(&first, &next_day));
+        assert!(!episodes_are_duplicates(&first, &next_week));
+        assert!(!episodes_are_duplicates(
+            &episode("周六和小林去了京都", 0),
+            &episode("星期六跟小林去京都玩", 7 * day_ms)
+        ));
+    }
+
+    #[test]
+    fn equivalent_calendar_dates_match_across_recording_days() {
+        assert!(episodes_are_duplicates(
+            &episode("2026年12月05日和小林去了京都", 0),
+            &episode("2026-12-05跟小林去京都玩", 86_400_000)
+        ));
+        assert!(compare(
+            "12月5日和小林去了京都",
+            "１２月０５号跟小林去京都玩"
+        ));
+    }
+
+    #[test]
+    fn future_or_negated_wording_does_not_make_a_structural_match() {
+        for (left, right) in [
+            ("周六和小林去了京都", "一周后再去京都"),
+            ("明天和小林去京都", "明日跟小林去京都玩"),
+            ("周六和小林要去京都", "星期六跟小林要去京都玩"),
+            ("周六和小林一周后去京都", "星期六跟小林一周后去京都玩"),
+            ("周六和小林没去京都", "星期六跟小林没去京都玩"),
+        ] {
+            assert!(!compare(left, right), "{left} / {right}");
+        }
+    }
+
+    #[test]
+    fn shared_tags_and_partial_event_fields_are_insufficient() {
+        for (left, right) in [
+            ("周六和小林去了京都", "星期六跟小王去京都玩"),
+            ("周六和小林去了京都", "星期六去了京都玩"),
+            ("周六和小林去了京都", "星期六跟小林去京都塔玩"),
+            ("周六和小林去了京都", "星期六跟小林看京都电影"),
+            ("和小林去了京都", "跟小林去京都玩"),
+            ("周六去了那里", "星期六去那里玩"),
+            ("周六和小林参加祭典", "星期六跟小林观看祭典"),
+        ] {
+            assert!(!compare(left, right), "{left} / {right}");
+        }
+        assert!(compare("周六和小林参加了祭典", "星期六跟小林参加祭典"));
+    }
 }

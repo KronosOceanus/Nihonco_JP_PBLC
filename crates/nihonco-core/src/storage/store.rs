@@ -16,11 +16,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::dto::{
-    ChatSessionSummary, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, VocabSkill,
-    WordProgress, WordStage,
+    ChatSessionSummary, LogEntry, MAX_AUTO_EPISODES, MemoryEpisode, MemoryEpisodePage,
+    MemoryProfile, PatternEntry, VocabSkill, WordProgress, WordStage,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::llm::memory_extract::extracted_episode_id;
+use crate::llm::memory_extract::{episodes_are_duplicates, extracted_episode_id};
 use crate::traits::StudyStore;
 
 use super::schema::{latest_schema_version, migrate};
@@ -515,17 +515,41 @@ impl StudyStore for SqliteStudyStore {
         self.with_conn(|conn| write_memory_profile(conn, profile))
     }
 
-    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
-        if limit == 0 {
-            return Ok(Vec::new());
+    fn save_memory_profile_if_current(
+        &self,
+        profile: &MemoryProfile,
+        expected_updated_at_ms: i64,
+    ) -> CoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let current: Option<i64> = tx
+            .query_row("SELECT updated_at_ms FROM memory_profile WHERE id = 1", [], |row| row.get(0))
+            .optional()
+            .map_err(storage_err)?;
+        if current.unwrap_or(0) != expected_updated_at_ms {
+            return Ok(false);
         }
+        let mut profile = profile.clone();
+        profile.updated_at_ms = now_ms().max(expected_updated_at_ms.saturating_add(1));
+        write_memory_profile(&tx, &profile)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(true)
+    }
+
+    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
+        self.with_conn(|conn| query_episode_page(conn, limit, 0))
+    }
+
+    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage> {
         self.with_conn(|conn| {
-            let mut statement = conn.prepare(LIST_EPISODES_SQL).map_err(storage_err)?;
-            let rows = statement
-                .query_map(params![i64::from(limit)], row_to_memory_episode)
-                .map_err(storage_err)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage_err)
+            // A single read snapshot keeps the count and rows consistent even across connections.
+            let tx = conn.unchecked_transaction().map_err(storage_err)?;
+            let total = count_episodes(&tx)?;
+            let items = query_episode_page(&tx, limit, offset)?;
+            tx.commit().map_err(storage_err)?;
+            Ok(MemoryEpisodePage::new(items, total))
         })
     }
 
@@ -585,11 +609,18 @@ impl StudyStore for SqliteStudyStore {
                 let summary: String = row.get(0).map_err(storage_err)?;
                 pending.remove(extracted_episode_id(&summary).as_str());
             }
+            let mut total = count_episodes(&tx)?;
+            let mut recent = recent_episode_candidates(&tx, episodes)?;
             let mut insert = tx
                 .prepare(INSERT_EXTRACTED_EPISODE_SQL)
                 .map_err(storage_err)?;
             for episode in episodes.iter().filter(|episode| pending.remove(episode.id.as_str())) {
-                insert
+                if recent.iter().any(|row| recent_episode_duplicate(row, episode))
+                    || total >= MAX_AUTO_EPISODES
+                {
+                    continue;
+                }
+                let inserted = insert
                     .execute(params![
                         episode.id,
                         episode.summary,
@@ -597,6 +628,10 @@ impl StudyStore for SqliteStudyStore {
                         episode.created_at_ms
                     ])
                     .map_err(storage_err)?;
+                if inserted != 0 {
+                    total += 1;
+                    recent.push(episode.clone());
+                }
             }
         }
         tx.commit().map_err(storage_err)
@@ -860,8 +895,48 @@ const LIST_EPISODES_SQL: &str = r#"
 SELECT id, summary, tags_json, created_at_ms
 FROM memory_episodes
 ORDER BY created_at_ms DESC, id DESC
-LIMIT ?1
+LIMIT ?1 OFFSET ?2
 "#;
+
+fn query_episode_page(conn: &Connection, limit: u32, offset: u32) -> CoreResult<Vec<MemoryEpisode>> {
+    let mut statement = conn.prepare(LIST_EPISODES_SQL).map_err(storage_err)?;
+    let rows = statement
+        .query_map(params![limit, offset], row_to_memory_episode)
+        .map_err(storage_err)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)
+}
+
+fn count_episodes(conn: &Connection) -> CoreResult<u32> {
+    conn.query_row("SELECT COUNT(*) FROM memory_episodes", [], |row| row.get(0))
+        .map_err(storage_err)
+}
+
+const EPISODE_DEDUP_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
+
+pub(crate) fn recent_episode_duplicate(left: &MemoryEpisode, right: &MemoryEpisode) -> bool {
+    left.created_at_ms.abs_diff(right.created_at_ms) <= EPISODE_DEDUP_WINDOW_MS as u64
+        && episodes_are_duplicates(left, right)
+}
+
+fn recent_episode_candidates(
+    conn: &Connection,
+    episodes: &[MemoryEpisode],
+) -> CoreResult<Vec<MemoryEpisode>> {
+    let (start, end) = episodes.iter().map(|episode| episode.created_at_ms).fold(
+        (i64::MAX, i64::MIN),
+        |(start, end), time| (start.min(time), end.max(time)),
+    );
+    let mut statement = conn
+        .prepare("SELECT id, summary, tags_json, created_at_ms FROM memory_episodes WHERE created_at_ms BETWEEN ?1 AND ?2")
+        .map_err(storage_err)?;
+    let rows = statement
+        .query_map(
+            params![start.saturating_sub(EPISODE_DEDUP_WINDOW_MS), end.saturating_add(EPISODE_DEDUP_WINDOW_MS)],
+            row_to_memory_episode,
+        )
+        .map_err(storage_err)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)
+}
 
 const INSERT_EPISODE_SQL: &str = r#"
 INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)

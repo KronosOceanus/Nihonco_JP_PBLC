@@ -39,6 +39,9 @@ pub enum CoreError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("记忆档案已更新，请核对最新内容后重试。")]
+    MemoryProfileConflict,
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -76,6 +79,7 @@ impl From<CoreError> for ApiError {
             CoreError::Llm(_) => "LLM_ERROR",
             CoreError::Asset(_) | CoreError::AssetNetwork(_) => "ASSET_ERROR",
             CoreError::InvalidInput(_) => "INVALID_INPUT",
+            CoreError::MemoryProfileConflict => "MEMORY_PROFILE_CONFLICT",
             CoreError::NotFound(_) => "NOT_FOUND",
             CoreError::NotImplemented(_) => "NOT_IMPLEMENTED",
             CoreError::Io(_) => "IO_ERROR",

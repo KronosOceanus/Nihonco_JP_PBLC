@@ -1480,6 +1480,29 @@ pub struct MemoryEpisode {
     pub created_at_ms: i64,
 }
 
+pub const MAX_AUTO_EPISODES: u32 = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEpisodePage {
+    pub items: Vec<MemoryEpisode>,
+    pub total: u32,
+    pub capacity_limit: u32,
+    pub at_capacity: bool,
+}
+
+impl MemoryEpisodePage {
+    pub(crate) fn new(items: Vec<MemoryEpisode>, total: u32) -> Self {
+        Self {
+            items,
+            total,
+            capacity_limit: MAX_AUTO_EPISODES,
+            at_capacity: total >= MAX_AUTO_EPISODES,
+        }
+    }
+}
+
 /// Summary of completed chat turns for resuming a conversation after restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSessionSummary {

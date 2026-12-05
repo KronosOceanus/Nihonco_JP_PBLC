@@ -12,8 +12,9 @@ use crate::dto::{
     AppConfig, AppHealth, AppMode, AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions,
     AsrResult, AsrSegment, AsrStudyMode, AsrTranscribeRequest, AssetManifestItem,
     ChatSessionSummary, ChatTurnRequest, ChatTurnResponse, CompanionMode, JpReadingAssistMode,
-    ListModelsRequest, ListModelsResponse, LlmTestResult, LogEntry, LookupResult, MemoryEpisode,
-    MemoryProfile, PatternAnswerRequest, PatternAnswerResult, PatternDailyBatch, PatternEntry,
+    ListModelsRequest, ListModelsResponse, LlmTestResult, LogEntry, LookupResult, MAX_AUTO_EPISODES,
+    MemoryEpisode, MemoryEpisodePage, MemoryProfile, PatternAnswerRequest, PatternAnswerResult,
+    PatternDailyBatch, PatternEntry,
     RubySpan, ScreenPeekRequest, ScreenPeekResponse, SpeakerInfo, SpeakerStyle, Token, TtsRequest,
     TtsResolveRequest, TtsSynthesisResponse, V1ImportRequest, V1ImportSummary, VocabAnswerRequest,
     VocabAnswerResult, VocabDailyBatch, VocabDrillMode, VoicePersonaInfo, WordProgress,
@@ -285,12 +286,39 @@ impl StudyStore for InMemoryStudyStore {
         Ok(())
     }
 
+    fn save_memory_profile_if_current(
+        &self,
+        profile: &MemoryProfile,
+        expected_updated_at_ms: i64,
+    ) -> CoreResult<bool> {
+        let mut current = self
+            .profile
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if current.updated_at_ms != expected_updated_at_ms {
+            return Ok(false);
+        }
+        *current = profile.clone();
+        current.updated_at_ms = now_ms().max(expected_updated_at_ms.saturating_add(1));
+        Ok(true)
+    }
+
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
+        Ok(self.list_memory_episodes_page(limit, 0)?.items)
+    }
+
+    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage> {
         let guard = self
             .episodes
             .read()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(guard.iter().rev().take(limit as usize).cloned().collect())
+        let mut sorted: Vec<_> = guard.iter().collect();
+        sorted.sort_unstable_by(|left, right| {
+            right.created_at_ms.cmp(&left.created_at_ms).then_with(|| right.id.cmp(&left.id))
+        });
+        let total = u32::try_from(sorted.len()).unwrap_or(u32::MAX);
+        let items = sorted.into_iter().skip(offset as usize).take(limit as usize).cloned().collect();
+        Ok(MemoryEpisodePage::new(items, total))
     }
 
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()> {
@@ -330,12 +358,14 @@ impl StudyStore for InMemoryStudyStore {
             }
         }
         for episode in episodes {
-            if !existing.iter().any(|row| {
+            if existing.iter().any(|row| {
                 row.id == episode.id
                     || memory_extract::extracted_episode_id(&row.summary) == episode.id
-            }) {
-                existing.push(episode.clone());
+                    || crate::storage::recent_episode_duplicate(row, episode)
+            }) || existing.len() >= MAX_AUTO_EPISODES as usize {
+                continue;
             }
+            existing.push(episode.clone());
         }
         Ok(())
     }
@@ -1416,10 +1446,14 @@ impl CoreService {
             return Ok(false);
         }
         let profile = (update.profile_version == memory.profile_version).then_some(&update.profile);
+        // A deletion during generation may match an episode even if the model rephrased it.
+        // Preserve unrelated profile patches, but discard this batch's episode candidates.
+        let deleted_episode_ids = Arc::ptr_eq(&update.deleted_episode_ids, &memory.deleted_episode_ids)
+            .then_some(memory.deleted_episode_ids.as_ref());
         memory_extract::apply(
             self.store.as_ref(),
             profile,
-            &memory.deleted_episode_ids,
+            deleted_episode_ids,
             update.patches,
             now_ms(),
         )?;
@@ -1451,6 +1485,22 @@ impl CoreService {
         Ok(())
     }
 
+    pub fn save_memory_profile_if_current(
+        &self,
+        profile: &MemoryProfile,
+        expected_updated_at_ms: i64,
+    ) -> CoreResult<()> {
+        let mut memory = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if !self.store.save_memory_profile_if_current(profile, expected_updated_at_ms)? {
+            return Err(CoreError::MemoryProfileConflict);
+        }
+        memory.profile_version = memory.profile_version.wrapping_add(1);
+        Ok(())
+    }
+
     /// Delete an existing episode and keep its extraction identity blocked for this run.
     pub fn delete_memory_episode(&self, id: &str) -> CoreResult<bool> {
         let mut memory = self
@@ -1467,6 +1517,10 @@ impl CoreService {
 
     pub fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
         self.store.list_memory_episodes(limit)
+    }
+
+    pub fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage> {
+        self.store.list_memory_episodes_page(limit, offset)
     }
 
     pub fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>> {
@@ -1551,8 +1605,10 @@ fn append_memory_context(
             }
         }
     }
+    let cutoff = now_ms().saturating_sub(90 * 24 * 60 * 60 * 1_000);
     let recent: Vec<_> = episodes
         .iter()
+        .filter(|item| item.created_at_ms >= cutoff)
         .take(MEMORY_EPISODE_LIMIT as usize)
         .map(|item| bounded(&item.summary))
         .filter(|item| !item.is_empty())

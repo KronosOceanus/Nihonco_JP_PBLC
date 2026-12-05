@@ -599,6 +599,68 @@ fn memory_episodes_are_newest_first_and_limited() {
     assert!(store.append_memory_episode(&duplicate).is_err());
 }
 
+fn extracted_episode(summary: &str, created_at_ms: i64) -> MemoryEpisode {
+    MemoryEpisode {
+        id: crate::llm::memory_extract::extracted_episode_id(summary),
+        summary: summary.into(),
+        tags: vec!["京都".into()],
+        created_at_ms,
+    }
+}
+
+#[test]
+fn case_08_episode_dedup_retains_distinct_dates_and_respects_window() {
+    let store = SqliteStudyStore::open_in_memory().unwrap();
+    let day = 24 * 60 * 60 * 1_000;
+    let today = 100 * day;
+    let mut legacy = extracted_episode("周六和小林去了京都", today);
+    legacy.id = "legacy-trip".into();
+    store.append_memory_episode(&legacy).unwrap();
+    store.commit_memory_extraction(None, &[
+        extracted_episode("周六和小林去了京都！", today),
+        extracted_episode("星期六跟小林去京都玩", today),
+        extracted_episode("一周后再去京都", today),
+        extracted_episode("周日和小林去了京都", today),
+        extracted_episode("星期六跟小王去京都玩", today),
+        extracted_episode("5月20日和小林去了京都", today - 15 * day),
+        extracted_episode("5月20日跟小林去京都玩", today),
+    ]).unwrap();
+    let page = store.list_memory_episodes_page(10, 0).unwrap();
+    assert_eq!(page.total, 6);
+    assert!(page.items.iter().any(|episode| episode.id == "legacy-trip"));
+    assert!(!page.items.iter().any(|episode| episode.summary == "星期六跟小林去京都玩"));
+}
+
+#[test]
+fn case_08_episode_capacity_preserves_over_limit_rows_and_resumes_below_limit() {
+    let store = SqliteStudyStore::open_in_memory().unwrap();
+    let limit = crate::dto::MAX_AUTO_EPISODES;
+    let new = extracted_episode("新经历", 2_000);
+    for number in 0..=limit {
+        let mut legacy = extracted_episode(&format!("旧经历 {number}"), i64::from(number));
+        legacy.id = format!("legacy-{number}");
+        store.append_memory_episode(&legacy).unwrap();
+    }
+    for mut total in [limit + 1, limit] {
+        store.commit_memory_extraction(None, std::slice::from_ref(&new)).unwrap();
+        let page = store.list_memory_episodes_page(1, 0).unwrap();
+        assert_eq!(page.total, total);
+        assert_eq!(page.capacity_limit, limit);
+        assert!(page.at_capacity);
+        assert_ne!(page.items[0].id, new.id);
+        assert!(store.delete_memory_episode(&format!("legacy-{}", total - 1)).unwrap().is_some());
+        total -= 1;
+        assert_eq!(store.list_memory_episodes_page(0, 0).unwrap().total, total);
+    }
+    let below = store.list_memory_episodes_page(0, 0).unwrap();
+    assert!(!below.at_capacity);
+    store.commit_memory_extraction(None, std::slice::from_ref(&new)).unwrap();
+    let page = store.list_memory_episodes_page(1, 0).unwrap();
+    assert_eq!(page.total, limit);
+    assert!(page.at_capacity);
+    assert_eq!(page.items[0].id, new.id);
+}
+
 #[test]
 fn chat_session_summary_saves_only_newer_coverage_for_the_same_session() {
     let dir = TempDir::new("storage-session-summary");

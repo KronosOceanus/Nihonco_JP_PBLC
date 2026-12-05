@@ -97,6 +97,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::study::get_memory_profile,
             commands::study::save_memory_profile,
             commands::study::list_memory_episodes,
+            commands::study::list_memory_episodes_page,
+            commands::study::delete_memory_episode,
             commands::study::extract_memory_from_recent,
             commands::study::list_wordbook,
             commands::study::delete_wordbook_entry,
