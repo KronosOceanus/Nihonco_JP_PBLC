@@ -404,7 +404,38 @@ impl SileroVad {
         }
     }
 
-    fn ranges(&self, samples: &[f32]) -> Vec<Range<usize>> {
+    fn speech_ranges(&self, samples: &[f32]) -> Vec<Range<usize>> {
+        let mut ranges = self.ranges(samples, 1.0);
+        let Some(first) = ranges.first_mut() else {
+            return ranges;
+        };
+        // The decoder already hears EDGE_PADDING before the first detection. Measure
+        // only the uncovered prefix so a loud onset cannot hide an earlier quiet phrase.
+        let uncovered = &samples[..first.start.saturating_sub(EDGE_PADDING)];
+        if uncovered.len() < EDGE_PADDING {
+            return ranges;
+        }
+        let peak = uncovered.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        if !(0.0001..0.2).contains(&peak) {
+            return ranges;
+        }
+        // Boost only the detector input. Keep original audio and acoustic timestamps
+        // for decoding, and keep all established boundaries after the first onset.
+        let gain = (0.4 / peak).min(64.0);
+        let mut prefix = self.ranges(&samples[..first.start], gain);
+        if let Some(last) = prefix.last() {
+            if first.start - last.end < MIN_PAUSE_SAMPLES
+                && first.end - last.start <= 15 * SAMPLE_RATE as usize
+            {
+                first.start = last.start;
+                prefix.pop();
+            }
+        }
+        prefix.extend(ranges);
+        prefix
+    }
+
+    fn ranges(&self, samples: &[f32], gain: f32) -> Vec<Range<usize>> {
         let detector = self.detector.ptr.as_ptr();
         let mut ranges = Vec::new();
         let (windows, remainder) = samples.as_chunks::<VAD_WINDOW>();
@@ -419,7 +450,14 @@ impl SileroVad {
                 &silence,
                 MIN_PAUSE_SAMPLES.div_ceil(VAD_WINDOW) + 1,
             )) {
-                (self.accept)(detector, window.as_ptr(), VAD_WINDOW as i32);
+                let boosted;
+                let input = if gain == 1.0 {
+                    window
+                } else {
+                    boosted = window.map(|sample| (sample * gain).clamp(-1.0, 1.0));
+                    &boosted
+                };
+                (self.accept)(detector, input.as_ptr(), VAD_WINDOW as i32);
                 self.drain_ranges(samples.len(), &mut ranges);
             }
             (self.flush)(detector);
@@ -563,11 +601,15 @@ impl AsrEngine for ReazonSpeechEngine {
             .lock()
             .map_err(|e| CoreError::Asr(e.to_string()))?;
         let mut ranges = match &session.vad {
-            Some(vad) => vad.ranges(pcm_16k),
+            Some(vad) => vad.speech_ranges(pcm_16k),
             None => energy_ranges(pcm_16k),
         };
         if ranges.is_empty() {
-            ranges.extend(trim_silence(pcm_16k));
+            if let Some(range) = trim_silence(pcm_16k) {
+                if session.vad.is_none() || !stationary_broadband_noise(&pcm_16k[range.clone()]) {
+                    ranges.push(range);
+                }
+            }
         }
 
         for (index, range) in ranges.iter().enumerate() {
@@ -640,6 +682,27 @@ impl ReazonSpeechEngine {
 
 fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+// Only used after Silero found no speech. Preserve the soft/short-word fallback
+// unless sustained, nearly constant energy and frequent zero crossings agree.
+fn stationary_broadband_noise(samples: &[f32]) -> bool {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return false;
+    }
+    let (mut low, mut high) = (f32::MAX, 0.0_f32);
+    for frame in samples.as_chunks::<ENERGY_WINDOW>().0 {
+        let level = rms(frame);
+        low = low.min(level);
+        high = high.max(level);
+    }
+    high > 0.0
+        && high <= low * 1.4
+        && samples
+            .windows(2)
+            .filter(|pair| pair[0].is_sign_positive() != pair[1].is_sign_positive())
+            .count()
+            > samples.len() / 3
 }
 
 fn trim_silence(samples: &[f32]) -> Option<Range<usize>> {
@@ -903,6 +966,9 @@ fn check_install_cancelled(cancelled: &AtomicBool) -> CoreResult<()> {
 }
 
 #[cfg(test)]
+mod prefix_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bzip2::write::BzEncoder;
@@ -956,6 +1022,19 @@ mod tests {
         assert_eq!(offset_of!(SpeechSegment, start), 0);
         assert_eq!(offset_of!(SpeechSegment, samples), 8);
         assert_eq!(offset_of!(SpeechSegment, n), 16);
+    }
+
+    #[test]
+    fn noise_guard_preserves_short_and_voiced_fallbacks() {
+        let tone: Vec<_> = (0..16_000)
+            .map(|i| (i as f32 * std::f32::consts::TAU / 80.0).sin() * 0.01)
+            .collect();
+        assert!(!stationary_broadband_noise(&tone));
+        let mut hiss: Vec<_> = [0.008, -0.008].into_iter().cycle().take(16_000).collect();
+        assert!(stationary_broadband_noise(&hiss));
+        assert!(!stationary_broadband_noise(&hiss[..3_200]));
+        hiss[3_200..6_400].fill(0.0);
+        assert!(!stationary_broadband_noise(&hiss));
     }
 
     #[test]
@@ -1150,7 +1229,7 @@ mod tests {
             .vad
             .as_ref()
             .unwrap()
-            .ranges(&sample)
+            .ranges(&sample, 1.0)
             .into_iter()
             .max_by_key(Range::len)
             .unwrap();
@@ -1163,8 +1242,15 @@ mod tests {
             joined.extend([0.0; EDGE_PADDING]);
 
             let result = engine.transcribe(&joined, &AsrOptions::default()).unwrap();
-            assert_eq!(result.segments.len(), 2, "{:?}", result.segments);
-            assert!(result.segments[0].end_ms < result.segments[1].start_ms);
+            let pause_middle = ((EDGE_PADDING + phrase.len()) / SAMPLES_PER_MS + pause / 2) as u32;
+            assert!(
+                result
+                    .segments
+                    .windows(2)
+                    .any(|pair| pair[0].end_ms < pause_middle && pair[1].start_ms > pause_middle),
+                "no break at the inserted pause: {:?}",
+                result.segments
+            );
             assert_eq!(
                 result.text,
                 result
