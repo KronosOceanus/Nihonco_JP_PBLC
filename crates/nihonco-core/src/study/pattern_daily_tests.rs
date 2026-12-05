@@ -130,6 +130,25 @@ fn local_grading_rejects_latin_only_and_chinese_sentences() {
     }
 }
 
+struct TestTokenizer;
+
+impl Tokenizer for TestTokenizer {
+    fn tokenize(&self, text: &str) -> CoreResult<Vec<crate::dto::Token>> {
+        MockTokenizer.tokenize(text)
+    }
+
+    fn furigana(&self, text: &str) -> CoreResult<Vec<crate::dto::RubySpan>> {
+        if text == "私は学生です。" {
+            Ok(vec![crate::dto::RubySpan {
+                text: text.into(),
+                reading: Some("わたしはがくせいです。".into()),
+            }])
+        } else {
+            MockTokenizer.furigana(text)
+        }
+    }
+}
+
 fn llm_service(payload: &str) -> (CoreService, Arc<InMemoryStudyStore>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut config = AppConfig::default();
@@ -168,20 +187,41 @@ fn llm_service(payload: &str) -> (CoreService, Arc<InMemoryStudyStore>, thread::
         config,
         Arc::new(MockTtsEngine),
         Arc::new(MockAsrEngine),
-        Arc::new(MockTokenizer),
+        Arc::new(TestTokenizer),
         store.clone(),
     );
     (service, store, handle)
 }
 
 #[test]
-fn service_uses_structured_llm_judgment_and_falls_back_on_malformed_output() {
-    for (payload, passed) in [
+fn service_validates_model_corrections_and_keeps_local_fallback() {
+    for (payload, passed, correction) in [
         (
-            r#"{"passed":false,"corrected_jp":"私は学生です。","feedback_zh":"请检查搭配"}"#,
-            false,
+            r#"{"passed":true,"corrected_jp":"わたしは大学生です。"}"#,
+            true,
+            None,
         ),
-        ("broken JSON", true),
+        (
+            r#"{"passed":false,"corrected_jp":" わたしは がくせいです！ "}"#,
+            false,
+            None,
+        ),
+        (
+            r#"{"passed":false,"corrected_jp":" 私は学生です。 "}"#,
+            false,
+            None,
+        ),
+        (
+            r#"{"passed":false,"corrected_jp":" 学生です。 "}"#,
+            false,
+            None,
+        ),
+        (
+            r#"{"passed":false,"corrected_jp":" わたしは大学生です。 ","feedback_zh":"请检查搭配"}"#,
+            false,
+            Some("わたしは大学生です。"),
+        ),
+        ("broken JSON", true, None),
     ] {
         let (service, store, handle) = llm_service(payload);
         let entry = PatternEntry {
@@ -200,7 +240,7 @@ fn service_uses_structured_llm_judgment_and_falls_back_on_malformed_output() {
         let result = service
             .submit_pattern_answer(&PatternAnswerRequest {
                 pattern_id: entry.id.clone(),
-                user_sentence_jp: "私は学生です。".into(),
+                user_sentence_jp: "わたしはがくせいです。".into(),
             })
             .unwrap();
         handle.join().unwrap();
@@ -208,8 +248,8 @@ fn service_uses_structured_llm_judgment_and_falls_back_on_malformed_output() {
         let saved = all_patterns(store.as_ref()).unwrap().remove(0);
         assert_eq!(saved.streak, if passed { 3 } else { 0 });
         assert!(saved.due_at_ms > 0);
-        if !passed {
-            assert_eq!(result.corrected_jp.as_deref(), Some("私は学生です。"));
+        assert_eq!(result.corrected_jp.as_deref(), correction);
+        if correction.is_some() {
             assert_eq!(result.feedback_zh, "请检查搭配");
         }
     }

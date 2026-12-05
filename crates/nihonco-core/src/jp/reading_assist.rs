@@ -1,7 +1,7 @@
 //! AI-assisted furigana and TTS reading disambiguation helpers (pure Rust, zero desktop deps).
 
 use crate::dto::{RubySpan, Token};
-use crate::jp::lang_guard::{allows_japanese, looks_chinese};
+use crate::jp::lang_guard::allows_japanese;
 use crate::jp::speech_text::normalize_speech_text;
 
 /// A validated reading disambiguation hint returned by the LLM in `light` mode.
@@ -112,15 +112,6 @@ pub fn apply_reading_hints_to_ruby(spans: Vec<RubySpan>, hints: &[ReadingHint]) 
         return spans;
     }
 
-    let mut ordered_hints: Vec<&ReadingHint> = hints.iter().collect();
-    ordered_hints.sort_by(|a, b| {
-        b.surface
-            .chars()
-            .count()
-            .cmp(&a.surface.chars().count())
-            .then_with(|| a.surface.cmp(&b.surface))
-    });
-
     // Build full text + character-indexed mapping to the original spans.
     let mut full_text = String::new();
     let mut span_bounds: Vec<(usize, usize, &RubySpan)> = Vec::with_capacity(spans.len());
@@ -131,25 +122,10 @@ pub fn apply_reading_hints_to_ruby(spans: Vec<RubySpan>, hints: &[ReadingHint]) 
         span_bounds.push((start, end, span));
     }
 
-    // Locate non-overlapping matches longest-first.
-    let mut matches: Vec<(usize, usize, &ReadingHint)> = Vec::new();
-    for hint in ordered_hints {
-        let mut search_from = 0;
-        while let Some(rel) = full_text[search_from..].find(&hint.surface) {
-            let start = search_from + rel;
-            let end = start + hint.surface.len();
-            let overlaps = matches.iter().any(|&(s, e, _)| start < e && end > s);
-            if !overlaps {
-                matches.push((start, end, hint));
-            }
-            search_from = end;
-        }
-    }
-
+    let matches = positioned_hints(&full_text, hints);
     if matches.is_empty() {
         return spans;
     }
-    matches.sort_by_key(|&(start, _, _)| start);
 
     // Reconstruct spans, emitting original spans outside matches and aligned hint spans inside.
     let mut out: Vec<RubySpan> = Vec::with_capacity(spans.len() + matches.len());
@@ -168,26 +144,13 @@ pub fn apply_reading_hints_to_ruby(spans: Vec<RubySpan>, hints: &[ReadingHint]) 
     merge_plain_spans(out)
 }
 
-/// Builds the final TTS `speech_text` by optionally adopting a safe LLM-supplied `speech_ja`
-/// (with improved pause punctuation / kana disambiguation) and applying `reading_hints`.
-pub fn build_assisted_speech_text(
-    reply_jp: &str,
-    hints: &[ReadingHint],
-    speech_ja: Option<&str>,
-) -> String {
-    let base = speech_ja
-        .map(str::trim)
-        .filter(|candidate| is_safe_speech_override(reply_jp, candidate))
-        .map(normalize_speech_text)
-        .filter(|normalized| !normalized.is_empty())
-        .unwrap_or_else(|| normalize_speech_text(reply_jp));
-
-    if hints.is_empty() {
-        return base;
-    }
-
-    let mut ordered_hints: Vec<&ReadingHint> = hints.iter().collect();
-    ordered_hints.sort_by(|a, b| {
+/// Locate non-overlapping hints in source order, preferring longer contextual matches.
+fn positioned_hints<'a>(
+    text: &str,
+    hints: &'a [ReadingHint],
+) -> Vec<(usize, usize, &'a ReadingHint)> {
+    let mut ordered: Vec<_> = hints.iter().collect();
+    ordered.sort_by(|a, b| {
         b.surface
             .chars()
             .count()
@@ -195,13 +158,93 @@ pub fn build_assisted_speech_text(
             .then_with(|| a.surface.cmp(&b.surface))
     });
 
-    let mut out = base;
-    for hint in ordered_hints {
-        if out.contains(&hint.surface) {
-            out = out.replace(&hint.surface, &hint.reading);
+    let mut matches = Vec::new();
+    for hint in ordered {
+        for (start, _) in text.match_indices(&hint.surface) {
+            let end = start + hint.surface.len();
+            if !matches.iter().any(|&(s, e, _)| start < e && end > s) {
+                matches.push((start, end, hint));
+            }
         }
     }
-    out
+    matches.sort_by_key(|&(start, _, _)| start);
+    matches
+}
+
+/// Light mode permits kana rewrites only at source positions covered by a reading hint.
+pub fn build_assisted_speech_text(
+    reply_jp: &str,
+    hints: &[ReadingHint],
+    speech_ja: Option<&str>,
+) -> String {
+    build_speech_text(reply_jp, hints, speech_ja, true)
+}
+
+/// Full mode permits pause changes in speech_ja. Validated ruby hints are applied afterward.
+pub(crate) fn build_full_speech_text(
+    reply_jp: &str,
+    hints: &[ReadingHint],
+    speech_ja: Option<&str>,
+) -> String {
+    build_speech_text(reply_jp, hints, speech_ja, false)
+}
+
+fn build_speech_text(
+    reply: &str,
+    hints: &[ReadingHint],
+    speech: Option<&str>,
+    allow_hint_rewrites: bool,
+) -> String {
+    let speech = speech.map(str::trim).filter(|speech| !speech.is_empty());
+    if speech.is_some_and(|speech| !allows_japanese(speech)) {
+        return normalize_speech_text(reply);
+    }
+    let rendered = align_speech(reply, hints, speech.unwrap_or(reply), allow_hint_rewrites);
+    normalize_speech_text(rendered.as_deref().unwrap_or(reply))
+}
+
+fn align_speech(
+    reply: &str,
+    hints: &[ReadingHint],
+    mut remaining: &str,
+    allow_hint_rewrites: bool,
+) -> Option<String> {
+    let mut output = String::with_capacity(remaining.len());
+    let mut cursor = 0;
+    for (start, end, hint) in positioned_hints(reply, hints) {
+        output.push_str(take_speech_prefix(&mut remaining, &reply[cursor..start])?);
+        if let Some(original) = take_speech_prefix(&mut remaining, &reply[start..end]) {
+            let start = original.len() - original.trim_start_matches(is_speech_pause).len();
+            output.push_str(&original[..start]);
+            output.push_str(&hint.reading);
+        } else if allow_hint_rewrites {
+            output.push_str(take_speech_prefix(&mut remaining, &hint.reading)?);
+        } else {
+            return None;
+        }
+        cursor = end;
+    }
+    output.push_str(take_speech_prefix(&mut remaining, &reply[cursor..])?);
+    if !remaining.chars().all(is_speech_pause) {
+        return None;
+    }
+    output.push_str(remaining);
+    Some(output)
+}
+
+fn is_speech_pause(ch: char) -> bool {
+    ch.is_whitespace() || ch == '、'
+}
+
+/// Compare a prefix without pauses, retaining the matched slice of the candidate for synthesis.
+fn take_speech_prefix<'a>(input: &mut &'a str, expected: &str) -> Option<&'a str> {
+    let mut rest = *input;
+    for ch in expected.chars().filter(|&ch| !is_speech_pause(ch)) {
+        rest = rest.trim_start_matches(is_speech_pause).strip_prefix(ch)?;
+    }
+    let consumed = &input[..input.len() - rest.len()];
+    *input = rest;
+    Some(consumed)
 }
 
 /// Strips leaked inline ruby notation (`知[し]らない`, `名前[なまえ]`) from plain Japanese text.
@@ -378,22 +421,6 @@ fn push_original_slice(
             }
         }
     }
-}
-
-fn is_safe_speech_override(reply_jp: &str, candidate: &str) -> bool {
-    if candidate.is_empty() || !allows_japanese(candidate) || looks_chinese(candidate) {
-        return false;
-    }
-    if reply_jp.chars().any(is_kana) && !candidate.chars().any(is_kana) {
-        return false;
-    }
-    let reply_len = reply_jp.chars().count();
-    let cand_len = candidate.chars().count();
-    if reply_len == 0 || cand_len == 0 {
-        return false;
-    }
-    // Reject truncated or runaway overrides (allow kana expansion up to 3x or minor compression).
-    cand_len * 2 >= reply_len && cand_len <= reply_len.saturating_mul(3).saturating_add(16)
 }
 
 fn plain_text_matches(actual: &str, expected: &str) -> bool {
@@ -994,6 +1021,59 @@ mod tests {
             Some("この店は、人気が高いし、開くのも早いよ。"),
         );
         assert_eq!(speech, "この店は、にんきが高いし、あくのも早いよ。");
+    }
+
+    #[test]
+    fn light_aligns_contextual_readings_of_the_same_word_by_position() {
+        let reply = "この店の人気は高いけど、夜は人気がないよ。";
+        let hints = [
+            ReadingHint::new("店の人気", "みせのにんき").unwrap(),
+            ReadingHint::new("人気がない", "ひとけがない").unwrap(),
+        ];
+        let candidate = "このみせのにんきは高いけど、夜は、ひとけがないよ。";
+        assert_eq!(
+            build_assisted_speech_text(reply, &hints, Some(candidate)),
+            candidate
+        );
+        let partial = "この店の人気は高いけど、夜は、ひとけがないよ。";
+        assert_eq!(
+            build_assisted_speech_text(reply, &hints, Some(partial)),
+            candidate
+        );
+        let swapped = "このみせのひとけは高いけど、夜はにんきがないよ。";
+        assert_eq!(
+            build_assisted_speech_text(reply, &hints, Some(swapped)),
+            reply
+        );
+    }
+
+    #[test]
+    fn light_rejects_unrelated_changes_even_with_an_allowed_reading() {
+        let reply = "今日は行くよ。 明日はどう？";
+        let hints = [ReadingHint::new("今日", "きょう").unwrap()];
+        for invalid in ["きょうは行かない。 明日はどう？", "きょうは行くよ。"]
+        {
+            assert_eq!(
+                build_assisted_speech_text(reply, &hints, Some(invalid)),
+                reply
+            );
+        }
+    }
+
+    #[test]
+    fn full_allows_pauses_and_rejects_rewording_even_with_ruby() {
+        let reply = "今日は行くよ。 明日はどう？";
+        let hints = [ReadingHint::new("今日", "きょう").unwrap()];
+        assert_eq!(
+            build_full_speech_text(reply, &hints, Some("今日は、行くよ。明日はどう？")),
+            "きょうは、行くよ。明日はどう？"
+        );
+        for invalid in [
+            "今日は行かない。 明日はどう？",
+            "きょうは行くよ。 明日はどう？",
+        ] {
+            assert_eq!(build_full_speech_text(reply, &hints, Some(invalid)), reply);
+        }
     }
 
     #[test]

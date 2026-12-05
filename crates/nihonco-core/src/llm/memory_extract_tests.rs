@@ -94,7 +94,7 @@ fn only_recent_user_turns_are_sent_and_merges_are_idempotent() {
     assert_eq!(episodes[0].tags, ["映画", "映画鑑賞"]);
 
     for _ in 0..3 {
-        chat(&core, AppMode::Chat, "同じ発言でも記憶は増えない。");
+        chat(&core, AppMode::Chat, "JLPT N3を目指しています。");
         core.extract_memory_from_recent().unwrap();
     }
     let profile = store.get_memory_profile().unwrap();
@@ -114,9 +114,55 @@ fn only_recent_user_turns_are_sent_and_merges_are_idempotent() {
     for index in [10, 12, 14] {
         assert_eq!(
             extracted_input(&requests[index].1),
-            json!(["同じ発言でも記憶は増えない。"])
+            json!(["JLPT N3を目指しています。"])
         );
     }
+}
+
+#[test]
+fn extraction_requires_a_matching_explicit_jlpt_goal_and_drops_daily_progress() {
+    let level = |value| {
+        Reply::completion(&json!({"patches": [
+            {"op": "update", "type": "profile", "key": "level", "value": value, "confidence": 0.99}
+        ]}).to_string())
+    };
+    let (base, server) = mock_http(vec![
+        Reply::completion("すごいね。"),
+        level("N3"),
+        Reply::completion("そうなんだね。"),
+        level("N3"),
+        Reply::completion("応援するよ。"),
+        level("N2"),
+        Reply::completion("お疲れさま。"),
+        Reply::completion(
+            r#"{"patches":[
+            {"op":"add","type":"episode","data":{"summary":"今天背了 20 个词","tags":["打卡"]},"confidence":0.99},
+            {"op":"add","type":"profile","key":"notes","value":"今天背了 20 个词","confidence":0.99}
+        ]}"#,
+        ),
+    ]);
+    let (core, store) = service(base);
+
+    for (user, expected) in [
+        ("我过了 N3", None),
+        ("我过了 N3，目标是 N2", None),
+        ("我过了 N3，目标是 N2", Some("N2")),
+        ("今天背了 20 个词", Some("N2")),
+    ] {
+        chat(&core, AppMode::Chat, user);
+        core.extract_memory_from_recent().unwrap();
+        let profile = store.get_memory_profile().unwrap();
+        assert_eq!(profile.jlpt_target.as_deref(), expected, "{user}");
+        assert!(profile.notes.is_empty());
+    }
+    assert!(store.list_memory_episodes(5).unwrap().is_empty());
+    let requests = server.join().unwrap();
+    assert_eq!(extracted_input(&requests[1].1), json!(["我过了 N3"]));
+    assert_eq!(
+        extracted_input(&requests[5].1),
+        json!(["我过了 N3，目标是 N2"])
+    );
+    assert_eq!(extracted_input(&requests[7].1), json!(["今天背了 20 个词"]));
 }
 
 #[test]

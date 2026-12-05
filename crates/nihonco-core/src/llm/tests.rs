@@ -608,6 +608,58 @@ fn missing_chinese_learning_fields_degrade_once_with_matching_text_and_voice() {
 }
 
 #[test]
+fn chat_applies_the_selected_speech_validation_to_reply_and_follow_up() {
+    use crate::dto::JpReadingAssistMode::{Full, Light};
+
+    let body = "今日は行くよ。 明日はどう？";
+    let speech = |candidate| {
+        Reply::completion(
+            &json!({
+                "reply_ja": "今日は行くよ。",
+                "next_question_ja": "明日はどう？",
+                "reading_hints": [{"surface": "今日", "reading": "きょう"}],
+                "speech_ja": candidate,
+            })
+            .to_string(),
+        )
+    };
+    let candidates = [
+        (
+            Light,
+            "きょうは、行くよ。明日はどう？",
+            "きょうは、行くよ。明日はどう？",
+        ),
+        (Light, "きょうは行かない。明日はどう？", body),
+        (Full, "きょうは、行くよ。明日はどう？", body),
+        (Full, "今日は行かない。明日はどう？", body),
+    ];
+    let (base, server) = mock_http(
+        candidates
+            .iter()
+            .map(|&(_, text, _)| speech(text))
+            .collect(),
+    );
+    let service = CoreService::with_mocks();
+    let mut cfg = service.get_config().unwrap();
+    cfg.llm = config(base);
+
+    for (mode, _, expected) in candidates {
+        cfg.pet_ui.jp_reading_assist_mode = mode;
+        service.update_config(cfg.clone()).unwrap();
+        let response = service
+            .run_chat_turn(&ChatTurnRequest {
+                mode: AppMode::Chat,
+                user_text: "どこか行く？".into(),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+        assert_eq!(response.reply_jp, body);
+        assert_eq!(response.speech_text, expected);
+    }
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
 fn service_injects_switches_and_clears_scenes_without_losing_history() {
     let (base, server) = mock_http(
         (0..4)

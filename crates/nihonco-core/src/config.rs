@@ -192,6 +192,7 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
     let mut completed = value;
     let defaults = serde_json::to_value(AppConfig::default())?;
     fill_missing(&mut completed, &defaults);
+    sanitize_legacy_fields(&mut completed, &defaults);
 
     let mut cfg: AppConfig = serde_json::from_value(completed)
         .map_err(|err| CoreError::Config(format!("invalid config values: {err}")))?;
@@ -562,6 +563,31 @@ fn fill_missing(target: &mut Value, source: &Value) {
                     fill_missing(target_value, source_value);
                 }
             }
+        }
+    }
+}
+
+// These legacy fields remain on disk for compatibility. Repair only their individual values.
+fn sanitize_legacy_fields(completed: &mut Value, defaults: &Value) {
+    if let Some(model_id) = completed
+        .get_mut("asr")
+        .and_then(|asr| asr.get_mut("modelId"))
+        .filter(|id| id.as_str().is_none_or(|id| id.trim().is_empty()))
+    {
+        *model_id = defaults["asr"]["modelId"].clone();
+    }
+    let (min, max) = WINDOW_SIZE_RANGE;
+    for key in ["petWidth", "petHeight"] {
+        if let Some(size) = completed
+            .get_mut("window")
+            .and_then(|window| window.get_mut(key))
+        {
+            *size = match size.as_u64() {
+                Some(value) if value > 0 => {
+                    Value::from(value.clamp(u64::from(min), u64::from(max)))
+                }
+                _ => defaults["window"][key].clone(),
+            };
         }
     }
 }
@@ -1088,15 +1114,12 @@ mod tests {
                 r#"{"tts":{"mode":"externalHttp","externalUrl":"nope"}}"#,
                 "tts.externalUrl",
             ),
-            (r#"{"asr":{"modelId":""}}"#, "asr.modelId"),
             (r#"{"asr":{"language":""}}"#, "asr.language"),
             (r#"{"avatar":{"scale":0.1}}"#, "avatar.scale"),
             (
                 r#"{"avatar":{"mode":"live2d","live2dModelPath":"  "}}"#,
                 "avatar.live2dModelPath",
             ),
-            (r#"{"window":{"petWidth":0}}"#, "window.petWidth"),
-            (r#"{"window":{"petHeight":99999}}"#, "window.petHeight"),
             (
                 r#"{"shortcuts":{"pushToTalk":"Alt++P"}}"#,
                 "shortcuts.pushToTalk",
@@ -1302,6 +1325,44 @@ mod tests {
         fs::write(&path, "[1,2,3]").unwrap();
         let err = load(&path).unwrap_err();
         assert!(err.to_string().contains("JSON object"), "got: {err}");
+    }
+
+    #[test]
+    fn load_or_recover_repairs_legacy_fields_without_quarantining_settings() {
+        let dir = TempDir::new("config-legacy-fields");
+        let path = dir.join(CONFIG_FILE_NAME);
+        let raw = r#"{"window":{"petWidth":-1,"petHeight":"bad"},"asr":{"modelId":""},"llm":{"apiKey":"test-placeholder-key"}}"#;
+        fs::write(&path, raw).unwrap();
+
+        let cfg = load_or_recover(&path).unwrap();
+        let defaults = default_config();
+        assert_eq!(cfg.llm.api_key, "test-placeholder-key");
+        assert_eq!(cfg.asr.model_id, defaults.asr.model_id);
+        assert_eq!(cfg.window.pet_width, defaults.window.pet_width);
+        assert_eq!(cfg.window.pet_height, defaults.window.pet_height);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn legacy_field_cleanup_handles_types_and_bounds_individually() {
+        let cfg = from_json_str(
+            r#"{"asr":{"modelId":false,"language":"zh"},"window":{"petWidth":1,"petHeight":18446744073709551615}}"#,
+        ).unwrap();
+        assert_eq!(cfg.asr.model_id, default_config().asr.model_id);
+        assert_eq!(cfg.asr.language, "zh");
+        assert_eq!(cfg.window.pet_width, WINDOW_SIZE_RANGE.0);
+        assert_eq!(cfg.window.pet_height, WINDOW_SIZE_RANGE.1);
+
+        let cfg = from_json_str(
+            r#"{"asr":{"modelId":" custom "},"window":{"petWidth":0,"petHeight":320.5}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.asr.model_id, "custom");
+        assert_eq!(cfg.window.pet_width, default_config().window.pet_width);
+        assert_eq!(cfg.window.pet_height, default_config().window.pet_height);
+
+        assert!(from_json_str(r#"{"asr":{"modelId":"","language":17}}"#).is_err());
     }
 
     #[test]

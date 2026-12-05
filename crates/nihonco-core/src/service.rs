@@ -868,7 +868,7 @@ impl CoreService {
                         }
                     }
                     response.ruby = full_ruby;
-                    response.speech_text = reading_assist::build_assisted_speech_text(
+                    response.speech_text = reading_assist::build_full_speech_text(
                         &response.reply_jp,
                         &diff_hints,
                         assist.speech_ja.as_deref(),
@@ -878,7 +878,7 @@ impl CoreService {
                         baseline_ruby,
                         &assist.reading_hints,
                     );
-                    response.speech_text = reading_assist::build_assisted_speech_text(
+                    response.speech_text = reading_assist::build_full_speech_text(
                         &response.reply_jp,
                         &assist.reading_hints,
                         assist.speech_ja.as_deref(),

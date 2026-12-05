@@ -82,6 +82,25 @@ pub fn rule_match(pattern: &str, sentence: &str, id: &str, tokenizer: &dyn Token
     false
 }
 
+pub(super) fn same_sentence(first: &str, second: &str, tokenizer: &dyn Tokenizer) -> bool {
+    let first_normalized = normalize(first);
+    let second_normalized = normalize(second);
+    if first_normalized == second_normalized {
+        return true;
+    }
+
+    // ASR may provide the same sentence in kana. Keep distinct kanji sentences distinct.
+    let (written, kana) = match (
+        first_normalized.chars().any(is_kanji_char),
+        second_normalized.chars().any(is_kanji_char),
+    ) {
+        (true, false) => (first, second_normalized),
+        (false, true) => (second, first_normalized),
+        _ => return false,
+    };
+    pattern_to_hiragana(written, tokenizer).is_ok_and(|reading| normalize(&reading) == kana)
+}
+
 fn is_kanji_char(c: char) -> bool {
     let cp = c as u32;
     (0x4E00..=0x9FFF).contains(&cp)

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use nihonco_audio::tts_http::{ExternalHttpTtsConfig, ExternalHttpTtsEngine};
 use nihonco_core::dto::{AivisConfig, NetworkConfig, TtsConfig, TtsProviderMode};
+use nihonco_core::traits::TtsEngine;
 use nihonco_core::{CoreError, CoreResult};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -292,6 +293,11 @@ impl ProcessState {
                 Err(error) => self.fail(format!("无法读取 AivisSpeech 进程状态：{error}")),
             }
         }
+    }
+
+    fn is_current_start(&mut self, generation: u64) -> bool {
+        self.check_child();
+        self.generation == generation && self.status.phase == AivisPhase::Starting
     }
 
     fn ready(&mut self, version: String) {
@@ -579,8 +585,7 @@ impl AivisRuntime {
     ) -> AivisStatus {
         if let Some(speaker) = warmup_speaker_id {
             let finished = self.update_process(|state| {
-                state.check_child();
-                if state.generation != generation || state.status.phase != AivisPhase::Starting {
+                if !state.is_current_start(generation) {
                     return Some(state.snapshot());
                 }
                 state.status.message = Some("引擎已响应，正在预热当前声线…".into());
@@ -589,13 +594,32 @@ impl AivisRuntime {
             if let Some(status) = finished {
                 return status;
             }
-            if let Err(error) = engine.initialize_speaker(speaker) {
-                tracing::warn!(%error, speaker, "AivisSpeech 声线预热失败");
+            let selected = engine.list_speakers().map(|speakers| {
+                let styles = || speakers.iter().flat_map(|speaker| &speaker.styles);
+                if styles().any(|style| style.id == speaker) {
+                    Some(speaker)
+                } else {
+                    styles().next().map(|style| style.id)
+                }
+            });
+            // The catalog request can outlive this startup attempt.
+            if let Some(status) = self.update_process(|state| {
+                (!state.is_current_start(generation)).then(|| state.snapshot())
+            }) {
+                return status;
+            }
+            match selected {
+                Ok(Some(style_id)) => {
+                    if let Err(error) = engine.initialize_speaker(style_id) {
+                        tracing::warn!(%error, style_id, "AivisSpeech 声线预热失败");
+                    }
+                }
+                Ok(None) => tracing::warn!(speaker, "AivisSpeech 未返回可预热的声线风格"),
+                Err(error) => tracing::warn!(%error, speaker, "AivisSpeech 无法查询预热声线"),
             }
         }
         self.update_process(|state| {
-            state.check_child();
-            if state.generation == generation && state.status.phase == AivisPhase::Starting {
+            if state.is_current_start(generation) {
                 state.ready(version);
             }
             state.snapshot()
@@ -1868,6 +1892,72 @@ mod tests {
             *events.lock().unwrap(),
             [AivisPhase::Failed, AivisPhase::Stopped]
         );
+    }
+
+    #[test]
+    fn warmup_uses_a_style_id_and_catalog_or_init_failure_still_allows_startup() {
+        use std::io::{BufRead, BufReader};
+
+        let catalog = r#"[
+            {"name":"Empty","speaker_uuid":"ignored","styles":[]},
+            {"name":"First","speaker_uuid":"00000000-0000-0000-0000-000000000001",
+             "styles":[{"id":888,"name":"Normal"},{"id":999,"name":"Soft"}]}
+        ]"#;
+        for (configured, catalog_status, expected, init_status) in [
+            (2, 200, Some(888), 200),
+            (999, 200, Some(999), 200),
+            (2, 200, Some(888), 500),
+            (2, 500, None, 200),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut replies = vec![("GET /speakers".into(), catalog_status, catalog)];
+                if let Some(style) = expected {
+                    replies.push((
+                        format!("POST /initialize_speaker?speaker={style}"),
+                        init_status,
+                        "",
+                    ));
+                }
+                for (request, status, body) in replies {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "missing {request}");
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("accept failed: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim_end(), format!("{request} HTTP/1.1"));
+                    while line != "\r\n" {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    }
+                    write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let runtime = AivisRuntime::default();
+            runtime.process().status.phase = AivisPhase::Starting;
+            let mut config = ExternalHttpTtsConfig::new(endpoint(port));
+            config.timeout_secs = 3;
+            let engine = ExternalHttpTtsEngine::new(config).unwrap();
+            let status = runtime.finish_start(0, "1.3.0".into(), &engine, Some(configured));
+            server.join().unwrap();
+            assert_eq!(status.phase, AivisPhase::Running);
+            assert_eq!(status.version.as_deref(), Some("1.3.0"));
+        }
     }
 
     #[test]

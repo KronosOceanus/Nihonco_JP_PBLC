@@ -109,9 +109,7 @@ impl PatternDaily {
             .or_else(|| data.pattern_by_id(id).map(fresh))
             .ok_or_else(|| CoreError::InvalidInput(format!("找不到句型：{id}")))?;
         let sentence = req.user_sentence_jp.trim();
-        let local_pass = sentence.chars().any(|ch| matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff66}'..='\u{ff9f}'))
-            && allows_japanese(sentence)
-            && patterns::rule_match(&entry.pattern, sentence, id, tokenizer);
+        let local_pass = matches_pattern(&entry, sentence, tokenizer);
         let mut result = PatternAnswerResult {
             pattern_id: id.into(),
             passed: local_pass,
@@ -127,9 +125,14 @@ impl PatternDaily {
         if local_pass {
             if let Some(review) = review(config, &entry, sentence) {
                 result.passed = review.passed;
-                result.corrected_jp = review
-                    .corrected_jp
-                    .filter(|text| !text.trim().is_empty() && allows_japanese(text));
+                if !result.passed {
+                    result.corrected_jp = review.corrected_jp.and_then(|text| {
+                        let text = text.trim();
+                        (matches_pattern(&entry, text, tokenizer)
+                            && !patterns::same_sentence(sentence, text, tokenizer))
+                        .then(|| text.to_owned())
+                    });
+                }
                 if !review.feedback_zh.trim().is_empty() {
                     result.feedback_zh = review.feedback_zh;
                 } else if !result.passed {
@@ -263,6 +266,13 @@ fn all_patterns(store: &dyn StudyStore) -> CoreResult<Vec<PatternEntry>> {
             .checked_add(PAGE)
             .ok_or_else(|| CoreError::Storage("too many patterns".into()))?;
     }
+}
+
+fn matches_pattern(entry: &PatternEntry, sentence: &str, tokenizer: &dyn Tokenizer) -> bool {
+    sentence.chars().any(|ch| {
+        matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff66}'..='\u{ff9f}')
+    }) && allows_japanese(sentence)
+        && patterns::rule_match(&entry.pattern, sentence, &entry.id, tokenizer)
 }
 
 #[derive(Deserialize)]
