@@ -99,35 +99,89 @@ enum Next {
     WaitForChange,
 }
 
-fn next_job(
-    status: &MemoryWorkStatus,
-    idle_since: Option<Instant>,
-    retry: &Retry,
-    now: Instant,
-) -> Next {
-    let Some(idle_since) = idle_since else {
-        return Next::WaitForChange;
-    };
-    let auto_pending = if status.extraction_in_flight {
-        0
-    } else {
-        status.auto_extract_pending
-    };
-    let idle_at = idle_since + IDLE_DELAY;
-    let (job, ready_at) = if status.prefix_summary_due {
-        (Job::Prefix, now)
-    } else if auto_pending >= AUTO_BATCH_THRESHOLD {
-        (Job::AutoExtract, now)
-    } else if status.restart_summary_due {
-        (Job::Restart, idle_at)
-    } else if auto_pending > 0 {
-        (Job::AutoExtract, idle_at)
-    } else {
-        return Next::WaitForChange;
-    };
-    match retry.until.map_or(ready_at, |until| ready_at.max(until)) {
-        at if at > now => Next::WaitUntil(at),
-        _ => Next::Run(job),
+#[derive(Default)]
+struct JobState {
+    retry: Retry,
+    invalidated: bool,
+    last_served: u64,
+}
+
+#[derive(Default)]
+struct Schedule {
+    jobs: [JobState; 3],
+    version: Option<(u64, u64)>,
+    sequence: u64,
+}
+
+impl Schedule {
+    fn next(
+        &mut self,
+        status: &MemoryWorkStatus,
+        idle_since: Option<Instant>,
+        now: Instant,
+    ) -> Next {
+        let version = (status.generation, status.auto_extract_epoch);
+        match self.version {
+            Some((generation, _)) if generation != version.0 => *self = Self::default(),
+            Some((_, epoch)) if epoch != version.1 => {
+                self.jobs[Job::AutoExtract as usize] = JobState::default();
+            }
+            _ => {}
+        }
+        self.version = Some(version);
+        let Some(idle_since) = idle_since else {
+            return Next::WaitForChange;
+        };
+        let idle_at = idle_since + IDLE_DELAY;
+        let auto = if status.extraction_in_flight {
+            0
+        } else {
+            status.auto_extract_pending
+        };
+        let mut ready: Option<(Job, u64)> = None;
+        let mut deadline: Option<Instant> = None;
+        // Ties use the original threshold priority. A previously eligible job gets a
+        // turn even when a slow model lets another job's backoff expire in the meantime.
+        for (job, due) in [
+            (Job::Prefix, status.prefix_summary_due.then_some(now)),
+            (
+                Job::AutoExtract,
+                (auto >= AUTO_BATCH_THRESHOLD).then_some(now),
+            ),
+            (Job::Restart, status.restart_summary_due.then_some(idle_at)),
+            (
+                Job::AutoExtract,
+                (0 < auto && auto < AUTO_BATCH_THRESHOLD).then_some(idle_at),
+            ),
+        ] {
+            let Some(at) = due else { continue };
+            let state = &self.jobs[job as usize];
+            if state.invalidated {
+                continue;
+            }
+            let at = state.retry.until.map_or(at, |until| at.max(until));
+            if at > now {
+                deadline = Some(deadline.map_or(at, |old| old.min(at)));
+            } else if ready.is_none_or(|(_, last)| state.last_served < last) {
+                ready = Some((job, state.last_served));
+            }
+        }
+        match ready {
+            Some((job, _)) => Next::Run(job),
+            None => deadline.map_or(Next::WaitForChange, Next::WaitUntil),
+        }
+    }
+
+    fn finish(&mut self, job: Job, result: &ExtractionResult, now: Instant) {
+        let state = &mut self.jobs[job as usize];
+        self.sequence += 1;
+        state.last_served = self.sequence;
+        match result {
+            Ok(Outcome::Applied) => state.retry = Retry::default(),
+            Ok(Outcome::Invalidated) => state.invalidated = true,
+            Ok(Outcome::Deferred) => {}
+            Err(_) => state.retry.fail(now),
+        }
     }
 }
 
@@ -219,33 +273,29 @@ impl MemoryScheduler {
 
     async fn run(self: Arc<Self>, app: AppHandle) {
         let core = app.state::<AppState>().core.clone();
-        let mut retry = Retry::default();
-        let mut generation = None;
+        let mut schedule = Schedule::default();
+        let mut status_retry = Retry::default();
         let mut logged_drops = 0;
         while !*self.stopped.borrow() {
             let status = match core.memory_work_status() {
                 Ok(status) => status,
                 Err(error) => {
-                    retry.fail(Instant::now());
-                    tracing::warn!(category = %ApiError::from(error).code, retries = retry.failures, "memory status failed");
+                    status_retry.fail(Instant::now());
+                    tracing::warn!(category = %ApiError::from(error).code, retries = status_retry.failures, "memory status failed");
                     tokio::select! {
                         _ = self.cancelled() => {},
-                        _ = tokio::time::sleep_until(retry.until.expect("retry deadline")) => {},
+                        _ = tokio::time::sleep_until(status_retry.until.expect("retry deadline")) => {},
                     }
                     continue;
                 }
             };
-            let version = (status.generation, status.auto_extract_epoch);
-            if generation != Some(version) {
-                generation = Some(version);
-                retry = Retry::default();
-            }
+            status_retry = Retry::default();
             if status.dropped_memory_turns != logged_drops {
                 logged_drops = status.dropped_memory_turns;
                 tracing::warn!(dropped_turns = logged_drops, "memory buffer overflow");
             }
             let idle_since = self.idle_since();
-            let job = match next_job(&status, idle_since, &retry, Instant::now()) {
+            let job = match schedule.next(&status, idle_since, Instant::now()) {
                 Next::Run(job) => job,
                 Next::WaitUntil(at) => {
                     self.wait(Some(at)).await;
@@ -266,15 +316,23 @@ impl MemoryScheduler {
                 Job::Prefix | Job::Restart => self.summarize(&app, job, idle).await,
                 Job::AutoExtract => self.extract(&app, ExtractionRequest::Auto(idle)).await,
             };
+            if *self.stopped.borrow() {
+                break;
+            }
+            schedule.finish(job, &result, Instant::now());
             match result {
-                Ok(Outcome::Applied) => retry = Retry::default(),
-                Ok(Outcome::Invalidated | Outcome::Deferred) if *self.stopped.borrow() => break,
-                Ok(_) => {}
                 Err(error) => {
-                    retry.fail(Instant::now());
-                    tracing::warn!(job = job.label(), category = %error.code, retries = retry.failures,
+                    tracing::warn!(job = job.label(), category = %error.code,
+                        retries = schedule.jobs[job as usize].retry.failures,
                         elapsed_ms = started.elapsed().as_millis() as u64, "background memory task failed");
                 }
+                Ok(Outcome::Invalidated) => {
+                    tracing::debug!(
+                        job = job.label(),
+                        "background memory job paused after stale write"
+                    );
+                }
+                _ => {}
             }
         }
     }

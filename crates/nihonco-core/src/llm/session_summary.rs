@@ -102,6 +102,7 @@ pub(crate) struct ChatHistory {
     // Each summary and its coverage cursor advance together.
     active_summary: Option<ChatSessionSummary>,
     persisted_summary: Option<ChatSessionSummary>,
+    pending_prefix_end: u64,
     pub(crate) dropped_turns: u64,
 }
 
@@ -131,6 +132,7 @@ impl ChatHistory {
             private_terms: Default::default(),
             active_summary: persisted.clone(),
             persisted_summary: persisted,
+            pending_prefix_end: 0,
             dropped_turns: 0,
         }
     }
@@ -142,6 +144,7 @@ impl ChatHistory {
         self.recent_memory_users.clear();
         self.active_summary = None;
         self.persisted_summary = None;
+        self.pending_prefix_end = 0;
         self.generation = self.generation.wrapping_add(1);
         self.session_id = new_session_id();
         self.next_seq = 1;
@@ -163,7 +166,8 @@ impl ChatHistory {
             newly_private |= self.private_terms.observe(text);
         }
         if newly_private {
-            self.recent_memory_users.recheck_privacy(&self.private_terms);
+            self.recent_memory_users
+                .recheck_privacy(&self.private_terms);
             for turn in &mut self.turns {
                 if turn.source == TurnSource::Chat && self.private_terms.matches(&turn.user) {
                     turn.source = TurnSource::Private;
@@ -301,7 +305,10 @@ impl ChatHistory {
         if history_chars > HISTORY_CHARS {
             count - RECENT_TURNS
         } else {
-            0
+            self.summary_turns(after)
+                .take(count - RECENT_TURNS)
+                .take_while(|turn| turn.seq <= self.pending_prefix_end)
+                .count()
         }
     }
 
@@ -316,45 +323,40 @@ impl ChatHistory {
     }
 
     pub(crate) fn snapshot(&self, kind: SessionSummaryKind) -> Option<SessionSummarySnapshot> {
-        let previous = match kind {
-            SessionSummaryKind::Prefix => &self.active_summary,
-            SessionSummaryKind::Restart => &self.persisted_summary,
+        let active = covered(&self.active_summary);
+        let persisted = covered(&self.persisted_summary);
+        let (summary_version, target_end) = match kind {
+            SessionSummaryKind::Prefix => {
+                let count = self.prefix_turn_count();
+                let target = self.summary_turns(active).nth(count.checked_sub(1)?)?.seq;
+                (active, target)
+            }
+            SessionSummaryKind::Restart => (persisted, self.summary_turns(persisted).last()?.seq),
         };
-        // Each cursor advances strictly within one generation, so its coverage also
-        // serves as its version. Restart-only saves cannot invalidate the active cursor.
-        let summary_version = covered(previous);
-        let max_turns = match kind {
-            SessionSummaryKind::Prefix => self.prefix_turn_count(),
-            SessionSummaryKind::Restart => usize::MAX,
+        // A restart save may be ahead of the live cursor. Inherit it only when all
+        // the turns it covers can leave the raw window in this prefix. In particular,
+        // it may be the only surviving copy of facts evicted from the backlog.
+        let previous = if persisted >= active && persisted <= target_end {
+            &self.persisted_summary
+        } else {
+            &self.active_summary
         };
-        let turns = self
-            .summary_turns(summary_version)
-            .take(max_turns)
-            .collect::<Vec<_>>();
-        let covered_turn_seq = turns.last()?.seq;
-        let turns = turns
-            .into_iter()
-            .map(|turn| {
-                if let TurnSource::Practice(scene) = turn.source {
-                    return SummaryTurn {
-                        user: String::new(),
-                        practice_scene: Some(scene),
-                        reply_ja: None,
-                        reply_zh: None,
-                    };
-                }
-                let replies_safe = !turn.screen_context
-                    && [&turn.reply_ja, &turn.reply_zh]
-                        .into_iter()
-                        .all(|r| !memory_privacy::sensitive(r) && !self.private_terms.matches(r));
-                SummaryTurn {
-                    user: turn.user.clone(),
-                    practice_scene: None,
-                    reply_ja: replies_safe.then(|| turn.reply_ja.clone()),
-                    reply_zh: replies_safe.then(|| turn.reply_zh.clone()),
-                }
-            })
-            .collect();
+        let previous = previous
+            .as_ref()
+            .filter(|row| !self.private_terms.matches(&row.summary_text));
+        let base_seq = previous.map_or(summary_version, |row| row.covered_turn_seq);
+        let previous = previous.map(|row| row.summary_text.clone());
+        let mut chunk = SerializedChunk::new(previous);
+        let mut covered_turn_seq = base_seq;
+        for turn in self
+            .summary_turns(base_seq)
+            .take_while(|t| t.seq <= target_end)
+        {
+            if !chunk.push(self.summary_input_turn(turn)) {
+                break;
+            }
+            covered_turn_seq = turn.seq;
+        }
         Some(SessionSummarySnapshot {
             permit: self.recent_memory_users.send_permit(false),
             coverage: Coverage {
@@ -362,15 +364,34 @@ impl ChatHistory {
                 generation: self.generation,
                 session_id: self.session_id.clone(),
                 summary_version,
+                persisted_version: persisted,
+                target_end,
                 covered_turn_seq,
             },
-            previous: previous
-                .as_ref()
-                .filter(|row| !self.private_terms.matches(&row.summary_text))
-                .map(|row| row.summary_text.clone()),
             private_terms: self.private_terms.clone(),
-            turns,
+            chunk,
         })
+    }
+
+    fn summary_input_turn(&self, turn: &HistoryTurn) -> SummaryTurn {
+        if let TurnSource::Practice(scene) = turn.source {
+            return SummaryTurn {
+                user: String::new(),
+                practice_scene: Some(scene),
+                reply_ja: None,
+                reply_zh: None,
+            };
+        }
+        let replies_safe = !turn.screen_context
+            && [&turn.reply_ja, &turn.reply_zh]
+                .into_iter()
+                .all(|r| !memory_privacy::sensitive(r) && !self.private_terms.matches(r));
+        SummaryTurn {
+            user: turn.user.clone(),
+            practice_scene: None,
+            reply_ja: replies_safe.then(|| turn.reply_ja.clone()),
+            reply_zh: replies_safe.then(|| turn.reply_zh.clone()),
+        }
     }
 
     pub(crate) fn apply(
@@ -384,6 +405,8 @@ impl ChatHistory {
             generation,
             session_id,
             summary_version,
+            persisted_version,
+            target_end,
             covered_turn_seq,
         } = update.coverage;
         let current_version = match kind {
@@ -408,6 +431,10 @@ impl ChatHistory {
             updated_at_ms: now_ms,
         };
         if covered_turn_seq > covered(&self.persisted_summary) {
+            // Another task saved newer facts while this candidate was being generated.
+            if covered(&self.persisted_summary) != persisted_version {
+                return Ok(false);
+            }
             if !store.save_chat_session_summary_if_newer(&row)? {
                 return Ok(false);
             }
@@ -418,6 +445,7 @@ impl ChatHistory {
                 turn.source == TurnSource::ScreenPeek || turn.seq > covered_turn_seq
             });
             self.active_summary = Some(row);
+            self.pending_prefix_end = target_end;
         }
         Ok(true)
     }
@@ -477,6 +505,8 @@ struct Coverage {
     generation: u64,
     session_id: String,
     summary_version: u64,
+    persisted_version: u64,
+    target_end: u64,
     covered_turn_seq: u64,
 }
 
@@ -495,9 +525,8 @@ struct SummaryTurn {
 pub struct SessionSummarySnapshot {
     permit: super::client::MemorySendPermit,
     coverage: Coverage,
-    previous: Option<String>,
     private_terms: memory_privacy::PrivateTerms,
-    turns: Vec<SummaryTurn>,
+    chunk: SerializedChunk,
 }
 
 /// A validated candidate to commit through `CoreService::apply_session_summary`.
@@ -508,7 +537,7 @@ pub struct SessionSummaryUpdate {
 
 impl SessionSummarySnapshot {
     pub fn batch_size(&self) -> usize {
-        self.turns.len()
+        self.chunk.turns.len()
     }
 
     /// Call on a blocking worker without holding a conversation or database lock.
@@ -518,8 +547,23 @@ impl SessionSummarySnapshot {
             summary: String,
         }
 
+        if self.chunk.turns.is_empty() {
+            // An idle save already covers exactly the prefix permitted to leave memory.
+            return Ok(SessionSummaryUpdate {
+                coverage: self.coverage,
+                summary: self
+                    .chunk
+                    .previous
+                    .expect("an empty chunk adopts a saved prefix"),
+            });
+        }
         // Practice is persisted as session context only; role dialogue never enters the request.
-        let mut scenes: Vec<_> = self.turns.iter().filter_map(|t| t.practice_scene).collect();
+        let mut scenes: Vec<_> = self
+            .chunk
+            .turns
+            .iter()
+            .filter_map(|t| t.practice_scene)
+            .collect();
         scenes.sort_unstable();
         scenes.dedup();
         let practice = if scenes.is_empty() {
@@ -527,8 +571,13 @@ impl SessionSummarySnapshot {
         } else {
             format!("日语角色演练（{}）。", scenes.join("、"))
         };
-        if self.turns.iter().all(|turn| turn.practice_scene.is_some()) {
-            let previous = self.previous.as_deref().unwrap_or_default();
+        if self
+            .chunk
+            .turns
+            .iter()
+            .all(|turn| turn.practice_scene.is_some())
+        {
+            let previous = self.chunk.previous.as_deref().unwrap_or_default();
             let summary = if previous.contains(&practice) {
                 previous.to_owned()
             } else {
@@ -540,8 +589,7 @@ impl SessionSummarySnapshot {
             });
         }
         config.temperature = 0.2;
-        let input =
-            serde_json::json!({"previous_summary": self.previous, "turns": self.turns}).to_string();
+        let input = self.chunk.to_json();
         let raw = LlmClient::for_memory(&config, &self.permit)?.complete(&[
             Message {
                 role: "system",
@@ -558,11 +606,16 @@ impl SessionSummarySnapshot {
         if summary.is_empty() {
             return Err(CoreError::Llm("续聊摘要为空".into()));
         }
-        let originals = self.turns.iter().flat_map(|turn| {
-            std::iter::once(turn.user.as_str())
-                .chain(turn.reply_ja.as_deref())
-                .chain(turn.reply_zh.as_deref())
-        });
+        let originals = self
+            .chunk
+            .turns
+            .iter()
+            .chain(self.chunk.unclipped_first.iter())
+            .flat_map(|turn| {
+                std::iter::once(turn.user.as_str())
+                    .chain(turn.reply_ja.as_deref())
+                    .chain(turn.reply_zh.as_deref())
+            });
         if memory_privacy::sensitive(summary)
             || self.private_terms.matches(summary)
             || memory_privacy::obvious_copy(summary, originals)
@@ -576,3 +629,11 @@ impl SessionSummarySnapshot {
         })
     }
 }
+
+#[path = "session_summary_chunk.rs"]
+mod chunk;
+use chunk::SerializedChunk;
+
+#[cfg(test)]
+#[path = "session_summary_chunk_tests.rs"]
+mod chunk_tests;

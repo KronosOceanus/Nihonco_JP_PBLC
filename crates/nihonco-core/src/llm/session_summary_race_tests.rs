@@ -1,3 +1,6 @@
+#[path = "session_summary_recovery_tests.rs"]
+mod recovery;
+
 use std::net::TcpListener;
 use std::sync::mpsc;
 
