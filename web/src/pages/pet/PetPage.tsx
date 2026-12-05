@@ -141,6 +141,7 @@ export function PetPage() {
         setReady(true);
         startup.configure(config, previous);
       } catch (failure) {
+        if (runtime.alive && revision === configRevision && !runtime.config) void avatar.showFallback();
         report(failure);
       }
     };

@@ -8,7 +8,7 @@ import { createServer } from 'vite';
 
 // Exercise the actual pet hooks. SSR supplies React's hook dispatcher, while the
 // test controls native IPC promises, engine notifications and audio completion.
-let vite, commands, ChatGeneration, usePetState, usePetTurns, usePetVoice, usePetChat, usePetRecording, useLive2dBridge;
+let vite, commands, ChatGeneration, Live2dAvatar, usePetState, usePetTurns, usePetVoice, usePetChat, usePetRecording, useLive2dBridge;
 before(async () => {
   vite = await createServer({
     root: fileURLToPath(new URL('../', import.meta.url)), configFile: false,
@@ -17,6 +17,7 @@ before(async () => {
   });
   ({ commands } = await vite.ssrLoadModule('/src/bindings.ts'));
   ({ ChatGeneration } = await vite.ssrLoadModule('/src/pages/pet/chatGeneration.ts'));
+  ({ Live2dAvatar } = await vite.ssrLoadModule('/src/avatar/live2d.ts'));
   [usePetState, usePetTurns, usePetVoice, usePetChat, usePetRecording, useLive2dBridge] = await Promise.all(
     ['usePetState', 'usePetTurns', 'usePetVoice', 'usePetChat', 'usePetRecording', 'useLive2dBridge'].map(async (name) =>
       (await vite.ssrLoadModule(`/src/pages/pet/${name}.ts`))[name]),
@@ -198,6 +199,54 @@ test('avatar bridge routes native drag, wheel and mouth once and ignores late au
   attached.stopPolling(); attached.disconnectLayout(); attached.detachHover(); attached.dispose();
   onMouth(1); parent.dispatchEvent(wheel); await flush();
   assert.deepEqual(mouth, [0.5]); assert.deepEqual(calls, [[40,40], 'wheel']);
+});
+
+test('cold Live2D startup shows the built-in sprite only when the model fails to load', async t => {
+  const errors = [];
+  const { mock, runtime, bridge } = fixture(t, { setAvatarError: message => { if (message) errors.push(message); } });
+  const viewport = { parentElement: new EventTarget() };
+  globalThis.document = new EventTarget();
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  const model = Promise.withResolvers();
+  const badModel = Promise.withResolvers();
+  const liveMount = t.mock.method(Live2dAvatar.prototype, 'mount', () => model.promise);
+  mock('setPetHoverPttActive', async () => {});
+  Object.assign(runtime.player, { onMouth() {}, onPlaying() {} });
+  const fallback = Object.assign(runtime.avatar, {
+    mount: async () => {}, dispose() {}, setOffsetY() {}, setZoom() {},
+  });
+  const fallbackMount = t.mock.method(fallback, 'mount');
+  const attached = bridge.attachAvatar(runtime, fallback, viewport, assert.fail);
+  attached.stopPolling();
+  t.after(() => {
+    runtime.alive = false;
+    attached.disconnectLayout();
+    attached.detachHover();
+    attached.dispose();
+    for (const name of ['document', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
+  });
+
+  const avatar = { mode: 'live2d', cubismCorePath: 'core.js', live2dModelPath: 'model.model3.json' };
+  assert.equal(fallbackMount.mock.callCount(), 0);
+  attached.configure({ avatar }, [60, 30]);
+  assert.equal(liveMount.mock.callCount(), 1);
+  assert.equal(fallbackMount.mock.callCount(), 0);
+  model.resolve();
+  await attached.waitForAvatar();
+  assert.ok(runtime.avatar instanceof Live2dAvatar);
+  assert.equal(fallbackMount.mock.callCount(), 0);
+
+  liveMount.mock.mockImplementation(() => badModel.promise);
+  attached.configure({ avatar: { ...avatar, live2dModelPath: 'missing.model3.json' } }, [60, 30]);
+  assert.equal(fallbackMount.mock.callCount(), 0);
+  badModel.reject(new Error('model load failed'));
+  await attached.waitForAvatar();
+  assert.equal(runtime.avatar, fallback);
+  assert.equal(fallbackMount.mock.callCount(), 1);
+  assert.deepEqual(errors, ['model load failed']);
 });
 
 test('clear invalidates a manual screen capture before its response is delivered', async t => {

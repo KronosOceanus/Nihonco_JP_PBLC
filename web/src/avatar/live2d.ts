@@ -329,7 +329,7 @@ export class Live2dAvatar implements AvatarController {
       this.observer.observe(container);
       resize();
       // Trial-render the first frame synchronously so any Core/WebGL incompatibility
-      // fails inside mount() before PetPage disposes the fallback sprite.
+      // fails inside mount() before the pet page adopts this avatar.
       model.update(16);
       app.render();
       app.start();

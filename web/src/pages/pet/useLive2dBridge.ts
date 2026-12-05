@@ -291,7 +291,6 @@ export function useLive2dBridge(state: PetState) {
   }
 
   function attachAvatar(runtime: Session, fallback: FallbackSpriteAvatar, container: HTMLElement, report: (failure: unknown) => void) {
-    void fallback.mount(container).then(() => { if (runtime.alive) scheduleDialog(); }).catch(report);
     const dialogObserver = new ResizeObserver(scheduleDialog);
     dialogObserver.observe(container);
     runtime.player.onMouth((rms) => { if (runtime.alive) runtime.avatar.setMouth(rms); });
@@ -308,22 +307,32 @@ export function useLive2dBridge(state: PetState) {
 
     let frameRates: AvatarFrameRates = [60, 60];
 
+    async function showFallback() {
+      if (!runtime.alive) return;
+      fallback.setOffsetY(runtime.offsetY);
+      fallback.setZoom(runtime.zoomScale);
+      try {
+        await fallback.mount(container);
+        if (runtime.alive) scheduleDialog();
+      } catch (failure) {
+        report(failure);
+      }
+    }
+
     const loadAvatar = async (config: AppConfig_Serialize["avatar"], revision: number) => {
       candidate?.dispose();
       candidate = undefined;
       setAvatarError("");
+      const { mode, cubismCorePath, live2dModelPath, scale } = config;
+      if (runtime.avatar !== fallback) {
+        runtime.avatar.dispose();
+        runtime.avatar = fallback;
+      }
+      if (mode !== "live2d") {
+        await showFallback();
+        return;
+      }
       try {
-        const { mode, cubismCorePath, live2dModelPath, scale } = config;
-        if (runtime.avatar !== fallback) {
-          runtime.avatar.dispose();
-          runtime.avatar = fallback;
-          await fallback.mount(container);
-          if (!runtime.alive || revision !== avatarRevision) return;
-          fallback.setOffsetY(runtime.offsetY);
-          fallback.setZoom?.(runtime.zoomScale);
-          scheduleDialog();
-        }
-        if (!runtime.alive || revision !== avatarRevision || mode !== "live2d") return;
         if (!cubismCorePath || !live2dModelPath) throw new Error("请在设置里填写 Live2D 本地文件路径");
 
         const avatar = new Live2dAvatar({
@@ -356,6 +365,7 @@ export function useLive2dBridge(state: PetState) {
           candidate?.dispose();
           candidate = undefined;
           setAvatarError(errorMessage(failure));
+          await showFallback();
         }
       }
     };
@@ -500,6 +510,7 @@ export function useLive2dBridge(state: PetState) {
     };
     timer = window.setTimeout(pickCursorTarget, 20);
     function configure(config: AppConfig_Serialize, rates: AvatarFrameRates) {
+      if (!runtime.alive) return;
       frameRates = rates;
       runtime.avatar.setFrameRates?.(rates);
       candidate?.setFrameRates(rates);
@@ -512,6 +523,7 @@ export function useLive2dBridge(state: PetState) {
     }
     return {
       configure,
+      showFallback,
       waitForAvatar: () => avatarReady,
       stopPolling: () => clearTimeout(timer),
       disconnectLayout() {
