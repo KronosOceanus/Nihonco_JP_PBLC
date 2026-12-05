@@ -14,6 +14,7 @@ use tauri::async_runtime::spawn_blocking;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
+use super::provenance::{self, Origin};
 use super::{engine_directory, AivisDownloadPhase, AivisDownloadProgress, AivisRuntime, RELEASES};
 
 const REPOSITORY: &str = "/Aivis-Project/AivisSpeech-Engine/releases";
@@ -57,47 +58,116 @@ impl AivisRuntime {
             release = latest_release(&network) => release?,
         };
 
-        fs::create_dir_all(root)?;
-        let destination = root.join(&release.tag);
-        if let Ok(path) = engine_directory(&destination) {
-            return Ok(path);
-        }
-        let stage = tempfile::Builder::new()
-            .prefix(".aivis-download-")
-            .tempdir_in(root)?;
-        let archive_path = stage.path().join("portable.archive");
-        let archive = tokio::select! {
-            biased;
-            _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
-            archive = download_parts(&client, &network, &release, &archive_path, &progress) => archive?,
-        };
-
-        progress(AivisDownloadProgress::new(
-            AivisDownloadPhase::Extracting,
-            archive,
-            Some(archive),
-        ));
-        spawn_blocking(move || {
-            let extract = stage.path().join("engine");
-            extract_archive(&archive_path, &extract, release.zip, &cancel)?;
-            let directory = engine_directory(&extract)?;
-            if *cancel.borrow() {
-                return Err(download_error("AivisSpeech 下载已取消"));
-            }
-            // Publish only a validated portable tree, on the same volume as the staging directory.
-            if let Err(error) = fs::rename(directory, &destination) {
-                if let Ok(path) = engine_directory(&destination) {
-                    return Ok(path);
-                }
-                return Err(error.into());
-            }
-            engine_directory(&destination)
-        })
+        install_release(
+            root,
+            self.proof_store()?,
+            release,
+            &client,
+            |name| github_url(&network, &format!("{RELEASES}/download/{name}")),
+            cancel,
+            &progress,
+        )
         .await
-        .map_err(download_error)?
     }
 }
 
+async fn install_release(
+    root: &Path,
+    store: &Path,
+    release: PortableRelease,
+    client: &Client,
+    url_for: impl Fn(&str) -> String,
+    mut cancel: watch::Receiver<bool>,
+    progress: &impl Fn(AivisDownloadProgress),
+) -> CoreResult<PathBuf> {
+    let origin = release.origin();
+    fs::create_dir_all(root)?;
+    let slot = |index| version_slot(root, &release.tag, index);
+    let mut index = 0;
+    while slot(index).try_exists()? {
+        if *cancel.borrow() {
+            return Err(download_error("AivisSpeech 下载已取消"));
+        }
+        if let Ok(dir) = engine_directory(&slot(index)) {
+            if provenance::verified(store, &dir, || *cancel.borrow())
+                .ok()
+                .as_ref()
+                == Some(&origin)
+            {
+                return Ok(dir);
+            }
+        }
+        index += 1;
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".aivis-download-")
+        .tempdir_in(root)?;
+    let archive_path = stage.path().join("portable.archive");
+    if *cancel.borrow() {
+        return Err(download_error("AivisSpeech 下载已取消"));
+    }
+    let size = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
+        result = download_parts(client, &url_for, &release, &archive_path, progress) => result?,
+    };
+    progress(AivisDownloadProgress::new(
+        AivisDownloadPhase::Extracting,
+        size,
+        Some(size),
+    ));
+    let store = store.to_owned();
+    let root = root.to_owned();
+    spawn_blocking(move || {
+        let extract = stage.path().join("engine");
+        extract_archive(&archive_path, &extract, release.zip, &cancel)?;
+        let engine = engine_directory(&extract)?;
+        let digest = provenance::fingerprint(&engine, || *cancel.borrow())?;
+        if *cancel.borrow() {
+            return Err(download_error("AivisSpeech 下载已取消"));
+        }
+        provenance::record(&store, &digest, &origin)?;
+        for index in 0.. {
+            if *cancel.borrow() {
+                return Err(download_error("AivisSpeech 下载已取消"));
+            }
+            let slot = version_slot(&root, &release.tag, index);
+            match fs::create_dir(&slot) {
+                Ok(()) => {
+                    let target = slot.join("Windows-x64");
+                    if let Err(err) = fs::rename(&engine, &target) {
+                        let _ = fs::remove_dir(&slot);
+                        return Err(err.into());
+                    }
+                    return Ok(target.canonicalize()?);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(existing) = engine_directory(&slot) {
+                        if provenance::verified(&store, &existing, || *cancel.borrow())
+                            .ok()
+                            .as_ref()
+                            == Some(&origin)
+                        {
+                            return Ok(existing);
+                        }
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .map_err(download_error)?
+}
+
+fn version_slot(root: &Path, tag: &str, index: usize) -> PathBuf {
+    if index == 0 {
+        root.join(tag)
+    } else {
+        root.join(format!("{tag}-verified-{index}"))
+    }
+}
 struct DownloadGuard<'a>(&'a Mutex<Option<watch::Sender<bool>>>);
 
 impl Drop for DownloadGuard<'_> {
@@ -126,6 +196,24 @@ struct PortableRelease {
 }
 
 impl PortableRelease {
+    fn origin(&self) -> Origin {
+        Origin {
+            tag: self.tag.clone(),
+            parts: self
+                .parts
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.digest
+                            .as_ref()
+                            .expect("validated release digest")
+                            .to_ascii_lowercase(),
+                    )
+                })
+                .collect(),
+        }
+    }
     fn from_assets(tag: String, assets: Vec<ReleaseAsset>) -> CoreResult<Self> {
         if tag.is_empty()
             || tag.starts_with('.')
@@ -161,6 +249,19 @@ impl PortableRelease {
             .any(|(index, part)| part.name != format!("{split_prefix}{:03}", index + 1))
         {
             return Err(download_error("AivisSpeech 官方便携包分卷不齐"));
+        }
+        for part in &parts {
+            if !part
+                .digest
+                .as_deref()
+                .and_then(|value| value.strip_prefix("sha256:"))
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(download_error(format!(
+                    "官方发布缺少有效 SHA-256：{}",
+                    part.name
+                )));
+            }
         }
         let first = parts
             .first()
@@ -225,17 +326,17 @@ async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
     let mut delays = GITHUB_BACKOFF.into_iter();
     loop {
         let attempt: reqwest::Result<_> = async {
-            client
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await
+            let response = client.get(url).send().await?.error_for_status()?;
+            Ok((response.url().clone(), response.bytes().await?))
         }
         .await;
         match attempt {
-            Ok(bytes) => return Ok(bytes.to_vec()),
+            Ok((location, bytes)) => {
+                if location.origin() != reqwest::Url::parse(url).map_err(download_error)?.origin() {
+                    return Err(download_error("官方元数据重定向至其他站点"));
+                }
+                return Ok(bytes.to_vec());
+            }
             Err(error) => retry_github_error(error, &mut delays).await?,
         }
     }
@@ -252,18 +353,24 @@ async fn latest_release(network: &NetworkConfig) -> CoreResult<(PortableRelease,
         })?);
     }
     let client = client.build().map_err(github_connection_error)?;
-    let api = github_bytes(&client, RELEASE_API).await;
+    let release = resolve_release(&client, RELEASE_API, RELEASES).await?;
+    Ok((release, client))
+}
+
+async fn resolve_release(
+    client: &Client,
+    api_url: &str,
+    releases: &str,
+) -> CoreResult<PortableRelease> {
+    let api = github_bytes(client, api_url).await;
     if let Ok(bytes) = api {
         let data: ReleaseResponse = serde_json::from_slice(&bytes)?;
-        return Ok((
-            PortableRelease::from_assets(data.tag_name, data.assets)?,
-            client,
-        ));
+        return PortableRelease::from_assets(data.tag_name, data.assets);
     }
 
     // The public REST API shares an unauthenticated rate limit across a proxy's users.
-    let latest = github_page(&client, network, &format!("{RELEASES}/latest")).await?;
-    let expanded_prefix = format!("{RELEASES}/expanded_assets/");
+    let latest = github_page(client, &format!("{releases}/latest")).await?;
+    let expanded_prefix = format!("{releases}/expanded_assets/");
     let tag = latest
         .split_once(&format!("src=\"{expanded_prefix}"))
         .and_then(|(_, rest)| rest.split('"').next())
@@ -274,9 +381,9 @@ async fn latest_release(network: &NetworkConfig) -> CoreResult<(PortableRelease,
                     .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         })
         .ok_or_else(|| download_error("无法识别 AivisSpeech 最新 Release 版本"))?;
-    let expanded = github_page(&client, network, &format!("{expanded_prefix}{tag}")).await?;
+    let expanded = github_page(client, &format!("{expanded_prefix}{tag}")).await?;
     let assets = release_assets_from_html(&expanded, tag);
-    Ok((PortableRelease::from_assets(tag.into(), assets)?, client))
+    PortableRelease::from_assets(tag.into(), assets)
 }
 
 fn release_assets_from_html(html: &str, tag: &str) -> Vec<ReleaseAsset> {
@@ -299,13 +406,8 @@ fn release_assets_from_html(html: &str, tag: &str) -> Vec<ReleaseAsset> {
         .collect()
 }
 
-async fn github_page(client: &Client, network: &NetworkConfig, url: &str) -> CoreResult<String> {
-    let bytes = match github_bytes(client, url).await {
-        Err(_) if network.github_proxy_prefix.is_some() => {
-            github_bytes(client, &github_url(network, url)).await?
-        }
-        result => result?,
-    };
+async fn github_page(client: &Client, url: &str) -> CoreResult<String> {
+    let bytes = github_bytes(client, url).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -318,7 +420,7 @@ fn github_url(network: &NetworkConfig, url: &str) -> String {
 
 async fn download_parts(
     client: &Client,
-    network: &NetworkConfig,
+    url_for: &impl Fn(&str) -> String,
     release: &PortableRelease,
     archive_path: &Path,
     progress: &impl Fn(AivisDownloadProgress),
@@ -337,8 +439,8 @@ async fn download_parts(
         total,
     ));
     for part in &release.parts {
-        let source = format!("{RELEASES}/download/{}/{}", release.tag, part.name);
-        let url = github_url(network, &source);
+        let source = format!("{}/{}", release.tag, part.name);
+        let url = url_for(&source);
         let mut delays = GITHUB_BACKOFF.into_iter();
         let (received, part_total) = loop {
             let attempt = async {
@@ -370,7 +472,7 @@ async fn download_parts(
                     || part
                         .digest
                         .as_ref()
-                        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest))
+                        .is_none_or(|expected| !expected.eq_ignore_ascii_case(&digest))
                 {
                     return Err(GithubError::Local(download_error(format!(
                         "AivisSpeech 文件校验失败：{}",
@@ -483,9 +585,10 @@ mod tests {
         let tag = "1.3.0";
         let prefix = format!("{PORTABLE_PREFIX}{tag}.7z");
         let html = format!(
-            "<li><a href=\"{REPOSITORY}/download/{tag}/{prefix}.002\"></a></li>\
+            "<li><a href=\"{REPOSITORY}/download/{tag}/{prefix}.002\"></a>sha256:{}</li>\
              <li><a href=\"{REPOSITORY}/download/{tag}/{prefix}.txt\"></a></li>\
              <li><a href=\"{REPOSITORY}/download/{tag}/{prefix}.001\"></a>sha256:{}</li>",
+            "cd".repeat(32),
             "ab".repeat(32),
         );
         let release =
@@ -530,3 +633,6 @@ mod tests {
         assert!(extract_entry(root.path(), "another.exe", false, &mut &b"x"[..], &cancel).is_err());
     }
 }
+
+#[cfg(test)]
+mod origin_tests;

@@ -96,6 +96,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
         const next = await commands.startAivisEngine(config, speakerId);
         if (revision !== engineOperation.current) return;
         setStatus(next);
+        if (next.message) {setEngineError(next.message); return;}
         if (next.phase !== "running" || next.endpoint !== managedUrl) return;
         const speakers = await commands.listTtsSpeakers(managedUrl, false);
         if (revision !== engineOperation.current) return;
@@ -263,6 +264,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
   onDeleted: (config: AppConfig_Serialize) => void;
 }) {
   const [action, setAction] = useState<"pick" | "download" | "delete">();
+  const [proof, setProof] = useState<{ directory: string; text: string }>();
   const [managed, setManaged] = useState<{ directory: string; value: boolean }>();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [clearCache, setClearCache] = useState(false);
@@ -279,6 +281,10 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
   useEffect(() => {
     if (!directory) return;
     let active = true;
+    void commands.verifiedAivisVersion(directory).then(
+      version => { if (active) setProof({ directory, text: `已证实官方来源 · ${version}` }); },
+      () => { if (active) setProof({ directory, text: '来源待核 · 请点击「下载官方便携版」重新核验或获取副本。' }); },
+    );
     void commands.isAivisEngineManaged(directory).then(
       (value) => { if (active) setManaged({ directory, value }); },
       (failure) => { if (active) setStatus(errorMessage(failure)); },
@@ -296,6 +302,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
       const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine();
       if (directory) {
         await onDirectory(directory);
+        setProof({ directory, text: '已证实官方来源' });
         setStatus("已保存引擎目录。");
       }
     } catch (failure) {
@@ -341,7 +348,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     tabIndex={-1} className="mt-3 grid scroll-mt-6 gap-2 outline-none rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h3 id="aivis-resources-heading" className="font-semibold">AivisSpeech Engine</h3>
     <p className="text-slate-600">Windows x64 日语配音引擎。下载后可在「语音与配音」的外部配音模式中启动。</p>
-    {directory && <p className="break-all text-slate-700">{directory}</p>}
+    {directory && <p className="break-all text-slate-700">{directory} · {proof?.directory === directory ? proof.text : '正在核验来源…'}</p>}
     <div className="flex flex-wrap gap-2">
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("download")}>下载官方便携版</button>
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("pick")}>选择本地引擎目录</button>

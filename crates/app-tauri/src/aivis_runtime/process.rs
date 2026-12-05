@@ -641,7 +641,43 @@ mod tests {
         }
         assert_eq!(child.exit_code().unwrap(), None);
         let process = child.process.try_clone().unwrap();
-        drop(child);
+        let root = tempfile::tempdir().unwrap();
+        let pending = root.path().join("unverified");
+        std::fs::create_dir(&pending).unwrap();
+        std::fs::write(pending.join("run.exe"), b"inert").unwrap();
+        let runtime = Arc::new(super::super::AivisRuntime::new(
+            root.path().join("proofs"),
+            None,
+            None,
+        ));
+        let config = AivisConfig {
+            engine_dir: Some(pending.display().to_string()),
+            ..Default::default()
+        };
+        let mut previous = Launch::from_config(&config, None).unwrap();
+        previous.directory = directory.parent().unwrap().to_owned();
+        {
+            let mut state = runtime.process();
+            state.child = Some((previous, child));
+            state.ready("fixture".into());
+        }
+        let status = runtime.start(&config, None);
+        assert!(
+            status.phase == super::super::AivisPhase::Running
+                && status.message.unwrap().contains("来源待核")
+        );
+        assert_eq!(
+            runtime
+                .process()
+                .child
+                .as_ref()
+                .unwrap()
+                .1
+                .exit_code()
+                .unwrap(),
+            None
+        );
+        runtime.stop();
         // SAFETY: process is an owned duplicate, valid after EngineProcess is dropped.
         assert_eq!(
             unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) },

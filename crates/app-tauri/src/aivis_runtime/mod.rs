@@ -3,12 +3,13 @@
 mod download;
 mod models;
 mod process;
+mod provenance;
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -118,6 +119,7 @@ type StatusListener = Box<dyn Fn(AivisStatus) + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct AivisRuntime {
+    proof_directory: Option<PathBuf>,
     process: Mutex<ProcessState>,
     on_status: Option<StatusListener>,
     download: Mutex<Option<watch::Sender<bool>>>,
@@ -181,8 +183,13 @@ impl ProcessState {
 }
 
 impl AivisRuntime {
-    pub(crate) fn new(http_proxy: Option<String>, on_status: Option<StatusListener>) -> Self {
+    pub(crate) fn new(
+        proof_directory: PathBuf,
+        http_proxy: Option<String>,
+        on_status: Option<StatusListener>,
+    ) -> Self {
         Self {
+            proof_directory: Some(proof_directory),
             on_status,
             process: Mutex::new(ProcessState {
                 http_proxy,
@@ -190,6 +197,17 @@ impl AivisRuntime {
             }),
             ..Self::default()
         }
+    }
+
+    fn proof_store(&self) -> CoreResult<&Path> {
+        self.proof_directory
+            .as_deref()
+            .ok_or_else(provenance::pending)
+    }
+
+    pub(crate) fn verified_version(&self, directory: &Path) -> CoreResult<String> {
+        let directory = engine_directory(directory)?;
+        Ok(provenance::verified(self.proof_store()?, &directory, || false)?.tag)
     }
 
     pub(crate) fn set_http_proxy(&self, http_proxy: Option<String>) {
@@ -350,7 +368,10 @@ impl AivisRuntime {
                     return None;
                 }
                 // Keep a working engine when a new directory selection is invalid.
-                Err(_) => return None,
+                Err(error) => {
+                    state.status.message = Some(error.to_string());
+                    return None;
+                }
             };
             if state
                 .child
@@ -359,6 +380,16 @@ impl AivisRuntime {
             {
                 if !automatic {
                     state.started_automatically = false;
+                }
+                state.status.message = None;
+                return None;
+            }
+            if let Err(error) = self.verified_version(&launch.directory) {
+                if state.child.is_some() {
+                    state.status.message = Some(error.to_string());
+                } else {
+                    state.stop();
+                    state.fail(error.to_string());
                 }
                 return None;
             }
@@ -648,6 +679,7 @@ mod tests {
         let runtime = Arc::new_cyclic(|runtime: &std::sync::Weak<AivisRuntime>| {
             let runtime = runtime.clone();
             AivisRuntime::new(
+                PathBuf::new(),
                 None,
                 Some(Box::new(move |status| {
                     let runtime = runtime.upgrade().unwrap();

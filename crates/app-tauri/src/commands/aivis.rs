@@ -56,6 +56,7 @@ pub(crate) async fn pick_aivis_engine_directory(
                     .into_path()
                     .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
                 let directory = aivis_runtime::engine_directory(&path)?;
+                app.state::<AppState>().aivis.verified_version(&directory)?;
                 Ok(directory.to_string_lossy().into_owned())
             })
             .transpose()
@@ -99,6 +100,20 @@ pub(crate) async fn is_aivis_engine_managed(
             Path::new(&directory),
         )?
         .is_some())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn verified_aivis_version(
+    app: AppHandle,
+    directory: String,
+) -> Result<String, ApiError> {
+    worker(move || {
+        app.state::<AppState>()
+            .aivis
+            .verified_version(Path::new(&directory))
     })
     .await
 }

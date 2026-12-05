@@ -125,6 +125,7 @@ impl AppState {
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
         let aivis_handle = app.handle().clone();
         let aivis = Arc::new(AivisRuntime::new(
+            config_dir.join("aivis-release-proofs"),
             cfg.network.http_proxy.clone(),
             Some(Box::new(move |status| {
                 let _ = aivis_handle.emit("aivis-status-changed", &status);
