@@ -315,17 +315,25 @@ fn parse_reading_hints(value: &Value, keys: &[&str]) -> Vec<ReadingHint> {
     else {
         return Vec::new();
     };
-    let mut hints = Vec::new();
-    for item in arr.iter().take(16) {
+    // Only the first 16 entries can supply hints. A later entry may still reveal
+    // that an accepted surface is ambiguous. Keep that decision for this field.
+    let mut candidates: Vec<(ReadingHint, bool)> = Vec::new();
+    for (index, item) in arr.iter().enumerate() {
         let surface = str_field(item, &["surface", "word", "kanji", "text"]);
+        let existing = candidates.iter_mut().find(|(hint, _)| hint.surface == surface);
+        if index >= 16 && existing.is_none() {
+            continue;
+        }
         let reading = str_field(item, &["reading", "kana", "yomi", "furigana"]);
         if let Some(hint) = ReadingHint::new(surface, reading) {
-            if !hints.iter().any(|existing: &ReadingHint| existing.surface == hint.surface) {
-                hints.push(hint);
+            if let Some((first, ambiguous)) = existing {
+                *ambiguous |= first.reading != hint.reading;
+            } else {
+                candidates.push((hint, false));
             }
         }
     }
-    hints
+    candidates.into_iter().filter_map(|(hint, ambiguous)| (!ambiguous).then_some(hint)).collect()
 }
 
 fn from_object(value: &Value) -> ModelTurn {
@@ -529,6 +537,50 @@ mod tests {
 
     fn build(raw: &str, mode: AppMode, is_japanese: bool) -> ChatTurnResponse {
         build_chat_turn(raw, mode, is_japanese, "turn-1".to_owned(), 1234).unwrap()
+    }
+
+    #[test]
+    fn light_conflicting_surfaces_keep_local_ruby_and_contextual_hints() {
+        let text = "人気の店も夜は人気がない。";
+        let baseline = reading_assist::parse_inline_ruby(
+            "人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", text,
+        ).unwrap();
+        let bare = json!([
+            {"surface":"人気", "reading":"にんき"},
+            {"surface":"人気", "reading":"ひとけ"},
+            {"surface":"人気", "reading":"ニンキ"}
+        ]);
+        let mut contextual = bare.clone();
+        contextual.as_array_mut().unwrap().push(json!({"surface":"人気がない", "reading":"ひとけがない"}));
+        for (body, card) in [(&bare, &contextual), (&contextual, &bare)] {
+            let raw = json!({
+                "reply_ja": text, "echo_jp": text, "reading_hints": body, "echo_reading_hints": card
+            });
+            let (_, assist) = build_chat_turn_with_assist(
+                &raw.to_string(), AppMode::Chat, false, "1".into(), 0,
+            ).unwrap();
+            for (input, hints) in [(body, &assist.reading_hints), (card, &assist.echo_reading_hints)] {
+                assert_eq!(hints.len(), usize::from(input == &contextual));
+                let ruby = reading_assist::apply_reading_hints_to_ruby(baseline.clone(), hints);
+                let readings: Vec<_> = ruby.iter().filter(|s| s.text == "人気")
+                    .map(|s| s.reading.as_deref()).collect();
+                assert_eq!(readings, [Some("にんき"), Some("ひとけ")]);
+            }
+            let speech = reading_assist::build_assisted_speech_text(text, &assist.reading_hints, None);
+            assert_eq!(speech, if body == &bare { text } else { "人気の店も夜はひとけがない。" });
+        }
+    }
+
+    #[test]
+    fn light_hint_limit_rejects_new_surfaces_but_not_evidence_of_ambiguity() {
+        let hint = |surface: &str, reading: &str| json!({"surface":surface, "reading":reading});
+        let mut items = vec![hint("今日", "きょう"), hint("今日", "キョウ"), hint("今日", "invalid")];
+        items.resize(15, Value::Null);
+        items.extend([hint("人気", "にんき"), hint("店", "みせ"), hint("人気", "ひとけ")]);
+        for key in ["readingHints", "echoReadingHints"] {
+            let value = json!({(key): items});
+            assert_eq!(parse_reading_hints(&value, &[key]), [ReadingHint::new("今日", "きょう").unwrap()]);
+        }
     }
 
     #[test]
