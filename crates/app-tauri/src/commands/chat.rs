@@ -19,9 +19,10 @@ pub async fn run_chat_turn(
     let state = app.state::<AppState>();
     let active = state.memory_scheduler.foreground_chat();
     let core = state.core.clone();
+    let admission = core.admit_chat_turn();
     let (response, log) = chat_worker(move || {
         let _active = active;
-        core.run_chat_turn_with_log(&req)
+        core.run_admitted_chat_turn(&req, admission)
     })
     .await?;
     // Diagnostics are best-effort and must stay off the chat response path.

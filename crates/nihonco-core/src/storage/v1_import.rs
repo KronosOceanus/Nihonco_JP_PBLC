@@ -28,6 +28,14 @@ pub fn import_v1_data(
     store: &dyn StudyStore,
     request: &V1ImportRequest,
 ) -> CoreResult<V1ImportSummary> {
+    import_v1_with_profile_edit(store, request, |_, _| {})
+}
+
+pub(crate) fn import_v1_with_profile_edit(
+    store: &dyn StudyStore,
+    request: &V1ImportRequest,
+    on_profile_edit: impl FnOnce(&MemoryProfile, &MemoryProfile),
+) -> CoreResult<V1ImportSummary> {
     let dir = Path::new(&request.v1_data_dir);
     if !dir.is_dir() {
         return Err(CoreError::InvalidInput(format!(
@@ -68,7 +76,7 @@ pub fn import_v1_data(
         }
     }
     let mut profile = store.get_memory_profile()?;
-    let profile_before = serde_json::to_value(&profile)?;
+    let profile_before = profile.clone();
     let episodes: HashMap<_, _> = store
         .list_memory_episodes(u32::MAX)?
         .into_iter()
@@ -134,9 +142,12 @@ pub fn import_v1_data(
                 .push(format!("{name}: missing profile and episodes"));
         }
     }
-    if serde_json::to_value(&profile)? != profile_before {
+    if profile != profile_before {
         if !request.dry_run {
-            store.save_memory_profile(&profile)?;
+            if !store.save_memory_profile_if_current(&profile, profile_before.updated_at_ms)? {
+                return Err(CoreError::MemoryProfileConflict);
+            }
+            on_profile_edit(&profile_before, &profile);
         }
         result.memory_items_imported += 1;
     }

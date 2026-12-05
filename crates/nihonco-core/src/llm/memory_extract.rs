@@ -1,6 +1,6 @@
 //! Model-facing extraction and deterministic merging into the existing memory store.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -59,14 +59,13 @@ pub struct MemoryWorkStatus {
 /// An owned batch and temporary reservation. Dropping it releases the reservation.
 /// This type holds no service or database lock.
 pub struct MemoryExtractionSnapshot {
+    pub(crate) permit: super::client::MemorySendPermit,
     pub(crate) lease: ExtractionLease,
     pub(crate) generation: u64,
     pub(crate) auto_epoch: Option<u64>,
-    pub(crate) profile_version: u64,
     pub(crate) profile: MemoryProfile,
     pub(crate) config: Box<LlmConfig>,
     pub(crate) turns: Vec<UserTurn>,
-    pub(crate) deleted_episode_ids: Arc<HashSet<String>>,
 }
 
 /// A validated candidate and its reservation, both consumed by the commit phase.
@@ -74,11 +73,9 @@ pub struct MemoryExtractionUpdate {
     pub(crate) lease: ExtractionLease,
     pub(crate) generation: u64,
     pub(crate) auto_epoch: Option<u64>,
-    pub(crate) profile_version: u64,
     pub(crate) profile: MemoryProfile,
     pub(crate) turn_ids: Vec<String>,
     pub(crate) patches: Vec<Patch>,
-    pub(crate) deleted_episode_ids: Arc<HashSet<String>>,
 }
 
 pub(crate) struct ExtractionLease(Arc<AtomicBool>);
@@ -107,12 +104,15 @@ pub(crate) struct UserTurn {
     id: String,
     text: String,
     auto: bool,
+    memory_revision: u64,
 }
 
 /// Bounded unprocessed user turns, tracked independently of display history.
 pub(crate) struct RecentUsers {
     turns: VecDeque<UserTurn>,
     auto_enabled: bool,
+    session_permit: super::client::MemorySendPermit,
+    auto_permit: super::client::MemorySendPermit,
     pub(crate) auto_epoch: u64,
     pub(crate) dropped: u64,
 }
@@ -123,8 +123,14 @@ impl RecentUsers {
             turns: VecDeque::new(),
             auto_enabled,
             auto_epoch: 0,
+            session_permit: Default::default(),
+            auto_permit: Default::default(),
             dropped: 0,
         }
+    }
+
+    pub(crate) fn send_permit(&self, automatic: bool) -> super::client::MemorySendPermit {
+        if automatic { self.auto_permit.clone() } else { self.session_permit.clone() }
     }
 
     pub(crate) fn auto_permission(&self) -> Option<u64> {
@@ -133,6 +139,7 @@ impl RecentUsers {
 
     pub(crate) fn set_auto_enabled(&mut self, enabled: bool) {
         if self.auto_enabled && !enabled {
+            self.auto_permit.revoke();
             self.auto_epoch = self.auto_epoch.wrapping_add(1);
             for turn in &mut self.turns {
                 turn.auto = false;
@@ -142,13 +149,14 @@ impl RecentUsers {
         self.auto_enabled = enabled;
     }
 
-    pub(crate) fn push(&mut self, id: &str, user: &str, auto_epoch: Option<u64>) {
+    pub(crate) fn push(&mut self, id: &str, user: &str, auto_epoch: Option<u64>, memory_revision: u64) {
         if self.turns.iter().any(|turn| turn.id == id) {
             return;
         }
         self.turns.push_back(UserTurn {
             id: id.to_owned(),
             text: user.chars().take(300).collect(),
+            memory_revision,
             auto: auto_epoch.is_some() && auto_epoch == self.auto_permission(),
         });
         self.trim(if self.auto_enabled { CAPACITY } else { WINDOW });
@@ -161,7 +169,16 @@ impl RecentUsers {
         }
     }
 
+    pub(super) fn recheck_privacy(&mut self, terms: &super::memory_privacy::PrivateTerms) {
+        self.turns.retain(|turn| !terms.matches(&turn.text));
+        // Also invalidate snapshots prepared before the new disclosure but not sent yet.
+        self.session_permit.revoke();
+        self.auto_permit.revoke();
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.session_permit.revoke();
+        self.auto_permit.revoke();
         self.turns.clear();
     }
 
@@ -191,19 +208,18 @@ impl MemoryExtractionSnapshot {
     /// Generate a candidate on a blocking worker outside the host's database lock.
     pub fn generate(self) -> CoreResult<MemoryExtractionUpdate> {
         let Self {
+            permit,
             lease,
             generation,
             auto_epoch,
-            profile_version,
             profile,
             mut config,
             turns,
-            deleted_episode_ids,
         } = self;
         config.temperature = 0.1;
         let users: Vec<_> = turns.iter().map(|turn| turn.text.as_str()).collect();
         let content = serde_json::to_string(&users)?;
-        let raw = LlmClient::new(&config)?.complete(&[
+        let raw = LlmClient::for_memory(&config, &permit)?.complete(&[
             Message {
                 role: "system",
                 content: SYSTEM,
@@ -213,22 +229,14 @@ impl MemoryExtractionSnapshot {
                 content: &content,
             },
         ])?;
-        let mut patches = parse(&raw, &users)?;
-        patches.retain(|Patch(change)| match change {
-            Change::Episode(data) => {
-                !deleted_episode_ids.contains(&extracted_episode_id(&data.summary))
-            }
-            Change::Profile { .. } => true,
-        });
+        let patches = parse(&raw, &turns)?;
         Ok(MemoryExtractionUpdate {
             lease,
             generation,
             auto_epoch,
-            profile_version,
             profile,
             turn_ids: turns.into_iter().map(|turn| turn.id).collect(),
             patches,
-            deleted_episode_ids,
         })
     }
 }
@@ -295,7 +303,20 @@ struct Envelope {
     patches: Vec<Value>,
 }
 
-pub(crate) struct Patch(Change);
+pub(crate) struct Patch {
+    source_text: String,
+    source_revision: u64,
+    change: Change,
+}
+
+impl Patch {
+    pub(super) fn private_content(&self, terms: &super::memory_privacy::PrivateTerms) -> bool {
+        terms.matches(&self.source_text) || match &self.change {
+            Change::Profile {value, old, ..} => terms.matches(value) || old.as_ref().is_some_and(|v| terms.matches(v)),
+            Change::Episode {data, ..} => terms.matches(&data.summary) || data.tags.iter().any(|v| terms.matches(v)),
+        }
+    }
+}
 
 enum Change {
     Profile {
@@ -304,10 +325,10 @@ enum Change {
         value: String,
         old: Option<String>,
     },
-    Episode(EpisodeData),
+    Episode { data: EpisodeData, source_ids: Vec<[u8; 32]> },
 }
 
-fn parse(raw: &str, users: &[&str]) -> CoreResult<Vec<Patch>> {
+fn parse(raw: &str, turns: &[UserTurn]) -> CoreResult<Vec<Patch>> {
     let raw = raw.trim();
     let raw = raw
         .strip_prefix("```json\n")
@@ -322,20 +343,23 @@ fn parse(raw: &str, users: &[&str]) -> CoreResult<Vec<Patch>> {
         .into_iter()
         .filter_map(|item| serde_json::from_value::<SourcedCandidate>(item).ok())
         .filter_map(|item| {
-            let source = match (item.source_index, users) {
-                (Some(i), _) => *users.get(i)?,
+            let source = match (item.source_index, turns) {
+                (Some(i), _) => turns.get(i)?,
                 (None, [only]) => only,
                 _ => return None,
             };
-            validate(item.candidate, source)
+            Some(Patch {
+                change: validate(item.candidate, &source.text)?,
+                source_text: source.text.clone(),
+                source_revision: source.memory_revision,
+            })
         })
         .take(MAX_PATCHES)
-        .map(Patch)
         .collect())
 }
 
 fn validate(candidate: Candidate, source: &str) -> Option<Change> {
-    if only_study_progress(source) {
+    if !super::memory_privacy::eligible_for_extraction(source) {
         return None;
     }
     fn high_confidence(confidence: f64) -> bool {
@@ -389,7 +413,10 @@ fn validate(candidate: Candidate, source: &str) -> Option<Change> {
                 .collect();
             deduplicate(&mut data.tags);
             data.tags.truncate(8);
-            Some(Change::Episode(data))
+            Some(Change::Episode {
+                data,
+                source_ids: episode_identities(source).collect(),
+            })
         }
         _ => None,
     }
@@ -437,27 +464,6 @@ fn confirms_jlpt_goal(user: &str, level: &str) -> bool {
             }
             false
         })
-}
-
-fn only_study_progress(source: &str) -> bool {
-    // A time marker and a study verb can also introduce a lasting event.
-    // Reject a paraphrased summary only for clauses that are themselves a check-in or count.
-    static PROGRESS_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^(?:我|今天|今日|昨天|昨日|刚刚|剛剛|又|一共|总共|總共|已经|已經|完成了?)*",
-            r"(?:(?:学习|學習|每日|每天)?(?:打卡|签到|簽到)(?:了|成功)?|",
-            r"(?:背|背诵|背誦|学|學|记|記|复习|複習|练习|練習|做|刷)(?:了|完了?|过|過)?",
-            r"[0-9一二两兩三四五六七八九十百千]+(?:个|個|道)?(?:单词|單詞|词|詞|题|題))$"
-        ))
-        .unwrap()
-    });
-    source
-        .split([
-            '。', '！', '？', '，', '、', '.', '!', '?', ',', ';', '；', '\n',
-        ])
-        .map(str::trim)
-        .filter(|clause| !clause.is_empty())
-        .all(|clause| PROGRESS_CLAUSE.is_match(&normalized(clause)))
 }
 
 fn temporary_study_progress(text: &str) -> bool {
@@ -554,7 +560,7 @@ impl Field {
 
 fn clean_text(text: &str, limit: usize) -> Option<String> {
     let text = text.trim();
-    if text.chars().any(char::is_control) || sensitive(text) {
+    if text.chars().any(char::is_control) || super::memory_privacy::sensitive(text) {
         return None;
     }
     let text: String = text.chars().take(limit).collect();
@@ -563,45 +569,6 @@ fn clean_text(text: &str, limit: usize) -> Option<String> {
 
 fn has_any(text: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| text.contains(marker))
-}
-
-fn sensitive(text: &str) -> bool {
-    let text = normalized(text);
-    has_any(
-        &text,
-        &[
-            "年龄",
-            "年齢",
-            "年纪",
-            "歲",
-            "歳",
-            "岁",
-            "生日",
-            "生年月日",
-            "誕生日",
-            "住址",
-            "地址",
-            "住所",
-            "账号",
-            "帳號",
-            "アカウント",
-            "密码",
-            "密碼",
-            "パスワード",
-            "password",
-            "病史",
-            "診断",
-            "诊断",
-            "健康状况",
-            "宗教",
-            "政治倾向",
-            "政治傾向",
-            "身份证",
-            "身分證",
-            "マイナンバー",
-            "手机号",
-        ],
-    )
 }
 
 fn normalized(text: &str) -> String {
@@ -715,7 +682,7 @@ pub(crate) fn episodes_are_duplicates(left: &MemoryEpisode, right: &MemoryEpisod
     shares_date_context && episode_key(&right_summary) == Some(key)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 enum EpisodeDate {
     Relative(&'static str),
     Weekday {
@@ -769,14 +736,14 @@ impl EpisodeDate {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 enum EpisodeAction {
     Visit,
     Attend,
     Watch,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 struct EpisodeKey<'a> {
     date: EpisodeDate,
     companion: Option<&'a str>,
@@ -848,53 +815,98 @@ fn episode_key(summary: &str) -> Option<EpisodeKey<'_>> {
     })
 }
 
-/// Build a bounded write set. The store checks the original profile and deduplicates
-/// episodes in the same transaction in which it commits the changes.
-pub(crate) fn apply(
-    store: &dyn StudyStore,
-    original: Option<&MemoryProfile>,
-    deleted_episode_ids: Option<&HashSet<String>>,
-    patches: Vec<Patch>,
-    now_ms: i64,
-) -> CoreResult<()> {
-    let mut profile = original.cloned();
-    let mut episodes = Vec::new();
-    for Patch(change) in patches {
-        match change {
-            Change::Profile {
-                op,
-                key,
-                value,
-                old,
-            } => {
-                if let Some(current) = &mut profile {
-                    patch_profile(current, op, key, value, old);
-                }
-            }
-            Change::Episode(data) => {
-                let Some(deleted_episode_ids) = deleted_episode_ids else {
-                    continue;
-                };
-                let id = extracted_episode_id(&data.summary);
-                if !deleted_episode_ids.contains(&id) {
-                    episodes.push(MemoryEpisode {
-                        id,
-                        summary: data.summary,
-                        tags: data.tags,
-                        created_at_ms: now_ms,
-                    });
-                }
+/// Last user edits per settings field and per deterministically identifiable episode.
+#[derive(Default)]
+pub(crate) struct MemoryWriteState {
+    profile: [u64; 4],
+    deleted: HashMap<[u8; 32], u64>,
+}
+
+impl MemoryWriteState {
+    pub(crate) fn profile_edited(&mut self, before: &MemoryProfile, after: &MemoryProfile, revision: u64) {
+        for (watermark, changed) in self.profile.iter_mut().zip(changed_fields(before, after)) {
+            if changed {
+                *watermark = revision;
             }
         }
     }
-    let profile = original
-        .zip(profile.as_mut())
-        .and_then(|(original, current)| {
-            (original != current).then(|| {
-                current.updated_at_ms = now_ms.max(original.updated_at_ms.saturating_add(1));
-                (original, &*current)
-            })
-        });
+
+    pub(crate) fn episode_deleted(&mut self, summary: &str, revision: u64) {
+        for identity in episode_identities(summary) {
+            self.deleted.insert(identity, revision);
+        }
+    }
+}
+
+fn changed_fields(before: &MemoryProfile, after: &MemoryProfile) -> [bool; 4] {
+    [
+        before.user_name != after.user_name,
+        before.jlpt_target != after.jlpt_target,
+        before.interests != after.interests,
+        before.notes != after.notes,
+    ]
+}
+
+fn episode_identities(summary: &str) -> impl Iterator<Item = [u8; 32]> {
+    let summary = normalized(summary);
+    let exact = Sha256::digest(summary.as_bytes()).into();
+    let event = episode_key(&summary).map(|key| {
+        let mut digest = Sha256::new();
+        digest.update(b"event\0");
+        digest.update(serde_json::to_vec(&key).expect("event key is JSON serializable"));
+        digest.finalize().into()
+    });
+    std::iter::once(exact).chain(event)
+}
+
+/// Rebase untouched fields on the current profile, then conditionally commit it and the
+/// accepted episodes in one transaction. Source revisions survive queueing and retries.
+pub(crate) fn apply(
+    store: &dyn StudyStore,
+    snapshot_profile: &MemoryProfile,
+    edits: &MemoryWriteState,
+    patches: Vec<Patch>,
+    now_ms: i64,
+) -> CoreResult<()> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let original = store.get_memory_profile()?;
+    let changed = changed_fields(snapshot_profile, &original);
+    let mut profile = original.clone();
+    let mut episodes = Vec::new();
+    for Patch { source_revision, change, .. } in patches {
+        match change {
+            Change::Profile { op, key, value, old } => {
+                let field = match key {
+                    Field::Nickname => 0,
+                    Field::Level => 1,
+                    Field::Interests => 2,
+                    _ => 3, // notes includes goals, boundaries, preferences and nickname reading
+                };
+                if source_revision >= edits.profile[field] && !changed[field] {
+                    patch_profile(&mut profile, op, key, value, old);
+                }
+            }
+            Change::Episode { data, source_ids } => {
+                if episode_identities(&data.summary).chain(source_ids).any(|id| {
+                    edits.deleted.get(&id).is_some_and(|rev| source_revision < *rev)
+                }) {
+                    continue;
+                }
+                episodes.push(MemoryEpisode {
+                    id: extracted_episode_id(&data.summary),
+                    summary: data.summary,
+                    tags: data.tags,
+                    created_at_ms: now_ms,
+                });
+            }
+        }
+    }
+    let profile = (profile != original).then(|| {
+        profile.updated_at_ms = now_ms.max(original.updated_at_ms.saturating_add(1));
+        (&original, &profile)
+    });
     if profile.is_some() || !episodes.is_empty() {
         store.commit_memory_extraction(profile, &episodes)?;
     }

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -449,13 +448,8 @@ pub struct CoreService {
     lookup_cache: RwLock<Option<Arc<dyn LookupCache>>>,
     history: RwLock<ChatHistory>,
     memory_extraction: Arc<AtomicBool>,
-    memory_write: Mutex<MemoryWriteState>,
-}
-
-#[derive(Default)]
-struct MemoryWriteState {
-    profile_version: u64,
-    deleted_episode_ids: Arc<HashSet<String>>,
+    memory_revision: AtomicU64,
+    memory_write: Mutex<memory_extract::MemoryWriteState>,
 }
 
 /// Generated example and pending cache entry for a local commit.
@@ -464,7 +458,25 @@ pub struct EnrichWordUpdate {
     cache_write: Option<(Arc<dyn LookupCache>, String, String)>,
 }
 
+/// Permissions and context at chat admission, before a desktop worker can be queued.
+pub struct ChatAdmission {
+    pub(crate) generation: u64,
+    pub(crate) scene: Option<&'static ScenePreset>,
+    pub(crate) auto_epoch: Option<u64>,
+    pub(crate) memory_revision: u64,
+}
+
 impl CoreService {
+    pub fn admit_chat_turn(&self) -> ChatAdmission {
+        let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+        ChatAdmission {
+            generation: history.generation,
+            scene: history.scene,
+            auto_epoch: history.recent_memory_users.auto_permission(),
+            memory_revision: self.memory_revision(),
+        }
+    }
+
     pub fn new(
         config: AppConfig,
         tts: Arc<dyn TtsEngine>,
@@ -488,7 +500,8 @@ impl CoreService {
             lookup_cache: RwLock::new(None),
             history: RwLock::new(history),
             memory_extraction: Arc::new(AtomicBool::new(false)),
-            memory_write: Mutex::new(MemoryWriteState::default()),
+            memory_revision: AtomicU64::new(0),
+            memory_write: Mutex::new(memory_extract::MemoryWriteState::default()),
         }
     }
 
@@ -764,10 +777,17 @@ impl CoreService {
 
     /// Clear recent turns and the local restart summary, leaving the selected scene intact.
     pub fn clear_chat_history(&self) -> CoreResult<()> {
+        let mut edits = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
         self.history
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .clear(self.store.as_ref())
+            .clear(self.store.as_ref())?;
+        // The history generation now rejects every pre-clear chat and extraction.
+        *edits = memory_extract::MemoryWriteState::default();
+        Ok(())
     }
 
     /// Capture work for a prefix compression or a restart-only save.
@@ -838,6 +858,15 @@ impl CoreService {
         &self,
         req: &ChatTurnRequest,
     ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
+        self.run_admitted_chat_turn(req, self.admit_chat_turn())
+    }
+
+    /// Process a previously admitted chat without acquiring newer memory permissions.
+    pub fn run_admitted_chat_turn(
+        &self,
+        req: &ChatTurnRequest,
+        admission: ChatAdmission,
+    ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
         if !matches!(req.mode, AppMode::Chat | AppMode::Explain) {
             return Err(CoreError::InvalidInput("请选择会話或解説模式".into()));
         }
@@ -863,16 +892,13 @@ impl CoreService {
             ));
         }
         let is_japanese_input = !suspect_chinese && !chinese_audio;
-        let (generation, scene, summary, recent_turns, auto_epoch) = {
+        let scene = admission.scene;
+        let (summary, recent_turns) = {
             let history = self.history.read().unwrap_or_else(|err| err.into_inner());
-            let (summary, turns) = history.prompt_context();
-            (
-                history.generation,
-                history.scene,
-                summary,
-                turns,
-                history.recent_memory_users.auto_permission(),
-            )
+            if history.generation != admission.generation {
+                return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
+            }
+            history.prompt_context()
         };
         let effective_mode = match cfg.companion_mode {
             CompanionMode::Balanced => req.mode,
@@ -1028,7 +1054,7 @@ impl CoreService {
         self.history
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .record(generation, user_text, &response, screen_context, auto_epoch);
+            .record(admission, user_text, &response, screen_context);
         let log = LogEntry {
             id: response.turn_id.clone(),
             level: "info".into(),
@@ -1369,6 +1395,15 @@ impl CoreService {
 
     // ---- Memory & Logs ----
 
+    pub(crate) fn memory_revision(&self) -> u64 {
+        self.memory_revision.load(Ordering::Acquire)
+    }
+
+    // Called after a successful write under memory_write. Chat admission only needs an atomic read.
+    fn next_memory_revision(&self) -> u64 {
+        self.memory_revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Scheduling state and diagnostics. This query does not take a database lock.
     pub fn memory_work_status(&self) -> CoreResult<MemoryWorkStatus> {
         let history = self.history.read().unwrap_or_else(|err| err.into_inner());
@@ -1390,7 +1425,7 @@ impl CoreService {
         kind: MemoryExtractionKind,
     ) -> CoreResult<MemoryExtractionStart> {
         use MemoryExtractionStart::{Busy, Empty, Ready};
-        let memory = self
+        let _memory = self
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
@@ -1415,24 +1450,24 @@ impl CoreService {
             return Ok(Empty);
         }
         let generation = history.generation;
+        let permit = history.recent_memory_users.send_permit(auto_epoch.is_some());
         drop(history);
         let llm = config.llm.clone();
         drop(config);
         Ok(Ready(MemoryExtractionSnapshot {
+            permit,
             lease,
             generation,
             auto_epoch,
-            profile_version: memory.profile_version,
             profile: self.store.get_memory_profile()?,
             config: Box::new(llm),
             turns,
-            deleted_episode_ids: Arc::clone(&memory.deleted_episode_ids),
         }))
     }
 
     /// Commit only while the snapshot's permissions and conversation still match. If the
     /// profile changed, skip its stale patches while still accepting unrelated episodes.
-    pub fn apply_memory_extraction(&self, update: MemoryExtractionUpdate) -> CoreResult<bool> {
+    pub fn apply_memory_extraction(&self, mut update: MemoryExtractionUpdate) -> CoreResult<bool> {
         let memory = self
             .memory_write
             .lock()
@@ -1445,15 +1480,11 @@ impl CoreService {
         {
             return Ok(false);
         }
-        let profile = (update.profile_version == memory.profile_version).then_some(&update.profile);
-        // A deletion during generation may match an episode even if the model rephrased it.
-        // Preserve unrelated profile patches, but discard this batch's episode candidates.
-        let deleted_episode_ids = Arc::ptr_eq(&update.deleted_episode_ids, &memory.deleted_episode_ids)
-            .then_some(memory.deleted_episode_ids.as_ref());
+        history.filter_private_patches(&mut update.patches);
         memory_extract::apply(
             self.store.as_ref(),
-            profile,
-            deleted_episode_ids,
+            &update.profile,
+            &memory,
             update.patches,
             now_ms(),
         )?;
@@ -1480,8 +1511,11 @@ impl CoreService {
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        self.store.save_memory_profile(profile)?;
-        memory.profile_version = memory.profile_version.wrapping_add(1);
+        let before = self.store.get_memory_profile()?;
+        if !self.store.save_memory_profile_if_current(profile, before.updated_at_ms)? {
+            return Err(CoreError::MemoryProfileConflict);
+        }
+        memory.profile_edited(&before, profile, self.next_memory_revision());
         Ok(())
     }
 
@@ -1494,14 +1528,17 @@ impl CoreService {
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        if !self.store.save_memory_profile_if_current(profile, expected_updated_at_ms)? {
+        let before = self.store.get_memory_profile()?;
+        if before.updated_at_ms != expected_updated_at_ms
+            || !self.store.save_memory_profile_if_current(profile, expected_updated_at_ms)?
+        {
             return Err(CoreError::MemoryProfileConflict);
         }
-        memory.profile_version = memory.profile_version.wrapping_add(1);
+        memory.profile_edited(&before, profile, self.next_memory_revision());
         Ok(())
     }
 
-    /// Delete an existing episode and keep its extraction identity blocked for this run.
+    /// Protect a deletion against candidates derived from turns admitted before it.
     pub fn delete_memory_episode(&self, id: &str) -> CoreResult<bool> {
         let mut memory = self
             .memory_write
@@ -1510,8 +1547,7 @@ impl CoreService {
         let Some(summary) = self.store.delete_memory_episode(id)? else {
             return Ok(false);
         };
-        let deleted = Arc::make_mut(&mut memory.deleted_episode_ids);
-        deleted.insert(memory_extract::extracted_episode_id(&summary));
+        memory.episode_deleted(&summary, self.next_memory_revision());
         Ok(true)
     }
 
@@ -1565,9 +1601,9 @@ impl CoreService {
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        let imported = crate::storage::v1_import::import_v1_data(self.store.as_ref(), req)?;
-        memory.profile_version = memory.profile_version.wrapping_add(1);
-        Ok(imported)
+        crate::storage::v1_import::import_v1_with_profile_edit(self.store.as_ref(), req, |before, after| {
+            memory.profile_edited(before, after, self.next_memory_revision());
+        })
     }
 }
 
@@ -1762,14 +1798,14 @@ mod tests {
     #[test]
     fn a_turn_started_before_clear_cannot_restore_old_history() {
         let svc = CoreService::with_mocks();
-        let generation = svc.history.read().unwrap().generation;
+        let admission = svc.admit_chat_turn();
         let response =
             turn::build_chat_turn("はい。", AppMode::Chat, true, "old-turn".into(), 0).unwrap();
         svc.clear_chat_history().unwrap();
         svc.history
             .write()
             .unwrap()
-            .record(generation, "古い会話", &response, false, None);
+            .record(admission, "古い会話", &response, false);
         let history = svc.history.read().unwrap();
         assert!(history.prompt_context().1.is_empty());
         assert!(

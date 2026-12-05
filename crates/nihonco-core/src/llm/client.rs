@@ -79,19 +79,43 @@ struct RawModelItem {
     owned_by: Option<String>,
 }
 
+/// Each queued memory request shares the permission it had at snapshot time.
+#[derive(Clone, Default)]
+pub(crate) struct MemorySendPermit(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl MemorySendPermit {
+    pub(crate) fn revoke(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Attempts<'a> {
+    Foreground,
+    Memory(&'a MemorySendPermit),
+}
+
 pub struct LlmClient<'a> {
     config: &'a LlmConfig,
     client: Client,
     endpoint: Url,
+    attempts: Attempts<'a>,
 }
 
 impl<'a> LlmClient<'a> {
     pub fn new(config: &'a LlmConfig) -> CoreResult<Self> {
         let base = canonical_base_url(&config.base_url)?;
-        Self::with_base(config, &base)
+        Self::with_base(config, &base, Attempts::Foreground)
     }
 
-    fn with_base(config: &'a LlmConfig, base: &Url) -> CoreResult<Self> {
+    /// The scheduler rechecks consent on every retry, including a retry after a transport error.
+    pub(crate) fn for_memory(config: &'a LlmConfig, permit: &'a MemorySendPermit) -> CoreResult<Self> {
+        let base = canonical_base_url(&config.base_url)?;
+        Self::with_base(config, &base, Attempts::Memory(permit))
+    }
+
+    fn with_base(config: &'a LlmConfig, base: &Url, attempts: Attempts<'a>) -> CoreResult<Self> {
         if config.api_key.trim().is_empty() {
             return Err(CoreError::Config(MISSING_KEY.into()));
         }
@@ -102,11 +126,12 @@ impl<'a> LlmClient<'a> {
             return Err(CoreError::Config("LLM 超时或 temperature 配置无效".into()));
         }
         let endpoint = endpoint_for(base, "/chat/completions");
-        let client = build_http_client(&endpoint)?;
+        let client = build_http_client(&endpoint, attempts)?;
         Ok(Self {
             config,
             client,
             endpoint,
+            attempts,
         })
     }
 
@@ -145,11 +170,18 @@ impl<'a> LlmClient<'a> {
         })?;
         let timeout = Duration::from_secs(u64::from(self.config.timeout_secs));
         let started = Instant::now();
+        let max_attempts = match self.attempts {
+            Attempts::Foreground => MAX_ATTEMPTS,
+            Attempts::Memory(_) => 1,
+        };
         let mut attempt = 1;
         loop {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(timeout_error());
+            }
+            if matches!(self.attempts, Attempts::Memory(permit) if permit.0.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(CoreError::InvalidInput("记忆请求已作废".into()));
             }
             let response = self
                 .client
@@ -187,7 +219,7 @@ impl<'a> LlmClient<'a> {
                     CoreError::Llm("LLM 响应不是有效的 chat/completions JSON".into())
                 });
             }
-            if attempt >= MAX_ATTEMPTS
+            if attempt >= max_attempts
                 || !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
             {
                 return Err(http_error(status, self.config.reasoning_effort));
@@ -219,7 +251,7 @@ pub fn test_connection(config: &LlmConfig) -> LlmTestResult {
         let mut last_error: Option<CoreError> = None;
 
         for (index, candidate) in candidates.iter().enumerate() {
-            let client = LlmClient::with_base(config, candidate)?;
+            let client = LlmClient::with_base(config, candidate, Attempts::Foreground)?;
             match client.request(
                 &[Message {
                     role: "user",
@@ -295,7 +327,7 @@ pub fn list_provider_models(req: &ListModelsRequest) -> CoreResult<ListModelsRes
             return Err(timeout_error());
         }
         let endpoint = endpoint_for(candidate, "/models");
-        let client = build_http_client(&endpoint)?;
+        let client = build_http_client(&endpoint, Attempts::Foreground)?;
         match fetch_models_once(&client, &endpoint, api_key, remaining) {
             Ok(raw_items) => {
                 let models = rank_and_dedup_models(raw_items, req.kind);
@@ -454,8 +486,11 @@ fn is_recommended_model(id: &str, kind: ProviderModelKind) -> bool {
     }
 }
 
-fn build_http_client(endpoint: &Url) -> CoreResult<Client> {
+fn build_http_client(endpoint: &Url, attempts: Attempts<'_>) -> CoreResult<Client> {
     let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    if matches!(attempts, Attempts::Memory(_)) {
+        builder = builder.retry(reqwest::retry::never());
+    }
     // A loopback service is local by definition; never send its API key to an OS proxy.
     if is_loopback(endpoint) {
         builder = builder.no_proxy();

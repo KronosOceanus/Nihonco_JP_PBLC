@@ -5,6 +5,7 @@
 pub mod client;
 pub(crate) mod enrich;
 pub(crate) mod memory_extract;
+pub(crate) mod memory_privacy;
 pub mod prompt;
 pub mod scenes;
 pub(crate) mod screen_peek;

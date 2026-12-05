@@ -1,3 +1,7 @@
+#[path = "memory_privacy_tests.rs"]
+mod memory_privacy_tests;
+#[path = "memory_admission_tests.rs"]
+mod memory_admission_tests;
 #[path = "memory_extract_tests.rs"]
 mod memory_extract_tests;
 #[path = "session_summary_race_tests.rs"]

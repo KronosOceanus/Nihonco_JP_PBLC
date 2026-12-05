@@ -1,3 +1,6 @@
+#[path = "memory_edit_priority_tests.rs"]
+mod memory_edit_priority_tests;
+
 use std::sync::mpsc;
 
 use super::*;
@@ -138,12 +141,6 @@ fn extraction_requires_a_matching_explicit_jlpt_goal_and_drops_daily_progress() 
         Reply::completion("応援するよ。"),
         level("N2"),
         Reply::completion("お疲れさま。"),
-        Reply::completion(
-            r#"{"patches":[
-            {"op":"add","type":"episode","data":{"summary":"今天背了 20 个词","tags":["打卡"]},"confidence":0.99},
-            {"op":"add","type":"profile","key":"notes","value":"今天背了 20 个词","confidence":0.99}
-        ]}"#,
-        ),
     ]);
     let (core, store) = service(base);
 
@@ -166,16 +163,16 @@ fn extraction_requires_a_matching_explicit_jlpt_goal_and_drops_daily_progress() 
         extracted_input(&requests[5].1),
         json!(["我过了 N3，目标是 N2"])
     );
-    assert_eq!(extracted_input(&requests[7].1), json!(["今天背了 20 个词"]));
+    assert_eq!(requests.len(), 7); // Pure progress never starts an extraction request.
 }
 
 #[test]
 fn batch_candidates_use_their_own_source_even_when_the_model_paraphrases() {
     let patches = json!({"patches": [
         {"source_index":0,"op":"update","type":"profile","key":"level","value":"N2","confidence":0.99},
-        {"source_index":2,"op":"add","type":"episode","data":{"summary":"努力掌握词汇"},"confidence":0.99},
+        {"source_index":3,"op":"add","type":"episode","data":{"summary":"努力掌握词汇"},"confidence":0.99},
         {"source_index":1,"op":"update","type":"profile","key":"level","value":"N3","confidence":0.99},
-        {"source_index":3,"op":"add","type":"episode","data":{"summary":"和朋友一起去了京都"},"confidence":0.99}
+        {"source_index":2,"op":"add","type":"episode","data":{"summary":"和朋友一起去了京都"},"confidence":0.99}
     ]});
     let users = [
         "我过了 N2",
@@ -490,7 +487,7 @@ fn case_05_mixed_batch_only_accepts_the_explicit_n2_goal() {
     assert!(profile.notes.is_empty());
     assert!(profile.user_name.is_none());
     assert!(core.list_memory_episodes(10).unwrap().is_empty());
-    assert_eq!(extracted_input(&server.join().unwrap()[3].1), json!(users));
+    assert_eq!(extracted_input(&server.join().unwrap()[3].1), json!(&users[..2]));
 }
 
 #[test]
