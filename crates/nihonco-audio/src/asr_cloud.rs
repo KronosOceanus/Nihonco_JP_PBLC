@@ -105,7 +105,7 @@ impl CloudAiAsrEngine {
         }
 
         let mut builder = Client::builder().timeout(config.timeout).redirect(crate::credential_redirects());
-        if is_loopback(&parsed) {
+        if crate::cloud_audio_bypasses_proxy(&parsed) {
             builder = builder.no_proxy();
         }
         let client = builder
@@ -151,7 +151,7 @@ impl CloudAiAsrEngine {
     }
 
     fn transcribe_dashscope(&self, wav: &[u8], opts: &AsrOptions) -> CoreResult<String> {
-        let data_uri = format!("data:audio/wav;base64,{}", encode_base64_standard(wav));
+        let data_uri = crate::voice_clone::audio_data_uri("audio/wav", wav);
         let mut params = serde_json::json!({
             "format": "wav",
             "sample_rate": ASR_SAMPLE_RATE
@@ -362,29 +362,6 @@ fn extract_dashscope_asr_text(val: &Value) -> String {
     String::new()
 }
 
-fn encode_base64_standard(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or_default();
-        let third = chunk.get(2).copied().unwrap_or_default();
-        encoded.push(ALPHABET[(first >> 2) as usize] as char);
-        encoded.push(ALPHABET[((first & 3) << 4 | second >> 4) as usize] as char);
-        encoded.push(if chunk.len() > 1 {
-            ALPHABET[((second & 15) << 2 | third >> 6) as usize] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            ALPHABET[(third & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    encoded
-}
-
 fn push_form_field(body: &mut Vec<u8>, name: &str, value: &str) {
     body.extend_from_slice(format!("--{MULTIPART_BOUNDARY}\r\n").as_bytes());
     body.extend_from_slice(
@@ -392,13 +369,6 @@ fn push_form_field(body: &mut Vec<u8>, name: &str, value: &str) {
     );
     body.extend_from_slice(value.as_bytes());
     body.extend_from_slice(b"\r\n");
-}
-
-fn is_loopback(url: &Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
-    )
 }
 
 fn sanitize_network_error(err: &reqwest::Error) -> String {
@@ -602,7 +572,9 @@ mod tests {
         let data_uri = sent["input"]["messages"][0]["content"][0]["input_audio"]["data"]
             .as_str()
             .unwrap();
-        assert!(data_uri.starts_with("data:audio/wav;base64,UklGR"));
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let payload = data_uri.strip_prefix("data:audio/wav;base64,").unwrap();
+        assert_eq!(STANDARD.decode(payload).unwrap(), encode_wav_pcm16(&pcm, ASR_SAMPLE_RATE));
         assert_eq!(result.text, "こんにちは。今日もいい天気ですね。");
     }
 }

@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nihonco_core::dto::{ClonedVoiceDto, VoiceCloneSampleDto};
 use nihonco_core::{CoreError, CoreResult};
 use reqwest::blocking::Client;
@@ -329,28 +330,11 @@ fn validate_sample_magic(mime: &str, bytes: &[u8]) -> CoreResult<()> {
 }
 
 pub(crate) fn audio_data_uri(mime: &str, bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut uri = String::with_capacity(32 + bytes.len().div_ceil(3) * 4);
     uri.push_str("data:");
     uri.push_str(mime);
     uri.push_str(";base64,");
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        uri.push(TABLE[(first >> 2) as usize] as char);
-        uri.push(TABLE[((first & 3) << 4 | second >> 4) as usize] as char);
-        uri.push(if chunk.len() >= 2 {
-            TABLE[((second & 15) << 2 | third >> 6) as usize] as char
-        } else {
-            '='
-        });
-        uri.push(if chunk.len() == 3 {
-            TABLE[(third & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
+    STANDARD.encode_string(bytes, &mut uri);
     uri
 }
 
@@ -508,6 +492,16 @@ mod tests {
             .unwrap();
             result
         })
+    }
+
+    #[test]
+    fn audio_uri_uses_standard_alphabet_and_padding() {
+        for (bytes, encoded) in [
+            (b"".as_slice(), ""), (b"f", "Zg=="), (b"fo", "Zm8="),
+            (b"foo", "Zm9v"), (&[0xfb, 0xff, 0xff], "+///"),
+        ] {
+            assert_eq!(audio_data_uri("audio/wav", bytes), format!("data:audio/wav;base64,{encoded}"));
+        }
     }
 
     #[test]

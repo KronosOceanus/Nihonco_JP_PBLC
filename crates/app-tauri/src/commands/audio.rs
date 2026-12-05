@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nihonco_audio::mic::{CapturedAudio, NativeMicStatus, ASR_SAMPLE_RATE};
 use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
@@ -306,26 +307,7 @@ fn mic_status_dto(status: NativeMicStatus, warming_up: bool) -> MicStatusDto {
 
 // The existing core request takes standard padded Base64. Keep the WAV in-process.
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or_default();
-        let third = chunk.get(2).copied().unwrap_or_default();
-        encoded.push(ALPHABET[(first >> 2) as usize] as char);
-        encoded.push(ALPHABET[((first & 3) << 4 | second >> 4) as usize] as char);
-        encoded.push(if chunk.len() > 1 {
-            ALPHABET[((second & 15) << 2 | third >> 6) as usize] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            ALPHABET[(third & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    encoded
+    STANDARD.encode(bytes)
 }
 
 async fn audio_worker<T: Send + 'static>(
@@ -355,6 +337,7 @@ mod tests {
 
     #[test]
     fn wav_request_uses_standard_base64_padding() {
+        assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");

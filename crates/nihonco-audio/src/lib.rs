@@ -23,6 +23,13 @@ pub mod wav;
 
 pub use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
 
+fn cloud_audio_bypasses_proxy(url: &url::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
+    )
+}
+
 /// Audio POSTs may follow the provider's same-origin redirects with their credential and payload.
 fn credential_redirects() -> reqwest::redirect::Policy {
     use reqwest::redirect::Policy;
@@ -37,6 +44,61 @@ fn credential_redirects() -> reqwest::redirect::Policy {
             attempt.stop()
         }
     })
+}
+
+#[cfg(test)]
+mod cloud_audio_tests {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn cloud_audio_proxy_matrix() {
+        for (host, expected) in [
+            ("localhost", true),
+            ("[::1]", true),
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
+            ("remote.example", false),
+        ] {
+            let url = url::Url::parse(&format!("http://{host}/audio")).unwrap();
+            let bypass = super::cloud_audio_bypasses_proxy(&url);
+            assert_eq!(bypass, expected, "{host}");
+            println!("{host} bypass={bypass}");
+        }
+    }
+
+    #[test]
+    fn cloud_audio_timeouts_keep_provider_messages() {
+        use super::asr_cloud::{CloudAiAsrConfig, CloudAiAsrEngine};
+        use super::tts_cloud::{CloudAiTtsConfig, CloudAiTtsEngine};
+        use super::{AsrEngine, TtsEngine};
+        use nihonco_core::dto::{AsrOptions, TtsRequest};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut asr = CloudAiAsrConfig::new(&base, "fixture", None);
+        let mut tts = CloudAiTtsConfig::new(&base, "fixture", None, None);
+        asr.timeout = Duration::from_millis(200);
+        tts.timeout = asr.timeout;
+        let error = CloudAiAsrEngine::new(asr)
+            .unwrap()
+            .transcribe(&[0.5; 512], &AsrOptions::default())
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("云端语音识别请求超时，请检查网络或代理设置"));
+        let req: TtsRequest = serde_json::from_value(serde_json::json!({
+            "text": "日本語", "speakerId": 0
+        }))
+        .unwrap();
+        let error = CloudAiTtsEngine::new(tts)
+            .unwrap()
+            .synthesize(&req)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("云端语音请求超时，请检查网络或代理设置"));
+    }
 }
 
 #[cfg(test)]

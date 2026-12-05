@@ -229,6 +229,24 @@ mod windows {
         }
     }
 
+    #[test]
+    fn stopped_system_audio_preview_matches_the_saved_wav() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let capture = SystemAudioCapture::default();
+        let (signal, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(matches!(receiver.recv(), Ok(Signal::Stop)));
+            Ok(Some(Captured { samples: vec![0.25; 48_000], rate: 16_000 }))
+        });
+        lock(&capture.state).unwrap().active = Some(Recording { id: 1, signal, worker });
+        let dir = tempfile::tempdir().unwrap();
+        let sample = capture.stop(1, dir.path()).unwrap();
+        let preview = sample.preview_data_uri.unwrap();
+        let wav = STANDARD.decode(preview.strip_prefix("data:audio/wav;base64,").unwrap()).unwrap();
+        assert_eq!(wav, std::fs::read(sample.path).unwrap());
+        assert_eq!(sample.duration_secs, Some(3.0));
+    }
+
     impl Recording {
         fn finish(self, signal: Signal) -> CoreResult<Option<Captured>> {
             let _ = self.signal.send(signal);

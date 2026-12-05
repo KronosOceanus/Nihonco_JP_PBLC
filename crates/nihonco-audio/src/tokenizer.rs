@@ -11,6 +11,7 @@ use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use nihonco_core::dto::{RubySpan, Token};
+pub use nihonco_core::jp::reading_assist::katakana_to_hiragana;
 use nihonco_core::traits::Tokenizer;
 use nihonco_core::{CoreError, CoreResult};
 
@@ -110,21 +111,6 @@ impl Tokenizer for LinderaTokenizer {
     }
 }
 
-/// Converts full-width Katakana (`ァ`..=`ヶ`) to Hiragana (`ぁ`..=`ゖ`).
-pub fn katakana_to_hiragana(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            let cp = c as u32;
-            if (0x30A1..=0x30F6).contains(&cp) {
-                char::from_u32(cp - 0x60).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 #[inline]
 fn is_kanji(c: char) -> bool {
     let cp = c as u32;
@@ -169,7 +155,6 @@ fn align_token_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) 
     let mut r_start = 0usize;
     while s_start < surf_chars.len()
         && r_start < read_chars.len()
-        && !is_kanji(surf_chars[s_start])
         && is_kana(surf_chars[s_start])
         && surf_hira[s_start] == read_chars[r_start]
     {
@@ -182,7 +167,6 @@ fn align_token_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) 
     let mut r_end = read_chars.len();
     while s_end > s_start
         && r_end > r_start
-        && !is_kanji(surf_chars[s_end - 1])
         && is_kana(surf_chars[s_end - 1])
         && surf_hira[s_end - 1] == read_chars[r_end - 1]
     {
@@ -286,7 +270,7 @@ fn find_first_interior_kana_run(surf: &[char]) -> Option<(usize, usize)> {
         return None;
     }
     let start = i;
-    while i < surf.len() && !is_kanji(surf[i]) && is_kana(surf[i]) {
+    while i < surf.len() && is_kana(surf[i]) {
         i += 1;
     }
     if i > start && i < surf.len() && is_kanji(surf[i]) {
@@ -319,6 +303,21 @@ mod tests {
 
     fn dev_ipadic_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/lindera-ipadic")
+    }
+
+    #[test]
+    fn kana_classification_and_public_conversion_cover_all_scalars() {
+        let all: String = (char::MIN..=char::MAX).collect();
+        let expected: String = all.chars().map(|c| {
+            assert!(!(is_kana(c) && is_kanji(c)), "{c:?}");
+            match c {
+                'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60).unwrap(),
+                _ => c,
+            }
+        }).collect();
+        assert_eq!(katakana_to_hiragana(&all), expected);
+        assert_eq!(katakana_to_hiragana(""), "");
+        assert_eq!(katakana_to_hiragana("゠ァヶヷｶーキ\u{3099}"), "゠ぁゖヷｶーき\u{3099}");
     }
 
     #[test]

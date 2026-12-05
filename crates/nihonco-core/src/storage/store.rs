@@ -795,31 +795,22 @@ impl StudyStore for SqliteStudyStore {
             || cat.starts_with("asr_")
             || cat.starts_with("asr/");
         self.with_conn(|conn| {
-            if is_asr {
-                conn.execute(
-                    INSERT_CONV_ASR_LOG_SQL,
-                    params![
-                        entry.id.as_str(),
-                        entry.level.as_str(),
-                        entry.category.as_str(),
-                        entry.message.as_str(),
-                        entry.created_at_ms
-                    ],
-                )
-                .map_err(storage_err)?;
+            let sql = if is_asr {
+                INSERT_CONV_ASR_LOG_SQL
             } else {
-                conn.execute(
-                    INSERT_CONV_LOG_SQL,
-                    params![
-                        entry.id.as_str(),
-                        entry.level.as_str(),
-                        entry.category.as_str(),
-                        entry.message.as_str(),
-                        entry.created_at_ms
-                    ],
-                )
-                .map_err(storage_err)?;
-            }
+                INSERT_CONV_LOG_SQL
+            };
+            conn.execute(
+                sql,
+                params![
+                    entry.id.as_str(),
+                    entry.level.as_str(),
+                    entry.category.as_str(),
+                    entry.message.as_str(),
+                    entry.created_at_ms
+                ],
+            )
+            .map_err(storage_err)?;
             Ok(())
         })
     }

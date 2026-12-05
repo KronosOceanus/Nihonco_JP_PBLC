@@ -6,6 +6,7 @@ license.workspace = true
 description = "Local native AI audio & NLP engines (voicevox_core 0.16, whisper.cpp dynamic FFI, lindera external dict)"
 
 [dependencies]
+base64.workspace = true
 bzip2 = "0.6"
 cpal = "0.15"
 libloading = "0.9"

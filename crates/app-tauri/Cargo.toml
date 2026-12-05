@@ -18,6 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+base64.workspace = true
 hex = "0.4"
 nihonco-audio = { path = "../nihonco-audio" }
 nihonco-core = { path = "../nihonco-core", features = ["specta"] }

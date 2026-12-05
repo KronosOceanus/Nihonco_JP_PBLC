@@ -95,6 +95,9 @@ fn capture_jpeg_scales_in_memory_and_never_creates_a_file() {
         let jpeg = sample_frame(width, height, |x, y| ((x + y) % 256) as u8)
             .jpeg(max_width)
             .unwrap();
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let encoded = crate::commands::audio::encode_base64(&jpeg);
+        assert_eq!(STANDARD.decode(encoded).unwrap(), jpeg);
         assert_eq!(jpeg_dimensions(&jpeg), expected);
     }
 }

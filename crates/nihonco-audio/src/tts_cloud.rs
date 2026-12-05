@@ -203,7 +203,7 @@ impl CloudAiTtsEngine {
 
         let build = |redirects| {
             let mut builder = Client::builder().timeout(config.timeout).redirect(redirects);
-            if is_loopback(&parsed) {
+            if crate::cloud_audio_bypasses_proxy(&parsed) {
                 builder = builder.no_proxy();
             }
             builder.build().map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))
@@ -692,13 +692,6 @@ fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
-}
-
-fn is_loopback(url: &Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
-    )
 }
 
 fn sanitize_network_error(err: &reqwest::Error) -> String {
