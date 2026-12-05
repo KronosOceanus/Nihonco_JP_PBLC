@@ -101,8 +101,8 @@ pub async fn list_provider_models(
 
 #[tauri::command]
 #[specta::specta]
-pub fn clear_chat_history(state: State<'_, AppState>) {
-    state.core.clear_chat_history();
+pub async fn clear_chat_history(app: AppHandle) -> Result<(), ApiError> {
+    database_worker(app, |state| state.core.clear_chat_history()).await
 }
 
 async fn chat_worker<T: Send + 'static>(

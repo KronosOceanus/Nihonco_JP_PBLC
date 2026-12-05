@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -25,11 +24,14 @@ use crate::jp::{
     reading_assist,
     speech_text::normalize_speech_text,
 };
+pub use crate::llm::session_summary::{
+    SessionSummaryKind, SessionSummarySnapshot, SessionSummaryUpdate,
+};
 use crate::llm::{
     client::{self, LlmClient, Message},
-    memory_extract::{self, RecentUsers},
-    prompt,
+    memory_extract, prompt,
     scenes::{self, ScenePreset},
+    session_summary::ChatHistory,
     turn,
 };
 use crate::study::pattern_daily::PatternDaily;
@@ -38,7 +40,6 @@ use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 use crate::voice_director;
 
 static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const CHAT_HISTORY_LIMIT: usize = 10;
 const MEMORY_EPISODE_LIMIT: u32 = 5;
 const MEMORY_TEXT_LIMIT: usize = 320;
 const MEMORY_LIST_LIMIT: usize = 10;
@@ -376,52 +377,6 @@ pub struct CoreService {
     memory_write: Mutex<()>,
 }
 
-#[derive(Clone)]
-struct HistoryTurn {
-    user: String,
-    assistant: String,
-}
-
-#[derive(Default)]
-struct ChatHistory {
-    scene: Option<&'static ScenePreset>,
-    generation: u64,
-    turns: VecDeque<HistoryTurn>,
-    recent_memory_users: RecentUsers,
-}
-
-impl ChatHistory {
-    fn record(&mut self, generation: u64, user: &str, response: &ChatTurnResponse) {
-        // Clearing during an in-flight request must not revive the previous conversation.
-        if self.generation != generation {
-            return;
-        }
-        self.recent_memory_users.push(&response.turn_id, user);
-        self.push_turn(user, &response.reply_jp, &response.reply_zh);
-    }
-
-    fn record_peek(&mut self, generation: u64, response: &ScreenPeekResponse) {
-        if self.generation == generation {
-            self.push_turn(
-                "（画面を見て一言コメントして）",
-                &response.reply_jp,
-                &response.reply_zh,
-            );
-        }
-    }
-
-    fn push_turn(&mut self, user: &str, reply_jp: &str, reply_zh: &str) {
-        if self.turns.len() == CHAT_HISTORY_LIMIT {
-            self.turns.pop_front();
-        }
-        self.turns.push_back(HistoryTurn {
-            user: user.to_owned(),
-            // Preserve the JSON shape used by the system prompt and the few-shot examples.
-            assistant: serde_json::json!({"reply_ja": reply_jp, "reply_zh": reply_zh}).to_string(),
-        });
-    }
-}
-
 impl CoreService {
     pub fn new(
         config: AppConfig,
@@ -430,6 +385,7 @@ impl CoreService {
         tokenizer: Arc<dyn Tokenizer>,
         store: Arc<dyn StudyStore>,
     ) -> Self {
+        let history = ChatHistory::new(store.get_chat_session_summary().unwrap_or_default());
         Self {
             config: RwLock::new(config),
             tts: RwLock::new(tts),
@@ -440,7 +396,7 @@ impl CoreService {
             vocab_daily: Mutex::new(VocabDaily::default()),
             pattern_daily: Mutex::new(PatternDaily::default()),
             lookup_cache: RwLock::new(None),
-            history: RwLock::new(ChatHistory::default()),
+            history: RwLock::new(history),
             memory_extraction: Mutex::new(()),
             memory_write: Mutex::new(()),
         }
@@ -709,12 +665,39 @@ impl CoreService {
         Ok(())
     }
 
-    /// Forget short-term turns without altering durable memory or diagnostic logs.
-    pub fn clear_chat_history(&self) {
-        let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
-        history.generation = history.generation.wrapping_add(1);
-        history.turns.clear();
-        history.recent_memory_users.clear();
+    /// Clear recent turns and the local restart summary, leaving the selected scene intact.
+    pub fn clear_chat_history(&self) -> CoreResult<()> {
+        self.history
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear(self.store.as_ref())
+    }
+
+    /// Capture work for a prefix compression or a restart-only save.
+    pub fn snapshot_session_summary(
+        &self,
+        kind: SessionSummaryKind,
+    ) -> Option<SessionSummarySnapshot> {
+        self.history
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .snapshot(kind)
+    }
+
+    /// Commit a generated summary if the conversation and its cursor still match the snapshot.
+    pub fn apply_session_summary(&self, update: SessionSummaryUpdate) -> CoreResult<bool> {
+        self.history
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .apply(update, self.store.as_ref(), now_ms())
+    }
+
+    /// Number of turns discarded because the in-memory history reached its capacity.
+    pub fn dropped_chat_history_turns(&self) -> u64 {
+        self.history
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .dropped_turns
     }
 
     /// Load an injected catalog. An unsuccessful reload leaves the previous data intact.
@@ -773,9 +756,10 @@ impl CoreService {
             ));
         }
         let is_japanese_input = !suspect_chinese && !chinese_audio;
-        let (generation, history, scene) = {
+        let (generation, scene, summary, recent_turns) = {
             let history = self.history.read().unwrap_or_else(|err| err.into_inner());
-            (history.generation, history.turns.clone(), history.scene)
+            let (summary, turns) = history.prompt_context();
+            (history.generation, history.scene, summary, turns)
         };
         let effective_mode = match cfg.companion_mode {
             CompanionMode::Balanced => req.mode,
@@ -822,7 +806,14 @@ impl CoreService {
                 content: prompt::chinese_input_patch(cfg.companion_mode),
             });
         }
-        for previous in &history {
+        if let Some(summary) = &summary {
+            messages.push(Message {
+                role: "system",
+                content: summary,
+            });
+        }
+        let screen_context = recent_turns.iter().any(|turn| turn.screen_context);
+        for previous in &recent_turns {
             messages.extend([
                 Message {
                     role: "user",
@@ -836,7 +827,7 @@ impl CoreService {
         }
         messages.push(Message {
             role: "user",
-            content: user_text,
+            content: &req.user_text,
         });
         let raw = client.complete(&messages)?;
         let created_at_ms = now_ms();
@@ -924,7 +915,7 @@ impl CoreService {
         self.history
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .record(generation, user_text, &response);
+            .record(generation, user_text, &response, screen_context);
         // This is a blocking facade. Keep logging best-effort and persist only
         // diagnostic metadata, not the conversation text or credentials.
         let _ = self.store.append_log(&LogEntry {
@@ -1504,13 +1495,13 @@ mod tests {
         let generation = svc.history.read().unwrap().generation;
         let response =
             turn::build_chat_turn("はい。", AppMode::Chat, true, "old-turn".into(), 0).unwrap();
-        svc.clear_chat_history();
+        svc.clear_chat_history().unwrap();
         svc.history
             .write()
             .unwrap()
-            .record(generation, "古い会話", &response);
+            .record(generation, "古い会話", &response, false);
         let history = svc.history.read().unwrap();
-        assert!(history.turns.is_empty());
+        assert!(history.prompt_context().1.is_empty());
         assert!(history.recent_memory_users.is_empty());
     }
 

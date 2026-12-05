@@ -1,5 +1,9 @@
 #[path = "memory_extract_tests.rs"]
 mod memory_extract_tests;
+#[path = "session_summary_race_tests.rs"]
+mod session_summary_race_tests;
+#[path = "session_summary_tests.rs"]
+mod session_summary_tests;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -769,7 +773,7 @@ fn service_sends_only_recent_turns_and_read_only_memory_and_persists_conv_logs()
     let mut ids = Vec::new();
     for i in 0..13 {
         if i == 12 {
-            service.clear_chat_history();
+            service.clear_chat_history().unwrap();
         }
         let turn = service
             .run_chat_turn(&ChatTurnRequest {

@@ -8,6 +8,7 @@ pub(crate) mod memory_extract;
 pub mod prompt;
 pub mod scenes;
 pub(crate) mod screen_peek;
+pub(crate) mod session_summary;
 pub mod turn;
 
 #[cfg(test)]

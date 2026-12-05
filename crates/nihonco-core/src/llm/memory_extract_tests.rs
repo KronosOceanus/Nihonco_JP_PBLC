@@ -296,7 +296,7 @@ fn clearing_history_discards_inflight_extraction() {
             .unwrap(),
         json!(["消す予定の発言です。"])
     );
-    core.clear_chat_history();
+    core.clear_chat_history().unwrap();
     continue_tx.send(()).unwrap();
     extraction.join().unwrap().unwrap();
     server.join().unwrap();
