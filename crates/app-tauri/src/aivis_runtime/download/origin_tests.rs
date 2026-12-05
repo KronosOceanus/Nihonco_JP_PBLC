@@ -42,8 +42,13 @@ impl Server {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut request = String::new();
-                BufReader::new(&stream).read_line(&mut request).unwrap();
-                let path = request.split_whitespace().nth(1).unwrap();
+                if BufReader::new(&stream).read_line(&mut request).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .expect("HTTP request target");
                 calls.lock().unwrap().push(path.to_owned());
                 let (len, bytes) = reply(path);
                 write!(

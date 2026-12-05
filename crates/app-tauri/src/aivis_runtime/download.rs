@@ -106,10 +106,11 @@ async fn install_release(
     if *cancel.borrow() {
         return Err(download_error("AivisSpeech 下载已取消"));
     }
+    let transfer_cancel = cancel.clone();
     let size = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
-        result = download_parts(client, &url_for, &release, &archive_path, progress) => result?,
+        result = download_parts(client, &url_for, &release, &archive_path, progress, &transfer_cancel) => result?,
     };
     progress(AivisDownloadProgress::new(
         AivisDownloadPhase::Extracting,
@@ -424,6 +425,7 @@ async fn download_parts(
     release: &PortableRelease,
     archive_path: &Path,
     progress: &impl Fn(AivisDownloadProgress),
+    cancel: &watch::Receiver<bool>,
 ) -> CoreResult<u64> {
     let mut file = tokio::fs::File::create(archive_path).await?;
     let mut downloaded = 0;
@@ -439,6 +441,9 @@ async fn download_parts(
         total,
     ));
     for part in &release.parts {
+        if *cancel.borrow() {
+            return Err(download_error("AivisSpeech 下载已取消"));
+        }
         let source = format!("{}/{}", release.tag, part.name);
         let url = url_for(&source);
         let mut delays = GITHUB_BACKOFF.into_iter();
