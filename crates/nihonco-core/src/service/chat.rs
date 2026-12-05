@@ -128,7 +128,11 @@ impl CoreService {
             return Err(CoreError::InvalidInput("请输入对话内容".into()));
         }
         let cfg = self.get_config()?;
-        let client = LlmClient::new(&cfg.llm)?;
+        let check = || {
+            if self.chat_generation() == admission.generation { Ok(()) }
+            else { Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into())) }
+        };
+        let client = LlmClient::for_operation(&cfg.llm, &check)?;
         let suspect_chinese = looks_chinese_input(user_text);
         let from_audio = req.audio_duration_ms.is_some();
         let asr_language = cfg

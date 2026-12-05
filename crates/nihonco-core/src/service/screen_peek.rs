@@ -2,20 +2,129 @@ use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 
-use super::{CoreService, TURN_SEQUENCE, now_ms};
-use crate::dto::{LogEntry, ScreenPeekRequest, ScreenPeekResponse};
+use super::{now_ms, CoreService, TURN_SEQUENCE};
+use crate::dto::{
+    AppConfig, LlmConfig, LogEntry, ScreenPeekConfig, ScreenPeekRequest, ScreenPeekResponse,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::jp::speech_text::normalize_speech_text;
 use crate::llm::client::LlmClient;
 
+use crate::llm::session_summary::ChatHistory;
+
+pub struct ScreenPeekAdmission {
+    generation: u64,
+    revision: u64,
+    auto_revision: Option<u64>,
+    settings: ScreenPeekConfig,
+    vision: LlmConfig,
+}
+
+fn vision_config(cfg: &AppConfig) -> LlmConfig {
+    let mut vision = cfg.llm.clone();
+    let (address, key) = cfg.llm.provider_connection(
+        cfg.screen_peek.vision_base_url.as_deref(),
+        cfg.screen_peek.vision_api_key.as_deref(),
+    );
+    vision.base_url = address.to_owned();
+    vision.api_key = key.to_owned();
+    vision.model = cfg
+        .screen_peek
+        .vision_model
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&cfg.llm.model)
+        .to_owned();
+    vision.reasoning_effort = cfg.screen_peek.vision_reasoning_effort;
+    vision
+}
+
+pub(super) fn privacy_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    let (before, after) = (&old.screen_peek, &new.screen_peek);
+    before.capture_scope != after.capture_scope
+        || before.blocked_window_keywords != after.blocked_window_keywords
+        || before.send_window_title != after.send_window_title
+        || before.max_image_width != after.max_image_width
+        || old.llm.provider_connection(
+            before.vision_base_url.as_deref(),
+            before.vision_api_key.as_deref(),
+        ) != new.llm.provider_connection(
+            after.vision_base_url.as_deref(),
+            after.vision_api_key.as_deref(),
+        )
+}
+
+impl ScreenPeekAdmission {
+    pub fn settings(&self) -> &ScreenPeekConfig {
+        &self.settings
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn check(&self, history: &ChatHistory) -> CoreResult<()> {
+        if self.generation != history.generation {
+            return Err(CoreError::InvalidInput(
+                "近期对话已清空，看屏已取消。".into(),
+            ));
+        }
+        if self.revision != history.peek_revision
+            || self
+                .auto_revision
+                .is_some_and(|r| !self.settings.auto_enabled || r != history.auto_peek_revision)
+        {
+            return Err(CoreError::InvalidInput("看屏设置已更改，请重试。".into()));
+        }
+        Ok(())
+    }
+}
+
 impl CoreService {
+    pub fn check_screen_peek(&self, admission: &ScreenPeekAdmission) -> CoreResult<()> {
+        admission.check(&self.history.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn admit_screen_peek(
+        &self,
+        generation: u64,
+        auto: bool,
+    ) -> CoreResult<ScreenPeekAdmission> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|e| CoreError::Config(e.to_string()))?;
+        let history = self.history.read().unwrap_or_else(|e| e.into_inner());
+        Ok(ScreenPeekAdmission {
+            generation,
+            revision: history.peek_revision,
+            auto_revision: auto.then_some(history.auto_peek_revision),
+            settings: cfg.screen_peek.clone(),
+            vision: vision_config(&cfg),
+        })
+    }
+
     /// Analyze a screen capture JPEG via a multimodal LLM, returning Japanese commentary and
     /// 1–2 extracted vocabulary picks. Implemented by Track A in M4.
     pub fn run_screen_peek(&self, req: &ScreenPeekRequest) -> CoreResult<ScreenPeekResponse> {
         self.run_admitted_screen_peek(req, self.chat_generation())
     }
 
-    pub fn run_admitted_screen_peek(&self, req: &ScreenPeekRequest, generation: u64) -> CoreResult<ScreenPeekResponse> {
+    pub fn run_admitted_screen_peek(
+        &self,
+        req: &ScreenPeekRequest,
+        generation: u64,
+    ) -> CoreResult<ScreenPeekResponse> {
+        self.run_captured_screen_peek(req, &self.admit_screen_peek(generation, false)?)
+    }
+
+    pub fn run_captured_screen_peek(
+        &self,
+        req: &ScreenPeekRequest,
+        admission: &ScreenPeekAdmission,
+    ) -> CoreResult<ScreenPeekResponse> {
         const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
         let encoded = req.image_base64_jpeg.trim();
         if encoded.is_empty() {
@@ -35,33 +144,17 @@ impl CoreService {
         if !image.starts_with(&[0xff, 0xd8, 0xff]) {
             return Err(CoreError::InvalidInput("屏幕截图必须是 JPEG 图像".into()));
         }
-        let cfg = self.get_config()?;
-        let mut vision = cfg.llm.clone();
-        let (address, key) = cfg.llm.provider_connection(
-            cfg.screen_peek.vision_base_url.as_deref(), cfg.screen_peek.vision_api_key.as_deref(),
-        );
-        vision.base_url = address.to_owned();
-        vision.api_key = key.to_owned();
-        vision.model = cfg
-            .screen_peek
-            .vision_model
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(&cfg.llm.model)
-            .to_owned();
-        vision.reasoning_effort = cfg.screen_peek.vision_reasoning_effort;
-        let client = LlmClient::new(&vision)?;
-        if generation != self.chat_generation() {
-            return Err(CoreError::InvalidInput("近期对话已清空，看屏已取消。".into()));
-        }
+        let cfg = &admission.settings;
+        let check = || self.check_screen_peek(admission);
+        let client = LlmClient::for_operation(&admission.vision, &check)?;
         let title = req
             .window_title
             .as_deref()
             .map(str::trim)
-            .filter(|title| cfg.screen_peek.send_window_title && !title.is_empty());
+            .filter(|title| cfg.send_window_title && !title.is_empty());
         let output = crate::llm::screen_peek::generate(
             &client,
-            cfg.screen_peek.style,
+            cfg.style,
             title,
             req.user_hint.as_deref(),
             encoded,
@@ -80,17 +173,15 @@ impl CoreService {
         };
         {
             let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
-            if history.generation != generation {
-                return Err(CoreError::InvalidInput("近期对话已清空，看屏已取消。".into()));
-            }
-            history.record_peek(generation, &response);
+            admission.check(&history)?;
+            history.record_peek(admission.generation, &response);
         }
         let _ = self.store.append_log(&LogEntry {
             id: response.turn_id.clone(),
             level: "info".into(),
             category: "peek".into(),
             message: serde_json::json!({
-                "style": cfg.screen_peek.style,
+                "style": cfg.style,
                 "hasWindowTitle": title.is_some(),
                 "vocabPickCount": response.vocab_picks.len(),
             })

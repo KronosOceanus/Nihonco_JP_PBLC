@@ -1,3 +1,5 @@
+#[path = "foreground_admission_tests.rs"]
+mod foreground_admission_tests;
 #[path = "memory_privacy_tests.rs"]
 mod memory_privacy_tests;
 #[path = "memory_admission_tests.rs"]

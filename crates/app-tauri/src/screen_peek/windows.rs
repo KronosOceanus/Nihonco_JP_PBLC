@@ -161,6 +161,7 @@ struct Window {
     title: String,
     rect: Rect,
     normal: bool,
+    owned: bool,
 }
 
 fn process_id(handle: Handle) -> u32 {
@@ -177,7 +178,6 @@ fn window_info(handle: Handle) -> Option<Window> {
             || IsIconic(handle) != 0
             || handle == GetShellWindow()
             || handle == GetDesktopWindow()
-            || process_id(handle) == std::process::id()
         {
             return None;
         }
@@ -205,6 +205,7 @@ fn window_info(handle: Handle) -> Option<Window> {
             rect,
             title,
             normal,
+            owned: process_id(handle) == std::process::id(),
         })
     }
 }
@@ -225,22 +226,52 @@ fn desktop_windows() -> Vec<Window> {
 }
 
 fn target(scope: ScreenCaptureScope, keywords: &[String]) -> Result<(Window, Rect), Skip> {
-    if !desktop_unlocked() {
-        return Err(Skip::NoWindow);
+    unlocked_target(desktop_unlocked(), || desktop_target(scope, keywords))
+}
+
+fn unlocked_target(
+    unlocked: bool,
+    target: impl FnOnce() -> Result<(Window, Rect), Skip>,
+) -> Result<(Window, Rect), Skip> {
+    if unlocked {
+        target()
+    } else {
+        Err(Skip::NoWindow)
     }
+}
+
+fn desktop_target(scope: ScreenCaptureScope, keywords: &[String]) -> Result<(Window, Rect), Skip> {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_null() {
         return Err(Skip::NoWindow);
     }
     let windows = desktop_windows();
-    let foreground = windows.iter().find(|window| window.handle == foreground);
+    // SM_CXSCREEN / SM_CYSCREEN are the dimensions of the primary display at (0, 0).
+    let primary = Rect {
+        right: unsafe { GetSystemMetrics(0) },
+        bottom: unsafe { GetSystemMetrics(1) },
+        ..Default::default()
+    };
+    select_target(scope, keywords, foreground, &windows, primary)
+}
+
+fn select_target(
+    scope: ScreenCaptureScope,
+    keywords: &[String],
+    foreground: Handle,
+    windows: &[Window],
+    primary: Rect,
+) -> Result<(Window, Rect), Skip> {
+    let foreground = windows
+        .iter()
+        .find(|window| !window.owned && window.handle == foreground);
     if let Some(keyword) = foreground.and_then(|window| blocked_title(&window.title, keywords)) {
         return Err(Skip::Privacy { keyword });
     }
     // When the pet or a shell overlay holds focus, continue through the visible Z-order.
     let window = foreground
         .filter(|window| window.normal)
-        .or_else(|| windows.iter().find(|window| window.normal))
+        .or_else(|| windows.iter().find(|window| !window.owned && window.normal))
         .ok_or(Skip::NoWindow)?;
     if let Some(keyword) = blocked_title(&window.title, keywords) {
         return Err(Skip::Privacy { keyword });
@@ -248,14 +279,9 @@ fn target(scope: ScreenCaptureScope, keywords: &[String]) -> Result<(Window, Rec
     let rect = match scope {
         ScreenCaptureScope::ActiveWindow => window.rect,
         ScreenCaptureScope::PrimaryScreen => {
-            // SM_CXSCREEN / SM_CYSCREEN are the dimensions of the primary display at (0, 0).
-            let rect = Rect {
-                right: unsafe { GetSystemMetrics(0) },
-                bottom: unsafe { GetSystemMetrics(1) },
-                ..Default::default()
-            };
+            let rect = primary;
             // A background window can still be visible on the primary screen. Guard all
-            // intersecting external windows conservatively, even if one is fully covered.
+            // intersecting windows, including our settings window, conservatively, even if one is fully covered.
             if let Some(keyword) = windows.iter().find_map(|window| {
                 window
                     .rect
@@ -285,13 +311,21 @@ fn capture_with(
 ) -> CoreResult<Result<Capture, Skip>> {
     // PER_MONITOR_AWARE_V2 keeps window rectangles and capture buffers in physical pixels.
     let _dpi = DpiContext(unsafe { SetThreadDpiAwarenessContext(-4isize as Handle) });
-    let (window, rect) = match target(scope, keywords) {
+    capture_checked(scope, || target(scope, keywords), pixels)
+}
+
+fn capture_checked(
+    scope: ScreenCaptureScope,
+    mut target: impl FnMut() -> Result<(Window, Rect), Skip>,
+    pixels: impl FnOnce(ScreenCaptureScope, Handle, Rect) -> CoreResult<Frame>,
+) -> CoreResult<Result<Capture, Skip>> {
+    let (window, rect) = match target() {
         Ok(target) => target,
         Err(reason) => return Ok(Err(reason)),
     };
     let frame = pixels(scope, window.handle, rect)?;
     // Discard pixels if the target or privacy state changed while Windows was drawing.
-    let (after, after_rect) = match target(scope, keywords) {
+    let (after, after_rect) = match target() {
         Ok(target) => target,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -418,7 +452,167 @@ mod native_tests {
             param: Handle,
         ) -> Handle;
         fn DestroyWindow(window: Handle) -> i32;
+        fn ShowWindow(window: Handle, command: i32) -> i32;
+        fn SetWindowPos(
+            window: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
         fn SetWindowTextW(window: Handle, title: *const u16) -> i32;
+    }
+
+    #[test]
+    fn primary_privacy_manual_and_auto_requests() {
+        use super::super::{capture_operation, ScreenPeekState};
+        use crate::test_http::Receiver;
+        use nihonco_core::CoreService;
+
+        let receiver = Receiver::new();
+        let core = CoreService::with_mocks();
+        let mut cfg = core.get_config().unwrap();
+        cfg.llm.base_url = receiver.address.clone();
+        cfg.llm.api_key = "synthetic-main".into();
+        cfg.screen_peek.auto_enabled = true;
+        cfg.screen_peek.capture_scope = ScreenCaptureScope::PrimaryScreen;
+        cfg.screen_peek.blocked_window_keywords = vec!["private".into()];
+        core.update_config(cfg).unwrap();
+        let primary = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let foreground = Window {
+            handle: 1usize as Handle,
+            title: "editor".into(),
+            rect: primary,
+            normal: true,
+            owned: false,
+        };
+        for auto in [false, true] {
+            for (owned, visible, intersects, unlocked, switched, allowed) in [
+                (true, true, true, true, false, false),
+                (false, true, true, true, false, false),
+                (true, false, true, true, false, true),
+                (false, false, true, true, false, true),
+                (true, true, false, true, false, true),
+                (false, true, false, true, false, true),
+                (true, false, true, false, false, false),
+                (true, false, true, true, true, false),
+            ] {
+                let admission = core
+                    .admit_screen_peek(core.chat_generation(), auto)
+                    .unwrap();
+                let state = ScreenPeekState::default();
+                let result =
+                    capture_operation(&core, &state, &admission, auto, None, |scope, keywords| {
+                        let mut windows = vec![foreground.clone()];
+                        if visible {
+                            windows.push(Window {
+                                handle: 2usize as Handle,
+                                title: "private settings".into(),
+                                owned,
+                                normal: true,
+                                rect: if intersects {
+                                    primary
+                                } else {
+                                    Rect {
+                                        left: 800,
+                                        right: 1000,
+                                        ..primary
+                                    }
+                                },
+                            });
+                        }
+                        let mut after = false;
+                        capture_checked(
+                            scope,
+                            || {
+                                unlocked_target(unlocked, || {
+                                    if after && switched {
+                                        windows[0].handle = 3usize as Handle;
+                                    }
+                                    after = true;
+                                    select_target(
+                                        scope,
+                                        keywords,
+                                        windows[0].handle,
+                                        &windows,
+                                        primary,
+                                    )
+                                })
+                            },
+                            |_, _, _| {
+                                Ok(Frame {
+                                    width: 16,
+                                    height: 16,
+                                    bgra: vec![0; 16 * 16 * 4],
+                                })
+                            },
+                        )
+                    });
+                assert_eq!(matches!(result, Ok(Some(_))), allowed, "{result:?}");
+                if !allowed {
+                    assert_eq!(matches!(result, Ok(None)), auto);
+                }
+            }
+        }
+        let hits = receiver.finish();
+        assert_eq!(hits.len(), 8);
+        assert!(hits
+            .iter()
+            .all(|(p, k)| p.ends_with("/chat/completions") && k == "main"));
+        println!("primary privacy: 8 blocked operations, 0 blocked posts; 8 control posts");
+    }
+
+    #[test]
+    fn owned_settings_window_visibility_and_bounds() {
+        // Inspect only the fixture HWND. Never read desktop pixels.
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE as u32,
+                wide("STATIC").as_ptr(),
+                wide("private fixture").as_ptr(),
+                0x8000_0000,
+                10,
+                10,
+                80,
+                60,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!window.is_null());
+        struct Fixture(Handle);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let fixture = Fixture(window);
+        assert!(window_info(fixture.0).is_none());
+        unsafe { ShowWindow(window, 4) };
+        let info = window_info(window).unwrap();
+        assert!(info.owned && !info.normal && info.title == "private fixture");
+        let primary = Rect {
+            right: unsafe { GetSystemMetrics(0) },
+            bottom: unsafe { GetSystemMetrics(1) },
+            ..Default::default()
+        };
+        assert!(info.rect.intersects(primary));
+        assert_ne!(
+            unsafe { SetWindowPos(window as isize, 0, primary.right + 100, 0, 80, 60, 0x14) },
+            0
+        );
+        assert!(!window_info(window).unwrap().rect.intersects(primary));
+        unsafe { ShowWindow(window, 0) };
+        assert!(window_info(window).is_none());
     }
 
     struct ExternalWindow(Child);
@@ -499,11 +693,14 @@ mod native_tests {
         }
         let overlay = Overlay(overlay);
         assert_eq!(unsafe { IsWindowVisible(overlay.0 as isize) }, 1);
-        assert!(window_info(overlay.0).is_none());
+        assert!(window_info(overlay.0).unwrap().owned);
 
         let case = ScreenCaptureScope::ActiveWindow;
         let keywords = ["密码", "Nihonco"].map(String::from);
-        let frame = capture(case, &keywords).unwrap().unwrap();
+        let frame = capture_with(case, &keywords, |scope, hwnd, rect| {
+            assert_eq!(hwnd, external, "only read pixels from the synthetic window");
+            capture_pixels(scope, hwnd, rect)
+        }).unwrap().unwrap();
         assert_eq!(
             frame.target, external as usize,
             "captured {:?}",
@@ -512,7 +709,11 @@ mod native_tests {
         assert_eq!(frame.title, "M4 external capture fixture");
         assert!(frame.frame.width > 200 && frame.frame.height > 100);
         let pixels = &frame.frame.bgra;
-        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[0] != pixels[0]));
+        assert!(pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] != pixels[0]));
         for title in ["M4 密码 fixture", "M4 nIhOnCo fixture"] {
             assert_ne!(unsafe { SetWindowTextW(external, wide(title).as_ptr()) }, 0);
             assert!(matches!(

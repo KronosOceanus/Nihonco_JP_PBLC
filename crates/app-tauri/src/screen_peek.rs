@@ -17,6 +17,7 @@ pub(crate) struct ScreenPeekState(Mutex<Option<LastCapture>>);
 struct LastCapture {
     generation: u64,
     scope: ScreenCaptureScope,
+    revision: u64,
     target: usize,
     fingerprint: Fingerprint,
 }
@@ -50,71 +51,83 @@ pub async fn capture_and_peek_screen(
 ) -> Result<Option<ScreenPeekResponse>, ApiError> {
     let generation = app.state::<AppState>().core.chat_generation();
     crate::commands::chat::check_generation(expected_generation.as_deref(), generation)?;
+    let admission = app
+        .state::<AppState>()
+        .core
+        .admit_screen_peek(generation, auto)?;
     spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut last = match state.screen_peek.0.try_lock() {
-            Ok(last) => last,
-            Err(TryLockError::WouldBlock) if auto => return Ok(None),
-            Err(TryLockError::WouldBlock) => {
-                return Err(CoreError::InvalidInput("正在看屏幕，请稍候".into()));
-            }
-            Err(TryLockError::Poisoned(_)) => {
-                return Err(CoreError::InvalidInput("看屏状态不可用，请重启应用".into()));
-            }
-        };
-        let cfg = state.core.get_config()?.screen_peek;
-        if auto && !cfg.auto_enabled {
-            return Ok(None);
-        }
-        let captured = match capture(cfg.capture_scope, &cfg.blocked_window_keywords)? {
-            Ok(captured) => captured,
-            Err(_) if auto => return Ok(None),
-            Err(reason) => return Err(reason.error()),
-        };
-        let fingerprint = captured.frame.fingerprint();
-        if auto
-            && last.as_ref().is_some_and(|previous| {
-                previous.generation == generation
-                    && previous.scope == cfg.capture_scope
-                    && previous.target == captured.target
-                    && previous.fingerprint.near(fingerprint)
-            })
-        {
-            return Ok(None);
-        }
-        let request = ScreenPeekRequest {
-            image_base64_jpeg: crate::commands::audio::encode_base64(
-                &captured.frame.jpeg(cfg.max_image_width)?,
-            ),
-            window_title: cfg.send_window_title.then_some(captured.title),
+        capture_operation(
+            &state.core,
+            &state.screen_peek,
+            &admission,
+            auto,
             user_hint,
-        };
-        // Recheck preferences in case they were edited while the capture was being prepared.
-        let latest = state.core.get_config()?.screen_peek;
-        if (auto && !latest.auto_enabled)
-            || latest.capture_scope != cfg.capture_scope
-            || latest.blocked_window_keywords != cfg.blocked_window_keywords
-            || latest.send_window_title != cfg.send_window_title
-            || latest.max_image_width != cfg.max_image_width
-        {
-            return if auto {
-                Ok(None)
-            } else {
-                Err(CoreError::InvalidInput("看屏设置已更改，请重试".into()))
-            };
-        }
-        let response = state.core.run_admitted_screen_peek(&request, generation)?;
-        *last = Some(LastCapture {
-            generation,
-            scope: cfg.capture_scope,
-            target: captured.target,
-            fingerprint,
-        });
-        Ok(Some(response))
+            capture,
+        )
     })
     .await
     .map_err(|error| CoreError::InvalidInput(format!("看屏任务失败：{error}")))?
     .map_err(ApiError::from)
+}
+
+fn capture_operation(
+    core: &nihonco_core::CoreService,
+    state: &ScreenPeekState,
+    admission: &nihonco_core::service::ScreenPeekAdmission,
+    auto: bool,
+    user_hint: Option<String>,
+    capture: impl FnOnce(ScreenCaptureScope, &[String]) -> CoreResult<Result<Capture, Skip>>,
+) -> CoreResult<Option<ScreenPeekResponse>> {
+    let generation = admission.generation();
+    let mut last = match state.0.try_lock() {
+        Ok(last) => last,
+        Err(TryLockError::WouldBlock) if auto => return Ok(None),
+        Err(TryLockError::WouldBlock) => {
+            return Err(CoreError::InvalidInput("正在看屏幕，请稍候".into()));
+        }
+        Err(TryLockError::Poisoned(_)) => {
+            return Err(CoreError::InvalidInput("看屏状态不可用，请重启应用".into()));
+        }
+    };
+    let cfg = admission.settings();
+    if auto && !cfg.auto_enabled {
+        return Ok(None);
+    }
+    core.check_screen_peek(admission)?;
+    let captured = match capture(cfg.capture_scope, &cfg.blocked_window_keywords)? {
+        Ok(captured) => captured,
+        Err(_) if auto => return Ok(None),
+        Err(reason) => return Err(reason.error()),
+    };
+    let fingerprint = captured.frame.fingerprint();
+    if auto
+        && last.as_ref().is_some_and(|previous| {
+            previous.generation == generation
+                && previous.revision == admission.revision()
+                && previous.scope == cfg.capture_scope
+                && previous.target == captured.target
+                && previous.fingerprint.near(fingerprint)
+        })
+    {
+        return Ok(None);
+    }
+    let request = ScreenPeekRequest {
+        image_base64_jpeg: crate::commands::audio::encode_base64(
+            &captured.frame.jpeg(cfg.max_image_width)?,
+        ),
+        window_title: cfg.send_window_title.then_some(captured.title),
+        user_hint,
+    };
+    let response = core.run_captured_screen_peek(&request, admission)?;
+    *last = Some(LastCapture {
+        generation,
+        scope: cfg.capture_scope,
+        revision: admission.revision(),
+        target: captured.target,
+        fingerprint,
+    });
+    Ok(Some(response))
 }
 
 struct Capture {
@@ -137,8 +150,7 @@ fn blocked_title(title: &str, keywords: &[String]) -> Option<String> {
     let title = title.to_lowercase();
     keywords.iter().find_map(|keyword| {
         let keyword = keyword.trim();
-        (!keyword.is_empty() && title.contains(&keyword.to_lowercase()))
-            .then(|| keyword.to_owned())
+        (!keyword.is_empty() && title.contains(&keyword.to_lowercase())).then(|| keyword.to_owned())
     })
 }
 

@@ -27,6 +27,7 @@ after(async () => { delete globalThis.window; await vite?.close(); });
 
 function fixture(t, options = {}) {
   const config = { petUi: { bubble: {} }, mode: 'explain', companionMode: 'balanced', asr: { providerMode: 'cloudAi' },
+    screenPeek: { autoEnabled: true, captureScope: 'primaryScreen', sendWindowTitle: true, blockedWindowKeywords: [] },
     llm: { apiKey: 'fixture' }, tts: { mode: 'externalHttp', externalUrl: 'http://localhost:10101',
       aivis: { port: 10101, autoStart: true }, startupGreeting: true } };
   const writes = [], audio = [], expressions = [];
@@ -207,3 +208,20 @@ test('clear invalidates a manual screen capture before its response is delivered
   turns.observeGeneration(runtime,'1'); delayed.resolve({speechText:'古い画面。'}); await pending;
   assert.equal(screens.filter(Boolean).length,0); assert.deepEqual(audio,[]);
 });
+
+for (const auto of [false, true]) {
+  test(`privacy changes discard a late ${auto ? 'automatic' : 'manual'} screen bubble and speech`, async t => {
+    const screens = [], delayed = Promise.withResolvers(), started = Promise.withResolvers();
+    const { mock, chat, state, config, runtime, audio } = fixture(t, { setScreenReply: x => screens.push(x) });
+    state.lastInteractionEndedAt.current = -Infinity;
+    mock('captureAndPeekScreen', () => { started.resolve(); return delayed.promise; });
+    const pending = chat.peekScreen(auto);
+    await started.promise;
+    runtime.config = { ...config, screenPeek: { ...config.screenPeek, ...(auto ? { autoEnabled: false } : { sendWindowTitle: false }) } };
+    chat.applyChatConfig(runtime, config, runtime.config);
+    delayed.resolve({ speechText: '古い画面。' });
+    await pending;
+    assert.deepEqual(screens, []);
+    assert.deepEqual(audio, []);
+  });
+}

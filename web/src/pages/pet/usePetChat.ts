@@ -22,6 +22,7 @@ function effectiveChatMode(mode: ChatMode, companionMode: AppConfig_Serialize["c
 }
 
 export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
+  const manualPeekRevision = useRef(0);
   const bubbleSyncQueue = useRef(Promise.resolve());
   const {
     session, autoPeek, speakFromBubble, replayFromBubble, latestBubblePayload, generation,
@@ -322,8 +323,10 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       return;
     }
 
+    const admittedRevision = auto ? autoPeekGenerationRef.current : manualPeekRevision.current;
     const startedIn = await admitOperation(runtime);
-    if (startedIn !== runtime.generation.current || !runtime.alive || runtime.turn || runtime.clearing ||
+    if (admittedRevision !== (auto ? autoPeekGenerationRef.current : manualPeekRevision.current) ||
+        startedIn !== runtime.generation.current || !runtime.alive || runtime.turn || runtime.clearing ||
         (auto && autoPeekInFlightRef.current)) return;
     // Automatic screen peek runs silently in the background without locking controls,
     // without showing a "正在看屏幕…" bubble, and without turning the voice button into "思考中…".
@@ -390,7 +393,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       setPeeking(true);
       if (!isCurrent(runtime, turn)) return;
       const response = await commands.captureAndPeekScreen(null, false, startedIn);
-      if (!isCurrent(runtime, turn) || !response) return;
+      if (!isCurrent(runtime, turn) || manualPeekRevision.current !== admittedRevision || !response) return;
       setPeeking(false);
       setTranscript("");
       setReply(undefined);
@@ -400,7 +403,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       turn.expressionRevision = setPetExpression(runtime, response.expression ?? "neutral");
       runtime.avatar.playMotion("greet");
       if (runtime.player.unlocked || await audioReady) {
-        if (isCurrent(runtime, turn)) {
+        if (isCurrent(runtime, turn) && manualPeekRevision.current === admittedRevision) {
           await playSpeech(runtime, turn, response.speechText, response.expression, {
             expectedRuby: response.ruby,
             bubbleKey: bubbleAudioKey(runtime.config, "screenPeek", response.speechText),
@@ -432,6 +435,16 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   }
 
   function applyChatConfig(runtime: Session, previous: AppConfig_Serialize | null, config: AppConfig_Serialize) {
+    if (previous) {
+      const before = previous.screenPeek, after = config.screenPeek;
+      const privacyChanged = before.captureScope !== after.captureScope ||
+        before.sendWindowTitle !== after.sendWindowTitle || before.maxImageWidth !== after.maxImageWidth ||
+        JSON.stringify(before.blockedWindowKeywords) !== JSON.stringify(after.blockedWindowKeywords) ||
+        (before.visionBaseUrl || previous.llm.baseUrl) !== (after.visionBaseUrl || config.llm.baseUrl) ||
+        (before.visionApiKey || previous.llm.apiKey) !== (after.visionApiKey || config.llm.apiKey);
+      if (privacyChanged) manualPeekRevision.current++;
+      if (privacyChanged || before.autoEnabled !== after.autoEnabled) autoPeekGenerationRef.current++;
+    }
     if (previous && (previous.companionMode !== config.companionMode ||
         (!modeSelected.current && previous.mode !== config.mode))) {
       const stage = runtime.turn?.stage;

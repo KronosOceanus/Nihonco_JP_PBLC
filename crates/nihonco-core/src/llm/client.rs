@@ -93,6 +93,7 @@ impl MemorySendPermit {
 #[derive(Clone, Copy)]
 enum Attempts<'a> {
     Foreground,
+    Guarded(&'a (dyn Fn() -> CoreResult<()> + Sync)),
     Memory(&'a MemorySendPermit),
 }
 
@@ -107,6 +108,11 @@ impl<'a> LlmClient<'a> {
     pub fn new(config: &'a LlmConfig) -> CoreResult<Self> {
         let base = canonical_base_url(&config.base_url)?;
         Self::with_base(config, &base, Attempts::Foreground)
+    }
+
+    pub(crate) fn for_operation(config: &'a LlmConfig, check: &'a (dyn Fn() -> CoreResult<()> + Sync)) -> CoreResult<Self> {
+        let base = canonical_base_url(&config.base_url)?;
+        Self::with_base(config, &base, Attempts::Guarded(check))
     }
 
     /// The scheduler rechecks consent on every retry, including a retry after a transport error.
@@ -171,7 +177,7 @@ impl<'a> LlmClient<'a> {
         let timeout = Duration::from_secs(u64::from(self.config.timeout_secs));
         let started = Instant::now();
         let max_attempts = match self.attempts {
-            Attempts::Foreground => MAX_ATTEMPTS,
+            Attempts::Foreground | Attempts::Guarded(_) => MAX_ATTEMPTS,
             Attempts::Memory(_) => 1,
         };
         let mut attempt = 1;
@@ -182,6 +188,9 @@ impl<'a> LlmClient<'a> {
             }
             if matches!(self.attempts, Attempts::Memory(permit) if permit.0.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(CoreError::InvalidInput("记忆请求已作废".into()));
+            }
+            if let Attempts::Guarded(check) = self.attempts {
+                check()?;
             }
             let response = self
                 .client
@@ -488,7 +497,7 @@ fn is_recommended_model(id: &str, kind: ProviderModelKind) -> bool {
 
 fn build_http_client(endpoint: &Url, attempts: Attempts<'_>) -> CoreResult<Client> {
     let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-    if matches!(attempts, Attempts::Memory(_)) {
+    if !matches!(attempts, Attempts::Foreground) {
         builder = builder.retry(reqwest::retry::never());
     }
     // A loopback service is local by definition; never send its API key to an OS proxy.

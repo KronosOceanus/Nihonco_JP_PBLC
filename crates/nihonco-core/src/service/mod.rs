@@ -26,6 +26,7 @@ use crate::study::vocab_daily::VocabDaily;
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 
 pub use self::chat::ChatAdmission;
+pub use self::screen_peek::ScreenPeekAdmission;
 pub use self::fallback::{InMemoryStudyStore, MockAsrEngine, MockTokenizer, MockTtsEngine};
 pub use self::lookup::EnrichWordUpdate;
 pub use crate::llm::memory_extract::{
@@ -142,12 +143,15 @@ impl CoreService {
             .config
             .write()
             .map_err(|e| CoreError::Config(e.to_string()))?;
+        let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
         if guard.auto_extract_memory != next.auto_extract_memory {
-            self.history
-                .write()
-                .unwrap_or_else(|err| err.into_inner())
-                .recent_memory_users
-                .set_auto_enabled(next.auto_extract_memory);
+            history.recent_memory_users.set_auto_enabled(next.auto_extract_memory);
+        }
+        if screen_peek::privacy_changed(&guard, &next) {
+            history.peek_revision = history.peek_revision.wrapping_add(1);
+        }
+        if guard.screen_peek.auto_enabled != next.screen_peek.auto_enabled {
+            history.auto_peek_revision = history.auto_peek_revision.wrapping_add(1);
         }
         *guard = next.clone();
         Ok(next)

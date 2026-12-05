@@ -95,6 +95,8 @@ pub(crate) struct ChatHistory {
     pub(crate) scene: Option<&'static ScenePreset>,
     pub(crate) generation: u64,
     pub(crate) recent_memory_users: RecentUsers,
+    pub(crate) peek_revision: u64,
+    pub(crate) auto_peek_revision: u64,
     turns: VecDeque<HistoryTurn>,
     session_id: String,
     next_seq: u64,
@@ -125,6 +127,8 @@ impl ChatHistory {
         Self {
             scene: None,
             generation: 0,
+            peek_revision: 0,
+            auto_peek_revision: 0,
             recent_memory_users: RecentUsers::new(auto_extract_memory),
             turns: VecDeque::new(),
             session_id,
