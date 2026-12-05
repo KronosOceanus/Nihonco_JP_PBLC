@@ -196,6 +196,7 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
             r#"【读音与断句轻量辅助（可选字段）】
 可在同一 JSON 对象中追加以下字段：
 - "reading_hints": [{"surface":"原文中含汉字的词或短语","reading":"完整的平假名读音"}]。只标注 reply_ja 或 next_question_ja 中容易误读的多音词、熟字训或依赖语境的词，例如「人気」「開く」「空く」「方」「辛い」「市場」「行く」「今日」「大人」「上手」。
+- "echo_reading_hints": 仅在有 echo_jp 且其中有易误读词时填写，使用同样的格式，从 echo_jp 逐字截取词面并按卡片语境给出读音。与正文的 reading_hints 分开填写，echo_jp 保持纯文本。
 - surface 必须从原文逐字截取，且至少含一个汉字。reading 写整个 surface 的平假名读音，包括送假名和所带上下文。同一回复中，同一写法有不同读音时，两处都要截取足够的上下文。例如「人気がない」对应「ひとけがない」，「店の人気」对应「みせのにんき」。没有需要提示的词时，填 [] 或省略。
 - "speech_ja": 仅在需要补充自然停顿（、）或用假名标明正确读音时填写。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只调整停顿或读音写法，不增删内容。不需要时留空字符串或省略。"#,
         ),
@@ -204,8 +205,9 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
 在同一 JSON 对象中追加以下字段：
 - "reply_ruby_ja": 逐字复制 reply_ja，在每一段连续的汉字后紧接半角方括号，括号内只写这段汉字的平假名读音。原文中的送假名留在括号外。例如「今日は本当に楽しかったよ。」写成「今日[きょう]は本当[ほんとう]に楽[たの]しかったよ。」。去掉新增的注音括号及其内容后，必须与 reply_ja 完全一致。
 - "next_question_ruby_ja": next_question_ja 非空时，按相同格式注音；为空时，填空字符串。
+- "echo_ruby_ja": 仅当 echo_jp 非空时，按与 reply_ruby_ja 相同的格式给 echo_jp 单独注音。去掉注音后必须与 echo_jp 逐字一致；读音按卡片自身语境判断。echo_jp 为空时省略。
 - "speech_ja": 仅在需要补充自然停顿（、）时填写。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只补充停顿，不增删内容。不需要时留空字符串或省略。
-- 方括号注音只写入 reply_ruby_ja 和 next_question_ruby_ja。reply_ja 和 next_question_ja 保持为不带注音标记的正文。"#,
+- 方括号注音只写入 reply_ruby_ja、next_question_ruby_ja 和 echo_ruby_ja。reply_ja、next_question_ja 和 echo_jp 保持纯文本。"#,
         ),
     }
 }

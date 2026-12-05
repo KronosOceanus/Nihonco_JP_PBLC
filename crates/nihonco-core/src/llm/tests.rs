@@ -364,6 +364,72 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
 }
 
 #[test]
+fn chinese_echo_uses_its_own_reading_without_changing_reply_or_voice() {
+    use crate::dto::JpReadingAssistMode::{Full, Light, Off};
+
+    let reply = "人気の店だよ。";
+    let echo = "人気のない通りだ。";
+    let cases = [
+        (Full, "人気[ひとけ]のない通[とお]りだ。", "ひとけ"),
+        (Light, "", "ひとけ"),
+        (Full, "人気[にんき]の店[みせ]だよ。", "ふりがな"),
+        (Off, "人気[ひとけ]のない通[とお]りだ。", "ふりがな"),
+    ];
+    let (base, server) = mock_http(
+        cases
+            .iter()
+            .map(|(mode, annotation, _)| {
+                let mut payload = json!({
+                    "reply_ja": reply, "reply_ruby_ja": "人気[にんき]の店[みせ]だよ。",
+                    "echo_jp": echo, "echo_ruby_ja": annotation,
+                    "reading_hints": [{"surface":"人気", "reading":"にんき"}]
+                });
+                if *mode == Light {
+                    payload["echo_reading_hints"] = json!([{"surface":"人気", "reading":"ひとけ"}]);
+                }
+                Reply::completion(&payload.to_string())
+            })
+            .collect(),
+    );
+    let service = CoreService::with_mocks();
+    service.set_tokenizer(Arc::new(MarkingTokenizer)).unwrap();
+    let mut cfg = service.get_config().unwrap();
+    cfg.llm = config(base);
+    for (mode, _, expected) in cases {
+        cfg.pet_ui.jp_reading_assist_mode = mode;
+        service.update_config(cfg.clone()).unwrap();
+        let response = service
+            .run_chat_turn(&ChatTurnRequest {
+                mode: AppMode::Chat,
+                user_text: "今天好累".into(),
+                audio_duration_ms: None,
+            })
+            .unwrap();
+        assert_eq!(response.echo_jp.as_deref(), Some(echo));
+        assert_eq!(
+            response
+                .echo_ruby
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            echo
+        );
+        assert!(response
+            .echo_ruby
+            .iter()
+            .any(|s| s.reading.as_deref() == Some(expected)));
+        if mode != Off {
+            assert!(response
+                .ruby
+                .iter()
+                .any(|s| s.reading.as_deref() == Some("にんき")));
+        }
+        assert!(!response.speech_text.contains("ひとけ") && !response.speech_text.contains("通"));
+    }
+    assert_eq!(server.join().unwrap().len(), cases.len());
+}
+
+#[test]
 fn chinese_inputs_use_the_companion_contract_in_the_complete_request_and_reply() {
     let ordinary = "今天好累";
     let translation = "‘今天好累’用日语怎么说？";
@@ -436,6 +502,9 @@ fn chinese_inputs_use_the_companion_contract_in_the_complete_request_and_reply()
                 response.echo_jp.as_deref(),
                 (!chat_only && input != knowledge).then_some(echo)
             );
+            if response.echo_jp.is_none() {
+                assert!(response.echo_ruby.is_empty());
+            }
             assert_eq!(
                 response.explanation_zh.as_deref(),
                 (!chat_only && input == knowledge).then_some(explanation)

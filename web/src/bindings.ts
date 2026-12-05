@@ -583,6 +583,7 @@ export type ChatTurnResponse_Deserialize = {
 	correction?: CorrectionCard_Deserialize | null,
 	explanationZh?: string | null,
 	echoJp?: string | null,
+	echoRuby?: RubySpan_Deserialize[],
 	expression?: string | null,
 	createdAtMs: number | null,
 };
@@ -596,6 +597,7 @@ export type ChatTurnResponse_Serialize = {
 	correction: CorrectionCard_Serialize | null,
 	explanationZh: string | null,
 	echoJp: string | null,
+	echoRuby: RubySpan_Serialize[],
 	expression: string | null,
 	createdAtMs: number | null,
 };

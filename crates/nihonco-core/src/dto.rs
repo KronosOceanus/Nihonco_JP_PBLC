@@ -1160,6 +1160,8 @@ pub struct ChatTurnResponse {
     #[serde(default)]
     pub explanation_zh: Option<String>,
     pub echo_jp: Option<String>,
+    #[serde(default)]
+    pub echo_ruby: Vec<RubySpan>,
     pub expression: Option<String>,
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub created_at_ms: i64,

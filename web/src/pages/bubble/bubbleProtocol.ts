@@ -22,6 +22,7 @@ export type BubbleContentPayload = {
   replyZh?: string;
   ruby?: RubySpan[];
   echoJp?: string | null;
+  echoRuby?: RubySpan[];
   explanationZh?: string | null;
   correction?: CorrectionCard | null;
   showCorrection?: boolean;

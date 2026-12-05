@@ -523,6 +523,7 @@ export function PetPage() {
         replyZh: reply.response.replyZh,
         ruby: furigana ? reply.response.ruby : undefined,
         echoJp: chatOnly ? null : reply.response.echoJp,
+        echoRuby: !chatOnly && furigana && reply.response.echoJp ? reply.response.echoRuby : undefined,
         explanationZh: chatOnly ? null : reply.response.explanationZh,
         correction: chatOnly ? null : reply.response.correction,
         showCorrection,
@@ -882,7 +883,7 @@ export function PetPage() {
         if (previous && previous.companionMode !== config.companionMode) {
           setReply((current) => current && {
             ...current,
-            response: { ...current.response, echoJp: null, explanationZh: null, correction: null },
+            response: { ...current.response, echoJp: null, echoRuby: [], explanationZh: null, correction: null },
           });
           if (runtime.turn?.chatPending) {
             setTranscript("");
@@ -941,7 +942,7 @@ export function PetPage() {
               effectiveMode: "chat",
               response: {
                 turnId: `greeting-${now}`, createdAtMs: now, replyJp: greetingJp, replyZh: greetingZh,
-                speechText: greetingJp, ruby: [], correction: null, echoJp: null, explanationZh: null, expression: null,
+                speechText: greetingJp, ruby: [], correction: null, echoJp: null, echoRuby: [], explanationZh: null, expression: null,
               },
             });
           }
@@ -1269,6 +1270,7 @@ export function PetPage() {
             correction: null,
             explanationZh: null,
             echoJp: null,
+            echoRuby: [],
             expression: "happy",
             createdAtMs: Date.now(),
           },

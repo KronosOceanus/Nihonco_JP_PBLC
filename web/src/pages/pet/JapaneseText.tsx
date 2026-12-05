@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { commands, type RubySpan, type Token } from "../../bindings";
 
 interface TextRange {
@@ -17,19 +17,37 @@ function locate<T>(text: string, parts: readonly T[], surface: (part: T) => stri
   });
 }
 
-const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/u;
+// Preserve the original text between matched spans, including punctuation and whitespace.
+function renderSlices<T extends TextRange>(
+  start: number, end: number, spans: readonly T[],
+  plain: (start: number, end: number) => ReactNode,
+  matched: (span: T, start: number, end: number) => ReactNode,
+) {
+  const nodes: ReactNode[] = [];
+  let cursor = start;
+  for (const span of spans) {
+    if (span.end <= start) continue;
+    if (span.start >= end) break;
+    const left = Math.max(start, span.start);
+    const right = Math.min(end, span.end);
+    if (cursor < left) nodes.push(<Fragment key={`gap-${cursor}`}>{plain(cursor, left)}</Fragment>);
+    nodes.push(<Fragment key={left}>{matched(span, left, right)}</Fragment>);
+    cursor = right;
+  }
+  if (cursor < end) nodes.push(<Fragment key={`gap-${cursor}`}>{plain(cursor, end)}</Fragment>);
+  return nodes;
+}
 
-export function JapaneseText({
-  text,
-  ruby = [],
-  showFurigana,
-  onLookup,
-}: {
+const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/u;
+type Props = {
   text: string;
   ruby?: readonly RubySpan[];
   showFurigana: boolean;
   onLookup?: (query: string) => void;
-}) {
+};
+
+export function JapaneseText(props: Props) {
+  const { text, onLookup } = props;
   const [segmentation, setSegmentation] = useState<{ text: string; tokens: Token[] }>();
   const interactive = !!onLookup;
   useEffect(() => {
@@ -42,65 +60,49 @@ export function JapaneseText({
     });
     return () => { active = false; };
   }, [interactive, text]);
+  return <JapaneseTextContent {...props} tokens={segmentation?.text === text ? segmentation.tokens : []} />;
+}
 
+export function JapaneseTextContent({ text, ruby = [], showFurigana, onLookup, tokens }: Props & {
+  tokens: readonly Token[];
+}) {
+  const slice = (start: number, end: number) => text.slice(start, end);
   const annotations = showFurigana
-    ? locate(text, ruby.filter((span) => span.text), (span) => span.text).filter(({ part }) => part.reading)
+    ? locate(text, ruby, (span) => span.text).filter(({ part }) => part.reading)
     : [];
-  let annotationIndex = 0;
-  const renderRange = ({ start, end }: TextRange) => {
-    const segments = [];
-    let cursor = start;
-    while (annotationIndex < annotations.length && annotations[annotationIndex].start < end) {
-      const annotation = annotations[annotationIndex++];
-      if (annotation.start < cursor || annotation.end > end) continue;
-      segments.push(text.slice(cursor, annotation.start));
-      segments.push(
-        <ruby key={annotation.start}>
-          {text.slice(annotation.start, annotation.end)}
-          <rt>{annotation.part.reading}</rt>
-        </ruby>,
-      );
-      cursor = annotation.end;
-    }
-    segments.push(text.slice(cursor, end));
-    return segments;
-  };
+  type Annotation = (typeof annotations)[number];
+  const annotate = (span: Annotation, base: ReactNode) => <ruby>{base}<rt>{span.part.reading}</rt></ruby>;
+  const withRuby = (start: number, end: number) => renderSlices(start, end, annotations, slice,
+    (span, left, right) => annotate(span, slice(left, right)));
+  if (!onLookup) return <span lang="ja">{withRuby(0, text.length)}</span>;
 
-  if (!onLookup) return <span lang="ja">{renderRange({ start: 0, end: text.length })}</span>;
-  const tokens = segmentation?.text === text ? segmentation.tokens : [];
-  const words = locate(text, tokens, (token) => token.surface)
-    .filter(({ part }) => japanese.test(part.surface) &&
-      !(part.pos === "未知語" && part.surface === text));
-  const ranges = words.length ? words : locate(
-    text,
+  const words = locate(text, tokens, (token) => token.surface).filter(({ part }) =>
+    japanese.test(part.surface) && !(part.pos === "未知語" && part.surface === text));
+  const lookups: TextRange[] = words.length ? words : locate(text,
     ruby.flatMap((span) => span.reading ? [span.text] :
       span.text.match(/[\p{Script=Han}]+|[\p{Script=Katakana}ー]+|[\p{Script=Hiragana}]+/gu) ?? []),
-    (word) => word,
-  );
-  let end = 0;
-  return (
-    <span lang="ja">
-      {ranges.map(({ start, end: wordEnd }) => {
-        const gap = renderRange({ start: end, end: start });
-        end = wordEnd;
-        const word = text.slice(start, wordEnd);
-        return (
-          <span key={start}>
-            {gap}
-            <span role="button" tabIndex={0} className="pet-word" aria-label={`查词 ${word}`}
-              onClick={() => onLookup(word)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  onLookup(word);
-                }
-              }}>
-              {renderRange({ start, end: wordEnd })}
-            </span>
-          </span>
-        );
-      })}
-      {renderRange({ start: end, end: text.length })}
-    </span>
-  );
+    (word) => word);
+  const withLookups = (start: number, end: number, base: typeof withRuby | typeof slice) =>
+    renderSlices(start, end, lookups, base, (token, left, right) => {
+      const word = slice(token.start, token.end);
+      return <span role="button" tabIndex={left === token.start ? 0 : -1} className="pet-word" aria-label={`查词 ${word}`}
+        onClick={() => onLookup(word)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onLookup(word);
+          }
+        }}>{base(left, right)}</span>;
+    });
+
+  // Most words can wrap their own ruby. A reading that crosses a lookup boundary
+  // must wrap the clickable words instead, so the compound has exactly one <rt>.
+  const boundaries = new Set(lookups.flatMap((word) => [word.start, word.end]));
+  const crossing = annotations.filter((span) => {
+    for (let i = span.start + 1; i < span.end; i++) if (boundaries.has(i)) return true;
+    return false;
+  });
+  return <span lang="ja">{renderSlices(0, text.length, crossing,
+    (start, end) => withLookups(start, end, withRuby),
+    (span, start, end) => annotate(span, withLookups(start, end, slice)))}</span>;
 }

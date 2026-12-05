@@ -993,7 +993,9 @@ impl CoreService {
             response.speech_text = normalize_speech_text(&response.reply_jp);
             response.correction = None;
             response.expression = None;
-            assist = turn::TurnReadingAssist::default();
+            assist.inline_ruby_ja = None;
+            assist.speech_ja = None;
+            assist.reading_hints.clear();
         }
         response.correction = response
             .correction
@@ -1003,6 +1005,22 @@ impl CoreService {
             .read()
             .map_err(|e| CoreError::Tokenizer(e.to_string()))?
             .clone();
+        if let Some(echo) = response.echo_jp.as_deref() {
+            let baseline = tokenizer.furigana(echo).unwrap_or_default();
+            let ruby = match reading_assist_mode {
+                JpReadingAssistMode::Off => baseline,
+                JpReadingAssistMode::Light => {
+                    reading_assist::apply_reading_hints_to_ruby(baseline, &assist.echo_reading_hints)
+                }
+                JpReadingAssistMode::Full => assist.echo_ruby_ja.as_deref()
+                    .and_then(|ann| reading_assist::parse_inline_ruby(ann, echo))
+                    // Unlike reply + follow-up, an echo has no synthetic join whitespace.
+                    .filter(|spans| spans.iter().flat_map(|s| s.text.chars()).eq(echo.chars()))
+                    .map(|parsed| reading_assist::backfill_missing_kanji_ruby(parsed, &baseline))
+                    .unwrap_or(baseline),
+            };
+            response.echo_ruby = reading_assist::sanitize_laugh_ruby(ruby);
+        }
         let baseline_ruby = tokenizer.furigana(&response.reply_jp)?;
         match reading_assist_mode {
             JpReadingAssistMode::Off => {

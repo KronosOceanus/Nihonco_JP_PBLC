@@ -315,7 +315,7 @@ function BubbleMessage({ content, lookup, speak }: {
     {kind === "status" && <p className={isError ? "bubble-error" : undefined} role={isError ? "alert" : "status"}>{statusText}</p>}
     {kind === "chat" && echoJp && <div className="bubble-card bubble-echo">
       <strong>更自然的日语说法</strong>
-      <p className="bubble-japanese"><JapaneseText text={echoJp} showFurigana onLookup={lookup} /></p>
+      <p className="bubble-japanese"><JapaneseText text={echoJp} ruby={content.echoRuby} showFurigana onLookup={lookup} /></p>
     </div>}
     {kind !== "status" && <div aria-live="polite">
       {(replyJp || (kind === "touch" && statusText)) && <p className="bubble-japanese bubble-reply">

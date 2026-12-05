@@ -36,6 +36,8 @@ const NEXT_RUBY_JA: &[&str] = &[
     "next_question_ruby_jp",
     "nextQuestionRubyJp",
 ];
+const ECHO_RUBY_JA: &[&str] = &["echo_ruby_ja", "echoRubyJa"];
+const ECHO_READING_HINTS: &[&str] = &["echo_reading_hints", "echoReadingHints"];
 const READING_HINTS: &[&str] = &["reading_hints", "readingHints"];
 const FALLBACK_JP: &str = "ごめん、うまく言えなかった。もう一回いい？";
 const FALLBACK_ZH: &str = "抱歉，刚才没说清楚。能再说一次吗？";
@@ -48,6 +50,8 @@ pub struct TurnReadingAssist {
     pub reading_hints: Vec<ReadingHint>,
     pub speech_ja: Option<String>,
     pub inline_ruby_ja: Option<String>,
+    pub echo_reading_hints: Vec<ReadingHint>,
+    pub echo_ruby_ja: Option<String>,
 }
 
 #[derive(Default)]
@@ -57,6 +61,8 @@ struct ModelTurn {
     next_jp: String,
     next_zh: String,
     echo_jp: String,
+    echo_ruby_ja: String,
+    echo_reading_hints: Vec<ReadingHint>,
     expression: String,
     correction: Option<CorrectionCard>,
     explanation_zh: String,
@@ -120,8 +126,11 @@ pub(crate) fn build_chat_turn_for_input(
         None
     };
     let mut echo_jp = if chinese_learning && explanation_zh.is_none() {
-        nonempty(std::mem::take(&mut turn.echo_jp))
-            .filter(|echo| echo != user_text && allows_japanese(echo))
+        let (plain, salvaged) = reading_assist::strip_leaked_inline_ruby(&turn.echo_jp);
+        if turn.echo_ruby_ja.is_empty() {
+            turn.echo_ruby_ja = salvaged.unwrap_or_default();
+        }
+        nonempty(plain).filter(|echo| echo != user_text && allows_japanese(echo))
     } else {
         None
     };
@@ -181,7 +190,14 @@ pub(crate) fn build_chat_turn_for_input(
     } else {
         Some(normalize_laugh(&turn.reply_ruby_ja))
     };
+    let (echo_reading_hints, echo_ruby_ja) = if echo_jp.is_some() {
+        (turn.echo_reading_hints, nonempty(turn.echo_ruby_ja))
+    } else {
+        (Vec::new(), None)
+    };
     let assist = TurnReadingAssist {
+        echo_reading_hints,
+        echo_ruby_ja,
         reading_hints: turn.reading_hints,
         speech_ja: nonempty(turn.speech_ja),
         inline_ruby_ja,
@@ -195,6 +211,7 @@ pub(crate) fn build_chat_turn_for_input(
         correction,
         explanation_zh,
         echo_jp,
+        echo_ruby: Vec::new(),
         expression: nonempty(turn.expression),
         created_at_ms,
     };
@@ -291,8 +308,8 @@ fn correction_card(value: &Value) -> Option<CorrectionCard> {
     })
 }
 
-fn parse_reading_hints(value: &Value) -> Vec<ReadingHint> {
-    let Some(arr) = READING_HINTS
+fn parse_reading_hints(value: &Value, keys: &[&str]) -> Vec<ReadingHint> {
+    let Some(arr) = keys
         .iter()
         .find_map(|key| value.get(*key).and_then(Value::as_array))
     else {
@@ -321,7 +338,9 @@ fn from_object(value: &Value) -> ModelTurn {
         expression: str_field(value, EXPRESSION).to_owned(),
         correction: correction_card(value),
         explanation_zh: str_field(value, EXPLAIN_ZH).to_owned(),
-        reading_hints: parse_reading_hints(value),
+        reading_hints: parse_reading_hints(value, READING_HINTS),
+        echo_reading_hints: parse_reading_hints(value, ECHO_READING_HINTS),
+        echo_ruby_ja: str_field(value, ECHO_RUBY_JA).to_owned(),
         speech_ja: str_field(value, SPEECH_JA).to_owned(),
         reply_ruby_ja: str_field(value, REPLY_RUBY_JA).to_owned(),
         next_ruby_ja: str_field(value, NEXT_RUBY_JA).to_owned(),
