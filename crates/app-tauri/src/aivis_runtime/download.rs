@@ -55,7 +55,7 @@ impl AivisRuntime {
         let (release, client) = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
-            release = latest_release(&network) => release?,
+            release = download_release(&network) => release?,
         };
 
         install_release(
@@ -343,7 +343,11 @@ async fn github_bytes(client: &Client, url: &str) -> CoreResult<Vec<u8>> {
     }
 }
 
-async fn latest_release(network: &NetworkConfig) -> CoreResult<(PortableRelease, Client)> {
+// Refresh from the official expanded_assets page when changing the mirror-mode version.
+// https://github.com/Aivis-Project/AivisSpeech-Engine/releases/expanded_assets/1.3.1
+const MIRROR_RELEASE: &str = include_str!("download/windows-x64-release.json");
+
+async fn download_release(network: &NetworkConfig) -> CoreResult<(PortableRelease, Client)> {
     let mut client = Client::builder()
         .user_agent("Nihonco-AivisSpeech")
         .connect_timeout(Duration::from_secs(15))
@@ -354,7 +358,8 @@ async fn latest_release(network: &NetworkConfig) -> CoreResult<(PortableRelease,
         })?);
     }
     let client = client.build().map_err(github_connection_error)?;
-    let release = resolve_release(&client, RELEASE_API, RELEASES).await?;
+    let pinned = network.github_proxy_prefix.as_ref().map(|_| MIRROR_RELEASE);
+    let release = resolve_release(&client, RELEASE_API, RELEASES, pinned).await?;
     Ok((release, client))
 }
 
@@ -362,7 +367,12 @@ async fn resolve_release(
     client: &Client,
     api_url: &str,
     releases: &str,
+    pinned_manifest: Option<&str>,
 ) -> CoreResult<PortableRelease> {
+    if let Some(pinned_manifest) = pinned_manifest {
+        let data: ReleaseResponse = serde_json::from_str(pinned_manifest)?;
+        return PortableRelease::from_assets(data.tag_name, data.assets);
+    }
     let api = github_bytes(client, api_url).await;
     if let Ok(bytes) = api {
         let data: ReleaseResponse = serde_json::from_slice(&bytes)?;

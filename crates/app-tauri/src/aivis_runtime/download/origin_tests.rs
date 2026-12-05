@@ -99,7 +99,32 @@ fn reply(path: &str) -> (usize, Vec<u8>) {
 }
 
 #[tokio::test]
-async fn official_metadata_gates_direct_and_mirror_installs_reuse_and_start() {
+async fn mirror_download_starts_with_the_pinned_part_and_rejects_changed_bytes() {
+    // Intercept every request, including HTTPS CONNECT. The proxy never forwards traffic.
+    let proxy = Server::new(|_| (7, b"changed".to_vec()));
+    let network = NetworkConfig {
+        github_proxy_prefix: Some("http://mirror.invalid/".into()),
+        http_proxy: Some(proxy.url.clone()),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engines = dir.path().join("engines");
+    let proofs = dir.path().join("proofs");
+    let runtime = AivisRuntime::new(proofs.clone(), None, None);
+    let manifest: ReleaseResponse = serde_json::from_str(MIRROR_RELEASE).unwrap();
+    let expected = format!(
+        "http://mirror.invalid/{RELEASES}/download/{}/{}",
+        manifest.tag_name, manifest.assets[0].name
+    );
+    let err = runtime.download(&engines, network, |_| {}).await.unwrap_err();
+    assert!(err.to_string().contains("校验失败"), "{err}");
+    assert_eq!(*proxy.hits.lock().unwrap(), [expected]);
+    assert_eq!(fs::read_dir(engines).unwrap().count(), 0);
+    assert!(!proofs.exists());
+}
+
+#[tokio::test]
+async fn official_or_bundled_metadata_gates_direct_and_mirror_installs_reuse_and_start() {
     for mirrored in [false, true] {
         let official = Server::new(reply);
         let mirror = Server::new(reply);
@@ -113,7 +138,9 @@ async fn official_metadata_gates_direct_and_mirror_installs_reuse_and_start() {
         let runtime = Arc::new(AivisRuntime::new(store.clone(), None, None));
         assert!(runtime.verified_version(&legacy).is_err());
         let api_url = format!("{}/api", official.url);
-        let resolve = || resolve_release(&client, &api_url, &official.url);
+        let manifest = metadata().to_string();
+        let pinned = mirrored.then_some(manifest.as_str());
+        let resolve = || resolve_release(&client, &api_url, &official.url, pinned);
         let transport = |name: &str| {
             format!(
                 "{}/{}",
@@ -159,8 +186,11 @@ async fn official_metadata_gates_direct_and_mirror_installs_reuse_and_start() {
         .unwrap();
         assert_eq!(installed, reused);
         let api = official.hits.lock().unwrap().clone();
-        assert_eq!(api.iter().filter(|p| p.as_str() == "/api").count(), 2);
-        assert_eq!(api.len(), if mirrored { 2 } else { 4 });
+        assert_eq!(
+            api.iter().filter(|p| p.as_str() == "/api").count(),
+            if mirrored { 0 } else { 2 }
+        );
+        assert_eq!(api.len(), if mirrored { 0 } else { 4 });
         assert_eq!(
             mirror.hits.lock().unwrap().len(),
             if mirrored { 2 } else { 0 }
@@ -226,7 +256,7 @@ async fn missing_digest_gap_mismatch_interruption_and_cancel_publish_nothing() {
         let store = dir.path().join("proofs");
         let client = Client::builder().no_proxy().build().unwrap();
         let release =
-            resolve_release(&client, &format!("{}/api", official.url), &official.url).await;
+            resolve_release(&client, &format!("{}/api", official.url), &official.url, None).await;
         let (sender, cancel) = watch::channel(false);
         let result = match release {
             Ok(release) => {

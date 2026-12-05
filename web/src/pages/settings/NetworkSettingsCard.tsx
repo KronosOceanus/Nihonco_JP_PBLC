@@ -21,7 +21,7 @@ export function NetworkSettingsCard({ httpProxy, setHttpProxy, githubProxyPrefix
       <span className="min-w-0 truncate text-slate-600">{saved ? summary : "读取中…"}</span>
     </summary>
     <form className="space-y-3 border-t border-slate-100 px-4 pt-3 pb-4" onSubmit={onSubmit}>
-      <p className="text-slate-600">代理与 GitHub 加速前缀用于下载本页的模型、引擎等资源，不填写可保持留空。</p>
+      <p className="text-slate-600">代理与 GitHub 加速前缀用于下载模型和引擎。填写加速前缀后，AivisSpeech 会从镜像下载本应用收录的版本，并按内置的官方 SHA-256 校验。</p>
       <fieldset disabled={disabled} className="grid gap-3 sm:grid-cols-2">
         <label className="grid gap-1">
           网络代理
