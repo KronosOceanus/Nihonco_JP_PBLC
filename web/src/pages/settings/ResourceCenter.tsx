@@ -89,11 +89,12 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     setImporting(true);
     setStatus(undefined);
     try {
-      const warning = await commands.importLocalAsset(item.id, path);
+      const result = await commands.importLocalAssetReport(item.id, path);
       const copied = item.kind === "linderaDict"
         ? "词典已解压并加载，日语注音可立即使用。"
         : "已复制到 Nihonco 本地资源目录。";
-      setStatus(warning ? { text: `${copied}引擎加载失败 · ${warning}`, failed: true } : { text: copied });
+      const reload = result.reloaded ? "引擎重载完成。" : "当前引擎无需重载。";
+      setStatus(result.reloadError ? { text: `${copied}引擎重载失败 · ${result.reloadError}`, failed: true } : { text: copied + reload });
     } catch (failure) {
       setStatus({ text: errorMessage(failure), failed: true });
     } finally {

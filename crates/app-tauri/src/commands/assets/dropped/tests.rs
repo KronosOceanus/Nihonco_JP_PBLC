@@ -81,7 +81,11 @@ fn mixed_drops_reconcile_every_source_and_keep_core_until_explicit_install() {
             root.path(),
             |kind| {
                 reloads.push(kind);
-                (kind == AssetKind::WhisperModel).then(|| "fixture reload failure".into())
+                if kind == AssetKind::WhisperModel {
+                    Err(CoreError::Asset("fixture reload failure".into()))
+                } else {
+                    Ok(true)
+                }
             },
         );
         counts(&report, (3, 1, 5));
@@ -158,7 +162,10 @@ fn zip_stage_and_copy_failures_keep_item_identity() {
     let models = state.asset_destination(AssetKind::VoicevoxVvm);
     fs::create_dir_all(models.parent().unwrap()).unwrap();
     fs::write(models, "blocked").unwrap();
-    counts(&import(&state, &paths, root.path(), |_| None), (1, 2, 0));
+    counts(
+        &import(&state, &paths, root.path(), |_| Ok(true)),
+        (1, 2, 0),
+    );
     assert_eq!(hash(&source), original);
 }
 
@@ -182,7 +189,7 @@ fn custom_audio_conflicts_keep_first_and_existing_windows_targets() {
             fs::write(&path, data).unwrap();
             paths.push(path.display().to_string());
         }
-        let report = import(&state, &paths, root.path(), |_| None);
+        let report = import(&state, &paths, root.path(), |_| Ok(true));
         counts(&report, (1, 2, 0));
         assert!(report
             .items
@@ -227,4 +234,106 @@ fn desktop_busy_blocks_both_builtin_drops_and_buttons_before_core_copy() {
         drop(guard);
         println!("{id} busy drop/button; sha256={original}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires official VVM, Whisper model and native development libraries"]
+fn official_audio_imports_hold_busy_through_real_engine_reload() {
+    use nihonco_core::dto::{AsrBackendPreference, AsrProviderMode};
+    let root = tempfile::tempdir().unwrap();
+    let runtime = PathBuf::from(std::env::var_os("NIHONCO_RUNTIME_DIR").unwrap());
+    let vvm = runtime.join("voicevox/models/vvms/15.vvm");
+    let whisper = PathBuf::from(std::env::var_os("NIHONCO_TEST_WHISPER").unwrap());
+    let state = crate::runtime::tests::app_state_with_runtime(root.path(), runtime);
+    let mut config = state.core.get_config().unwrap();
+    config.asr.provider_mode = AsrProviderMode::LocalWhisper;
+    config.asr.backend_preference = AsrBackendPreference::Cpu;
+    config.tts.preload_on_startup = false;
+    state.core.update_config(config).unwrap();
+    let sources = [vvm.display().to_string(), whisper.display().to_string()];
+    let report = import(&state, &sources, root.path(), |kind| {
+        let id = if kind == AssetKind::VoicevoxVvm {
+            "voicevox-15-sayo"
+        } else {
+            "whisper-ggml-small-q5_1"
+        };
+        assert!(state.begin_asset_import(id.into()).is_err());
+        state.reload_asset_engine(kind)
+    });
+    counts(&report, (2, 0, 0));
+    assert!(
+        report.reloaded_tts && report.reloaded_asr,
+        "{:?}",
+        report.items
+    );
+    for (row, source) in report.items.iter().zip(&sources) {
+        let target = Path::new(row.target_path.as_ref().unwrap());
+        let digest = hash(target);
+        assert_eq!(digest, hash(Path::new(source)));
+        println!("native {} {} {}", row.label, row.message, digest);
+    }
+    let speakers = state.core.list_tts_speakers().unwrap();
+    assert!(!speakers.is_empty());
+    println!("native VOICEVOX speakers={}", speakers.len());
+    let mut cfg = state.core.get_config().unwrap();
+    cfg.asr.provider_mode = AsrProviderMode::ReazonSpeechLocal;
+    state.core.update_config(cfg).unwrap();
+    let id = "whisper-ggml-small-q5_1";
+    let selected = super::super::import_selected_asset(
+        &state,
+        super::super::asset_definition(id).unwrap(),
+        &sources[1],
+        |kind| state.reload_asset_engine(kind),
+    )
+    .unwrap();
+    assert!(!selected.reloaded && selected.reload_error.is_none());
+    println!("button installed=1 inactive reload=0");
+    let failed_root = tempfile::tempdir().unwrap();
+    let failed = app_state(failed_root.path());
+    let id = "voicevox-15-sayo";
+    let report = super::super::import_selected_asset(
+        &failed,
+        super::super::asset_definition(id).unwrap(),
+        &sources[0],
+        |kind| failed.reload_asset_engine(kind),
+    )
+    .unwrap();
+    assert!(!report.reloaded && report.reload_error.is_some());
+    assert_eq!(
+        hash(
+            &failed
+                .asset_destination(AssetKind::VoicevoxVvm)
+                .join("15.vvm")
+        ),
+        hash(&vvm)
+    );
+    println!("button installed=1 missing runtime reload errors=1");
+}
+
+#[test]
+#[ignore = "requires a local Cubism runtime model and evidence directory"]
+fn library_model_for_runtime_load() {
+    let dir = PathBuf::from(std::env::var_os("NIHONCO_MODEL_EVIDENCE").unwrap());
+    let source = PathBuf::from(std::env::var_os("NIHONCO_TEST_LIVE2D_MODEL").unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    let state = app_state(&dir);
+    let report = import(&state, &[source.display().to_string()], &dir, |_| {
+        panic!("model only")
+    });
+    assert_eq!(report.imported_count, 1);
+    assert_eq!(report.failed_count, 0);
+    let model = state.live2d.list().unwrap().remove(0);
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .find(|i| i.ok)
+            .unwrap()
+            .target_path
+            .as_deref(),
+        model.path.to_str()
+    );
+    fs::write(dir.join("selected.txt"), model.path.to_str().unwrap()).unwrap();
+    println!("installed={} path={}", model.name, model.path.display());
 }

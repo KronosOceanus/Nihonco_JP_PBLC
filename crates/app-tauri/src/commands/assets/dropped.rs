@@ -69,7 +69,7 @@ pub(super) fn import(
     state: &AppState,
     paths: &[String],
     temp: &Path,
-    mut reload: impl FnMut(AssetKind) -> Option<String>,
+    mut reload: impl FnMut(AssetKind) -> CoreResult<bool>,
 ) -> DroppedImportReport {
     let mut batch = Batch::default();
     for raw in paths {
@@ -87,14 +87,15 @@ pub(super) fn import(
         if installed.peek().is_none() {
             return false;
         }
-        let error = reload(asset);
+        let outcome = reload(asset);
         for item in installed {
-            item.message = match &error {
-                Some(err) => format!("已安装；引擎重载失败：{err}"),
-                None => "已安装；引擎重载完成。".into(),
+            item.message = match &outcome {
+                Err(err) => format!("已安装；引擎重载失败：{err}"),
+                Ok(true) => "已安装；引擎重载完成。".into(),
+                Ok(false) => "已安装；当前引擎无需重载。".into(),
             };
         }
-        error.is_none()
+        matches!(outcome, Ok(true))
     };
     let reloaded_tts = finish(Kind::VoicevoxVvm, AssetKind::VoicevoxVvm);
     let reloaded_asr = finish(Kind::WhisperModel, AssetKind::WhisperModel);

@@ -93,6 +93,7 @@ export const commands = {
 	deleteAsset: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_asset", { assetId }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
+	importLocalAssetReport: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<LocalImportReport_Serialize>("import_local_asset_report", { assetId, sourcePath }, options),
 	importDroppedResources: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<DroppedImportReport_Serialize>("import_dropped_resources", { paths }, options),
 	importV1Data: (req: V1ImportRequest, options?: InvokeOptions) => __TAURI_INVOKE<V1ImportSummary>("import_v1_data", { req }, options),
 	listRecentLogs: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LogEntry[]>("list_recent_logs", { limit }, options),
@@ -764,6 +765,18 @@ export type LlmTestResult_Serialize = {
 	model: string,
 	message: string,
 	resolvedBaseUrl: string | null,
+};
+
+export type LocalImportReport = LocalImportReport_Serialize | LocalImportReport_Deserialize;
+
+export type LocalImportReport_Deserialize = {
+	reloaded: boolean,
+	reloadError?: string | null,
+};
+
+export type LocalImportReport_Serialize = {
+	reloaded: boolean,
+	reloadError: string | null,
 };
 
 export type LogEntry = {

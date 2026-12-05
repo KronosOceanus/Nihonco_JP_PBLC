@@ -604,7 +604,7 @@ impl AppState {
         Ok(cfg)
     }
 
-    pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<()> {
+    pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<bool> {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {
@@ -652,8 +652,9 @@ impl AppState {
                 self.preload_builtin_voice(&self.core.get_config()?.tts);
                 Ok(())
             }
-            _ => Ok(()),
-        }
+            _ => return Ok(false),
+        }?;
+        Ok(true)
     }
 
     pub(crate) fn delete_aivis_engine(

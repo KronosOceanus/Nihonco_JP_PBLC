@@ -43,6 +43,10 @@ impl Drop for TestDir {
 }
 
 pub(crate) fn app_state(dir: &Path) -> AppState {
+    app_state_with_runtime(dir, dir.join("runtime"))
+}
+
+pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppState {
     let cfg = AppConfig::default();
     let store = Arc::new(SqliteStudyStore::open(dir.join("nihonco.db")).unwrap());
     AppState {
@@ -61,7 +65,7 @@ pub(crate) fn app_state(dir: &Path) -> AppState {
         database_writes: RwLock::new(()),
         config_path: dir.join("config.json"),
         config_write: Mutex::new(()),
-        runtime_root: dir.join("runtime"),
+        runtime_root,
         user_data: dir.join("data"),
         live2d: Live2dLibrary::new(dir.join("data/live2d")),
         downloads: Arc::default(),

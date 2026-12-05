@@ -67,7 +67,7 @@ pub async fn download_asset(
             )?;
             let selected = state.core.get_config()?.asr.reazon_variant;
             return Ok(if selected.asset_id() == asset_id {
-                reload_engine(&app, kind)
+                reload_engine(&app, kind).err().map(|e| e.to_string())
             } else {
                 None
             });
@@ -103,7 +103,7 @@ pub async fn download_asset(
         } else {
             install_asr_archive(kind, &archive, &download.cancelled)?;
         }
-        Ok(reload_engine(&app, kind))
+        Ok(reload_engine(&app, kind).err().map(|e| e.to_string()))
     })
     .await
 }
@@ -121,6 +121,25 @@ pub async fn import_local_asset(
     asset_id: String,
     source_path: String,
 ) -> Result<Option<String>, ApiError> {
+    Ok(import_local_asset_report(app, asset_id, source_path)
+        .await?
+        .reload_error)
+}
+
+#[derive(Debug, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImportReport {
+    reloaded: bool,
+    reload_error: Option<String>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn import_local_asset_report(
+    app: AppHandle,
+    asset_id: String,
+    source_path: String,
+) -> Result<LocalImportReport, ApiError> {
     let definition = asset_definition(&asset_id)?;
     asset_worker(move || {
         let state = app.state::<AppState>();
@@ -135,13 +154,23 @@ fn import_selected_asset(
     state: &AppState,
     definition: AssetDefinition,
     source_path: &str,
-    reload: impl FnOnce(AssetKind) -> Option<String>,
-) -> CoreResult<Option<String>> {
+    reload: impl FnOnce(AssetKind) -> CoreResult<bool>,
+) -> CoreResult<LocalImportReport> {
     let kind = definition.manifest.kind;
+    let finish = || match reload(kind) {
+        Ok(reloaded) => LocalImportReport {
+            reloaded,
+            reload_error: None,
+        },
+        Err(err) => LocalImportReport {
+            reloaded: false,
+            reload_error: Some(err.to_string()),
+        },
+    };
     let _import = state.begin_asset_import(definition.manifest.id.clone())?;
     if kind == AssetKind::LinderaDict {
-        state.install_ipadic(Path::new(&source_path), &AtomicBool::new(false))?;
-        return Ok(reload(kind));
+        state.install_ipadic(Path::new(source_path), &AtomicBool::new(false))?;
+        return Ok(finish());
     }
     if kind == AssetKind::ReazonSpeechModel {
         return Err(CoreError::Asset(
@@ -156,7 +185,7 @@ fn import_selected_asset(
     } else {
         install_asr_archive(kind, &archive, &AtomicBool::new(false))?;
     }
-    Ok(reload(kind))
+    Ok(finish())
 }
 
 #[tauri::command]
@@ -199,9 +228,9 @@ fn install_asr_archive(kind: AssetKind, archive: &Path, cancelled: &AtomicBool) 
     Ok(())
 }
 
-fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
+fn reload_engine(app: &AppHandle, kind: AssetKind) -> CoreResult<bool> {
     match app.state::<AppState>().reload_asset_engine(kind) {
-        Ok(()) => {
+        Ok(reloaded) => {
             let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
             if matches!(kind, AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict) {
                 let _ = app.emit_to("settings", "voicevox-catalog-updated", ());
@@ -216,9 +245,9 @@ fn reload_engine(app: &AppHandle, kind: AssetKind) -> Option<String> {
                 let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
                 let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
             }
-            None
+            Ok(reloaded)
         }
-        Err(error) => Some(error.to_string()),
+        Err(error) => Err(error),
     }
 }
 

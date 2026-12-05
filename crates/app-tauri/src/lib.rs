@@ -103,6 +103,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::assets::delete_asset,
             commands::assets::cancel_asset_download,
             commands::assets::import_local_asset,
+            commands::assets::import_local_asset_report,
             commands::assets::import_dropped_resources,
             commands::assets::import_v1_data,
             commands::assets::list_recent_logs,
