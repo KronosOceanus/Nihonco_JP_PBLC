@@ -1082,7 +1082,6 @@ impl AppState {
                 current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
                 current.asr.backend_preference = next.asr.backend_preference;
                 current.asr.language = next.asr.language;
-                current.asr.hotwords = next.asr.hotwords;
                 current.asr.cloud_base_url = next.asr.cloud_base_url;
                 current.asr.cloud_api_key = next.asr.cloud_api_key;
                 current.asr.cloud_model = next.asr.cloud_model;

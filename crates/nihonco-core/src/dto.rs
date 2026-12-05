@@ -319,7 +319,6 @@ pub struct AsrConfig {
     pub backend_preference: AsrBackendPreference,
     pub model_id: String,
     pub language: String,
-    pub hotwords: Vec<String>,
     #[serde(default)]
     pub cloud_base_url: Option<String>,
     #[serde(default)]
@@ -337,7 +336,6 @@ impl Default for AsrConfig {
             backend_preference: AsrBackendPreference::Auto,
             model_id: "ggml-small-q5_1".to_string(),
             language: "ja".to_string(),
-            hotwords: Vec::new(),
             cloud_base_url: None,
             cloud_api_key: None,
             cloud_model: None,
@@ -680,9 +678,6 @@ pub struct PetUiConfig {
     /// AI-assisted furigana and TTS reading disambiguation mode.
     #[serde(default)]
     pub jp_reading_assist_mode: JpReadingAssistMode,
-    /// Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge.
-    #[serde(default = "default_true")]
-    pub edge_peek_enabled: bool,
     /// Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress.
     #[serde(default)]
     pub vocab_no_speaking_mode: bool,
@@ -705,7 +700,6 @@ impl Default for PetUiConfig {
             touch_interaction_enabled: true,
             touch_cooldown_secs: default_touch_cooldown_secs(),
             jp_reading_assist_mode: JpReadingAssistMode::default(),
-            edge_peek_enabled: true,
             vocab_no_speaking_mode: false,
             study_card_offset_y: 0.0,
             study_card_width: None,
@@ -1631,22 +1625,6 @@ pub struct BubbleGeometryDto {
     pub max_width: u32,
     pub max_height: u32,
     pub max_area: u32,
-}
-
-/// Logical monitor work-area and pet window geometry used for screen-edge peek detection/snapping.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-#[serde(rename_all = "camelCase")]
-pub struct PetMonitorBoundsDto {
-    pub work_x: f64,
-    pub work_y: f64,
-    pub work_width: f64,
-    pub work_height: f64,
-    pub pet_x: f64,
-    pub pet_y: f64,
-    pub pet_width: f64,
-    pub pet_height: f64,
-    pub scale_factor: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

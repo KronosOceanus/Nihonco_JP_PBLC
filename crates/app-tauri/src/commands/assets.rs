@@ -153,21 +153,8 @@ pub async fn import_local_asset(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_voicevox_pack(app: AppHandle, asset_id: String) -> Result<AppConfig, ApiError> {
-    let definition = asset_definition(&asset_id)?;
-    if definition.manifest.kind != AssetKind::VoicevoxVvm {
-        return Err(CoreError::InvalidInput("只能删除内置目录中的 VOICEVOX 语音包".into()).into());
-    }
-    remove_asset(app, definition).await
-}
-
-#[tauri::command]
-#[specta::specta]
 pub async fn delete_asset(app: AppHandle, asset_id: String) -> Result<AppConfig, ApiError> {
-    remove_asset(app, asset_definition(&asset_id)?).await
-}
-
-async fn remove_asset(app: AppHandle, definition: AssetDefinition) -> Result<AppConfig, ApiError> {
+    let definition = asset_definition(&asset_id)?;
     asset_worker(move || {
         let config = app.state::<AppState>().delete_asset(&definition)?;
         match definition.manifest.kind {

@@ -278,7 +278,6 @@ pub struct WhisperDynamicEngine {
     backend_info: AsrBackendInfo,
     discovered_devices: Vec<DiscoveredDevice>,
     n_threads: i32,
-    hotwords: Mutex<Vec<String>>,
     // Drop order: free whisper_context first to reclaim 100% of model RAM & GPU VRAM.
     // DLL handles are intentionally kept mapped for process lifetime in Drop to avoid
     // Windows FreeLibrary teardown races with Vulkan/CUDA static destructors (0xC0000005).
@@ -425,27 +424,10 @@ impl WhisperDynamicEngine {
             backend_info,
             discovered_devices: discovered,
             n_threads,
-            hotwords: Mutex::new(Vec::new()),
             ctx: Mutex::new(WhisperCtxHolder { ctx: ctx_ptr }),
             syms,
             loaded_libs: Mutex::new(loaded_libs),
         })
-    }
-
-    /// Configures default Japanese hotwords biased into Whisper's `initial_prompt`.
-    pub fn with_hotwords(self, hotwords: Vec<String>) -> Self {
-        let _ = self.set_hotwords(hotwords);
-        self
-    }
-
-    /// Updates hotwords dynamically (e.g. when user edits `config.asr.hotwords`).
-    pub fn set_hotwords(&self, hotwords: Vec<String>) -> CoreResult<()> {
-        let mut guard = self
-            .hotwords
-            .lock()
-            .map_err(|e| CoreError::Asr(format!("hotwords mutex poisoned: {e}")))?;
-        *guard = hotwords;
-        Ok(())
     }
 
     pub fn whisper_version(&self) -> &str {
@@ -487,12 +469,6 @@ impl AsrEngine for WhisperDynamicEngine {
         }
 
         let started = Instant::now();
-        let default_hotwords = self.hotwords.lock().map(|g| g.clone()).unwrap_or_default();
-        let merged_prompt = if study_word {
-            None
-        } else {
-            build_initial_prompt(opts.initial_prompt.as_deref(), &default_hotwords)
-        };
 
         let guard = self
             .ctx
@@ -517,13 +493,7 @@ impl AsrEngine for WhisperDynamicEngine {
         };
         let lang_c = CString::new(lang_str)
             .map_err(|_| CoreError::InvalidInput("language contains interior NUL".into()))?;
-        let prompt_c = match merged_prompt.as_deref() {
-            Some(p) if !p.is_empty() => Some(
-                CString::new(p)
-                    .map_err(|_| CoreError::InvalidInput("initial_prompt contains NUL".into()))?,
-            ),
-            _ => None,
-        };
+        let prompt_c = initial_prompt(opts.initial_prompt.as_deref(), study_word)?;
 
         params.n_threads = self.n_threads;
         params.translate = opts.translate;
@@ -946,29 +916,18 @@ fn trim_study_silence(samples: &[f32]) -> &[f32] {
     &samples[(first * FRAME).saturating_sub(MARGIN)..(end + MARGIN).min(samples.len())]
 }
 
-/// Combines an optional per-call `initial_prompt` with deduplicated hotwords into a single
-/// compact Japanese biasing prompt for Whisper.
-pub fn build_initial_prompt(base_prompt: Option<&str>, hotwords: &[String]) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(base) = base_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(base.to_string());
+fn initial_prompt(prompt: Option<&str>, study_word: bool) -> CoreResult<Option<CString>> {
+    if study_word {
+        return Ok(None);
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut clean_hotwords = Vec::new();
-    for hw in hotwords {
-        let trimmed = hw.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            clean_hotwords.push(trimmed.to_string());
-        }
-    }
-    if !clean_hotwords.is_empty() {
-        parts.push(clean_hotwords.join("、"));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("。"))
-    }
+    prompt
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .map(|prompt| {
+            CString::new(prompt)
+                .map_err(|_| CoreError::InvalidInput("initial_prompt contains NUL".into()))
+        })
+        .transpose()
 }
 
 fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
@@ -1037,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_guard_and_hotword_prompt_builder() {
+    fn silence_guard() {
         // Too short (<100ms)
         assert!(is_silence_or_too_short(&vec![0.5; 400]));
         // Pure silence (1 second of zeros)
@@ -1049,19 +1008,24 @@ mod tests {
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.1)
             .collect();
         assert!(!is_silence_or_too_short(&tone));
+    }
 
-        // Hotword merging & deduplication
-        assert_eq!(build_initial_prompt(None, &[]), None);
+    #[test]
+    fn initial_prompt_trims_rejects_nul_and_is_disabled_for_study_words() {
+        assert_eq!(initial_prompt(None, false).unwrap(), None);
+        assert_eq!(initial_prompt(Some("  "), false).unwrap(), None);
         assert_eq!(
-            build_initial_prompt(
-                Some("日本語会話"),
-                &["小夜".into(), "  ".into(), "Nihonco".into(), "小夜".into()]
-            ),
-            Some("日本語会話。小夜、Nihonco".into())
+            initial_prompt(Some("  日本語会話  "), false)
+                .unwrap()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "日本語会話"
         );
-        assert_eq!(
-            build_initial_prompt(None, &["JLPT".into(), "N2".into()]),
-            Some("JLPT、N2".into())
-        );
+        assert!(matches!(
+            initial_prompt(Some("a\0b"), false),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert_eq!(initial_prompt(Some("a\0b"), true).unwrap(), None);
     }
 }

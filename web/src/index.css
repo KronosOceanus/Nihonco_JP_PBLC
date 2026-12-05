@@ -473,14 +473,6 @@ input, textarea, [contenteditable="true"] {
   transition: opacity 180ms ease, transform 180ms ease;
 }
 
-.pet-toolbar[data-edge-peek="true"] {
-  opacity: 0;
-  transform: translateY(8px);
-  pointer-events: none;
-  max-height: 0;
-  overflow: hidden;
-}
-
 .pet-toolbar-aux {
   display: flex;
   flex-direction: column;

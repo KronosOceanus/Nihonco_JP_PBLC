@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Application, Rectangle, Renderer } from "pixi.js";
 import type { Live2DModel } from "pixi-live2d-display/cubism4";
-import type { AvatarController, AvatarEdgePeekSide, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
+import type { AvatarController, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
 
 interface TouchImpulse {
   kind: AvatarReactionKind;
@@ -374,10 +374,6 @@ export class Live2dAvatar implements AvatarController {
   setOffsetY(offsetY: number): void {
     this.offsetY = offsetY;
     this.applyPosition();
-  }
-
-  setEdgePeek(_side: AvatarEdgePeekSide): void {
-    // Edge peek mode has been removed.
   }
 
   setZoom(scale: number): void {

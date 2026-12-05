@@ -1,4 +1,4 @@
-import type { AvatarController, AvatarEdgePeekSide, AvatarReactionKind, AvatarZone } from "./controller";
+import type { AvatarController, AvatarReactionKind, AvatarZone } from "./controller";
 
 // Original, project-owned vector art. The face layers share a single painted silhouette.
 const artwork = `
@@ -84,10 +84,6 @@ export class FallbackSpriteAvatar implements AvatarController {
   setOffsetY(offsetY: number): void {
     this.offsetY = offsetY;
     this.applyTransform();
-  }
-
-  setEdgePeek(_side: AvatarEdgePeekSide): void {
-    // Edge peek mode has been removed.
   }
 
   setZoom(scale: number): void {

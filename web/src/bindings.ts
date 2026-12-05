@@ -20,15 +20,9 @@ export const commands = {
 	setPetHoverPttActive: (active: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_hover_ptt_active", { active }, options),
 	hideSettingsWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_settings_window", undefined, options),
 	getPetCursorPosition: (options?: InvokeOptions) => __TAURI_INVOKE<[(number | null), (number | null)]>("get_pet_cursor_position", undefined, options),
-	startPetDrag: (options?: InvokeOptions) => __TAURI_INVOKE<null>("start_pet_drag", undefined, options),
 	beginPetDrag: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("begin_pet_drag", { grabX, grabY }, options),
-	resizePetWindow: (width: number, height: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("resize_pet_window", { width, height }, options),
-	movePetWithCursor: (grabX: number | null, grabY: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("move_pet_with_cursor", { grabX, grabY }, options),
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
-	hidePetWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("hide_pet_window", undefined, options),
-	getPetMonitorBounds: (options?: InvokeOptions) => __TAURI_INVOKE<PetMonitorBoundsDto>("get_pet_monitor_bounds", undefined, options),
-	setPetPosition: (x: number | null, y: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_position", { x, y }, options),
 	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
 	setPetToolbarHeight: (height: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_toolbar_height", { height }, options),
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
@@ -47,7 +41,6 @@ export const commands = {
 	listTtsSpeakers: (externalUrl: string | null, builtin: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<SpeakerInfo[]>("list_tts_speakers", { externalUrl, builtin }, options),
 	listVoicePersonas: (options?: InvokeOptions) => __TAURI_INVOKE<VoicePersonaInfo_Serialize[]>("list_voice_personas", undefined, options),
 	fetchVoicePersonaSample: (speakerName: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceSampleResponse>("fetch_voice_persona_sample", { speakerName }, options),
-	previewCloudTts: (tts: TtsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_cloud_tts", { tts }, options),
 	/**
 	 *  Unified TTS preview for all three modes (built-in VOICEVOX, External HTTP, Cloud AI)
 	 *  using the unsaved draft settings so users can audition voice/style/prosody before saving.
@@ -63,8 +56,6 @@ export const commands = {
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
-	unloadIdleTts: (options?: InvokeOptions) => __TAURI_INVOKE<null>("unload_idle_tts", undefined, options),
-	transcribeAsr: (req: AsrTranscribeRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AsrResult_Serialize>("transcribe_asr", { req }, options),
 	getMicStatus: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("get_mic_status", undefined, options),
 	startMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_mic_recording", undefined, options),
 	stopMicAndTranscribe: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options }, _options),
@@ -98,7 +89,6 @@ export const commands = {
 	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry_Serialize[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
-	deleteVoicevoxPack: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_voicevox_pack", { assetId }, options),
 	deleteAsset: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_asset", { assetId }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
@@ -267,7 +257,6 @@ export type AsrConfig_Deserialize = {
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
-	hotwords: string[],
 	cloudBaseUrl?: string | null,
 	cloudApiKey?: string | null,
 	cloudModel?: string | null,
@@ -280,7 +269,6 @@ export type AsrConfig_Serialize = {
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
-	hotwords: string[],
 	cloudBaseUrl: string | null,
 	cloudApiKey: string | null,
 	cloudModel: string | null,
@@ -349,30 +337,6 @@ export type AsrStudyMode =
 "jpKana" | 
 /**  Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`). */
 "zhMeaning";
-
-/**
- *  IPC request for transcribing recorded audio.
- *  Frontend sends 16kHz mono WAV or little-endian PCM16 encoded as Base64.
- */
-export type AsrTranscribeRequest = AsrTranscribeRequest_Serialize | AsrTranscribeRequest_Deserialize;
-
-/**
- *  IPC request for transcribing recorded audio.
- *  Frontend sends 16kHz mono WAV or little-endian PCM16 encoded as Base64.
- */
-export type AsrTranscribeRequest_Deserialize = {
-	wavBase64: string,
-	options: AsrOptions_Deserialize,
-};
-
-/**
- *  IPC request for transcribing recorded audio.
- *  Frontend sends 16kHz mono WAV or little-endian PCM16 encoded as Base64.
- */
-export type AsrTranscribeRequest_Serialize = {
-	wavBase64: string,
-	options: AsrOptions_Serialize,
-};
 
 export type AssetKind = "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "openJtalkDict";
 
@@ -1033,19 +997,6 @@ export type PetMenuConfig_Serialize = {
 	showSettingsButton: boolean,
 };
 
-/**  Logical monitor work-area and pet window geometry used for screen-edge peek detection/snapping. */
-export type PetMonitorBoundsDto = {
-	workX: number | null,
-	workY: number | null,
-	workWidth: number | null,
-	workHeight: number | null,
-	petX: number | null,
-	petY: number | null,
-	petWidth: number | null,
-	petHeight: number | null,
-	scaleFactor: number | null,
-};
-
 export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
 
 export type PetUiConfig_Deserialize = {
@@ -1056,8 +1007,6 @@ export type PetUiConfig_Deserialize = {
 	touchCooldownSecs?: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode?: JpReadingAssistMode,
-	/**  Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge. */
-	edgePeekEnabled?: boolean,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode?: boolean,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
@@ -1076,8 +1025,6 @@ export type PetUiConfig_Serialize = {
 	touchCooldownSecs: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode: JpReadingAssistMode,
-	/**  Automatically hide the bottom menu and enter edge-peek pose when dragged to a screen edge. */
-	edgePeekEnabled: boolean,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode: boolean,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */

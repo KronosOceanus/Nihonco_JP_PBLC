@@ -1,6 +1,4 @@
-use nihonco_core::dto::{
-    AppConfig, AppHealth, BubbleGeometryDto, PetMonitorBoundsDto, ShortcutConfig,
-};
+use nihonco_core::dto::{AppConfig, AppHealth, BubbleGeometryDto, ShortcutConfig};
 use nihonco_core::{ApiError, CoreError};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -131,29 +129,11 @@ pub fn get_pet_cursor_position(app: AppHandle) -> Result<[f64; 2], ApiError> {
 
 #[tauri::command]
 #[specta::specta]
-pub fn start_pet_drag(app: AppHandle) -> Result<(), ApiError> {
-    window::start_pet_drag(&app).map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
 pub async fn begin_pet_drag(app: AppHandle, grab_x: f64, grab_y: f64) -> Result<(), ApiError> {
     tauri::async_runtime::spawn_blocking(move || window::begin_pet_drag(&app, grab_x, grab_y))
         .await
         .map_err(|error| window_error(std::io::Error::other(error).into()))?
         .map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn resize_pet_window(app: AppHandle, width: u32, height: u32) -> Result<(), ApiError> {
-    window::resize_pet(&app, width, height).map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn move_pet_with_cursor(app: AppHandle, grab_x: f64, grab_y: f64) -> Result<(), ApiError> {
-    window::move_pet_with_cursor(&app, grab_x, grab_y).map_err(window_error)
 }
 
 #[tauri::command]
@@ -166,24 +146,6 @@ pub fn zoom_pet_window(app: AppHandle, factor: f64) -> Result<f64, ApiError> {
 #[specta::specta]
 pub fn show_pet_context_menu(app: AppHandle) -> Result<(), ApiError> {
     crate::tray::show_pet_context_menu(&app).map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn hide_pet_window(app: AppHandle) -> Result<(), ApiError> {
-    window::hide_pet(&app).map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn get_pet_monitor_bounds(app: AppHandle) -> Result<PetMonitorBoundsDto, ApiError> {
-    window::get_pet_monitor_bounds(&app).map_err(window_error)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn set_pet_position(app: AppHandle, x: f64, y: f64) -> Result<(), ApiError> {
-    window::set_pet_position(&app, x, y).map_err(window_error)
 }
 
 #[tauri::command]

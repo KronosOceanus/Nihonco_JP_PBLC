@@ -1,9 +1,9 @@
 use nihonco_audio::mic::{NativeMicStatus, ASR_SAMPLE_RATE};
 use nihonco_audio::wav::encode_wav_pcm16;
 use nihonco_core::dto::{
-    AsrOptions, AsrResult, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan,
-    SpeakerInfo, Token, TtsConfig, TtsProviderMode, TtsRequest, TtsResolveRequest,
-    TtsSynthesisResponse, VoicePersonaInfo,
+    AsrOptions, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan, SpeakerInfo,
+    Token, TtsConfig, TtsProviderMode, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
+    VoicePersonaInfo,
 };
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -56,33 +56,6 @@ pub async fn fetch_voice_persona_sample(
             data_base64: encode_base64(&bytes),
             cached,
         })
-    })
-    .await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn preview_cloud_tts(
-    state: State<'_, AppState>,
-    tts: TtsConfig,
-) -> Result<String, ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || {
-        let engine = crate::runtime::open_cloud_tts(&tts, &core.get_config()?.llm)?;
-        let wav = engine.synthesize(&TtsRequest {
-            text: PREVIEW_SAMPLE_JP.into(),
-            speaker_id: 0,
-            speed_scale: Some(tts.speed_scale),
-            cloud_pitch_scale: Some(tts.cloud_pitch_scale),
-            pitch_scale: None,
-            intonation_scale: None,
-            volume_scale: None,
-            emotion_hint: Some("Speak Japanese in a warm, cheerful, conversational tone.".into()),
-            voice_override: tts.cloud_voice,
-            expected_ruby: None,
-            use_cache: false,
-        })?;
-        Ok(encode_base64(&wav))
     })
     .await
 }
@@ -199,23 +172,6 @@ pub async fn synthesize_tts(
     req: TtsRequest,
 ) -> Result<TtsSynthesisResponse, ApiError> {
     audio_worker(move || app.state::<AppState>().synthesize_tts_cached(&req)).await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn unload_idle_tts(state: State<'_, AppState>) -> Result<(), ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || core.unload_idle_tts()).await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn transcribe_asr(
-    state: State<'_, AppState>,
-    req: AsrTranscribeRequest,
-) -> Result<AsrResult, ApiError> {
-    let core = state.core.clone();
-    audio_worker(move || core.transcribe_asr(&req)).await
 }
 
 #[tauri::command]

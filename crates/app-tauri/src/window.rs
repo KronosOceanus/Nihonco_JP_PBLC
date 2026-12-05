@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nihonco_core::config::{BUBBLE_OFFSET_Y_RANGE, BUBBLE_SCALE_RANGE};
-use nihonco_core::dto::{BubbleConfig, BubbleGeometryDto, PetMonitorBoundsDto};
+use nihonco_core::dto::{BubbleConfig, BubbleGeometryDto};
 use tauri::{
-    App, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    App, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -226,55 +226,6 @@ pub fn toggle_pet(app: &AppHandle) -> tauri::Result<()> {
     } else {
         show_pet(app)
     }
-}
-
-pub fn get_pet_monitor_bounds(app: &AppHandle) -> tauri::Result<PetMonitorBoundsDto> {
-    let pet = get_window(app, "pet")?;
-    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
-    let (area_pos, area_size) = monitor_work_area(&pet)?;
-    let outer = pet.outer_position()?;
-    let size = pet.outer_size()?;
-    Ok(PetMonitorBoundsDto {
-        work_x: f64::from(area_pos.x) / dpi,
-        work_y: f64::from(area_pos.y) / dpi,
-        work_width: f64::from(area_size.width) / dpi,
-        work_height: f64::from(area_size.height) / dpi,
-        pet_x: f64::from(outer.x) / dpi,
-        pet_y: f64::from(outer.y) / dpi,
-        pet_width: f64::from(size.width) / dpi,
-        pet_height: f64::from(size.height) / dpi,
-        scale_factor: dpi,
-    })
-}
-
-pub fn set_pet_position(app: &AppHandle, x: f64, y: f64) -> tauri::Result<()> {
-    if !x.is_finite() || !y.is_finite() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid pet position coordinates",
-        )
-        .into());
-    }
-    let pet = get_window(app, "pet")?;
-    let dpi = pet.scale_factor().unwrap_or(1.0).max(0.5);
-    let (area_pos, area_size) = monitor_work_area(&pet)?;
-    let size = pet.outer_size()?;
-    let px = (x * dpi).round() as i32;
-    let py = (y * dpi).round() as i32;
-    // Allow partial off-screen overhang for Edge Peek while keeping >= 20% of the window reachable.
-    let min_visible_w = (size.width / 5).max(48) as i32;
-    let min_visible_h = (size.height / 5).max(48) as i32;
-    let min_x = area_pos.x - (size.width as i32) + min_visible_w;
-    let max_x = area_pos.x + (area_size.width as i32) - min_visible_w;
-    let min_y = area_pos.y - (size.height as i32) + min_visible_h;
-    let max_y = area_pos.y + (area_size.height as i32) - min_visible_h;
-    let clamped = PhysicalPosition::new(
-        px.clamp(min_x, max_x.max(min_x)),
-        py.clamp(min_y, max_y.max(min_y)),
-    );
-    pet.set_position(clamped)?;
-    let _ = sync_bubble_to_pet(app);
-    Ok(())
 }
 
 pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
@@ -687,7 +638,8 @@ pub fn pet_cursor_position(app: &AppHandle) -> tauri::Result<[f64; 2]> {
     ])
 }
 
-pub fn start_pet_drag(app: &AppHandle) -> tauri::Result<()> {
+#[cfg(not(windows))]
+fn start_pet_drag(app: &AppHandle) -> tauri::Result<()> {
     get_window(app, "pet")?.start_dragging()
 }
 
@@ -750,31 +702,6 @@ pub fn begin_pet_drag(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Resul
         let _ = (grab_x, grab_y);
         start_pet_drag(app)
     }
-}
-
-pub fn resize_pet(app: &AppHandle, width: u32, height: u32) -> tauri::Result<()> {
-    get_window(app, "pet")?.set_size(LogicalSize::new(
-        width.max(MIN_WIDTH),
-        height.max(MIN_HEIGHT),
-    ))?;
-    let _ = sync_bubble_to_pet(app);
-    Ok(())
-}
-
-pub fn move_pet_with_cursor(app: &AppHandle, grab_x: f64, grab_y: f64) -> tauri::Result<()> {
-    let pet = get_window(app, "pet")?;
-    let cursor = pet.cursor_position()?;
-    let outer = pet.outer_position()?;
-    let inner = pet.inner_position()?;
-    let position = PhysicalPosition::new(
-        (cursor.x - grab_x + f64::from(outer.x - inner.x)).round() as i32,
-        (cursor.y - grab_y + f64::from(outer.y - inner.y)).round() as i32,
-    );
-    if position != outer {
-        pet.set_position(position)?;
-        let _ = sync_bubble_to_pet(app);
-    }
-    Ok(())
 }
 
 pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<f64> {

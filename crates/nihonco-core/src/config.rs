@@ -68,8 +68,6 @@ pub const STUDY_CARD_HEIGHT_RANGE: (u32, u32) = (160, 720);
 const LLM_TIMEOUT_SECS_RANGE: (u32, u32) = (1, 600);
 const TTS_IDLE_UNLOAD_SECS_MAX: u32 = 24 * 60 * 60;
 const WINDOW_SIZE_RANGE: (u32, u32) = (160, 8192);
-const MAX_HOTWORDS: usize = 128;
-const MAX_HOTWORD_CHARS: usize = 64;
 const MAX_SHORTCUT_PARTS: usize = 5;
 const MAX_SHORTCUT_PART_CHARS: usize = 32;
 const MAX_VOICE_RULES: usize = 32;
@@ -258,7 +256,6 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut cfg.asr.model_id);
     trim_in_place(&mut cfg.asr.language);
     cfg.asr.language = cfg.asr.language.to_ascii_lowercase();
-    cfg.asr.hotwords = normalize_list(cfg.asr.hotwords.iter().map(String::as_str));
     normalize_optional_string(&mut cfg.asr.cloud_base_url);
     normalize_optional_string(&mut cfg.asr.cloud_api_key);
     normalize_optional_string(&mut cfg.asr.cloud_model);
@@ -394,19 +391,6 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         return Err(CoreError::Config(
             "asr.language must be at most 16 characters".to_string(),
         ));
-    }
-    if cfg.asr.hotwords.len() > MAX_HOTWORDS {
-        return Err(CoreError::Config(format!(
-            "asr.hotwords must contain at most {MAX_HOTWORDS} entries"
-        )));
-    }
-    for hotword in &cfg.asr.hotwords {
-        validate_non_empty("asr.hotwords[]", hotword)?;
-        if hotword.chars().count() > MAX_HOTWORD_CHARS {
-            return Err(CoreError::Config(format!(
-                "asr.hotwords entries must be at most {MAX_HOTWORD_CHARS} characters, got {hotword:?}"
-            )));
-        }
     }
     if let Some(url) = cfg.asr.cloud_base_url.as_deref() {
         validate_http_url("asr.cloudBaseUrl", url)?;
@@ -848,7 +832,7 @@ mod tests {
         cfg.llm.api_key = "sk-test".to_string();
         cfg.llm.model = "gpt-4o".to_string();
         cfg.tts.speed_scale = 1.25;
-        cfg.asr.hotwords = vec!["灏忓".to_string(), "銇伝銈撱仈".to_string()];
+        cfg.screen_peek.blocked_window_keywords = vec!["private".into(), "notes".into()];
         cfg.window.pet_width = 500;
         cfg
     }
@@ -1065,7 +1049,7 @@ mod tests {
     fn normalize_trims_and_dedupes() {
         let raw = r#"{
             "llm": {"apiKey": "  sk-trim  ", "model": "  gpt-4o-mini  "},
-            "asr": {"hotwords": [" 灏忓 ", "灏忓", "", "銇伝銈撱仈"]},
+            "screenPeek": {"blockedWindowKeywords": [" private ", "private", "", "notes"]},
             "asrExtraIgnored": true,
             "shortcuts": {"pushToTalk": "  Alt+Space  "},
             "network": {"githubProxyPrefix": "  ", "httpProxy": null}
@@ -1073,7 +1057,7 @@ mod tests {
         let cfg = from_json_str(raw).unwrap();
         assert_eq!(cfg.llm.api_key, "sk-trim");
         assert_eq!(cfg.llm.model, "gpt-4o-mini");
-        assert_eq!(cfg.asr.hotwords, vec!["灏忓", "銇伝銈撱仈"]);
+        assert_eq!(cfg.screen_peek.blocked_window_keywords, vec!["private", "notes"]);
         assert_eq!(cfg.shortcuts.push_to_talk, "Alt+Space");
         assert_eq!(cfg.network.github_proxy_prefix, None);
         assert_eq!(cfg.network.http_proxy, None);
@@ -1355,6 +1339,46 @@ mod tests {
     }
 
     #[test]
+    fn load_or_recover_ignores_retired_hotwords_and_edge_peek() {
+        let cases = [
+            ("hotword-count", "asr", "hotwords", serde_json::json!(
+                (0..129).map(|index| format!("word-{index}")).collect::<Vec<_>>()
+            )),
+            ("hotword-length", "asr", "hotwords", serde_json::json!(["語".repeat(65)])),
+            ("hotword-type", "asr", "hotwords", serde_json::json!(42)),
+            ("edge-peek-bool", "petUi", "edgePeekEnabled", serde_json::json!(true)),
+            ("edge-peek-type", "petUi", "edgePeekEnabled", serde_json::json!("bad")),
+        ];
+        for (case, section, field, value) in cases {
+            let dir = TempDir::new(case);
+            let path = dir.join(CONFIG_FILE_NAME);
+            let baseline = serde_json::json!({
+                "asr": { "modelId": "", "language": "zh" },
+                "window": { "petWidth": -1, "petHeight": "bad" },
+                "petUi": { "touchInteractionEnabled": false },
+                "llm": { "apiKey": "test-placeholder-key" },
+                "screenPeek": { "blockedWindowKeywords": ["private"] }
+            });
+            let expected = from_json_value(baseline.clone()).unwrap();
+            let mut legacy = baseline;
+            legacy[section][field] = value;
+            let raw = legacy.to_string();
+            fs::write(&path, &raw).unwrap();
+
+            let loaded = load_or_recover(&path).unwrap();
+            assert_config_eq(&loaded, &expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw, "{case}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{case}");
+
+            save(&path, &loaded).unwrap();
+            let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(saved[section].get(field).is_none(), "{case}");
+            assert_config_eq(&load_or_recover(&path).unwrap(), &expected);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{case}");
+        }
+    }
+
+    #[test]
     fn legacy_field_cleanup_handles_types_and_bounds_individually() {
         let cfg = from_json_str(
             r#"{"asr":{"modelId":false,"language":"zh"},"window":{"petWidth":1,"petHeight":18446744073709551615}}"#,
@@ -1404,12 +1428,12 @@ mod tests {
 
         let mut cfg = default_config();
         cfg.llm.api_key = "  sk-spaces  ".to_string();
-        cfg.asr.hotwords = vec![" 灏忓 ".to_string(), "灏忓".to_string()];
+        cfg.screen_peek.blocked_window_keywords = vec![" private ".into(), "private".into()];
         save(&path, &cfg).unwrap();
 
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.llm.api_key, "sk-spaces");
-        assert_eq!(loaded.asr.hotwords, vec!["灏忓"]);
+        assert_eq!(loaded.screen_peek.blocked_window_keywords, vec!["private"]);
     }
 
     #[test]
