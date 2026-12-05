@@ -850,6 +850,23 @@ fn path_to_cstring(path: &Path) -> CoreResult<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_query_shortens_tail_with_and_without_an_override() {
+        let mut req: TtsRequest = serde_json::from_str(r#"{"text":"声","speakerId":1}"#).unwrap();
+        let raw = r#"{"postPhonemeLength":0.10,"custom":[1,2]}"#;
+        for pitch in [None, Some(0.25)] {
+            req.pitch_scale = pitch;
+            let query: serde_json::Value =
+                serde_json::from_str(&patch_audio_query(raw, &req).unwrap()).unwrap();
+            let mut expected = serde_json::json!({"custom":[1,2], "postPhonemeLength":0.04});
+            if let Some(value) = pitch {
+                expected["pitchScale"] = serde_json::json!(value);
+            }
+            assert_eq!(query, expected);
+            assert!(patch_audio_query("{", &req).is_err());
+        }
+    }
     use std::time::Instant;
 
     fn dev_voicevox_root() -> PathBuf {

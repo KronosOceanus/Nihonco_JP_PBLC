@@ -520,6 +520,22 @@ mod tests {
     }
 
     #[test]
+    fn external_query_preserves_raw_bytes_until_an_override_needs_json() {
+        let mut req: TtsRequest = serde_json::from_str(r#"{"text":"声","speakerId":1}"#).unwrap();
+        let raw = r#"{ "postPhonemeLength": 0.10, "custom": [1,2] }"#;
+        assert_eq!(patch_audio_query(raw, &req).unwrap(), raw);
+        assert_eq!(patch_audio_query("{", &req).unwrap(), "{");
+
+        req.pitch_scale = Some(0.25);
+        let query: serde_json::Value =
+            serde_json::from_str(&patch_audio_query(raw, &req).unwrap()).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        expected["pitchScale"] = serde_json::json!(0.25);
+        assert_eq!(query, expected);
+        assert!(patch_audio_query("{", &req).is_err());
+    }
+
+    #[test]
     fn external_http_tts_roundtrip_and_prosody_patch() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
