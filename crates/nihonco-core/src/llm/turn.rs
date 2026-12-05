@@ -131,7 +131,7 @@ pub(crate) fn build_chat_turn_for_input(
         turn.next_ruby_ja.clear();
         // Model-provided speech covers both fields and could still contain the removed question.
         turn.speech_ja.clear();
-    } else if chinese_learning && promises_explanation_card(&turn.reply_jp) {
+    } else if chinese_learning && promises_explanation_card(&turn.reply_jp, user_text) {
         echo_jp = None;
         turn = ModelTurn {
             reply_jp: MISSING_EXPLANATION_JP.into(),
@@ -201,7 +201,19 @@ pub(crate) fn build_chat_turn_for_input(
     Ok((response, assist))
 }
 
-fn promises_explanation_card(reply: &str) -> bool {
+fn promises_explanation_card(reply: &str, user: &str) -> bool {
+    // Ordinary conversations can refer to a real card, e.g. while playing a game.
+    let asks_for_explanation = [
+        "意思", "用法", "语法", "語法", "区别", "區別", "差别", "差別", "不同",
+        "解释", "解釋", "讲解", "講解", "讲讲", "講講", "说明", "說明", "为什么",
+        "為什麼", "怎么用", "怎麼用", "如何用", "含义", "含義", "举例", "舉例",
+    ]
+    .iter()
+    .any(|cue| user.contains(cue))
+        || (crate::jp::lang_guard::kana_ratio(user) > 0.0 && user.contains(['?', '？', '吗', '嗎']));
+    if !asks_for_explanation {
+        return false;
+    }
     [
         "下のカード",
         "カードにまとめ",

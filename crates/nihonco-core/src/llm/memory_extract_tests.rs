@@ -42,8 +42,8 @@ fn patches_one() -> Reply {
         {"op":"add","type":"profile","key":"notes","value":"密码123","confidence":0.99},
         {"op":"add","type":"episode","data":{"summary":"  "},"confidence":0.99},
         {"op":"add","type":"profile","key":"notes","value":"不确定","confidence":0.69},
-        {"op":"add","type":"profile","key":"interests","value":"  映画  ","confidence":0.7},
-        {"op":"add","type":"episode","data":{"summary":"友達と映画を見た。","tags":["映画","映画！","映画鑑賞"]},"confidence":0.9},
+        {"source_index":0,"op":"add","type":"profile","key":"interests","value":"  映画  ","confidence":0.7},
+        {"source_index":0,"op":"add","type":"episode","data":{"summary":"友達と映画を見た。","tags":["映画","映画！","映画鑑賞"]},"confidence":0.9},
         {"op":"add","type":"profile","key":"notes","value":"超过两条","confidence":1}
     ]}"#,
     )
@@ -52,7 +52,7 @@ fn patches_one() -> Reply {
 fn patches_two() -> Reply {
     Reply::completion(
         r#"{"patches":[
-        {"op":"add","type":"profile","key":"notes","value":"短く話すのが好き","confidence":0.9},
+        {"source_index":0,"op":"add","type":"profile","key":"notes","value":"短く話すのが好き","confidence":0.9},
         {"op":"update","type":"profile","key":"jlptTarget","value":" n3 ","confidence":0.9}
     ]}"#,
     )
@@ -163,6 +163,41 @@ fn extraction_requires_a_matching_explicit_jlpt_goal_and_drops_daily_progress() 
         json!(["我过了 N3，目标是 N2"])
     );
     assert_eq!(extracted_input(&requests[7].1), json!(["今天背了 20 个词"]));
+}
+
+#[test]
+fn batch_candidates_use_their_own_source_even_when_the_model_paraphrases() {
+    let patches = json!({"patches": [
+        {"source_index":0,"op":"update","type":"profile","key":"level","value":"N2","confidence":0.99},
+        {"source_index":2,"op":"add","type":"episode","data":{"summary":"努力掌握词汇"},"confidence":0.99},
+        {"source_index":1,"op":"update","type":"profile","key":"level","value":"N3","confidence":0.99},
+        {"source_index":3,"op":"add","type":"episode","data":{"summary":"和朋友一起去了京都"},"confidence":0.99}
+    ]});
+    let users = [
+        "我过了 N2",
+        "我想考 N3，也准备考 N2",
+        "今天背了 20 个词",
+        "我和朋友一起去了京都",
+    ];
+    let mut replies: Vec<_> = users
+        .iter()
+        .map(|_| Reply::completion("そうなんだ。"))
+        .collect();
+    replies.push(Reply::completion(&patches.to_string()));
+    let (base, server) = mock_http(replies);
+    let (core, store) = service(base);
+    for user in users {
+        chat(&core, AppMode::Chat, user);
+    }
+    core.extract_memory_from_recent().unwrap();
+    assert_eq!(
+        store.get_memory_profile().unwrap().jlpt_target.as_deref(),
+        Some("N3")
+    );
+    let episodes = store.list_memory_episodes(5).unwrap();
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0].summary, "和朋友一起去了京都");
+    server.join().unwrap();
 }
 
 #[test]

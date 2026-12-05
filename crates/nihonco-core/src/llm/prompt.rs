@@ -109,7 +109,7 @@ fn slang_block(user_text: &str) -> String {
     if found.is_empty() {
         SLANG_HINT.to_owned()
     } else {
-        format!("{SLANG_HINT}\n- 本轮命中：{found}\n- 正常接住就行，不要展开讲解。")
+        format!("{SLANG_HINT}\n- 本轮命中：{found}\n- 闲聊时自然回应；用户明确询问用法时遵循本轮中文输入规则。")
     }
 }
 

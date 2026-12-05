@@ -563,10 +563,12 @@ fn missing_chinese_learning_fields_degrade_once_with_matching_text_and_voice() {
         "reading_hints": [{"surface": "今", "reading": "いま"}],
     });
     let natural_without_card = r#"{"reply_ja":"難しいところだね。","reply_zh":"这是个难点。"}"#;
+    let actual_card = r#"{"reply_ja":"下のカードを見てみよう。","reply_zh":"看看底下的牌吧。"}"#;
     let (base, server) = mock_http(vec![
         Reply::completion(no_echo),
         Reply::completion(&no_explanation.to_string()),
         Reply::completion(natural_without_card),
+        Reply::completion(actual_card),
     ]);
     let service = CoreService::with_mocks();
     service.set_tokenizer(Arc::new(MarkingTokenizer)).unwrap();
@@ -586,6 +588,11 @@ fn missing_chinese_learning_fields_degrade_once_with_matching_text_and_voice() {
             "難しいところだね。",
             "这是个难点。",
         ),
+        (
+            "我今天在玩纸牌",
+            "下のカードを見てみよう。",
+            "看看底下的牌吧。",
+        ),
     ] {
         let response = service
             .run_chat_turn(&ChatTurnRequest {
@@ -604,7 +611,7 @@ fn missing_chinese_learning_fields_degrade_once_with_matching_text_and_voice() {
         assert!(response.echo_jp.is_none());
         assert!(response.explanation_zh.is_none());
     }
-    assert_eq!(server.join().unwrap().len(), 3);
+    assert_eq!(server.join().unwrap().len(), 4);
 }
 
 #[test]

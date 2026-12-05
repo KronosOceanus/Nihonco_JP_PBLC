@@ -24,8 +24,9 @@ profile 的 key 只能是 nickname（称呼本身）、nickname_reading（平假
 level 不记录已考过的等级或当前自评水平。普通事实 value 最多 80 字，nickname 和 nickname_reading 各最多 40 字。
 nickname_reading 只记录用户明确给出的称呼读音。用平假名输出，可保留 ゝ、ゞ、ー。若用户用片假名给出读音，先转写成平假名，例如 タナカ → たなか。没有明确读音时，省略该字段的更新，不要猜。
 episode 只能 add，summary 必须是非空的短摘要（≤40 字），tags 用短标签。不要记原话。
+每条 patch 的 source_index 填入对应原话在输入数组中的下标，从 0 开始。
 只输出严格 JSON，无 Markdown、无解释；最多 2 条 patch，confidence ≥ 0.7；无信息输出 {"patches":[]}。
-{"patches":[{"op":"add","type":"profile","key":"interests","value":"电影","confidence":0.9},{"op":"add","type":"episode","data":{"summary":"和朋友看了电影","tags":["电影","映画"]},"confidence":0.8}]}"#;
+{"patches":[{"source_index":0,"op":"add","type":"profile","key":"interests","value":"电影","confidence":0.9},{"source_index":1,"op":"add","type":"episode","data":{"summary":"和朋友看了电影","tags":["电影","映画"]},"confidence":0.8}]}"#;
 
 /// Bounded unprocessed user turns, tracked independently of display history.
 #[derive(Default, Clone)]
@@ -120,6 +121,13 @@ struct EpisodeData {
 }
 
 #[derive(Deserialize)]
+struct SourcedCandidate {
+    source_index: Option<usize>,
+    #[serde(flatten)]
+    candidate: Candidate,
+}
+
+#[derive(Deserialize)]
 struct Envelope {
     // Parse each patch independently so an unsupported field or bad value does
     // not discard other valid patches in the same response.
@@ -151,14 +159,21 @@ fn parse(raw: &str, users: &[&str]) -> CoreResult<Vec<Patch>> {
     Ok(envelope
         .patches
         .into_iter()
-        .filter_map(|item| serde_json::from_value::<Candidate>(item).ok())
-        .filter_map(|candidate| validate(candidate, users))
+        .filter_map(|item| serde_json::from_value::<SourcedCandidate>(item).ok())
+        .filter_map(|item| {
+            let source = match (item.source_index, users) {
+                (Some(i), _) => *users.get(i)?,
+                (None, [only]) => only,
+                _ => return None,
+            };
+            validate(item.candidate, source)
+        })
         .take(MAX_PATCHES)
         .map(Patch)
         .collect())
 }
 
-fn validate(candidate: Candidate, users: &[&str]) -> Option<Change> {
+fn validate(candidate: Candidate, source: &str) -> Option<Change> {
     fn high_confidence(confidence: f64) -> bool {
         (0.7..=1.0).contains(&confidence)
     }
@@ -172,7 +187,7 @@ fn validate(candidate: Candidate, users: &[&str]) -> Option<Change> {
         } if high_confidence(confidence) => {
             let value = key.validate(&value)?;
             match key {
-                Field::Level if !users.iter().any(|user| confirms_jlpt_goal(user, &value)) => {
+                Field::Level if !confirms_jlpt_goal(source, &value) => {
                     return None;
                 }
                 Field::Interests
@@ -180,7 +195,7 @@ fn validate(candidate: Candidate, users: &[&str]) -> Option<Change> {
                 | Field::Preferences
                 | Field::Boundaries
                 | Field::Notes
-                    if temporary_study_progress(&value) =>
+                    if only_study_progress(source) || temporary_study_progress(&value) =>
                 {
                     return None;
                 }
@@ -199,7 +214,7 @@ fn validate(candidate: Candidate, users: &[&str]) -> Option<Change> {
             mut data,
             confidence,
         } if high_confidence(confidence) => {
-            if temporary_study_progress(&data.summary) {
+            if only_study_progress(source) || temporary_study_progress(&data.summary) {
                 return None;
             }
             data.summary = clean_text(&data.summary, 40)?;
@@ -258,6 +273,27 @@ fn confirms_jlpt_goal(user: &str, level: &str) -> bool {
             }
             false
         })
+}
+
+fn only_study_progress(source: &str) -> bool {
+    // A time marker and a study verb can also introduce a lasting event.
+    // Reject a paraphrased summary only for clauses that are themselves a check-in or count.
+    static PROGRESS_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:我|今天|今日|昨天|昨日|刚刚|剛剛|又|一共|总共|總共|已经|已經|完成了?)*",
+            r"(?:(?:学习|學習|每日|每天)?(?:打卡|签到|簽到)(?:了|成功)?|",
+            r"(?:背|背诵|背誦|学|學|记|記|复习|複習|练习|練習|做|刷)(?:了|完了?|过|過)?",
+            r"[0-9一二两兩三四五六七八九十百千]+(?:个|個|道)?(?:单词|單詞|词|詞|题|題))$"
+        ))
+        .unwrap()
+    });
+    source
+        .split([
+            '。', '！', '？', '，', '、', '.', '!', '?', ',', ';', '；', '\n',
+        ])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .all(|clause| PROGRESS_CLAUSE.is_match(&normalized(clause)))
 }
 
 fn temporary_study_progress(text: &str) -> bool {
