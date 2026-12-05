@@ -195,9 +195,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 const greetings = [
-  ["おはようございます！", "おはよう！ 今日もよろしくね。"],
-  ["こんにちは〜", "こんにちは！ 今日もよろしくね。"],
-  ["こんばんは！今日もお疲れさま〜", "こんばんは〜。お疲れさまです！"],
+  [["おはようございます！", "早上好！"], ["おはよう！ 今日もよろしくね。", "早呀！今天也请多关照。"]],
+  [["こんにちは〜", "你好呀～"], ["こんにちは！ 今日もよろしくね。", "你好！今天也请多关照。"]],
+  [["こんばんは！今日もお疲れさま〜", "晚上好！今天也辛苦啦～"], ["こんばんは〜。お疲れさまです！", "晚上好～辛苦了！"]],
 ] as const;
 type VoiceResource = "whisperModel" | "voicevoxVvm";
 
@@ -262,7 +262,7 @@ function writePetUi(runtime: Session, update: (ui: PetUiConfig_Serialize) => Pet
   return write;
 }
 
-function greetingText(): string {
+function pickGreeting() {
   const hour = new Date().getHours();
   const options = hour >= 5 && hour < 11 ? greetings[0] :
     hour >= 11 && hour < 18 ? greetings[1] : greetings[2];
@@ -689,6 +689,7 @@ export function PetPage() {
     let avatarKey = "";
     let avatarReady = Promise.resolve();
     let startupStarted = false;
+    const [greetingJp, greetingZh] = pickGreeting();
     let deferredStartupGreeting = false;
     let sawAivisStarting = false;
     let aivisStartingNotice = "";
@@ -766,7 +767,7 @@ export function PetPage() {
       const statusAtRequest = aivisStatus;
       let wav: string;
       try {
-        const request = await commands.resolveTtsRequest({ text: greetingText(), mode: "chat", sceneId: null, expression: null });
+        const request = await commands.resolveTtsRequest({ text: greetingJp, mode: "chat", sceneId: null, expression: null });
         wav = await synthesizeSpeech(runtime, request);
       } catch (failure) {
         const currentTts = runtime.config?.tts;
@@ -919,6 +920,17 @@ export function PetPage() {
         if (managedTts && managedEndpointChanged && aivisStatus) applyAivisStatus(aivisStatus);
         if (!startupStarted) {
           startupStarted = true;
+          if (config.tts.startupGreeting && !runtime.turn &&
+              (config.companionMode === "chatOnly" || config.mode === "chat" || config.mode === "explain")) {
+            const now = Date.now();
+            setReply({
+              effectiveMode: "chat",
+              response: {
+                turnId: `greeting-${now}`, createdAtMs: now, replyJp: greetingJp, replyZh: greetingZh,
+                speechText: greetingJp, ruby: [], correction: null, echoJp: null, explanationZh: null, expression: null,
+              },
+            });
+          }
           if (managedTts && sawAivisStarting) {
             deferredStartupGreeting = config.tts.startupGreeting;
           } else {
