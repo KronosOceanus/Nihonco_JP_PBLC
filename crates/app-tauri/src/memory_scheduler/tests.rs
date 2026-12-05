@@ -319,6 +319,32 @@ fn foreground_chat_during_slow_memory_request_keeps_its_own_admission() {
 }
 
 #[test]
+fn manual_click_waits_for_the_flight_then_owns_its_own_reservation() {
+    tauri::async_runtime::block_on(async {
+        let scheduler = MemoryScheduler::default();
+        let automatic = scheduler.acquire_extraction(false).await.unwrap();
+        let manual = scheduler.acquire_extraction(true);
+        tokio::pin!(manual);
+        tokio::select! {
+            biased;
+            _ = &mut manual => panic!("manual ran while automatic held the reservation"),
+            _ = std::future::ready(()) => {},
+        }
+        drop(automatic);
+        let leader = tokio::time::timeout(Duration::from_secs(1), manual).await.unwrap().unwrap();
+        let background = scheduler.acquire_extraction(false);
+        tokio::pin!(background);
+        tokio::select! {
+            biased;
+            _ = &mut background => panic!("background overlapped the manual remainder"),
+            _ = std::future::ready(()) => {},
+        }
+        drop(leader);
+        assert!(tokio::time::timeout(Duration::from_secs(1), background).await.unwrap().is_none());
+    });
+}
+
+#[test]
 fn shutdown_discards_offline_result_without_waiting_for_network() {
     tauri::async_runtime::block_on(async {
         let scheduler = Arc::new(MemoryScheduler::default());

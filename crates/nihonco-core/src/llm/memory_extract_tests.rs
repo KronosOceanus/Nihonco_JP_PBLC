@@ -355,6 +355,30 @@ fn gated_extraction(
 }
 
 #[test]
+fn waiting_manual_click_extracts_only_its_unconsumed_original_turns() {
+    let mut replies = (0..6).map(|_| Reply::completion("了解です。")).collect::<Vec<_>>();
+    replies.extend((0..2).map(|_| Reply::completion(r#"{"patches":[]}"#)));
+    let (base, server) = mock_http(replies);
+    let (core, _) = service(base);
+    chat(&core, AppMode::Chat, "手動のみの以前の話。");
+    set_auto(&core, true);
+    for n in 1..=4 { chat(&core, AppMode::Chat, &format!("自動対象その{n}。")); }
+    let automatic = start(&core, MemoryExtractionKind::Auto);
+    let click = core.capture_manual_memory_batch();
+    chat(&core, AppMode::Chat, "クリック後の話。");
+    core.apply_memory_extraction(automatic.generate().unwrap()).unwrap();
+    let MemoryExtractionStart::Ready(rest) = core.snapshot_manual_memory_batch(&click).unwrap() else { panic!("manual-only turn must remain") };
+    core.apply_memory_extraction(rest.generate().unwrap()).unwrap();
+    assert!(matches!(core.snapshot_manual_memory_batch(&click).unwrap(), MemoryExtractionStart::Empty));
+    assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 1);
+    core.clear_chat_history().unwrap();
+    assert!(core.snapshot_manual_memory_batch(&click).is_err());
+    let requests = server.join().unwrap();
+    assert_eq!(extracted_input(&requests[6].1), json!(["自動対象その1。", "自動対象その2。", "自動対象その3。", "自動対象その4。"]));
+    assert_eq!(extracted_input(&requests[7].1), json!(["手動のみの以前の話。"]));
+}
+
+#[test]
 fn case_04_blocked_auto_extraction_preserves_chat_and_bounded_fifo() {
     let chat_reply = || Reply::completion("返事だけの診断用マーカー。 ");
     let count = 27;
@@ -706,6 +730,65 @@ fn case_08_stale_profile_draft_cannot_erase_extracted_interests() {
     assert_eq!(saved.user_name.as_deref(), Some("小林"));
     assert!(saved.updated_at_ms > latest.updated_at_ms);
     server.join().unwrap();
+}
+
+#[test]
+fn manual_click_only_sends_its_remaining_turns_after_an_auto_flight() {
+    for old_count in [0, 2, 6] { // full, partial, and disjoint windows
+        let old: Vec<_> = (0..old_count).map(|i| format!("手動の発言{i}")).collect();
+        let new: Vec<_> = (0..4).map(|i| format!("自動の発言{i}")).collect();
+        let after = "クリック後の発言";
+        let mut replies: Vec<_> = (0..old.len() + new.len() + 1)
+            .map(|_| Reply::completion("そうですね。"))
+            .collect();
+        let empty = || Reply::completion(r#"{"patches":[]}"#);
+        if !old.is_empty() {
+            replies.push(empty());
+        }
+        replies.push(empty()); // the next click can still extract the later turn
+        let (base, server) = mock_http(replies);
+        let (core, _) = service(base);
+        for text in &old { chat(&core, AppMode::Chat, text); }
+        set_auto(&core, true);
+        for text in &new { chat(&core, AppMode::Chat, text); }
+        let (automatic, seen, release, auto_server) =
+            gated_extraction(&core, MemoryExtractionKind::Auto, empty());
+        let task = thread::spawn(move || automatic.generate().unwrap());
+        assert_eq!(seen.recv_timeout(Duration::from_secs(4)).unwrap(), json!(new));
+        let clicked = core.capture_manual_memory_batch();
+        assert!(matches!(core.snapshot_manual_memory_batch(&clicked).unwrap(), MemoryExtractionStart::Busy));
+        chat(&core, AppMode::Chat, after);
+        release.send(()).unwrap();
+        assert!(core.apply_memory_extraction(task.join().unwrap()).unwrap());
+        auto_server.join().unwrap();
+        match core.snapshot_manual_memory_batch(&clicked).unwrap() {
+            MemoryExtractionStart::Empty => assert!(old.is_empty()),
+            MemoryExtractionStart::Ready(batch) => {
+                assert_eq!(batch.batch_size(), old.len());
+                assert!(core.apply_memory_extraction(batch.generate().unwrap()).unwrap());
+            }
+            MemoryExtractionStart::Busy => panic!("finished automatic batch still holds its lease"),
+        }
+        assert!(matches!(core.snapshot_manual_memory_batch(&clicked).unwrap(), MemoryExtractionStart::Empty));
+        core.extract_memory_from_recent().unwrap();
+        let requests = server.join().unwrap();
+        let requests = &requests[old.len() + new.len() + 1..];
+        if !old.is_empty() { assert_eq!(extracted_input(&requests[0].1), json!(old)); }
+        assert_eq!(extracted_input(&requests.last().unwrap().1), json!([after]));
+    }
+}
+
+#[test]
+fn manual_click_rejects_a_cleared_generation_even_with_new_pending_turns() {
+    let (base, server) = mock_http(vec![Reply::completion("うん。"), Reply::completion("うん。")]);
+    let (core, _) = service(base);
+    chat(&core, AppMode::Chat, "旧会話");
+    let clicked = core.capture_manual_memory_batch();
+    core.clear_chat_history().unwrap();
+    chat(&core, AppMode::Chat, "新会話");
+    assert!(core.snapshot_manual_memory_batch(&clicked).is_err());
+    assert_eq!(start(&core, MemoryExtractionKind::Manual).batch_size(), 1);
+    assert_eq!(server.join().unwrap().len(), 2);
 }
 
 #[test]

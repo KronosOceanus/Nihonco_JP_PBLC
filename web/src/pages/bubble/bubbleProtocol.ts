@@ -10,9 +10,10 @@ export const BUBBLE_REPLAY_EVENT = "bubble-replay";
 export const BUBBLE_INTERACTION_EVENT = "bubble-interaction";
 export const BUBBLE_FONT_SIZE_SYNCED_EVENT = "bubble-font-size-synced";
 
-export type BubbleInteractionPayload = { active: boolean };
+export type BubbleInteractionPayload = { active: boolean; generation: string };
 
 export type BubbleContentPayload = {
+  generation?: string;
   kind: "empty" | "status" | "chat" | "screenPeek" | "touch";
   isStartupGreeting?: boolean;
   statusText?: string;
@@ -30,7 +31,7 @@ export type BubbleContentPayload = {
   replaying?: boolean;
 };
 
-export type BubblePreviewPayload =
+export type BubblePreviewPayload = { sentAt: number } & (
   | { active: false }
   | ({
       active: true;
@@ -38,4 +39,4 @@ export type BubblePreviewPayload =
       fontSizePx: number;
       fontSizeMode: BubbleFontSizeMode;
       allowTextSelect: boolean;
-    } & Partial<BubbleTheme>);
+    } & Partial<BubbleTheme>));

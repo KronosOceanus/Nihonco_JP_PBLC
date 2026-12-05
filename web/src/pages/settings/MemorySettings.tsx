@@ -83,7 +83,11 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearStatus, setClearStatus] = useState("");
   const [clearError, setClearError] = useState("");
-  const [action, setAction] = useState<"save" | "extract" | "delete" | "clear">();
+  const [action, setAction] = useState<"save" | "extract" | "delete">();
+  const [clearing, setClearing] = useState(false);
+  const extractionRevision = useRef(0);
+  const busy = !!action || clearing;
+  const clearDisabled = clearing || action === "save" || action === "delete";
   const dirty = !!editor && isDirty(editor);
 
   useEffect(() => {
@@ -143,7 +147,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editor || !dirty || editor.conflicts.length || action) return;
+    if (!editor || !dirty || editor.conflicts.length || busy) return;
     profileReadRevision.current++;
     setAction("save");
     setProfileError("");
@@ -190,34 +194,34 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
   }
 
   function goToPage(nextOffset: number) {
-    if (nextOffset === offset) {
-      refreshEpisodes();
-    } else {
-      setPageLoading(true);
-      setOffset(nextOffset);
-    }
+    // A pending extraction can finish after the last page has already moved back to zero.
+    setOffset(nextOffset);
+    refreshEpisodes();
   }
 
   async function extract() {
-    if (action) return;
+    if (busy) return;
+    const revision = ++extractionRevision.current;
     setAction("extract");
     setEpisodeError("");
     setEpisodeStatus("正在从最近对话提取记忆…");
     try {
       await commands.extractMemoryFromRecent();
+      if (revision !== extractionRevision.current) return;
       setProfileRefresh((value) => value + 1);
       goToPage(0);
       setEpisodeStatus("记忆提取已完成。");
     } catch (error) {
+      if (revision !== extractionRevision.current) return;
       setEpisodeStatus("");
       setEpisodeError(`提取失败。${errorMessage(error)}`);
     } finally {
-      setAction(undefined);
+      if (revision === extractionRevision.current) setAction(undefined);
     }
   }
 
   async function removeEpisode(id: string) {
-    if (action || pageLoading) return;
+    if (busy || pageLoading) return;
     setAction("delete");
     setEpisodeError("");
     setEpisodeStatus("");
@@ -238,18 +242,26 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
   }
 
   async function clearHistory() {
-    if (action || !confirmClear) return;
-    setAction("clear");
+    if (clearDisabled || !confirmClear) return;
+    setClearing(true);
     setClearStatus("");
     setClearError("");
     try {
       await commands.clearChatHistory();
+      if (action === "extract") {
+        extractionRevision.current++;
+        setAction(undefined);
+        setEpisodeStatus("");
+        setEpisodeError("");
+        setProfileRefresh((value) => value + 1);
+        refreshEpisodes();
+      }
       setConfirmClear(false);
       setClearStatus("已清空近期对话和续聊摘要。");
     } catch (error) {
       setClearError(`清空失败。${errorMessage(error)}`);
     } finally {
-      setAction(undefined);
+      setClearing(false);
     }
   }
 
@@ -278,13 +290,13 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
           <fieldset className="space-y-2 rounded-lg border border-red-200 bg-red-50 p-3">
             <legend className="px-1 font-medium text-red-900">确认清空近期对话和续聊摘要？</legend>
             <div className="flex flex-wrap gap-2">
-              <button type="button" className={dangerButton} disabled={!!action} onClick={() => void clearHistory()}>
-                {action === "clear" ? "正在清空…" : "确认清空"}
+              <button type="button" className={dangerButton} disabled={clearDisabled} onClick={() => void clearHistory()}>
+                {clearing ? "正在清空…" : "确认清空"}
               </button>
-              <button type="button" className={secondaryButton} disabled={action === "clear"} onClick={() => setConfirmClear(false)}>取消</button>
+              <button type="button" className={secondaryButton} disabled={clearing} onClick={() => setConfirmClear(false)}>取消</button>
             </div>
           </fieldset>
-        ) : <button type="button" className={dangerButton} disabled={!!action} onClick={() => {
+        ) : <button type="button" className={dangerButton} disabled={clearDisabled} onClick={() => {
           setClearError("");
           setClearStatus("");
           setConfirmClear(true);
@@ -296,7 +308,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       <section className={panel} aria-labelledby="memory-heading">
         <h2 id="memory-heading" className="font-semibold">长期记忆与人格画像</h2>
         <form className="space-y-3" onSubmit={(event) => void save(event)}>
-          <fieldset className="grid gap-3 sm:grid-cols-2" disabled={!draft || !!action}>
+          <fieldset className="grid gap-3 sm:grid-cols-2" disabled={!draft || busy}>
             <label className="grid gap-1">用户称呼
               <input className={fieldStyle} value={draft?.userName ?? ""} onChange={(event) => change("userName", event.target.value)} />
             </label>
@@ -322,9 +334,9 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
                   <li key={name} className="space-y-1">
                     <p className="break-words whitespace-pre-wrap"><strong>{fieldLabels[name]}的已保存值：</strong>{stored?.[name] || "（未设置）"}</p>
                     <div className="flex flex-wrap gap-2">
-                      <button type="button" className={secondaryButton} disabled={!!action}
+                      <button type="button" className={secondaryButton} disabled={busy}
                         aria-label={`保留我编辑的${fieldLabels[name]}`} onClick={() => resolveConflict(name, false)}>保留我的版本</button>
-                      <button type="button" className={secondaryButton} disabled={!!action}
+                      <button type="button" className={secondaryButton} disabled={busy}
                         aria-label={`使用已保存的${fieldLabels[name]}`} onClick={() => resolveConflict(name, true)}>使用已保存值</button>
                     </div>
                   </li>
@@ -332,7 +344,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
               </ul>
             </div>
           )}
-          <button type="submit" className={primaryButton} disabled={!dirty || !!action || !!editor?.conflicts.length}>
+          <button type="submit" className={primaryButton} disabled={!dirty || busy || !!editor?.conflicts.length}>
             {action === "save" ? "正在保存…" : "保存记忆档案"}
           </button>
         </form>
@@ -341,7 +353,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
         {profileError && <p role="alert" className="break-words text-red-800">{profileError}</p>}
         {profileReadError && <div className="flex flex-wrap items-center gap-2">
           <p role="alert" className="break-words text-red-800">读取档案失败。{profileReadError}</p>
-          <button type="button" className={secondaryButton} disabled={!!action}
+          <button type="button" className={secondaryButton} disabled={busy}
             onClick={() => setProfileRefresh((value) => value + 1)}>重新读取档案</button>
         </div>}
       </section>
@@ -349,7 +361,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       <section className={panel} aria-labelledby="episodes-heading">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="episodes-heading" className="font-semibold">记忆经历</h2>
-          <button type="button" className={secondaryButton} disabled={!!action}
+          <button type="button" className={secondaryButton} disabled={busy}
             onClick={() => void extract()}>从最近对话提取记忆</button>
         </div>
         <p className="text-slate-600">删除经历后，如果同一话题仍在近期对话或续聊摘要中，可以清空近期对话一并移除。</p>
@@ -361,7 +373,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
         {pageLoading && <p role="status">正在读取记忆经历…</p>}
         {pageError && <div className="flex flex-wrap items-center gap-2">
           <p role="alert" className="break-words text-red-800">读取经历失败。{pageError}</p>
-          <button type="button" className={secondaryButton} disabled={!!action} onClick={refreshEpisodes}>重新读取经历</button>
+          <button type="button" className={secondaryButton} disabled={busy} onClick={refreshEpisodes}>重新读取经历</button>
         </div>}
         {page && (page.items.length ? (
           <ul ref={episodeList} className="max-h-80 divide-y divide-slate-100 overflow-auto">
@@ -372,7 +384,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
                   <p className="whitespace-pre-wrap">{episode.summary}</p>
                   {episode.tags.length > 0 && <p className="text-slate-600">{episode.tags.join(" · ")}</p>}
                 </div>
-                <button type="button" className={`${dangerButton} shrink-0`} disabled={!!action || pageLoading}
+                <button type="button" className={`${dangerButton} shrink-0`} disabled={busy || pageLoading}
                   aria-label={`删除第 ${page.offset + index + 1} 条经历`} onClick={() => void removeEpisode(episode.id)}>删除</button>
               </li>
             ))}
@@ -382,9 +394,9 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
           <nav aria-label="记忆经历分页" className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
             <p className="text-slate-600">第 {page.offset / pageSize + 1} 页 / 共 {Math.max(pages, page.offset / pageSize + 1)} 页 · {page.total} 条</p>
             <div className="flex gap-2">
-              <button type="button" className={secondaryButton} disabled={!!action || pageLoading || page.offset === 0}
+              <button type="button" className={secondaryButton} disabled={busy || pageLoading || page.offset === 0}
                 onClick={() => goToPage(page.offset - pageSize)}>上一页</button>
-              <button type="button" className={secondaryButton} disabled={!!action || pageLoading || page.offset + pageSize >= page.total}
+              <button type="button" className={secondaryButton} disabled={busy || pageLoading || page.offset + pageSize >= page.total}
                 onClick={() => goToPage(page.offset + pageSize)}>下一页</button>
             </div>
           </nav>

@@ -15,6 +15,7 @@ mod windows;
 pub(crate) struct ScreenPeekState(Mutex<Option<LastCapture>>);
 
 struct LastCapture {
+    generation: u64,
     scope: ScreenCaptureScope,
     target: usize,
     fingerprint: Fingerprint,
@@ -45,7 +46,10 @@ pub async fn capture_and_peek_screen(
     app: AppHandle,
     user_hint: Option<String>,
     auto: bool,
+    expected_generation: Option<String>,
 ) -> Result<Option<ScreenPeekResponse>, ApiError> {
+    let generation = app.state::<AppState>().core.chat_generation();
+    crate::commands::chat::check_generation(expected_generation.as_deref(), generation)?;
     spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut last = match state.screen_peek.0.try_lock() {
@@ -70,7 +74,8 @@ pub async fn capture_and_peek_screen(
         let fingerprint = captured.frame.fingerprint();
         if auto
             && last.as_ref().is_some_and(|previous| {
-                previous.scope == cfg.capture_scope
+                previous.generation == generation
+                    && previous.scope == cfg.capture_scope
                     && previous.target == captured.target
                     && previous.fingerprint.near(fingerprint)
             })
@@ -98,12 +103,14 @@ pub async fn capture_and_peek_screen(
                 Err(CoreError::InvalidInput("看屏设置已更改，请重试".into()))
             };
         }
+        let response = state.core.run_admitted_screen_peek(&request, generation)?;
         *last = Some(LastCapture {
+            generation,
             scope: cfg.capture_scope,
             target: captured.target,
             fingerprint,
         });
-        state.core.run_screen_peek(&request).map(Some)
+        Ok(Some(response))
     })
     .await
     .map_err(|error| CoreError::InvalidInput(format!("看屏任务失败：{error}")))?

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type 
 import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type LookupResult_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { resolveBubbleThemeVars, type BubbleTheme } from "../../theme/bubbleTheme";
+import { ChatGeneration, CHAT_CLEARED_EVENT } from "../pet/chatGeneration";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
   BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_INTERACTION_EVENT,
@@ -377,12 +378,14 @@ export function BubblePage() {
     const element = panel.current;
     if (!element) return;
     let mounted = true;
+    const generation = new ChatGeneration();
     let current = emptyContent;
     let draft: Preview | null = null;
     let saved = defaultAppearance;
     let configRevision = 0;
     let showingSample = false;
     let sampleDismissed = false;
+    let lastDismissedAt = 0;
     let closing = false;
     let visibility = Promise.resolve();
     let hovered = false;
@@ -397,7 +400,7 @@ export function BubblePage() {
     function emitInteraction(active: boolean, force = false) {
       if (!force && active === interactionActive) return;
       interactionActive = active;
-      const payload: BubbleInteractionPayload = { active };
+      const payload: BubbleInteractionPayload = { active, generation: generation.current };
       interactionQueue = interactionQueue.then(() => emitTo("pet", BUBBLE_INTERACTION_EVENT, payload)).catch(report);
     }
 
@@ -497,6 +500,20 @@ export function BubblePage() {
       });
     }
 
+    function clearForGeneration(next: string) {
+      return generation.observe(next, () => {
+        showingSample = false;
+        sampleDismissed = true;
+        lastDismissedAt = performance.timeOrigin + performance.now();
+        setPreviewDismissed(true);
+        setError("");
+        lookupRevision.current++;
+        setLookup(undefined);
+        window.getSelection()?.removeAllRanges();
+        receiveContent({ kind: "empty", generation: next });
+      });
+    }
+
     function receiveContent(next: BubbleContentPayload) {
       if (next.kind !== current.kind || next.replyJp !== current.replyJp || next.replyZh !== current.replyZh ||
         next.statusText !== current.statusText) {
@@ -512,6 +529,10 @@ export function BubblePage() {
         hovered = false;
         selected = false;
       }
+      // Content and preview visibility share a single queue owned by this window.
+      queueVisibility(async () => {
+        if (current === next && !showingSample) await commands.setBubbleVisible(next.kind !== "empty");
+      });
       syncInteraction();
     }
 
@@ -520,6 +541,7 @@ export function BubblePage() {
       closing = true;
       const dismissed = current;
       sampleDismissed = true;
+      lastDismissedAt = performance.timeOrigin + performance.now();
       setPreviewDismissed(true);
       showingSample = false;
       hovered = false;
@@ -527,9 +549,12 @@ export function BubblePage() {
       emitInteraction(false, true);
       queueVisibility(async () => {
         try {
+          if (current !== dismissed) return;
           await commands.setBubbleVisible(false);
-          if (mounted && current === dismissed) receiveContent(emptyContent);
-          await emitTo("pet", BUBBLE_CLOSED_EVENT);
+          if (mounted && current === dismissed) {
+            receiveContent({ ...emptyContent, generation: generation.current });
+            await emitTo("pet", BUBBLE_CLOSED_EVENT, { generation: generation.current });
+          }
         } finally {
           closing = false;
           if (mounted) {
@@ -541,9 +566,14 @@ export function BubblePage() {
     };
 
     const subscriptions = [
-      listen<BubbleContentPayload>(BUBBLE_CONTENT_EVENT, ({ payload }) => { if (mounted) receiveContent(payload); }),
+      listen<string>(CHAT_CLEARED_EVENT, ({ payload }) => { if (mounted) clearForGeneration(payload); }),
+      listen<BubbleContentPayload>(BUBBLE_CONTENT_EVENT, ({ payload }) => {
+        if (mounted && payload?.generation && clearForGeneration(payload.generation)) receiveContent(payload);
+      }),
       listen<BubblePreviewPayload>(BUBBLE_PREVIEW_EVENT, ({ payload }) => {
         if (!mounted) return;
+        // The settings window may have queued this edit before the user closed the preview.
+        if (payload.active && payload.sentAt <= lastDismissedAt) return;
         draft = payload.active ? payload : null;
         setPreview(draft);
         if (payload.active) {
@@ -614,12 +644,12 @@ export function BubblePage() {
   }
 
   function speak(text: string) {
-    void emitTo("pet", BUBBLE_SPEAK_EVENT, { text }).catch((error) => setError(errorMessage(error)));
+    void emitTo("pet", BUBBLE_SPEAK_EVENT, { text, generation: content.generation ?? "0" }).catch((error) => setError(errorMessage(error)));
   }
 
   function replay(event: MouseEvent<HTMLButtonElement>) {
     event.stopPropagation();
-    void emitTo("pet", BUBBLE_REPLAY_EVENT, {}).catch((error) => setError(errorMessage(error)));
+    void emitTo("pet", BUBBLE_REPLAY_EVENT, { generation: content.generation ?? "0" }).catch((error) => setError(errorMessage(error)));
   }
 
   function trackPress(event: ReactPointerEvent<HTMLElement>) {

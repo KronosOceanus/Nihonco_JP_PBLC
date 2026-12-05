@@ -29,6 +29,7 @@ import {
   type BubbleContentPayload,
   type BubbleInteractionPayload,
 } from "../bubble/bubbleProtocol";
+import { CHAT_CLEARED_EVENT, ChatGeneration, MicCommandQueue } from "./chatGeneration";
 import { clamp, computeBalancedMenuRows } from "./dialogLayout";
 import { DailyStudyCard, useDailyStudy, type StudySpeechOptions, type StudyVoiceMode } from "./DailyStudy";
 
@@ -40,6 +41,7 @@ interface Turn {
   stage: Exclude<Stage, "idle">;
   mode: SpeechMode;
   requestedEnd: "submit" | "cancel" | null;
+  generation?: string;
   micStart?: Promise<MicStatusDto>;
   studyVoiceMode?: StudyVoiceMode;
   studyResolve?: (text: string | null) => void;
@@ -76,6 +78,8 @@ interface Session {
   expressionResetTimer?: number;
   avatarHit?: AvatarHit;
   clearing: boolean;
+  generation: ChatGeneration;
+  pendingRecord?: { end: "submit" | "cancel" | null; shortcut: boolean };
   turn: Turn | null;
   startupGreeting?: { wav?: string };
 }
@@ -262,6 +266,9 @@ function writePetUi(runtime: Session, update: (ui: PetUiConfig_Serialize) => Pet
   return write;
 }
 
+// Mic IPC has one native recorder. Drain an old cancel/stop before a new start.
+const micCommands = new MicCommandQueue();
+
 function pickGreeting() {
   const hour = new Date().getHours();
   const options = hour >= 5 && hour < 11 ? greetings[0] :
@@ -331,7 +338,7 @@ export function PetPage() {
   const replayFromBubble = useRef<() => void>(() => undefined);
   const triggerTouch = useRef<(kind: AvatarReactionKind) => void>(() => undefined);
   const latestBubblePayload = useRef<BubbleContentPayload>({ kind: "empty" });
-  const prevBubbleActive = useRef(false);
+  const [generation, setGeneration] = useState("0");
   const bubbleSyncQueue = useRef(Promise.resolve());
   const shortcutTurn = useRef<Turn | null>(null);
   const recordGesture = useRef<RecordGesture | null>(null);
@@ -549,26 +556,17 @@ export function PetPage() {
     return () => { runtime.startupGreeting = undefined; };
   }, [bubblePayload.isStartupGreeting]);
 
-  useEffect(() => {
-    latestBubblePayload.current = bubblePayload;
-    const isActive = bubblePayload.kind !== "empty";
-    const wasActive = prevBubbleActive.current;
-    prevBubbleActive.current = isActive;
-    if (!isActive) {
-      bubbleInteractingRef.current = false;
-      setBubbleInteracting(false);
-    }
-    bubbleSyncQueue.current = bubbleSyncQueue.current
-      .then(async () => {
-        await emitTo("bubble", BUBBLE_CONTENT_EVENT, bubblePayload);
-        if (isActive) {
-          await commands.setBubbleVisible(true);
-        } else if (wasActive) {
-          await commands.setBubbleVisible(false);
-        }
-      })
-      .catch(console.error);
-  }, [bubblePayload]);
+  useLayoutEffect(() => {
+    const runtime = session.current;
+    if (!runtime || runtime.generation.current !== generation) return;
+    const payload = { ...bubblePayload, generation };
+    latestBubblePayload.current = payload;
+    bubbleSyncQueue.current = bubbleSyncQueue.current.then(async () => {
+      if (runtime.alive && latestBubblePayload.current === payload) {
+        await emitTo("bubble", BUBBLE_CONTENT_EVENT, payload);
+      }
+    }).catch(console.error);
+  }, [bubblePayload, generation]);
 
   // Auto-hide normal / touch bubbles after configured duration.
   // Pauses whenever the user hovers, selects text, opens lookup, drags/resizes, or TTS is active,
@@ -582,6 +580,7 @@ export function PetPage() {
       : (config?.petUi.bubble.autoHideSecs ?? 30);
     if (secs <= 0) return;
     const timer = window.setTimeout(() => {
+      if (generation !== session.current?.generation.current) return;
       setTouchReaction(undefined);
       setReply(undefined);
       setScreenReply(undefined);
@@ -589,7 +588,7 @@ export function PetPage() {
     }, secs * 1000);
     return () => window.clearTimeout(timer);
   }, [
-    bubblePayload,
+    bubblePayload, generation,
     bubbleInteracting,
     audioPlaying,
     touchTtsBusy,
@@ -605,12 +604,10 @@ export function PetPage() {
       listen(BUBBLE_READY_EVENT, () => {
         if (!active) return;
         const payload = latestBubblePayload.current;
-        void emitTo("bubble", BUBBLE_CONTENT_EVENT, payload).then(() => {
-          if (payload.kind !== "empty") return commands.setBubbleVisible(true);
-        }).catch(console.error);
+        if (payload.generation === session.current?.generation.current) void emitTo("bubble", BUBBLE_CONTENT_EVENT, payload).catch(console.error);
       }),
-      listen(BUBBLE_CLOSED_EVENT, () => {
-        if (!active) return;
+      listen<{ generation: string }>(BUBBLE_CLOSED_EVENT, ({ payload }) => {
+        if (!active || payload?.generation !== session.current?.generation.current) return;
         bubbleInteractingRef.current = false;
         setBubbleInteracting(false);
         setTouchReaction(undefined);
@@ -621,17 +618,17 @@ export function PetPage() {
         setVoiceNotice("");
       }),
       listen<BubbleInteractionPayload>(BUBBLE_INTERACTION_EVENT, ({ payload }) => {
-        if (!active) return;
+        if (!active || payload?.generation !== session.current?.generation.current) return;
         const interacting = !!payload?.active;
         bubbleInteractingRef.current = interacting;
         setBubbleInteracting(interacting);
       }),
-      listen<{ text?: string }>(BUBBLE_SPEAK_EVENT, ({ payload }) => {
+      listen<{ text?: string; generation: string }>(BUBBLE_SPEAK_EVENT, ({ payload }) => {
         const text = payload?.text?.trim();
-        if (active && text) speakFromBubble.current(text);
+        if (active && text && payload.generation === session.current?.generation.current) speakFromBubble.current(text);
       }),
-      listen(BUBBLE_REPLAY_EVENT, () => {
-        if (active) replayFromBubble.current();
+      listen<{ generation: string }>(BUBBLE_REPLAY_EVENT, ({ payload }) => {
+        if (active && payload?.generation === session.current?.generation.current) replayFromBubble.current();
       }),
       listen("mic-warmup-ready", () => {
         if (active) setMicWarmingUp(false);
@@ -683,6 +680,7 @@ export function PetPage() {
       lastActivity: performance.now(),
       expressionRevision: 0,
       clearing: false,
+      generation: new ChatGeneration(),
       turn: null,
     };
     session.current = runtime;
@@ -935,7 +933,7 @@ export function PetPage() {
         if (managedTts && managedEndpointChanged && aivisStatus) applyAivisStatus(aivisStatus);
         if (!startupStarted) {
           startupStarted = true;
-          if (config.tts.startupGreeting && !runtime.turn &&
+          if (runtime.startupGreeting && config.tts.startupGreeting && !runtime.turn &&
               (config.companionMode === "chatOnly" || config.mode === "chat" || config.mode === "explain")) {
             const now = Date.now();
             setReply({
@@ -957,6 +955,9 @@ export function PetPage() {
         report(failure);
       }
     };
+    listeners.push(listen<string>(CHAT_CLEARED_EVENT, ({ payload }) => {
+      if (runtime.alive) observeGeneration(runtime, payload);
+    }));
     listeners.push(listen<AivisStatus_Serialize>("aivis-status-changed", ({ payload }) => {
       aivisStatus = payload;
       applyAivisStatus(payload);
@@ -976,6 +977,8 @@ export function PetPage() {
     void Promise.allSettled(listeners).then(async (results) => {
       if (!runtime.alive) return;
       for (const result of results) if (result.status === "rejected") report(result.reason);
+      await admitOperation(runtime);
+      if (!runtime.alive) return;
       const snapshot = await commands.getAivisStatus().catch(() => undefined);
       if (!runtime.alive) return;
       aivisStatus ??= snapshot;
@@ -1145,7 +1148,7 @@ export function PetPage() {
       runtime.avatar.dispose();
       const turn = runtime.turn;
       if (turn?.micStart && (turn.stage === "starting" || turn.stage === "recording")) {
-        void turn.micStart.then(() => commands.cancelMicRecording()).catch(report);
+        void micCommands.run(() => commands.cancelMicRecording()).catch(report);
       }
       void runtime.player.dispose().catch(report);
     };
@@ -1162,7 +1165,7 @@ export function PetPage() {
 
   function handleTouchReaction(kind: AvatarReactionKind) {
     const runtime = session.current;
-    if (!runtime?.config || !(runtime.config.petUi.touchInteractionEnabled ?? true)) return;
+    if (!runtime?.config || runtime.clearing || !(runtime.config.petUi.touchInteractionEnabled ?? true)) return;
     wakeAvatar(runtime);
     const expressionRevision = cancelExpressionReset(runtime);
     // Always trigger visual Live2D reaction animation/expression even while locked.
@@ -1190,6 +1193,7 @@ export function PetPage() {
 
     touchBusyRef.current = true;
     setTouchTtsBusy(true);
+    const startedIn = runtime.generation.current;
     const voiceRevision = ++touchVoiceRevision.current;
     void (async () => {
       try {
@@ -1227,6 +1231,7 @@ export function PetPage() {
           setVoiceNotice("配音引擎正在启动或预热声线中，请稍候~");
         }
       } finally {
+        if (!runtime.alive || runtime.generation.current !== startedIn) return;
         touchBusyRef.current = false;
         if (runtime.alive) setTouchTtsBusy(false);
         const endedAt = performance.now();
@@ -1238,6 +1243,7 @@ export function PetPage() {
   }
 
   async function changeScene(id: string) {
+    const startedIn = session.current?.generation.current;
     setSceneBusy(true);
     setError("");
     try {
@@ -1245,9 +1251,9 @@ export function PetPage() {
       setActiveScene(nextId);
       const preset = scenes.find((item) => item.id === nextId);
       const runtime = session.current;
-      if (preset && preset.openingJa && runtime?.alive && !studyMode && !runtime.turn) {
+      if (preset && preset.openingJa && runtime?.alive && startedIn === runtime.generation.current && !studyMode && !runtime.turn) {
         const ruby = await commands.furiganaJp(preset.openingJa).catch(() => []);
-        if (!runtime.alive || runtime.turn) return;
+        if (!runtime.alive || runtime.turn || startedIn !== runtime.generation.current) return;
         const openingMode = effectiveChatMode(mode === "explain" ? "explain" : "chat", runtime.config?.companionMode);
         setScreenReply(undefined);
         setTouchReaction(undefined);
@@ -1297,6 +1303,7 @@ export function PetPage() {
 
   function beginTurn(runtime: Session, turn: Turn, text = "") {
     runtime.startupGreeting = undefined;
+    turn.generation = runtime.generation.current;
     autoPeekGenerationRef.current++;
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
@@ -1337,11 +1344,19 @@ export function PetPage() {
     reject: (error: unknown) => void;
   }): Promise<void> {
     const runtime = session.current;
-    if (!runtime?.config || micWarmingUp || runtime.clearing || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
+    if (!runtime?.config || micWarmingUp || runtime.clearing || runtime.pendingRecord || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
       studyCapture?.resolve(null);
       return;
     }
     if (studyMode && (!studyCapture || !canRecordStudy)) {
+      studyCapture?.resolve(null);
+      return;
+    }
+    const pending: NonNullable<Session["pendingRecord"]> = { end: null, shortcut: false };
+    runtime.pendingRecord = pending;
+    const admitted = await admitOperation(runtime);
+    if (runtime.pendingRecord === pending) runtime.pendingRecord = undefined;
+    if (admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || pending.end === "cancel" || (runtime.turn && runtime.turn.stage !== "playing")) {
       studyCapture?.resolve(null);
       return;
     }
@@ -1362,18 +1377,22 @@ export function PetPage() {
       if (!isCurrent(runtime, turn) || turn.requestedEnd === "cancel") {
         throw new Error("录音已取消");
       }
-      return withTimeout(commands.startMicRecording(), MIC_START_TIMEOUT_MS, "连接麦克风超时，请检查录音设备后重试");
+      return withTimeout(micCommands.run(() => {
+        if (!isCurrent(runtime, turn)) throw new Error("录音已取消");
+        return commands.startMicRecording();
+      }), MIC_START_TIMEOUT_MS, "连接麦克风超时，请检查录音设备后重试");
     });
     const turn: Turn = {
       stage: "starting",
       mode,
-      requestedEnd: null,
+      requestedEnd: pending.end,
       micStart,
       studyVoiceMode: studyCapture?.voiceMode,
       studyResolve: studyCapture?.resolve,
       studyReject: studyCapture?.reject,
     };
     beginTurn(runtime, turn);
+    if (pending.shortcut) shortcutTurn.current = turn;
     setPetExpression(runtime, "listening");
     try {
       await Promise.all([unlock, micStart]);
@@ -1386,10 +1405,9 @@ export function PetPage() {
       if (turn.requestedEnd) void finishRecording(turn.requestedEnd);
     } catch (failure) {
       if (turn.requestedEnd === "cancel") return;
-      await micStart.then(() => {
-        if (isCurrent(runtime, turn)) return commands.cancelMicRecording();
-      }, () => undefined).catch(console.error);
       if (!isCurrent(runtime, turn)) return;
+      // A timed-out native start can still succeed later. Queue cleanup before another turn starts.
+      void micCommands.run(() => commands.cancelMicRecording()).catch(console.error);
       if (turn.studyReject) {
         turn.studyReject(failure);
       } else {
@@ -1410,6 +1428,7 @@ export function PetPage() {
     const runtime = session.current;
     const turn = runtime?.turn;
     const config = runtime?.config;
+    if (runtime?.pendingRecord) { runtime.pendingRecord.end = action; return; }
     if (!runtime || !turn || !config) return;
     if (turn.stage === "starting") {
       if (action === "cancel") {
@@ -1417,7 +1436,7 @@ export function PetPage() {
         setTurnStage(turn, "processing");
         await completeTurn(runtime, turn, async () => {
           await turn.micStart?.catch(() => undefined);
-          await commands.cancelMicRecording().catch(() => undefined);
+          if (isCurrent(runtime, turn)) await micCommands.run(() => commands.cancelMicRecording()).catch(() => undefined);
           turn.studyResolve?.(null);
           if (isCurrent(runtime, turn)) setPetExpression(runtime, "neutral");
         });
@@ -1430,7 +1449,7 @@ export function PetPage() {
     setTurnStage(turn, "processing");
     await completeTurn(runtime, turn, async () => {
       if (action === "cancel") {
-        await commands.cancelMicRecording();
+        await micCommands.run(() => commands.cancelMicRecording());
         turn.studyResolve?.(null);
         if (isCurrent(runtime, turn)) setPetExpression(runtime, "neutral");
         return;
@@ -1438,11 +1457,11 @@ export function PetPage() {
       const studyModeOption: AsrStudyMode = turn.studyVoiceMode === "jpKana" ? "jpKana" : "none";
       const language = turn.studyVoiceMode ? "ja" : config.asr.language;
       const recording = await withTimeout(
-        commands.stopMicAndTranscribe({
+        micCommands.run(() => commands.stopMicAndTranscribe({
           language,
           translate: false,
           studyMode: studyModeOption,
-        }),
+        })),
         TRANSCRIBE_TIMEOUT_MS,
         "语音转写超时，请稍后重试或检查语音识别设置",
       );
@@ -1473,6 +1492,8 @@ export function PetPage() {
     const text = input.trim();
     if (!text || !runtime?.config || runtime.clearing || sceneBusy ||
         (runtime.turn && runtime.turn.stage !== "playing")) return;
+    const admitted = await admitOperation(runtime);
+    if (admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "processing", mode, requestedEnd: null };
     beginTurn(runtime, turn, text);
@@ -1488,7 +1509,7 @@ export function PetPage() {
     if (!isCurrent(runtime, turn) || (turn.mode !== "chat" && turn.mode !== "explain")) return;
     const effectiveMode = effectiveChatMode(turn.mode, runtime.config?.companionMode);
     turn.chatPending = true;
-    const response = await commands.runChatTurn({ mode: effectiveMode, userText, audioDurationMs });
+    const response = await commands.runChatTurn({ mode: effectiveMode, userText, audioDurationMs }, turn.generation ?? runtime.generation.current);
     if (!isCurrent(runtime, turn)) return;
     turn.chatPending = false;
     turn.mode = effectiveMode;
@@ -1522,13 +1543,16 @@ export function PetPage() {
       return;
     }
 
+    const startedIn = await admitOperation(runtime);
+    if (startedIn !== runtime.generation.current || !runtime.alive || runtime.turn || runtime.clearing ||
+        (auto && autoPeekInFlightRef.current)) return;
     // Automatic screen peek runs silently in the background without locking controls,
     // without showing a "正在看屏幕…" bubble, and without turning the voice button into "思考中…".
     if (auto) {
       const gen = ++autoPeekGenerationRef.current;
       autoPeekInFlightRef.current = true;
       try {
-        const response = await commands.captureAndPeekScreen(null, true);
+        const response = await commands.captureAndPeekScreen(null, true, startedIn);
         if (
           !runtime.alive ||
           !response ||
@@ -1570,7 +1594,7 @@ export function PetPage() {
       } catch {
         // Silent auto-peek discards background errors.
       } finally {
-        autoPeekInFlightRef.current = false;
+        if (runtime.generation.current === startedIn) autoPeekInFlightRef.current = false;
       }
       return;
     }
@@ -1586,7 +1610,7 @@ export function PetPage() {
       setError("");
       setPeeking(true);
       if (!isCurrent(runtime, turn)) return;
-      const response = await commands.captureAndPeekScreen(null, false);
+      const response = await commands.captureAndPeekScreen(null, false, startedIn);
       if (!isCurrent(runtime, turn) || !response) return;
       setPeeking(false);
       setTranscript("");
@@ -1676,6 +1700,7 @@ export function PetPage() {
     ) {
       return;
     }
+    const startedIn = runtime.generation.current;
     speakLockRef.current = true;
     runtime.startupGreeting = undefined;
     const unlock = runtime.player.unlock();
@@ -1709,7 +1734,7 @@ export function PetPage() {
         }
       });
     } finally {
-      speakLockRef.current = false;
+      if (runtime.generation.current === startedIn) speakLockRef.current = false;
     }
   }
 
@@ -1782,24 +1807,61 @@ export function PetPage() {
     }
   }
 
+  function observeGeneration(runtime: Session, next: string) {
+    return runtime.generation.observe(next, () => {
+      const old = runtime.turn;
+      runtime.turn = null;
+      runtime.startupGreeting = undefined;
+      runtime.player.stop();
+      if (old?.micStart && (old.stage === "starting" || old.stage === "recording" || old.requestedEnd === "cancel")) {
+        old.requestedEnd = "cancel";
+        void micCommands.run(() => commands.cancelMicRecording()).catch(console.error);
+      }
+      old?.studyResolve?.(null);
+      shortcutTurn.current = null;
+      if (!runtime.pendingRecord) recordGesture.current = null;
+      autoPeekGenerationRef.current++;
+      autoPeekInFlightRef.current = false;
+      touchVoiceRevision.current++;
+      touchBusyRef.current = speakLockRef.current = bubbleInteractingRef.current = false;
+      lastBubbleAudioRef.current = undefined;
+      lastInteractionEndedAt.current = performance.now();
+      latestBubblePayload.current = { kind: "empty", generation: next };
+      setGeneration(next);
+      setPetExpression(runtime, "neutral");
+      setStage("idle");
+      setTouchTtsBusy(false);
+      setBubbleInteracting(false);
+      setPeeking(false);
+      setTranscript("");
+      setReply(undefined);
+      setScreenReply(undefined);
+      setTouchReaction(undefined);
+      setAsrElapsedMs(undefined);
+      setVoiceNotice("");
+      setError("");
+    });
+  }
+
+  // Read the backend generation at the start of text, recording and capture. This
+  // also admits new work correctly when the clear notification is still in transit.
+  async function admitOperation(runtime: Session) {
+    try {
+      const admitted = await commands.getChatGeneration();
+      if (runtime.alive && observeGeneration(runtime, admitted)) return admitted;
+    } catch (error) {
+      if (runtime.alive) setError(errorMessage(error));
+    }
+  }
+
   async function clearHistory() {
     const runtime = session.current;
-    if (!runtime || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    if (!runtime || runtime.clearing) return;
     runtime.clearing = true;
-    runtime.turn = null;
-    runtime.player.stop();
-    setPetExpression(runtime, "neutral");
-    setStage("idle");
     setClearing(true);
-    setError("");
     try {
-      await commands.clearChatHistory();
-      if (runtime.alive) {
-        setTranscript("");
-        setReply(undefined);
-        setScreenReply(undefined);
-        setTouchReaction(undefined);
-      }
+      const next = await commands.clearChatHistory();
+      if (runtime.alive) observeGeneration(runtime, next);
     } catch (failure) {
       if (runtime.alive) setError(errorMessage(failure));
     } finally {
@@ -2266,14 +2328,15 @@ export function PetPage() {
     onPushToTalk.current = (pressed) => {
       const runtime = session.current;
       if (!pressed) {
-        if (shortcutTurn.current && runtime?.turn === shortcutTurn.current) void finishRecording();
+        if (runtime?.pendingRecord?.shortcut || (shortcutTurn.current && runtime?.turn === shortcutTurn.current)) void finishRecording();
         shortcutTurn.current = null;
         return;
       }
       if (!ready || studyMode || micWarmingUp || !runtime || shortcutTurn.current || recordGesture.current) return;
       const previous = runtime.turn;
       void startRecording();
-      if (runtime.turn !== previous && runtime.turn?.micStart) shortcutTurn.current = runtime.turn;
+      if (runtime.pendingRecord) runtime.pendingRecord.shortcut = true;
+      else if (runtime.turn !== previous && runtime.turn?.micStart) shortcutTurn.current = runtime.turn;
     };
   });
 
@@ -2391,7 +2454,7 @@ export function PetPage() {
           <label className="pet-furigana">
             <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
           </label>
-          <button type="button" disabled={!canStartTurn} onClick={() => void clearHistory()}>清空上下文</button>
+          <button type="button" disabled={!ready || clearing} onClick={() => void clearHistory()}>清空上下文</button>
           <input autoFocus aria-label="对话输入" placeholder="日语或中文"
             value={input} onChange={(event) => setInput(event.target.value)} />
           <button type="submit" disabled={!canSubmit}>发送</button>

@@ -37,6 +37,12 @@ pub enum MemoryExtractionKind {
     Manual,
 }
 
+/// The bounded set of turns authorized by one manual click. Contains no conversation text.
+pub struct ManualMemoryBatch {
+    pub(crate) generation: u64,
+    turn_ids: Vec<String>,
+}
+
 /// Result of attempting to start the next batch. `Busy` means another caller already owns it.
 pub enum MemoryExtractionStart {
     Ready(MemoryExtractionSnapshot),
@@ -186,10 +192,18 @@ impl RecentUsers {
         self.turns.iter().filter(|turn| turn.auto).count()
     }
 
-    pub(crate) fn snapshot(&self, kind: MemoryExtractionKind) -> Vec<UserTurn> {
+    pub(crate) fn manual_batch(&self, generation: u64) -> ManualMemoryBatch {
+        ManualMemoryBatch {
+            generation,
+            turn_ids: self.turns.iter().take(WINDOW).map(|turn| turn.id.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, kind: MemoryExtractionKind, batch: Option<&ManualMemoryBatch>) -> Vec<UserTurn> {
         self.turns
             .iter()
             .filter(|turn| kind == MemoryExtractionKind::Manual || turn.auto)
+            .filter(|turn| batch.is_none_or(|batch| batch.turn_ids.contains(&turn.id)))
             .take(WINDOW)
             .cloned()
             .collect()

@@ -4,7 +4,7 @@ use nihonco_core::dto::{
 };
 use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::database_worker;
 use super::dto::{ScenePresetDto, ScenePresets};
@@ -15,11 +15,13 @@ use crate::AppState;
 pub async fn run_chat_turn(
     app: AppHandle,
     req: ChatTurnRequest,
+    expected_generation: Option<String>,
 ) -> Result<ChatTurnResponse, ApiError> {
     let state = app.state::<AppState>();
     let active = state.memory_scheduler.foreground_chat();
     let core = state.core.clone();
     let admission = core.admit_chat_turn();
+    check_generation(expected_generation.as_deref(), admission.generation())?;
     let (response, log) = chat_worker(move || {
         let _active = active;
         core.run_admitted_chat_turn(&req, admission)
@@ -116,13 +118,28 @@ pub async fn list_provider_models(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn clear_chat_history(app: AppHandle) -> Result<(), ApiError> {
-    database_worker(app, |state| {
-        state.core.clear_chat_history()?;
+pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
+    let generation = database_worker(app.clone(), |state| {
+        let generation = state.core.clear_chat_history()?;
         state.memory_scheduler.notify();
-        Ok(())
-    })
-    .await
+        Ok(generation.to_string())
+    }).await?;
+    app.emit("chat-history-cleared", &generation)
+        .map_err(|_| CoreError::Storage("对话已清空，但窗口通知失败".into()))?;
+    Ok(generation)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_chat_generation(state: State<'_, AppState>) -> String {
+    state.core.chat_generation().to_string()
+}
+
+pub(crate) fn check_generation(expected: Option<&str>, actual: u64) -> CoreResult<()> {
+    if expected.is_some_and(|s| s.parse::<u64>() != Ok(actual)) {
+        return Err(CoreError::InvalidInput("近期对话已清空，请重新开始。".into()));
+    }
+    Ok(())
 }
 
 async fn chat_worker<T: Send + 'static>(

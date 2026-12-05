@@ -4,6 +4,7 @@ use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nihonco_core::service::ManualMemoryBatch;
 use nihonco_core::{
     ApiError, CoreError, CoreResult, MemoryExtractionKind, MemoryExtractionStart, MemoryWorkStatus,
     SessionSummaryKind,
@@ -26,7 +27,7 @@ pub(crate) struct MemoryScheduler {
     wake: Notify,
     stopped: watch::Sender<bool>,
     activity: Mutex<ChatActivity>,
-    extraction: Mutex<Option<watch::Receiver<Option<ExtractionResult>>>>,
+    extraction: Mutex<Option<watch::Receiver<()>>>,
 }
 
 struct ChatActivity {
@@ -201,15 +202,15 @@ struct IdleInterval {
     since: Instant,
 }
 
-#[derive(Clone, Copy)]
 enum ExtractionRequest {
     Auto(IdleInterval),
-    Manual { generation: u64 },
+    Manual(ManualMemoryBatch),
 }
 
 struct ExtractionLeader<'a> {
     scheduler: &'a MemoryScheduler,
-    result: watch::Sender<Option<ExtractionResult>>,
+    // Waiters resume when this sender drops, after Drop has cleared the slot.
+    _done: watch::Sender<()>,
 }
 
 impl Drop for ExtractionLeader<'_> {
@@ -391,14 +392,12 @@ impl MemoryScheduler {
         self: &Arc<Self>,
         app: &AppHandle,
     ) -> Result<(), ApiError> {
-        let generation = app
-            .state::<AppState>()
-            .core
-            .memory_work_status()?
-            .generation;
-        self.extract(app, ExtractionRequest::Manual { generation })
-            .await
-            .map(|_| ())
+        let batch = app.state::<AppState>().core.capture_manual_memory_batch();
+        match self.extract(app, ExtractionRequest::Manual(batch)).await? {
+            Outcome::Invalidated => Err(CoreError::InvalidInput("近期对话已清空，请重新提取。".into()).into()),
+            _ if *self.stopped.borrow() => Err(CoreError::InvalidInput("正在退出，记忆提取已停止。".into()).into()),
+            _ => Ok(()),
+        }
     }
 
     async fn extract(
@@ -406,59 +405,45 @@ impl MemoryScheduler {
         app: &AppHandle,
         request: ExtractionRequest,
     ) -> ExtractionResult {
+        let manual = matches!(request, ExtractionRequest::Manual(_));
+        let Some(_leader) = self.acquire_extraction(manual).await else {
+            return Ok(Outcome::Deferred);
+        };
+        self.run_extraction(app, request).await
+    }
+
+    async fn acquire_extraction(&self, manual: bool) -> Option<ExtractionLeader<'_>> {
         loop {
             if *self.stopped.borrow() {
-                return Ok(Outcome::Deferred);
-            }
-            if let ExtractionRequest::Manual { generation } = request {
-                if app
-                    .state::<AppState>()
-                    .core
-                    .memory_work_status()?
-                    .generation
-                    != generation
-                {
-                    return Ok(Outcome::Invalidated);
-                }
+                return None;
             }
             let flight = {
                 let mut slot = self.extraction.lock().unwrap_or_else(|e| e.into_inner());
                 match slot.as_ref() {
                     Some(flight) => Err(flight.clone()),
                     None => {
-                        let (result, receiver) = watch::channel(None);
+                        let (done, receiver) = watch::channel(());
                         *slot = Some(receiver);
                         Ok(ExtractionLeader {
                             scheduler: self,
-                            result,
+                            _done: done,
                         })
                     }
                 }
             };
             match flight {
-                Ok(leader) => {
-                    let result = self.run_extraction(app, request).await;
-                    leader.result.send_replace(Some(result.clone()));
-                    return result;
-                }
-                Err(_) if matches!(request, ExtractionRequest::Auto(_)) => {
-                    // A manually requested extraction owns this batch. Let it finish before
-                    // taking another background scheduling decision.
-                    self.wait(None).await;
-                    return Ok(Outcome::Deferred);
-                }
+                Ok(leader) => return Some(leader),
                 Err(mut flight) => {
-                    let joined = tokio::select! {
+                    tokio::select! {
                         biased;
-                        _ = self.cancelled() => return Ok(Outcome::Deferred),
-                        result = flight.wait_for(Option::is_some) => result.ok().and_then(|result| result.clone()),
-                    };
-                    match joined {
-                        Some(Ok(Outcome::Applied)) => return Ok(Outcome::Applied),
-                        Some(Err(error)) => return Err(error),
-                        // A disabled or deferred automatic request does not take away a manual request's authorization.
-                        _ => continue,
+                        _ = self.cancelled() => return None,
+                        _ = flight.changed() => {},
                     }
+                    if !manual {
+                        return None;
+                    }
+                    // Another batch can consume all, some, or none of this click's targets.
+                    // Reserve the remainder under the same history lock as the generation check.
                 }
             }
         }
@@ -473,13 +458,14 @@ impl MemoryScheduler {
         let scheduler = self.clone();
         let Some(update) = self
             .network_worker(move || {
-                let kind = match request {
-                    ExtractionRequest::Auto(_) => MemoryExtractionKind::Auto,
-                    ExtractionRequest::Manual { .. } => MemoryExtractionKind::Manual,
+                let start = match &request {
+                    ExtractionRequest::Auto(_) => core.snapshot_memory_extraction(MemoryExtractionKind::Auto)?,
+                    ExtractionRequest::Manual(batch) => core.snapshot_manual_memory_batch(batch)?,
                 };
-                let MemoryExtractionStart::Ready(snapshot) =
-                    core.snapshot_memory_extraction(kind)?
-                else {
+                let MemoryExtractionStart::Ready(snapshot) = start else {
+                    if matches!(start, MemoryExtractionStart::Busy) && matches!(request, ExtractionRequest::Manual(_)) {
+                        return Err(CoreError::InvalidInput("另有记忆提取正在进行，请稍后重试。".into()));
+                    }
                     return Ok(None);
                 };
                 let status = core.memory_work_status()?;
@@ -497,8 +483,8 @@ impl MemoryScheduler {
                             "background memory request"
                         );
                     }
-                    ExtractionRequest::Manual { generation } => {
-                        if status.generation != generation || !scheduler.admits_request(None) {
+                    ExtractionRequest::Manual(_) => {
+                        if !scheduler.admits_request(None) {
                             return Ok(None);
                         }
                     }

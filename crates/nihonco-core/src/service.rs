@@ -26,7 +26,7 @@ use crate::jp::{
     speech_text::normalize_speech_text,
 };
 pub use crate::llm::memory_extract::{
-    MemoryExtractionKind, MemoryExtractionSnapshot, MemoryExtractionStart, MemoryExtractionUpdate,
+    ManualMemoryBatch, MemoryExtractionKind, MemoryExtractionSnapshot, MemoryExtractionStart, MemoryExtractionUpdate,
     MemoryWorkStatus,
 };
 pub use crate::llm::session_summary::{
@@ -466,6 +466,10 @@ pub struct ChatAdmission {
     pub(crate) memory_revision: u64,
 }
 
+impl ChatAdmission {
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
 impl CoreService {
     pub fn admit_chat_turn(&self) -> ChatAdmission {
         let history = self.history.read().unwrap_or_else(|err| err.into_inner());
@@ -775,19 +779,21 @@ impl CoreService {
         Ok(())
     }
 
+    pub fn chat_generation(&self) -> u64 {
+        self.history.read().unwrap_or_else(|err| err.into_inner()).generation
+    }
+
     /// Clear recent turns and the local restart summary, leaving the selected scene intact.
-    pub fn clear_chat_history(&self) -> CoreResult<()> {
+    pub fn clear_chat_history(&self) -> CoreResult<u64> {
         let mut edits = self
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        self.history
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .clear(self.store.as_ref())?;
+        let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
+        history.clear(self.store.as_ref())?;
         // The history generation now rejects every pre-clear chat and extraction.
         *edits = memory_extract::MemoryWriteState::default();
-        Ok(())
+        Ok(history.generation)
     }
 
     /// Capture work for a prefix compression or a restart-only save.
@@ -1051,10 +1057,13 @@ impl CoreService {
         if let Some(card) = &mut response.correction {
             card.ruby = reading_assist::sanitize_laugh_ruby(tokenizer.furigana(&card.corrected)?);
         }
-        self.history
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .record(admission, user_text, &response, screen_context);
+        {
+            let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
+            if history.generation != admission.generation {
+                return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
+            }
+            history.record(admission, user_text, &response, screen_context);
+        }
         let log = LogEntry {
             id: response.turn_id.clone(),
             level: "info".into(),
@@ -1079,6 +1088,10 @@ impl CoreService {
     /// Analyze a screen capture JPEG via a multimodal LLM, returning Japanese commentary and
     /// 1–2 extracted vocabulary picks. Implemented by Track A in M4.
     pub fn run_screen_peek(&self, req: &ScreenPeekRequest) -> CoreResult<ScreenPeekResponse> {
+        self.run_admitted_screen_peek(req, self.chat_generation())
+    }
+
+    pub fn run_admitted_screen_peek(&self, req: &ScreenPeekRequest, generation: u64) -> CoreResult<ScreenPeekResponse> {
         const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
         let encoded = req.image_base64_jpeg.trim();
         if encoded.is_empty() {
@@ -1123,11 +1136,9 @@ impl CoreService {
             .to_owned();
         vision.reasoning_effort = cfg.screen_peek.vision_reasoning_effort;
         let client = LlmClient::new(&vision)?;
-        let generation = self
-            .history
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .generation;
+        if generation != self.chat_generation() {
+            return Err(CoreError::InvalidInput("近期对话已清空，看屏已取消。".into()));
+        }
         let title = req
             .window_title
             .as_deref()
@@ -1152,10 +1163,13 @@ impl CoreService {
             expression: output.expression,
             created_at_ms,
         };
-        self.history
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .record_peek(generation, &response);
+        {
+            let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
+            if history.generation != generation {
+                return Err(CoreError::InvalidInput("近期对话已清空，看屏已取消。".into()));
+            }
+            history.record_peek(generation, &response);
+        }
         let _ = self.store.append_log(&LogEntry {
             id: response.turn_id.clone(),
             level: "info".into(),
@@ -1418,11 +1432,30 @@ impl CoreService {
         })
     }
 
+    /// Capture the exact manual window before waiting for another extraction to finish.
+    pub fn capture_manual_memory_batch(&self) -> ManualMemoryBatch {
+        let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+        history.recent_memory_users.manual_batch(history.generation)
+    }
+
+    /// Reserve only the unconsumed part of this click's original window.
+    pub fn snapshot_manual_memory_batch(&self, batch: &ManualMemoryBatch) -> CoreResult<MemoryExtractionStart> {
+        self.reserve_memory_extraction(MemoryExtractionKind::Manual, Some(batch))
+    }
+
     /// Reserve a batch for one caller; manual and automatic extraction share this reservation.
     /// No locks are retained after the snapshot is returned.
     pub fn snapshot_memory_extraction(
         &self,
         kind: MemoryExtractionKind,
+    ) -> CoreResult<MemoryExtractionStart> {
+        self.reserve_memory_extraction(kind, None)
+    }
+
+    fn reserve_memory_extraction(
+        &self,
+        kind: MemoryExtractionKind,
+        batch: Option<&ManualMemoryBatch>,
     ) -> CoreResult<MemoryExtractionStart> {
         use MemoryExtractionStart::{Busy, Empty, Ready};
         let _memory = self
@@ -1434,6 +1467,9 @@ impl CoreService {
             .read()
             .map_err(|err| CoreError::Config(err.to_string()))?;
         let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+        if batch.is_some_and(|batch| batch.generation != history.generation) {
+            return Err(CoreError::InvalidInput("近期对话已清空，请重新提取。".into()));
+        }
         let auto_epoch = if kind == MemoryExtractionKind::Auto {
             let Some(epoch) = history.recent_memory_users.auto_permission() else {
                 return Ok(Empty);
@@ -1445,7 +1481,7 @@ impl CoreService {
         let Some(lease) = memory_extract::ExtractionLease::acquire(&self.memory_extraction) else {
             return Ok(Busy);
         };
-        let turns = history.recent_memory_users.snapshot(kind);
+        let turns = history.recent_memory_users.snapshot(kind, batch);
         if turns.is_empty() {
             return Ok(Empty);
         }
@@ -1811,7 +1847,7 @@ mod tests {
         assert!(
             history
                 .recent_memory_users
-                .snapshot(MemoryExtractionKind::Manual)
+                .snapshot(MemoryExtractionKind::Manual, None)
                 .is_empty()
         );
     }

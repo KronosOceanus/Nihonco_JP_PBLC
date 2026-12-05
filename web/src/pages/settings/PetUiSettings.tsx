@@ -35,7 +35,7 @@ const colorFields = [
 const defaultColors = { customBgColor: null, customJpColor: null, customExampleColor: null, customZhColor: null };
 
 type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
-type BubblePreview = BubblePreviewPayload & ({ active: false } | ({ active: true } & BubbleTheme));
+type BubblePreview = { active: false } | (Omit<Extract<BubblePreviewPayload, { active: true }>, "sentAt"> & BubbleTheme);
 type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
 
 export function PetUiSettings({ config, active, busy, hideRevision, save }: {
@@ -69,10 +69,11 @@ export function PetUiSettings({ config, active, busy, hideRevision, save }: {
 
   const sendPreview = useCallback((payload: BubblePreview) => {
     previewActive.current = payload.active;
+    const preview = { ...payload, sentAt: performance.timeOrigin + performance.now() };
     pendingPreview.current = pendingPreview.current.then(async () => {
       await Promise.allSettled([
-        emitTo("bubble", BUBBLE_PREVIEW_EVENT, payload),
-        emitTo("pet", BUBBLE_PREVIEW_EVENT, payload),
+        emitTo("bubble", BUBBLE_PREVIEW_EVENT, preview),
+        emitTo("pet", BUBBLE_PREVIEW_EVENT, preview),
       ]);
     });
   }, []);

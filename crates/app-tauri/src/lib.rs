@@ -7,6 +7,8 @@ mod memory_scheduler;
 mod runtime;
 mod screen_peek;
 mod shortcuts;
+#[cfg(windows)]
+mod single_instance;
 pub mod tray;
 pub mod window;
 
@@ -89,6 +91,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::chat::test_llm_connection,
             commands::chat::list_provider_models,
             commands::chat::clear_chat_history,
+            commands::chat::get_chat_generation,
             commands::study::get_vocab_daily_batch,
             commands::study::submit_vocab_answer,
             commands::study::advance_vocab_day,
@@ -141,15 +144,10 @@ pub fn export_typescript_bindings_to(output_path: &PathBuf) -> Result<(), String
 pub fn run() {
     let builder = specta_builder();
 
-    #[cfg(debug_assertions)]
-    {
-        let bindings_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/bindings.ts");
-        export_typescript_bindings_to(&bindings_path)
-            .expect("exporting web/src/bindings.ts should succeed");
-    }
-
-    tauri::Builder::default()
+    let desktop = tauri::Builder::default();
+    #[cfg(windows)]
+    let desktop = desktop.plugin(single_instance::init());
+    desktop
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
@@ -163,6 +161,13 @@ pub fn run() {
         )
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            #[cfg(debug_assertions)]
+            {
+                let bindings_path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/bindings.ts");
+                export_typescript_bindings_to(&bindings_path)
+                    .expect("exporting web/src/bindings.ts should succeed");
+            }
             app.manage(AppState::new(app)?);
             app.manage(nihonco_audio::loopback::SystemAudioCapture::default());
             app.manage(shortcuts::Shortcuts::default());
@@ -173,6 +178,9 @@ pub fn run() {
             app.state::<AppState>()
                 .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
+            #[cfg(windows)]
+            app.state::<single_instance::Primary>()
+                .listen(app.handle().clone())?;
             app.state::<AppState>()
                 .memory_scheduler
                 .start(app.handle().clone());
@@ -192,6 +200,8 @@ pub fn run() {
                 app.state::<AppState>().memory_scheduler.shutdown();
             }
             tauri::RunEvent::Exit => {
+                #[cfg(windows)]
+                app.state::<single_instance::Primary>().stop();
                 let state = app.state::<AppState>();
                 state.memory_scheduler.shutdown();
                 state.aivis.shutdown();

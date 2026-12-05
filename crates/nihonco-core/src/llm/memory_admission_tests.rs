@@ -93,6 +93,47 @@ fn stale_snapshots_are_rejected_before_the_first_post() {
 }
 
 #[test]
+fn clear_rejects_slow_chat_and_screen_peek_after_new_chat_commits() {
+    for screen in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let core = Arc::new(CoreService::with_mocks());
+        let mut cfg = core.get_config().unwrap();
+        cfg.llm = config(format!("http://{}/v1", listener.local_addr().unwrap()));
+        core.update_config(cfg.clone()).unwrap();
+        let stale_core = core.clone();
+        let old = thread::spawn(move || {
+            if screen {
+                stale_core.run_admitted_screen_peek(&ScreenPeekRequest {
+                    image_base64_jpeg: base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]),
+                    window_title: None,
+                    user_hint: None,
+                }, 0).map(|reply| reply.reply_jp)
+            } else {
+                stale_core.run_chat_turn(&request("以前の相談です。")).map(|reply| reply.reply_jp)
+            }
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        let cleared = core.clear_chat_history().unwrap();
+        assert_eq!(cleared, 1);
+        let (endpoint, server) = mock_http(vec![Reply::completion("分かりました。"), Reply::completion("はい。")]);
+        cfg.llm = config(endpoint);
+        core.update_config(cfg).unwrap();
+        core.run_chat_turn(&request("新しい相談です。")).unwrap();
+        let reply = Reply::completion(r#"{"reply_ja":"古い返事です。","reply_zh":"旧回复。","vocab_picks":[]}"#);
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.body.len(), reply.body).unwrap();
+        drop(stream);
+        assert!(matches!(old.join().unwrap(), Err(crate::CoreError::InvalidInput(s)) if s.contains("已清空")));
+        assert_eq!(core.chat_generation(), cleared);
+        core.run_chat_turn(&request("続けましょう。")).unwrap();
+        let requests = server.join().unwrap();
+        let history = requests[1].1["messages"].to_string();
+        assert!(history.contains("新しい相談です。"));
+        assert!(!history.contains("以前の相談です。") && !history.contains("古い返事です。"));
+    }
+}
+
+#[test]
 fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
     for is_extract in [true, false] {
         let (chat_url, chat_server) = mock_http(vec![Reply::completion("了解です。")]);
