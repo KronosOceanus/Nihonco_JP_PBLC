@@ -38,7 +38,8 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
             replies.push(Reply::completion(r#"{"patches":[]}"#));
             replies.push(Reply::completion("はい。"));
             replies.push(Reply::completion(r#"{"summary":"旧任务迟到"}"#));
-            let (base, server) = mock_http(replies);
+            let original = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (base, server) = mock_http_on(original.try_clone().unwrap(), replies);
             let target = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut cfg = AppConfig {
                 llm: config(base),
@@ -84,7 +85,9 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
             };
             assert!(core.apply_session_summary(saved).unwrap());
             say(&core, "旧站行程仍待安排。").unwrap();
-            assert!(core.memory_work_status().unwrap().restart_summary_due);
+            let pending = core.memory_work_status().unwrap();
+            assert!(pending.restart_summary_due);
+            assert_eq!(pending.auto_extract_pending, if auto { 5 } else { 0 });
             let late = summary(&core);
             let stale_result = summary(&core).generate().unwrap();
             let sent = server.join().unwrap();
@@ -96,8 +99,19 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
             cfg.llm = config(format!("http://{}/v1", target.local_addr().unwrap()));
             core.update_config(cfg.clone()).unwrap();
             assert!(!core.apply_session_summary(stale_result).unwrap());
-            assert!(late.generate().is_err());
-            assert!(unsent.generate().is_err());
+            assert!(matches!(
+                late.generate(),
+                Err(crate::CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                unsent.generate(),
+                Err(crate::CoreError::InvalidInput(_))
+            ));
+            original.set_nonblocking(true).unwrap();
+            assert_eq!(
+                original.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
             for check in [MemoryExtractionKind::Manual, MemoryExtractionKind::Auto] {
                 assert!(matches!(
                     core.snapshot_memory_extraction(check).unwrap(),
@@ -116,14 +130,40 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
                 std::io::ErrorKind::WouldBlock
             );
             assert_eq!(store.get_chat_session_summary().unwrap(), Some(stored));
+            let (_, probe) = mock_http_on(
+                target,
+                vec![
+                    Reply::completion("はい。"),
+                    Reply::completion("はい。"),
+                    Reply::completion(r#"{"summary":"新的行程安排。"}"#),
+                    Reply::completion(r#"{"patches":[]}"#),
+                ],
+            );
+            say(&core, "初めまして。").unwrap();
             drop(core);
             drop(store);
             let restarted = service(&cfg, Arc::new(SqliteStudyStore::open(&path).unwrap()));
-            let (_, probe) = mock_http_on(target, vec![Reply::completion("はい。")]);
-            say(&restarted, "初めまして。").unwrap();
+            say(&restarted, "新しい相談です。").unwrap();
+            assert!(restarted
+                .apply_session_summary(summary(&restarted).generate().unwrap())
+                .unwrap());
+            let MemoryExtractionStart::Ready(fresh) =
+                restarted.snapshot_memory_extraction(kind).unwrap()
+            else {
+                panic!()
+            };
+            assert!(restarted
+                .apply_memory_extraction(fresh.generate().unwrap())
+                .unwrap());
             let probe = probe.join().unwrap();
-            assert!(!probe[0].1["messages"].to_string().contains("旧站"));
-            println!("{old}->cloud-b auto={auto} backlog={turns} same-site summary=2 extraction=1 new-site idle summary=0 extraction=0 restart probe=1 old markers=0");
+            assert_eq!(probe.len(), 4);
+            assert!(probe
+                .iter()
+                .all(|(_, req)| !req["messages"].to_string().contains("旧站")));
+            for (_, req) in &probe[2..] {
+                assert!(req["messages"].to_string().contains("新しい相談"));
+            }
+            println!("{old}->cloud-b auto={auto} auto-pending={} same-site summary=2 extraction=1 revoked old/new sends=0/0 idle summary/extraction=0/0 new-site live+restart chat=2 summary/extraction=1/1 old markers=0", pending.auto_extract_pending);
         }
     }
 }
@@ -207,6 +247,22 @@ fn late_privacy_disclosure_survives_database_reopen_and_write_errors() {
         let sent = server.join().unwrap();
         assert!(sent[2].1["messages"].to_string().contains(SAVED));
         let last = &sent[sent.len() - 3..];
+        let messages = last[0].1["messages"].as_array().unwrap();
+        let active = messages
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("【只读续聊摘要】"))
+            })
+            .count();
+        assert_eq!(active, usize::from(!hit));
+        let summary_input: Value =
+            serde_json::from_str(last[1].1["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary_input["previous_summary"].as_str(),
+            (!hit).then_some(SAVED)
+        );
         for (_, req) in &last[..2] {
             assert_eq!(req["messages"].to_string().contains("ORCHID-741"), !hit);
         }
