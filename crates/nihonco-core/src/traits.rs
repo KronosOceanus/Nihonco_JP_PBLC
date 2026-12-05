@@ -47,6 +47,8 @@ pub trait Tokenizer: Send + Sync {
 ///
 /// Pure trait so business logic tests can run against in-memory SQLite or mocks.
 pub trait StudyStore: Send + Sync {
+    /// Commit all V1 changes with the observed profile revision. Return changed episode count.
+    fn commit_v1_import(&self, plan: &crate::storage::v1_import::V1ImportPlan) -> CoreResult<usize>;
     fn list_words(&self, limit: u32, offset: u32) -> CoreResult<Vec<WordProgress>>;
     fn upsert_word(&self, entry: &WordProgress) -> CoreResult<()>;
     fn list_patterns(&self, limit: u32, offset: u32) -> CoreResult<Vec<PatternEntry>>;

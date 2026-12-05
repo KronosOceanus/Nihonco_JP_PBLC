@@ -167,7 +167,57 @@ impl Default for InMemoryStudyStore {
     }
 }
 
+fn upsert_by<T: Clone>(rows: &mut Vec<T>, value: &T, matches: impl Fn(&T) -> bool) {
+    if let Some(row) = rows.iter_mut().find(|row| matches(row)) {
+        *row = value.clone();
+    } else {
+        rows.push(value.clone());
+    }
+}
+
 impl StudyStore for InMemoryStudyStore {
+    fn commit_v1_import(
+        &self,
+        plan: &crate::storage::v1_import::V1ImportPlan,
+    ) -> CoreResult<usize> {
+        // Acquire every affected collection before checking or modifying any of them.
+        let mut words = self
+            .words
+            .write()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut patterns = self
+            .patterns
+            .write()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut profile = self
+            .profile
+            .write()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut episodes = self
+            .episodes
+            .write()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if profile.updated_at_ms != plan.original_profile.updated_at_ms {
+            return Err(CoreError::MemoryProfileConflict);
+        }
+        let changed = plan.changed_episodes(&episodes);
+        for word in &plan.words {
+            upsert_by(&mut words, word, |row| row.word == word.word);
+        }
+        for pattern in &plan.patterns {
+            upsert_by(&mut patterns, pattern, |row| row.id == pattern.id);
+        }
+        for episode in &changed {
+            upsert_by(&mut episodes, episode, |row| row.id == episode.id);
+        }
+        if plan.profile != plan.original_profile {
+            *profile = plan.profile.clone();
+            profile.updated_at_ms =
+                now_ms().max(plan.original_profile.updated_at_ms.saturating_add(1));
+        }
+        Ok(changed.len())
+    }
+
     fn list_words(&self, limit: u32, offset: u32) -> CoreResult<Vec<WordProgress>> {
         let guard = self
             .words
@@ -186,11 +236,7 @@ impl StudyStore for InMemoryStudyStore {
             .words
             .write()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if let Some(existing) = guard.iter_mut().find(|w| w.word == entry.word) {
-            *existing = entry.clone();
-        } else {
-            guard.push(entry.clone());
-        }
+        upsert_by(&mut guard, entry, |row| row.word == entry.word);
         Ok(())
     }
 
@@ -212,11 +258,7 @@ impl StudyStore for InMemoryStudyStore {
             .patterns
             .write()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if let Some(existing) = guard.iter_mut().find(|p| p.id == entry.id) {
-            *existing = entry.clone();
-        } else {
-            guard.push(entry.clone());
-        }
+        upsert_by(&mut guard, entry, |row| row.id == entry.id);
         Ok(())
     }
 

@@ -21,21 +21,71 @@ use crate::traits::StudyStore;
 
 pub(crate) const EPISODE_ID_PREFIX: &str = "v1:";
 
+/// Valid rows and the profile revision observed while preparing a V1 import.
+pub struct V1ImportPlan {
+    pub words: Vec<WordProgress>,
+    pub patterns: Vec<PatternEntry>,
+    pub episodes: Vec<MemoryEpisode>,
+    pub original_profile: MemoryProfile,
+    pub profile: MemoryProfile,
+    warnings: Vec<String>,
+}
+
+impl V1ImportPlan {
+    pub(crate) fn changed_episodes(&self, existing: &[MemoryEpisode]) -> Vec<&MemoryEpisode> {
+        let by_id: HashMap<_, _> = existing.iter().map(|row| (row.id.as_str(), row)).collect();
+        self.episodes
+            .iter()
+            .filter(|row| {
+                by_id.get(row.id.as_str()).is_none_or(|old| {
+                    old.summary != row.summary
+                        || old.tags != row.tags
+                        || old.created_at_ms != row.created_at_ms
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn apply(
+        self,
+        store: &dyn StudyStore,
+        dry_run: bool,
+        on_profile_edit: impl FnOnce(&MemoryProfile, &MemoryProfile),
+    ) -> CoreResult<V1ImportSummary> {
+        let profile_changed = self.profile != self.original_profile;
+        let episode_count = if dry_run {
+            self.changed_episodes(&store.list_memory_episodes(u32::MAX)?)
+                .len()
+        } else {
+            let count = store.commit_v1_import(&self)?;
+            if profile_changed {
+                on_profile_edit(&self.original_profile, &self.profile);
+            }
+            count
+        };
+        Ok(V1ImportSummary {
+            words_imported: self.words.len() as u32,
+            patterns_imported: self.patterns.len() as u32,
+            memory_items_imported: episode_count as u32 + u32::from(profile_changed),
+            warnings: self.warnings,
+        })
+    }
+}
+
 /// Counts valid word/pattern upserts and changed memory records, including dry runs.
 /// Missing/unreadable files and malformed records produce path-qualified warnings.
-/// Dry runs call only the store's read methods. Writes are individually retryable.
+/// Dry runs call only the store's read methods. The store commits all valid rows together.
 pub fn import_v1_data(
     store: &dyn StudyStore,
     request: &V1ImportRequest,
 ) -> CoreResult<V1ImportSummary> {
-    import_v1_with_profile_edit(store, request, |_, _| {})
+    prepare(store, request)?.apply(store, request.dry_run, |_, _| {})
 }
 
-pub(crate) fn import_v1_with_profile_edit(
+pub(crate) fn prepare(
     store: &dyn StudyStore,
     request: &V1ImportRequest,
-    on_profile_edit: impl FnOnce(&MemoryProfile, &MemoryProfile),
-) -> CoreResult<V1ImportSummary> {
+) -> CoreResult<V1ImportPlan> {
     let dir = Path::new(&request.v1_data_dir);
     if !dir.is_dir() {
         return Err(CoreError::InvalidInput(format!(
@@ -43,54 +93,31 @@ pub(crate) fn import_v1_with_profile_edit(
             dir.display()
         )));
     }
-    let mut result = V1ImportSummary {
-        words_imported: 0,
-        patterns_imported: 0,
-        memory_items_imported: 0,
-        warnings: Vec::new(),
-    };
-    for (key, raw) in book(dir, "wordbook.json", &mut result.warnings) {
+    let mut warnings = Vec::new();
+    let mut words = Vec::new();
+    let mut patterns = Vec::new();
+    let mut episodes = Vec::new();
+    for (key, raw) in book(dir, "wordbook.json", &mut warnings) {
         match record::<V1Word>(raw).and_then(|row| row.convert(&key)) {
-            Ok(row) => {
-                if !request.dry_run {
-                    store.upsert_word(&row)?;
-                }
-                result.words_imported += 1;
-            }
-            Err(err) => result
-                .warnings
-                .push(format!("wordbook.json [{key}]: {err}")),
+            Ok(row) => words.push(row),
+            Err(err) => warnings.push(format!("wordbook.json [{key}]: {err}")),
         }
     }
-    for (key, raw) in book(dir, "patternbook.json", &mut result.warnings) {
+    for (key, raw) in book(dir, "patternbook.json", &mut warnings) {
         match record::<V1Pattern>(raw).and_then(|row| row.convert(&key)) {
-            Ok(row) => {
-                if !request.dry_run {
-                    store.upsert_pattern(&row)?;
-                }
-                result.patterns_imported += 1;
-            }
-            Err(err) => result
-                .warnings
-                .push(format!("patternbook.json [{key}]: {err}")),
+            Ok(row) => patterns.push(row),
+            Err(err) => warnings.push(format!("patternbook.json [{key}]: {err}")),
         }
     }
     let mut profile = store.get_memory_profile()?;
     let profile_before = profile.clone();
-    let episodes: HashMap<_, _> = store
-        .list_memory_episodes(u32::MAX)?
-        .into_iter()
-        .map(|row| (row.id.clone(), row))
-        .collect();
     let mut seen_episodes = HashSet::new();
     for name in ["persona.json", "memory.json"] {
-        let Some(raw) = read_json(dir, name, &mut result.warnings) else {
+        let Some(raw) = read_json(dir, name, &mut warnings) else {
             continue;
         };
         if !raw.is_object() {
-            result
-                .warnings
-                .push(format!("{name}: expected a memory object"));
+            warnings.push(format!("{name}: expected a memory object"));
             continue;
         }
         if let Some(raw_profile) = raw.get("profile") {
@@ -102,7 +129,7 @@ pub(crate) fn import_v1_with_profile_edit(
                         push_unique(&mut profile.notes, format!("v1.relation={relation}"));
                     }
                 }
-                Err(err) => result.warnings.push(format!("{name} [profile]: {err}")),
+                Err(err) => warnings.push(format!("{name} [profile]: {err}")),
             }
         }
         if let Some(raw_episodes) = raw.get("episodes") {
@@ -112,46 +139,29 @@ pub(crate) fn import_v1_with_profile_edit(
                         Ok(episode) => {
                             // The primary persona snapshot wins if the optional
                             // memory export contains the same episode ID.
-                            if seen_episodes.insert(episode.id.clone())
-                                && episodes.get(&episode.id).is_none_or(|old| {
-                                    old.summary != episode.summary
-                                        || old.tags != episode.tags
-                                        || old.created_at_ms != episode.created_at_ms
-                                })
-                            {
-                                if !request.dry_run {
-                                    store.append_memory_episode(&episode)?;
-                                }
-                                result.memory_items_imported += 1;
+                            if seen_episodes.insert(episode.id.clone()) {
+                                episodes.push(episode);
                             }
                         }
-                        Err(err) => result
-                            .warnings
-                            .push(format!("{name} [episodes/{index}]: {err}")),
+                        Err(err) => warnings.push(format!("{name} [episodes/{index}]: {err}")),
                     }
                 }
             } else {
-                result
-                    .warnings
-                    .push(format!("{name}: episodes must be an array"));
+                warnings.push(format!("{name}: episodes must be an array"));
             }
         }
         if raw.get("profile").is_none() && raw.get("episodes").is_none() {
-            result
-                .warnings
-                .push(format!("{name}: missing profile and episodes"));
+            warnings.push(format!("{name}: missing profile and episodes"));
         }
     }
-    if profile != profile_before {
-        if !request.dry_run {
-            if !store.save_memory_profile_if_current(&profile, profile_before.updated_at_ms)? {
-                return Err(CoreError::MemoryProfileConflict);
-            }
-            on_profile_edit(&profile_before, &profile);
-        }
-        result.memory_items_imported += 1;
-    }
-    Ok(result)
+    Ok(V1ImportPlan {
+        words,
+        patterns,
+        episodes,
+        original_profile: profile_before,
+        profile,
+        warnings,
+    })
 }
 
 fn read_json(dir: &Path, name: &str, warnings: &mut Vec<String>) -> Option<Value> {
@@ -602,6 +612,123 @@ mod tests {
         assert_eq!(result.warnings.len(), 7);
         assert!(result.warnings.iter().any(|v| v.contains("malformed JSON")));
         assert!(result.warnings.iter().any(|v| v.contains("persona.json")));
+    }
+
+    fn business_rows(path: &Path) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        [
+            "word_progress",
+            "pattern_progress",
+            "memory_episodes",
+            "memory_profile",
+        ]
+        .iter()
+        .map(|table| {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+                .unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |row| {
+                (0..columns).map(|column| row.get(column)).collect()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn failed_v1_stages_reopen_with_all_four_tables_unchanged() {
+        use crate::service::{CoreService, MockAsrEngine, MockTokenizer, MockTtsEngine};
+        use std::sync::Arc;
+        for (stage, table, condition) in [
+            ("word", "word_progress", "WHEN NEW.word='猫'"),
+            ("pattern", "pattern_progress", ""),
+            ("episode", "memory_episodes", ""),
+            ("profile", "memory_profile", ""),
+            ("commit", "memory_profile", ""),
+            ("stale-profile", "", ""),
+        ] {
+            let (dir, request) = fixture();
+            let path = dir.join("progress.db");
+            let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
+            import_v1_data(store.as_ref(), &request).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "UPDATE word_progress SET streak=42, read_ok=8;
+                UPDATE pattern_progress SET streak=43;
+                UPDATE memory_episodes SET summary='prior episode';
+                UPDATE memory_profile SET interests_json='[]', updated_at_ms=123;",
+            )
+            .unwrap();
+            let core = CoreService::new(
+                Default::default(),
+                Arc::new(MockTtsEngine),
+                Arc::new(MockAsrEngine),
+                Arc::new(MockTokenizer),
+                store.clone(),
+            );
+            let revision = core.memory_revision();
+            let stale = prepare(store.as_ref(), &request).unwrap();
+            if stage == "stale-profile" {
+                conn.execute_batch(
+                    "UPDATE memory_profile SET user_name='new edit', updated_at_ms=124",
+                )
+                .unwrap();
+            } else if stage == "commit" {
+                conn.execute_batch("CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                    CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TRIGGER fail_stage AFTER UPDATE ON memory_profile BEGIN INSERT INTO child VALUES (1); END;").unwrap();
+            } else {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_stage BEFORE UPDATE ON {table} {condition}
+                    BEGIN SELECT RAISE(ABORT, 'injected {stage} failure'); END;"
+                ))
+                .unwrap();
+            }
+            let before = business_rows(&path);
+            assert_eq!(
+                before.iter().map(Vec::len).collect::<Vec<_>>(),
+                [4, 1, 1, 1]
+            );
+            let error = if stage == "stale-profile" {
+                let result = stale.apply(store.as_ref(), false, |_, _| {
+                    panic!("published stale revision")
+                });
+                assert!(matches!(result, Err(CoreError::MemoryProfileConflict)));
+                result.unwrap_err()
+            } else {
+                core.import_v1_data(&request).unwrap_err()
+            };
+            if stage == "commit" {
+                assert!(error.to_string().contains("FOREIGN KEY"));
+            } else if stage != "stale-profile" {
+                assert!(error.to_string().contains(&format!("injected {stage}")));
+            }
+            assert_eq!(core.memory_revision(), revision);
+            drop(core);
+            drop(store);
+            drop(conn);
+            let reopened = SqliteStudyStore::open(&path).unwrap();
+            reopened.integrity_check().unwrap();
+            assert_eq!(business_rows(&path), before);
+            assert_eq!(reopened.get_word("猫").unwrap().unwrap().streak, 42);
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TRIGGER IF EXISTS fail_stage")
+                .unwrap();
+            let retry = import_v1_data(&reopened, &request).unwrap();
+            assert_eq!(
+                (
+                    retry.words_imported,
+                    retry.patterns_imported,
+                    retry.memory_items_imported
+                ),
+                (4, 1, 2)
+            );
+            println!("stage={stage}: error, published=0 revision delta=0; reopen quick_check=ok all columns equal rows=[4,1,1,1] streak=42; retry=4/1/2");
+        }
     }
 
     #[test]

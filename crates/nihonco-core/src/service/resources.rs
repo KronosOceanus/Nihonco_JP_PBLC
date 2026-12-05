@@ -45,8 +45,9 @@ impl CoreService {
     }
 
     pub fn import_v1_data(&self, req: &V1ImportRequest) -> CoreResult<V1ImportSummary> {
+        let plan = crate::storage::v1_import::prepare(self.store.as_ref(), req)?;
         if req.dry_run {
-            return crate::storage::v1_import::import_v1_data(self.store.as_ref(), req);
+            return plan.apply(self.store.as_ref(), true, |_, _| {});
         }
         let _study = self
             .vocab_daily
@@ -56,7 +57,7 @@ impl CoreService {
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        crate::storage::v1_import::import_v1_with_profile_edit(self.store.as_ref(), req, |before, after| {
+        plan.apply(self.store.as_ref(), false, |before, after| {
             memory.profile_edited(before, after, self.next_memory_revision());
         })
     }

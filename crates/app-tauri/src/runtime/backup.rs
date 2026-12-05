@@ -49,6 +49,8 @@ impl AppState {
             .store
             .path()
             .ok_or_else(|| CoreError::Storage("没有可备份的数据库文件".into()))?;
+        #[cfg(test)]
+        probe::observe(probe::Phase::BeforeCheckpoint, database);
         self.store.checkpoint()?;
         let mut wal = database.as_os_str().to_os_string();
         wal.push("-wal");
@@ -71,7 +73,10 @@ impl AppState {
                 }
                 Err(error) => return Err(error.into()),
             }
-            fs::copy(database, pending.join("nihonco.db"))?;
+            let copy = pending.join("nihonco.db");
+            copy_database(database, &copy)?;
+            #[cfg(test)]
+            probe::observe(probe::Phase::BeforeWalRecheck, &copy);
             verify_empty_wal(wal)?;
             self.store.verify_summary_revocation_flushed()?;
             fs::rename(&pending, &backup)?;
@@ -87,6 +92,26 @@ impl AppState {
     }
 }
 
+fn copy_database(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create_new(destination)?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let bytes = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes == 0 {
+            break;
+        }
+        output.write_all(&buffer[..bytes])?;
+        #[cfg(test)]
+        probe::observe(probe::Phase::Copying, destination);
+    }
+    output.set_permissions(input.metadata()?.permissions())
+}
+
 fn verify_empty_wal(path: &Path) -> CoreResult<()> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.len() > 0 => Err(CoreError::Storage(
@@ -100,4 +125,32 @@ fn verify_empty_wal(path: &Path) -> CoreResult<()> {
 
 fn database_lock_error<T>(error: std::sync::PoisonError<T>) -> CoreError {
     CoreError::Storage(format!("locking database writes: {error}"))
+}
+
+#[cfg(test)]
+pub(super) mod probe {
+    use super::Path;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::runtime) enum Phase {
+        BeforeCheckpoint,
+        Copying,
+        BeforeWalRecheck,
+    }
+
+    type Observer = Box<dyn FnMut(Phase, &Path)>;
+    thread_local! { static HOOK: RefCell<Option<Observer>> = const { RefCell::new(None) }; }
+
+    pub(in crate::runtime) fn set(hook: Option<Observer>) {
+        HOOK.with(|slot| slot.replace(hook));
+    }
+
+    pub(super) fn observe(phase: Phase, path: &Path) {
+        HOOK.with_borrow_mut(|slot| {
+            if let Some(hook) = slot {
+                hook(phase, path);
+            }
+        });
+    }
 }

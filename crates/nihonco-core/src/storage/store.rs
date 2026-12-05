@@ -449,7 +449,103 @@ impl SqliteStudyStore {
     }
 }
 
+fn write_word(conn: &Connection, entry: &WordProgress) -> CoreResult<()> {
+    let alts_json = encode_json(&entry.alts)?;
+    let now = now_ms();
+    conn.execute(
+        UPSERT_WORD_SQL,
+        params![
+            entry.word.as_str(),
+            entry.reading.as_str(),
+            entry.gloss_zh.as_str(),
+            entry.jlpt_level.as_deref(),
+            stage_to_str(entry.stage),
+            i64::from(entry.streak),
+            f64::from(entry.interval_days),
+            entry.due_at_ms,
+            alts_json.as_str(),
+            now,
+            now,
+            i64::from(entry.mastery_stage),
+            i64::from(entry.read_ok),
+            i64::from(entry.write_ok),
+            i64::from(entry.listen_ok),
+            i64::from(entry.speak_ok),
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn write_pattern(conn: &Connection, entry: &PatternEntry) -> CoreResult<()> {
+    let now = now_ms();
+    conn.execute(
+        UPSERT_PATTERN_SQL,
+        params![
+            entry.id.as_str(),
+            entry.pattern.as_str(),
+            entry.jlpt_level.as_str(),
+            entry.gloss_zh.as_str(),
+            entry.example_jp.as_str(),
+            entry.example_zh.as_str(),
+            entry.due_at_ms,
+            i64::from(entry.streak),
+            now,
+            now
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+fn write_episode(conn: &Connection, episode: &MemoryEpisode) -> CoreResult<()> {
+    let tags_json = encode_json(&episode.tags)?;
+    conn.execute(
+        if episode.id.starts_with(super::v1_import::EPISODE_ID_PREFIX) {
+            UPSERT_IMPORTED_EPISODE_SQL
+        } else {
+            INSERT_EPISODE_SQL
+        },
+        params![
+            episode.id.as_str(),
+            episode.summary.as_str(),
+            tags_json.as_str(),
+            episode.created_at_ms
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
 impl StudyStore for SqliteStudyStore {
+    fn commit_v1_import(&self, plan: &super::v1_import::V1ImportPlan) -> CoreResult<usize> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        for word in &plan.words {
+            write_word(&tx, word)?;
+        }
+        for pattern in &plan.patterns {
+            write_pattern(&tx, pattern)?;
+        }
+        let existing = query_episode_page(&tx, u32::MAX, 0)?;
+        let changed = plan.changed_episodes(&existing);
+        for episode in &changed {
+            write_episode(&tx, episode)?;
+        }
+        if !write_profile_if_current(
+            &tx,
+            &plan.profile,
+            plan.original_profile.updated_at_ms,
+            plan.profile != plan.original_profile,
+        )? {
+            return Err(CoreError::MemoryProfileConflict);
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(changed.len())
+    }
+
     fn list_words(&self, limit: u32, offset: u32) -> CoreResult<Vec<WordProgress>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -465,33 +561,7 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn upsert_word(&self, entry: &WordProgress) -> CoreResult<()> {
-        let alts_json = encode_json(&entry.alts)?;
-        let now = now_ms();
-        self.with_conn(|conn| {
-            conn.execute(
-                UPSERT_WORD_SQL,
-                params![
-                    entry.word.as_str(),
-                    entry.reading.as_str(),
-                    entry.gloss_zh.as_str(),
-                    entry.jlpt_level.as_deref(),
-                    stage_to_str(entry.stage),
-                    i64::from(entry.streak),
-                    f64::from(entry.interval_days),
-                    entry.due_at_ms,
-                    alts_json.as_str(),
-                    now,
-                    now,
-                    i64::from(entry.mastery_stage),
-                    i64::from(entry.read_ok),
-                    i64::from(entry.write_ok),
-                    i64::from(entry.listen_ok),
-                    i64::from(entry.speak_ok),
-                ],
-            )
-            .map_err(storage_err)?;
-            Ok(())
-        })
+        self.with_conn(|conn| write_word(conn, entry))
     }
 
     fn list_patterns(&self, limit: u32, offset: u32) -> CoreResult<Vec<PatternEntry>> {
@@ -509,26 +579,7 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn upsert_pattern(&self, entry: &PatternEntry) -> CoreResult<()> {
-        let now = now_ms();
-        self.with_conn(|conn| {
-            conn.execute(
-                UPSERT_PATTERN_SQL,
-                params![
-                    entry.id.as_str(),
-                    entry.pattern.as_str(),
-                    entry.jlpt_level.as_str(),
-                    entry.gloss_zh.as_str(),
-                    entry.example_jp.as_str(),
-                    entry.example_zh.as_str(),
-                    entry.due_at_ms,
-                    i64::from(entry.streak),
-                    now,
-                    now
-                ],
-            )
-            .map_err(storage_err)?;
-            Ok(())
-        })
+        self.with_conn(|conn| write_pattern(conn, entry))
     }
 
     fn get_memory_profile(&self) -> CoreResult<MemoryProfile> {
@@ -554,18 +605,9 @@ impl StudyStore for SqliteStudyStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(storage_err)?;
-        let current: Option<i64> = tx
-            .query_row("SELECT updated_at_ms FROM memory_profile WHERE id = 1", [], |row| row.get(0))
-            .optional()
-            .map_err(storage_err)?;
-        if current.unwrap_or(0) != expected_updated_at_ms {
-            return Ok(false);
-        }
-        let mut profile = profile.clone();
-        profile.updated_at_ms = now_ms().max(expected_updated_at_ms.saturating_add(1));
-        write_memory_profile(&tx, &profile)?;
+        let matched = write_profile_if_current(&tx, profile, expected_updated_at_ms, true)?;
         tx.commit().map_err(storage_err)?;
-        Ok(true)
+        Ok(matched)
     }
 
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
@@ -584,24 +626,7 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()> {
-        let tags_json = encode_json(&episode.tags)?;
-        self.with_conn(|conn| {
-            conn.execute(
-                if episode.id.starts_with(super::v1_import::EPISODE_ID_PREFIX) {
-                    UPSERT_IMPORTED_EPISODE_SQL
-                } else {
-                    INSERT_EPISODE_SQL
-                },
-                params![
-                    episode.id.as_str(),
-                    episode.summary.as_str(),
-                    tags_json.as_str(),
-                    episode.created_at_ms
-                ],
-            )
-            .map_err(storage_err)?;
-            Ok(())
-        })
+        self.with_conn(|conn| write_episode(conn, episode))
     }
 
     fn commit_memory_extraction(
@@ -1241,6 +1266,31 @@ fn stage_from_str(raw: &str) -> CoreResult<WordStage> {
             "unknown word stage {other:?} (expected new/learning/review/mastered)"
         ))),
     }
+}
+
+fn write_profile_if_current(
+    conn: &Connection,
+    profile: &MemoryProfile,
+    expected: i64,
+    changed: bool,
+) -> CoreResult<bool> {
+    let version: Option<i64> = conn
+        .query_row(
+            "SELECT updated_at_ms FROM memory_profile WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    if version.unwrap_or(0) != expected {
+        return Ok(false);
+    }
+    if changed {
+        let mut next = profile.clone();
+        next.updated_at_ms = now_ms().max(expected.saturating_add(1));
+        write_memory_profile(conn, &next)?;
+    }
+    Ok(true)
 }
 
 fn write_memory_profile(conn: &Connection, profile: &MemoryProfile) -> CoreResult<()> {
