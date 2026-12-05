@@ -32,11 +32,15 @@ impl AivisRuntime {
     pub(crate) async fn download(
         &self,
         root: &Path,
-        network: NetworkConfig,
+        mut network: NetworkConfig,
+        official_direct: bool,
         progress: impl Fn(AivisDownloadProgress) + Send + Sync,
     ) -> CoreResult<PathBuf> {
         if !cfg!(all(windows, target_arch = "x86_64")) {
             return Err(download_error("官方便携包需要 Windows x64"));
+        }
+        if official_direct {
+            network.github_proxy_prefix = None;
         }
         let (sender, mut cancel) = watch::channel(false);
         {

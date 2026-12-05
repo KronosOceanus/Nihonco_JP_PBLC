@@ -270,12 +270,12 @@ export function SettingsPage() {
       }
     }
 
-    async function importDropped(paths: string[]) {
+    async function importDropped(paths: string[], installBundledCore: boolean) {
       importing = true;
       setDropBusy(true);
       setDropError("");
       try {
-        const report = await commands.importDroppedResources(paths);
+        const report = await commands.importDroppedResources(paths, installBundledCore);
         if (!active) return;
         setDropReport(report);
         await Promise.all([
@@ -307,7 +307,11 @@ export function SettingsPage() {
           setDropDragging(false);
           if (payload.type === "drop" && !importing) {
             const paths = resourcePaths(payload.paths);
-            if (paths.length) void importDropped(paths);
+            if (paths.length) {
+              const { x, y } = payload.position;
+              const element = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio);
+              void importDropped(paths, Boolean(element?.closest("[data-install-cubism-core]")));
+            }
           }
         }
       });
@@ -733,7 +737,7 @@ export function SettingsPage() {
                 onSubmit={(event) => void saveNetwork(event)} />
               <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport}
                 onAssetDeleted={applyResourceConfig}
-                aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir}
+                aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir} mirrorConfigured={!!config.network.githubProxyPrefix}
                   onDirectory={saveAivisDirectory} onDeleted={applyResourceConfig} />} />
             </SettingsSection>
 

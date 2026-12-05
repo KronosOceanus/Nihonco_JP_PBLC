@@ -331,12 +331,17 @@ pub async fn export_data_backup(app: AppHandle, target_dir: String) -> Result<St
 pub async fn import_dropped_resources(
     app: AppHandle,
     paths: Vec<String>,
+    install_bundled_core: Option<bool>,
 ) -> Result<DroppedImportReport, ApiError> {
     asset_worker(move || {
         let state = app.state::<AppState>();
-        let report = dropped::import(&state, &paths, &std::env::temp_dir(), |kind| {
-            reload_engine(&app, kind)
-        });
+        let report = dropped::import(
+            &state,
+            &paths,
+            &std::env::temp_dir(),
+            install_bundled_core.unwrap_or(false),
+            |kind| reload_engine(&app, kind),
+        );
         if report.updated_live2d {
             let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
             let _ = app.emit_to("settings", "pet-ui-config-updated", ());

@@ -8,11 +8,11 @@ export function ResourceDropZone({ title, supportedHint, dragging, busy, report 
   report?: DroppedImportReport_Serialize | null;
 }) {
   return (
-    <section className={`space-y-1 rounded-xl border border-dashed p-3 transition-colors ${dragging
+    <section data-install-cubism-core className={`space-y-1 rounded-xl border border-dashed p-3 transition-colors ${dragging
       ? "border-teal-600 bg-teal-100 ring-2 ring-teal-500"
       : "border-teal-300 bg-teal-50/50"}`}>
       <h3 className="font-semibold text-teal-950">{title}</h3>
-      <p className="text-slate-800">将资源压缩包、文件或文件夹直接拖入本窗口即可自动识别导入。</p>
+      <p className="text-slate-800">拖到此框可安装或替换 Cubism Core，并导入同包模型。支持文件、ZIP 和文件夹。</p>
       <p className="font-semibold text-teal-950">
         请按下方清单核对已安装的资源，并保留源包及 Cubism 工程原件（.cmo3、.can3、.cmp3）。
       </p>

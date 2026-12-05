@@ -116,11 +116,40 @@ async fn mirror_download_starts_with_the_pinned_part_and_rejects_changed_bytes()
         "http://mirror.invalid/{RELEASES}/download/{}/{}",
         manifest.tag_name, manifest.assets[0].name
     );
-    let err = runtime.download(&engines, network, |_| {}).await.unwrap_err();
+    let err = runtime
+        .download(&engines, network, false, |_| {})
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("校验失败"), "{err}");
     assert_eq!(*proxy.hits.lock().unwrap(), [expected]);
     assert_eq!(fs::read_dir(engines).unwrap().count(), 0);
     assert!(!proofs.exists());
+}
+
+#[tokio::test]
+async fn official_button_uses_official_metadata_with_an_acceleration_prefix_configured() {
+    let proxy = Server::new(|_| (0, Vec::new()));
+    let network = NetworkConfig {
+        github_proxy_prefix: Some("http://mirror.invalid".into()),
+        http_proxy: Some(proxy.url.clone()),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engines = dir.path().join("engines");
+    let runtime = AivisRuntime::new(dir.path().join("proofs"), None, None);
+    let result = runtime.download(&engines, network, true, |_| {}).await;
+    assert!(result.is_err());
+    let requests = proxy.hits.lock().unwrap();
+    assert_eq!(
+        requests.first().map(String::as_str),
+        Some("api.github.com:443")
+    );
+    assert!(requests.iter().any(|p| p == "github.com:443"));
+    assert!(requests
+        .iter()
+        .all(|p| p == "github.com:443" || p == "api.github.com:443"));
+    assert!(!engines.exists());
+    println!("official route via intercept-only proxy: {requests:?}");
 }
 
 #[tokio::test]
@@ -195,6 +224,10 @@ async fn official_or_bundled_metadata_gates_direct_and_mirror_installs_reuse_and
             mirror.hits.lock().unwrap().len(),
             if mirrored { 2 } else { 0 }
         );
+        println!(
+            "verified mirrored={mirrored} official={api:?} mirror={:?} reused_parts=0",
+            mirror.hits.lock().unwrap()
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cfg = AivisConfig {
             engine_dir: Some(installed.display().to_string()),
@@ -255,8 +288,13 @@ async fn missing_digest_gap_mismatch_interruption_and_cancel_publish_nothing() {
         let engines = dir.path().join("engines");
         let store = dir.path().join("proofs");
         let client = Client::builder().no_proxy().build().unwrap();
-        let release =
-            resolve_release(&client, &format!("{}/api", official.url), &official.url, None).await;
+        let release = resolve_release(
+            &client,
+            &format!("{}/api", official.url),
+            &official.url,
+            None,
+        )
+        .await;
         let (sender, cancel) = watch::channel(false);
         let result = match release {
             Ok(release) => {

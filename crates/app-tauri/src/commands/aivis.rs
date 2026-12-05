@@ -175,7 +175,10 @@ pub(crate) async fn import_aivmx(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn download_aivis_engine(app: AppHandle) -> Result<String, ApiError> {
+pub(crate) async fn download_aivis_engine(
+    app: AppHandle,
+    official_direct: Option<bool>,
+) -> Result<String, ApiError> {
     let root = app
         .path()
         .app_data_dir()
@@ -185,9 +188,14 @@ pub(crate) async fn download_aivis_engine(app: AppHandle) -> Result<String, ApiE
     let network = state.core.get_config()?.network;
     let directory = state
         .aivis
-        .download(&root, network, |progress| {
-            let _ = app.emit("aivis-download-progress", progress);
-        })
+        .download(
+            &root,
+            network,
+            official_direct.unwrap_or(false),
+            |progress| {
+                let _ = app.emit("aivis-download-progress", progress);
+            },
+        )
         .await?;
     Ok(directory.to_string_lossy().into_owned())
 }

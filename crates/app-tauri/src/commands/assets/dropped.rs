@@ -63,15 +63,20 @@ struct Batch {
     items: Vec<DroppedImportItem>,
     targets: HashSet<(PathBuf, String)>,
     guards: Vec<AssetDownload>,
+    install_bundled_core: bool,
 }
 
 pub(super) fn import(
     state: &AppState,
     paths: &[String],
     temp: &Path,
+    install_bundled_core: bool,
     mut reload: impl FnMut(AssetKind) -> CoreResult<bool>,
 ) -> DroppedImportReport {
-    let mut batch = Batch::default();
+    let mut batch = Batch {
+        install_bundled_core,
+        ..Default::default()
+    };
     for raw in paths {
         let source = Path::new(raw);
         if let Err(err) = batch.path(state, source, temp) {
@@ -104,7 +109,9 @@ pub(super) fn import(
         imported_count: items.iter().filter(|i| i.ok).count() as u32,
         skipped_count: items.iter().filter(|i| i.skipped).count() as u32,
         failed_count: items.iter().filter(|i| !i.ok && !i.skipped).count() as u32,
-        updated_live2d: items.iter().any(|i| i.ok && i.kind == Kind::Live2dModel),
+        updated_live2d: items
+            .iter()
+            .any(|i| i.ok && matches!(i.kind, Kind::Live2dModel | Kind::Live2dCore)),
         reloaded_tts,
         reloaded_asr,
         items,
@@ -142,6 +149,8 @@ impl Batch {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
         {
             self.zip(state, source, temp, &mut models)?;
+        } else if classify(source) == Kind::Live2dCore {
+            self.core(state, source, source);
         } else if classify(source) == Kind::Live2dModel {
             models.push(PathBuf::from(source.file_name().unwrap()));
         } else {
@@ -202,6 +211,7 @@ impl Batch {
         if archive.len() > MAX_ENTRIES {
             return Err(CoreError::Asset("ZIP 条目过多".into()));
         }
+        let mut cores = Vec::new();
         let mut remaining = MAX_BYTES;
         for index in 0..archive.len() {
             let mut member = match archive.by_index(index) {
@@ -227,6 +237,17 @@ impl Batch {
             let display = source.join(&name);
             match kind {
                 Kind::Live2dModel => models.push(name),
+                Kind::Live2dCore => {
+                    if self.install_bundled_core {
+                        let bytes = member.size();
+                        if bytes == 0 || bytes > remaining {
+                            self.failure(&display, kind, "ZIP 资源为空或超过解压预算");
+                            continue;
+                        }
+                        remaining -= bytes;
+                    }
+                    cores.push(display);
+                }
                 Kind::VoicevoxVvm | Kind::WhisperModel => {
                     let installed = (|| -> CoreResult<()> {
                         let expected = member.size();
@@ -249,7 +270,33 @@ impl Batch {
                 _ => self.entry(state, &display, &display, kind),
             }
         }
+        drop(archive);
+        if cores.len() > 1 && self.install_bundled_core {
+            for display in cores {
+                self.failure(
+                    &display,
+                    Kind::Live2dCore,
+                    "ZIP 中含有多个 Cubism Core 脚本",
+                );
+            }
+        } else {
+            for display in cores {
+                self.entry(state, &display, source, Kind::Live2dCore);
+            }
+        }
         Ok(())
+    }
+
+    fn core(&mut self, state: &AppState, display: &Path, source: &Path) {
+        match crate::commands::live2d::install_core(state, source) {
+            Ok(config) => self.items.push(DroppedImportItem {
+                ok: true,
+                target_path: config.avatar.cubism_core_path,
+                message: "Cubism Core 已安装。若当前会话已加载旧 Core，重启后生效。".into(),
+                ..item(display, Kind::Live2dCore)
+            }),
+            Err(err) => self.failure(display, Kind::Live2dCore, err),
+        }
     }
 
     fn models(&mut self, state: &AppState, source: &Path, entries: Vec<PathBuf>) {
@@ -290,11 +337,14 @@ impl Batch {
 
     fn entry(&mut self, state: &AppState, display: &Path, source: &Path, kind: Kind) {
         let asset = match kind {
+            Kind::Live2dCore if self.install_bundled_core => {
+                return self.core(state, display, source)
+            }
             Kind::Live2dCore => {
                 return self.skip(
                     display,
                     kind,
-                    "待单独授权。请在形象设置中点击「安装 Cubism Core」，选择可信的官方 SDK。",
+                    "要安装随包附带的 Core，请将资源拖到标有「安装或替换 Cubism Core」的区域。",
                 )
             }
             Kind::AuthoringFile => return self.skip(display, kind, KEEP_PROJECT),

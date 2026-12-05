@@ -143,7 +143,7 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
             }}>下载 Live2D Cubism SDK for Web</a>
           </p>
           <p className="text-xs text-slate-700">
-            SDK 内含 <code>live2dcubismcore.min.js</code>，请点击下方「安装 Cubism Core」并选择可信的官方 SDK。
+            SDK 内含 <code>live2dcubismcore.min.js</code>，将官方 SDK 拖到下方导入框即可安装，也可使用「安装 Cubism Core」按钮。
           </p>
         </li>
         <li>

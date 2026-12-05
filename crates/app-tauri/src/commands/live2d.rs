@@ -39,14 +39,7 @@ pub async fn import_live2d_core(
     source_path: String,
 ) -> Result<AppConfig, ApiError> {
     avatar_worker(app, move |state| {
-        state.live2d.import_core(Path::new(&source_path), |path| {
-            state.edit_avatar(|avatar| {
-                if avatar.cubism_core_path.is_none() && avatar.live2d_model_path.is_some() {
-                    avatar.mode = AvatarMode::Live2d;
-                }
-                avatar.cubism_core_path = Some(path.to_string_lossy().into_owned());
-            })
-        })
+        install_core(state, Path::new(&source_path))
     })
     .await
 }
@@ -117,6 +110,17 @@ pub async fn delete_live2d_model(app: AppHandle, id: String) -> Result<AppConfig
         })
     })
     .await
+}
+
+pub(super) fn install_core(state: &AppState, source: &Path) -> CoreResult<AppConfig> {
+    state.live2d.import_core(source, |path| {
+        state.edit_avatar(|avatar| {
+            if avatar.cubism_core_path.is_none() && avatar.live2d_model_path.is_some() {
+                avatar.mode = AvatarMode::Live2d;
+            }
+            avatar.cubism_core_path = Some(path.to_string_lossy().into_owned());
+        })
+    })
 }
 
 fn activate(state: &AppState, model: &Model) -> CoreResult<AppConfig> {

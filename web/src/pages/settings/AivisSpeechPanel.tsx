@@ -258,12 +258,13 @@ const downloadLabel = {
   extracting: "正在解压…",
 };
 
-export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
+export function AivisSpeechResources({ directory, mirrorConfigured, onDirectory, onDeleted }: {
+  mirrorConfigured: boolean;
   directory: string | null;
   onDirectory: (directory: string) => Promise<void>;
   onDeleted: (config: AppConfig_Serialize) => void;
 }) {
-  const [action, setAction] = useState<"pick" | "download" | "delete">();
+  const [action, setAction] = useState<"pick" | "official" | "mirror" | "delete">();
   const [proof, setProof] = useState<{ directory: string; text: string }>();
   const [managed, setManaged] = useState<{ directory: string; value: boolean }>();
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -283,7 +284,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     let active = true;
     void commands.verifiedAivisVersion(directory).then(
       version => { if (active) setProof({ directory, text: `已证实官方来源 · ${version}` }); },
-      () => { if (active) setProof({ directory, text: '来源待核 · 请点击「下载官方便携版」重新核验或获取副本。' }); },
+      () => { if (active) setProof({ directory, text: '来源待核 · 请点击「官方下载」重新核验或获取副本。' }); },
     );
     void commands.isAivisEngineManaged(directory).then(
       (value) => { if (active) setManaged({ directory, value }); },
@@ -292,14 +293,14 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     return () => { active = false; };
   }, [directory]);
 
-  async function select(source: "pick" | "download") {
+  async function select(source: "pick" | "official" | "mirror") {
     setConfirmDelete(false);
     setClearCache(false);
     setAction(source);
     setProgress(undefined);
     setStatus("");
     try {
-      const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine();
+      const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine(source === "official");
       if (directory) {
         await onDirectory(directory);
         setProof({ directory, text: '已证实官方来源' });
@@ -339,7 +340,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     }
   }
 
-  const downloading = action === "download";
+  const downloading = action === "official" || action === "mirror";
   const external = managed?.directory === directory && managed.value === false;
   const total = progress?.totalBytes ?? 0;
   const downloaded = progress?.downloadedBytes ?? 0;
@@ -350,7 +351,9 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     <p className="text-slate-600">Windows x64 日语配音引擎。下载后可在「语音与配音」的外部配音模式中启动。</p>
     {directory && <p className="break-all text-slate-700">{directory} · {proof?.directory === directory ? proof.text : '正在核验来源…'}</p>}
     <div className="flex flex-wrap gap-2">
-      <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("download")}>下载官方便携版</button>
+      <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("official")}>官方下载</button>
+      {mirrorConfigured && <button type="button" className={buttonStyle} disabled={!!action}
+        onClick={() => void select("mirror")}>镜像下载（已校验版本）</button>}
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("pick")}>选择本地引擎目录</button>
       {downloading && <button type="button" className={buttonStyle} disabled={cancelling}
         onClick={() => void cancel()}>{cancelling ? "正在取消…" : "取消下载"}</button>}

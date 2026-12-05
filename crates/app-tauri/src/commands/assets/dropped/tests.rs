@@ -79,6 +79,7 @@ fn mixed_drops_reconcile_every_source_and_keep_core_until_explicit_install() {
             &state,
             &[source.display().to_string()],
             root.path(),
+            false,
             |kind| {
                 reloads.push(kind);
                 if kind == AssetKind::WhisperModel {
@@ -124,15 +125,78 @@ fn mixed_drops_reconcile_every_source_and_keep_core_until_explicit_install() {
         if let Some(digest) = original {
             assert_eq!(hash(&source), digest);
         }
-        state
-            .live2d
-            .import_core(&input.join("live2dcubismcore.min.js"), |_| Ok(()))
+        let installed = import(
+            &state,
+            &[source.display().to_string()],
+            root.path(),
+            true,
+            |_| Ok(true),
+        );
+        // Audio files already exist on this second drop.
+        counts(&installed, (2, 3, 4));
+        let entry = installed
+            .items
+            .iter()
+            .find(|i| i.kind == Kind::Live2dCore)
             .unwrap();
+        assert!(entry.ok && entry.target_path.as_deref() == core.to_str());
+        let avatar = state.core.get_config().unwrap().avatar;
+        assert_eq!(avatar.mode, AvatarMode::Live2d);
+        assert!(Path::new(&avatar.live2d_model_path.unwrap()).is_file());
         assert_eq!(fs::read(&core).unwrap(), b"new inert fixture");
         println!(
-            "zip={zipped} core before/after drop={initial}, explicit={}",
+            "zip={zipped} core before={initial}, after installation drop={}",
             hash(&core)
         );
+    }
+}
+
+#[test]
+fn standalone_core_and_sdk_containers_install_on_first_drop() {
+    for input in ["script", "directory", "zip"] {
+        let root = tempfile::tempdir().unwrap();
+        let state = app_state(root.path());
+        let source = if input == "zip" {
+            let source = root.path().join("sdk.zip");
+            let mut writer = ZipWriter::new(File::create(&source).unwrap());
+            writer
+                .start_file(
+                    "SDK/Core/live2dcubismcore.min.js",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"test core").unwrap();
+            writer.finish().unwrap();
+            source
+        } else {
+            let folder = root.path().join("SDK");
+            fs::create_dir(&folder).unwrap();
+            let source = folder.join("live2dcubismcore.min.js");
+            fs::write(&source, b"test core").unwrap();
+            if input == "directory" {
+                folder
+            } else {
+                source
+            }
+        };
+        let report = import(
+            &state,
+            &[source.display().to_string()],
+            root.path(),
+            input != "script",
+            |_| panic!("core only"),
+        );
+        counts(&report, (1, 0, 0));
+        assert!(report.updated_live2d);
+        let target = state
+            .core
+            .get_config()
+            .unwrap()
+            .avatar
+            .cubism_core_path
+            .unwrap();
+        assert_eq!(report.items[0].target_path.as_ref(), Some(&target));
+        assert_eq!(fs::read(target).unwrap(), b"test core");
     }
 }
 
@@ -153,7 +217,7 @@ fn zip_stage_and_copy_failures_keep_item_identity() {
     zip.finish().unwrap();
     let original = hash(&source);
     let paths = [source.display().to_string()];
-    let report = import(&state, &paths, &source, |_| panic!("no installs"));
+    let report = import(&state, &paths, &source, false, |_| panic!("no installs"));
     counts(&report, (0, 3, 0));
     assert!(report
         .items
@@ -163,7 +227,7 @@ fn zip_stage_and_copy_failures_keep_item_identity() {
     fs::create_dir_all(models.parent().unwrap()).unwrap();
     fs::write(models, "blocked").unwrap();
     counts(
-        &import(&state, &paths, root.path(), |_| Ok(true)),
+        &import(&state, &paths, root.path(), false, |_| Ok(true)),
         (1, 2, 0),
     );
     assert_eq!(hash(&source), original);
@@ -189,7 +253,7 @@ fn custom_audio_conflicts_keep_first_and_existing_windows_targets() {
             fs::write(&path, data).unwrap();
             paths.push(path.display().to_string());
         }
-        let report = import(&state, &paths, root.path(), |_| Ok(true));
+        let report = import(&state, &paths, root.path(), false, |_| Ok(true));
         counts(&report, (1, 2, 0));
         assert!(report
             .items
@@ -199,7 +263,9 @@ fn custom_audio_conflicts_keep_first_and_existing_windows_targets() {
         let target = state.asset_destination(kind).join(name);
         let original = hash(&target);
         assert_eq!(fs::read(&target).unwrap(), b"first");
-        let report = import(&state, &paths[2..], root.path(), |_| panic!("no reload"));
+        let report = import(&state, &paths[2..], root.path(), false, |_| {
+            panic!("no reload")
+        });
         counts(&report, (0, 1, 0));
         assert!(report.items[0].message.contains("已存在同名文件"));
         assert_eq!(hash(&target), original);
@@ -224,7 +290,7 @@ fn desktop_busy_blocks_both_builtin_drops_and_buttons_before_core_copy() {
         let guard = state.begin_download(id.into()).unwrap();
         assert!(state.cancel_download(id).unwrap());
         let paths = [source.display().to_string()];
-        let report = import(&state, &paths, root.path(), |_| panic!("busy"));
+        let report = import(&state, &paths, root.path(), false, |_| panic!("busy"));
         counts(&report, (0, 1, 0));
         assert!(report.items[0].message.contains("正在下载或导入"));
         let err = super::super::import_selected_asset(&state, def, &paths[0], |_| panic!("busy"))
@@ -252,7 +318,7 @@ fn official_audio_imports_hold_busy_through_real_engine_reload() {
     config.tts.preload_on_startup = false;
     state.core.update_config(config).unwrap();
     let sources = [vvm.display().to_string(), whisper.display().to_string()];
-    let report = import(&state, &sources, root.path(), |kind| {
+    let report = import(&state, &sources, root.path(), false, |kind| {
         let id = if kind == AssetKind::VoicevoxVvm {
             "voicevox-15-sayo"
         } else {
@@ -318,7 +384,7 @@ fn library_model_for_runtime_load() {
     let source = PathBuf::from(std::env::var_os("NIHONCO_TEST_LIVE2D_MODEL").unwrap());
     fs::create_dir_all(&dir).unwrap();
     let state = app_state(&dir);
-    let report = import(&state, &[source.display().to_string()], &dir, |_| {
+    let report = import(&state, &[source.display().to_string()], &dir, false, |_| {
         panic!("model only")
     });
     assert_eq!(report.imported_count, 1);
