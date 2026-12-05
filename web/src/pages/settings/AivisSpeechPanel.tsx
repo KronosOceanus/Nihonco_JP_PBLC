@@ -284,8 +284,8 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     let active = true;
     void commands.getAivisInstallation(directory).then(
       ({ mode, version }) => {
-        const label = mode === "official" ? "已证实官方来源" : "兼容下载";
-        if (active) setInstallation({ directory, text: `${label} · ${version}` });
+        const label = mode === "official" ? "已证实官方来源" : version ? "兼容下载" : "兼容使用";
+        if (active) setInstallation({ directory, text: version ? `${label} · ${version}` : label });
       },
       failure => { if (active) setInstallation({ directory, text: errorMessage(failure) }); },
     );
@@ -303,7 +303,9 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     setProgress(undefined);
     setStatus("");
     try {
-      const directory = source === "pick" ? await commands.pickAivisEngineDirectory() : await commands.downloadAivisEngine(source);
+      const directory = source === "pick"
+        ? await commands.pickAivisEngineDirectory()
+        : await commands.downloadAivisEngine(source);
       if (directory) {
         await onDirectory(directory);
         setInstallation(undefined);

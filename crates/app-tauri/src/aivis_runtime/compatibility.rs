@@ -19,6 +19,20 @@ pub(super) fn version(store: &Path, directory: &Path) -> CoreResult<Option<Strin
     }
 }
 
+pub(super) fn remember_local(store: &Path, directory: &Path) -> CoreResult<()> {
+    fs::create_dir_all(store.with_extension("compatibility"))?;
+    // An empty record marks a local selection with no release metadata.
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(selection_file(store, directory))
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn remember(store: &Path, directory: &Path, version: &str) -> CoreResult<()> {
     let file = selection_file(store, directory);
     let parent = store.with_extension("compatibility");

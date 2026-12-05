@@ -48,15 +48,17 @@ pub(crate) async fn pick_aivis_engine_directory(
         let selected = app
             .dialog()
             .file()
-            .set_title("选择 AivisSpeech 便携版目录")
+            .set_title("选择 AivisSpeech 本地引擎目录")
             .blocking_pick_folder();
         selected
             .map(|selected| {
                 let path = selected
                     .into_path()
                     .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
-                let directory = aivis_runtime::engine_directory(&path)?;
-                app.state::<AppState>().aivis.installation(&directory)?;
+                let directory = app
+                    .state::<AppState>()
+                    .aivis
+                    .select_local_directory(&path)?;
                 Ok(directory.to_string_lossy().into_owned())
             })
             .transpose()

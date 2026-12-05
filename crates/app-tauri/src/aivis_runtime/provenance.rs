@@ -13,8 +13,7 @@ pub(super) struct Origin {
     pub parts: Vec<(String, String)>,
 }
 
-const PENDING: &str =
-    "AivisSpeech 来源待核。请在资源中心点击「下载官方便携版」重新核验或获取已验证副本。";
+const PENDING: &str = "AivisSpeech 来源待核。请在资源中心使用「官方下载」或「选择本地引擎目录」。";
 
 pub(super) fn pending() -> CoreError {
     CoreError::Asset(PENDING.into())

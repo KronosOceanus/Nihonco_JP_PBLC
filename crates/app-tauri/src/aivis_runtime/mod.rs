@@ -224,6 +224,12 @@ impl AivisRuntime {
         self.installation_at(&directory)
     }
 
+    pub(crate) fn select_local_directory(&self, path: &Path) -> CoreResult<PathBuf> {
+        let directory = engine_directory(path)?;
+        compatibility::remember_local(self.proof_store()?, &directory)?;
+        Ok(directory)
+    }
+
     fn installation_at(&self, directory: &Path) -> CoreResult<AivisInstallation> {
         let store = self.proof_store()?;
         if let Some(version) = compatibility::version(store, directory)? {
@@ -676,6 +682,61 @@ mod tests {
         tts.external_url = Some(endpoint(tts.aivis.port));
         tts.aivis.auto_start = false;
         assert!(!auto_start(&tts));
+    }
+
+    #[test]
+    fn explicitly_selected_local_engine_is_accepted_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("proofs");
+        let legacy = root.path().join("1.3.1");
+        let other = root.path().join("1.3.2");
+        for directory in [&legacy, &other] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("run.exe"), b"fixture").unwrap();
+        }
+        let runtime = Arc::new(AivisRuntime::new(store.clone(), None, None));
+        assert!(runtime.installation(&legacy).is_err());
+        assert!(runtime.select_local_directory(root.path()).is_err());
+
+        // Hold the port to detect that both startup paths passed the directory check.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut tts = TtsConfig {
+            mode: TtsProviderMode::ExternalHttp,
+            external_url: Some(endpoint(port)),
+            aivis: AivisConfig {
+                engine_dir: Some(legacy.to_string_lossy().into_owned()),
+                auto_start: true,
+                port,
+                ..AivisConfig::default()
+            },
+            ..TtsConfig::default()
+        };
+        let before = runtime.start(&tts.aivis, None);
+        assert!(before.message.unwrap().contains("来源待核"));
+        let selected = runtime.select_local_directory(&legacy).unwrap();
+        tts.aivis.engine_dir = Some(selected.to_string_lossy().into_owned());
+        assert_eq!(runtime.select_local_directory(&legacy).unwrap(), selected);
+        let manual = runtime.start(&tts.aivis, None);
+        assert_eq!(manual.endpoint, tts.external_url);
+        assert!(manual.message.unwrap().contains("无法启动 AivisSpeech"));
+        drop(runtime);
+
+        let reopened = Arc::new(AivisRuntime::new(store, None, None));
+        let installation = reopened.installation(&selected).unwrap();
+        assert_eq!(installation.mode, AivisDownloadMode::Compatible);
+        assert!(installation.version.is_empty());
+        assert!(reopened.installation(&other).is_err());
+        reopened.set_pet_visible(true, &tts);
+        let automatic = reopened.status();
+        assert_eq!(automatic.endpoint, tts.external_url);
+        assert!(automatic.message.unwrap().contains("无法启动 AivisSpeech"));
+
+        assert!(reopened.select_local_directory(&other).is_ok());
+        for directory in [&legacy, &other] {
+            let installation = reopened.installation(directory).unwrap();
+            assert_eq!(installation.mode, AivisDownloadMode::Compatible);
+        }
     }
 
     #[test]
