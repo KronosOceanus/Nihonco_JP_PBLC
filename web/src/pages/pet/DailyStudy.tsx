@@ -511,7 +511,11 @@ function VocabStudyCard(props: StudyCardProps) {
       </div>}
       {skill === "write" && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
       {skill === "write" && usedHint && <p className="pet-study-muted" lang="ja">{word.reading}</p>}
-      {skill === "speak" && <p className="pet-translation">{word.glossZh}</p>}
+      {skill === "speak" && (
+        <p className={visibleFeedback ? "pet-translation" : "pet-translation pet-study-speak-prompt"} lang="zh">
+          {word.glossZh}
+        </p>
+      )}
       {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
       {skill === "listen" && <div className="pet-study-actions">
         <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {

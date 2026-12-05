@@ -18,6 +18,22 @@ interface Live2dOptions {
   onError: (error: unknown) => void;
 }
 
+const expressionAliases: Record<string, string[]> = {
+  happy: ["happy", "smile", "joy", "glad"],
+  excited: ["excited", "enthusiastic", "energetic", "upbeat", "happy"],
+  playful: ["playful", "tease", "smug", "wink", "shy"],
+  angry: ["angry", "anger", "pout", "annoy"],
+  sad: ["sad", "cry", "sorrow"],
+  whisper: ["whisper", "hush", "secret"],
+  gentle: ["gentle", "soft", "warm", "smile"],
+  surprised: ["surpris", "shock", "startled"],
+  calm: ["calm", "relax", "neutral", "normal", "default"],
+  shy: ["shy", "blush", "embarrass"],
+  annoyed: ["angry", "pout", "annoy"],
+  listening: ["listen", "think", "curious", "neutral", "normal"],
+  neutral: ["neutral", "normal", "default"],
+};
+
 let loadedCore: { path: string; ready: Promise<void> } | undefined;
 
 function assetUrl(path: string): string {
@@ -466,12 +482,10 @@ export class Live2dAvatar implements AvatarController {
       pokeAnnoyed: ["angry", "pout", "sad", "annoy"],
     };
     const matchedExpr = this.findExpression(exprPatterns[kind]);
+    this.setExpression(matchedExpr ?? "neutral");
     if (matchedExpr) {
-      clearTimeout(this.expressionRevertTimer);
-      this.model?.expression(matchedExpr).catch(() => undefined);
       this.expressionRevertTimer = window.setTimeout(() => {
-        const neutral = this.findExpression(["neutral", "normal", "default"]);
-        if (neutral) this.model?.expression(neutral).catch(() => undefined);
+        this.setExpression("neutral");
       }, 1800);
     }
   }
@@ -497,21 +511,20 @@ export class Live2dAvatar implements AvatarController {
   }
 
   setExpression(name: string): void {
+    clearTimeout(this.expressionRevertTimer);
     if (!this.model || !this.expressionNames.length) return;
     const lower = name.trim().toLowerCase();
-    const aliasMap: Record<string, string[]> = {
-      happy: ["happy", "smile", "joy", "glad"],
-      shy: ["shy", "blush", "embarrass"],
-      annoyed: ["angry", "pout", "annoy"],
-      sad: ["sad", "cry", "sorrow"],
-      surprised: ["surprise", "shock"],
-      listening: ["listen", "think", "curious", "neutral", "normal"],
-      neutral: ["neutral", "normal", "default"],
-    };
+    const aliases = Object.hasOwn(expressionAliases, lower) ? expressionAliases[lower] : [lower];
     const resolved = this.expressionNames.find((item) => item.toLowerCase() === lower)
-      ?? this.findExpression(aliasMap[lower] ?? [lower]);
+      ?? (lower ? this.findExpression(aliases) : undefined);
+    const manager = this.model.internalModel.motionManager.expressionManager;
+    if (!manager) return;
+    manager.reserveExpressionIndex = -1;
     if (resolved) {
       this.model.expression(resolved).catch(() => undefined);
+    } else {
+      manager.currentExpression = manager.defaultExpression;
+      manager.resetExpression();
     }
   }
 

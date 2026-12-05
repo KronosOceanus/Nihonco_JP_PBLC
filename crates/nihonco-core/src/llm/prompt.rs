@@ -76,6 +76,10 @@ const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON �
 不主动加「（笑）」「w」「www」等网络笑声标记。
 无纠错时 corrections=[]；按本轮「中文输入」规则，中文知识提问可独立填写 explain_zh；无教学内容时 explain_zh 留空。"#;
 
+pub(crate) const EXPRESSION_TAGS: &str =
+    "happy、excited、playful、angry、sad、whisper、gentle、surprised、calm";
+pub(crate) const EXPRESSION_GUIDANCE: &str = "expression 优先使用以下符合回复语气的标签";
+
 const SLANG_HINT: &str = "【网络用语 / 纯假名输入】\n- 语音输入有时只有假名。要按同音汉字或网络用语来理解，不要装作看不懂。";
 
 // Display text, meaning, and pre-normalized match variants from the V1 glossary.
@@ -148,7 +152,8 @@ pub fn system_prompt_with_scene(
     Ok(format!(
         "{IDENTITY}\n\n学习者是中文母语者。当前目标 JLPT {level}（{guidance}）。\n\
          词汇和语法按这个等级来，遇到难词换成更简单的说法。\n\n\
-         {PERSONA_RULES}\n\n{QUOTE_RULES}{scene_block}\n\n{mode_rules}\n\n{JSON_CONTRACT}"
+         {PERSONA_RULES}\n\n{QUOTE_RULES}{scene_block}\n\n{mode_rules}\n\n{JSON_CONTRACT}\n\
+         {EXPRESSION_GUIDANCE}：{EXPRESSION_TAGS}。"
     ))
 }
 

@@ -330,6 +330,11 @@ input, textarea, [contenteditable="true"] {
   color: var(--study-zh);
   font-size: max(11px, 0.94em);
 }
+.pet-study .pet-study-speak-prompt {
+  color: color-mix(in srgb, var(--study-zh) 35%, var(--study-ink));
+  font-size: max(11px, 1.35em);
+  font-weight: 650;
+}
 .pet-study .pet-study-muted,
 .pet .pet-study rt { color: var(--study-muted); }
 .pet .pet-study rt { font-size: max(11px, 0.6em); }

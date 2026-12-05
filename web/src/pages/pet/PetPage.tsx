@@ -46,6 +46,7 @@ interface Turn {
   studyReject?: (error: unknown) => void;
   touchReplay?: boolean;
   chatPending?: boolean;
+  expressionRevision?: number;
 }
 
 interface AvatarHit {
@@ -71,6 +72,8 @@ interface Session {
   bubbleDraft: { offsetY?: number; scale?: number };
   uiWrites: Promise<void>;
   lastActivity: number;
+  expressionRevision: number;
+  expressionResetTimer?: number;
   avatarHit?: AvatarHit;
   clearing: boolean;
   turn: Turn | null;
@@ -98,6 +101,7 @@ const HOLD_MS = 240;
 const DRAG_DISTANCE = 4;
 const HIT_INTERVAL_MS = 40;
 const IDLE_AFTER_MS = 1500;
+const EXPRESSION_HOLD_MS = 2750;
 const MIDDLE_CLICK_COOLDOWN_MS = 350;
 const MIC_START_TIMEOUT_MS = 12_000;
 const TRANSCRIBE_TIMEOUT_MS = 45_000;
@@ -286,11 +290,32 @@ function wakeAvatar(runtime: Session) {
   runtime.avatar.setActive?.(true);
 }
 
+function cancelExpressionReset(runtime: Session): number {
+  clearTimeout(runtime.expressionResetTimer);
+  runtime.expressionResetTimer = undefined;
+  return ++runtime.expressionRevision;
+}
+
+function setPetExpression(runtime: Session, expression: string): number {
+  const revision = cancelExpressionReset(runtime);
+  runtime.avatar.setExpression(expression);
+  return revision;
+}
+
+function holdPetExpression(runtime: Session, revision: number | undefined) {
+  if (!runtime.alive || revision !== runtime.expressionRevision) return;
+  runtime.expressionResetTimer = window.setTimeout(() => {
+    wakeAvatar(runtime);
+    setPetExpression(runtime, "neutral");
+  }, EXPRESSION_HOLD_MS);
+}
+
 function playGreetingIfReady(runtime: Session) {
   if (!runtime.alive || runtime.turn || runtime.clearing || !runtime.greetingWav ||
       !runtime.config?.tts.startupGreeting || !runtime.player.unlocked) return Promise.resolve();
   const wav = runtime.greetingWav;
   runtime.greetingWav = undefined;
+  setPetExpression(runtime, "neutral");
   return runtime.player.playWavBase64(wav);
 }
 
@@ -644,6 +669,7 @@ export function PetPage() {
       bubbleDraft: {},
       uiWrites: Promise.resolve(),
       lastActivity: performance.now(),
+      expressionRevision: 0,
       clearing: false,
       turn: null,
     };
@@ -835,6 +861,11 @@ export function PetPage() {
         if (!runtime.alive || revision !== configRevision) return;
         const previous = runtime.config;
         runtime.config = config;
+        if (previous && (previous.companionMode !== config.companionMode ||
+            (!modeSelected.current && previous.mode !== config.mode))) {
+          const stage = runtime.turn?.stage;
+          setPetExpression(runtime, stage === "starting" || stage === "recording" ? "listening" : "neutral");
+        }
         if (previous && previous.companionMode !== config.companionMode) {
           setReply((current) => current && {
             ...current,
@@ -1069,6 +1100,7 @@ export function PetPage() {
     return () => {
       runtime.alive = false;
       session.current = null;
+      cancelExpressionReset(runtime);
       clearTimeout(timer);
       clearAivisNoticeTimer();
       dialogObserver.disconnect();
@@ -1104,6 +1136,7 @@ export function PetPage() {
     const runtime = session.current;
     if (!runtime?.config || !(runtime.config.petUi.touchInteractionEnabled ?? true)) return;
     wakeAvatar(runtime);
+    const expressionRevision = cancelExpressionReset(runtime);
     // Always trigger visual Live2D reaction animation/expression even while locked.
     runtime.avatar.react?.(kind);
 
@@ -1153,7 +1186,14 @@ export function PetPage() {
         ) {
           return;
         }
-        await runtime.player.playWavBase64(speech.wavBase64);
+        if (expressionRevision === runtime.expressionRevision) {
+          runtime.avatar.setExpression(reaction.expression);
+        }
+        try {
+          await runtime.player.playWavBase64(speech.wavBase64);
+        } finally {
+          holdPetExpression(runtime, expressionRevision);
+        }
       } catch (failure) {
         if (runtime.alive && !runtime.turn && voiceRevision === touchVoiceRevision.current && isTtsStarting(failure)) {
           setVoiceNotice("配音引擎正在启动或预热声线中，请稍候~");
@@ -1200,9 +1240,9 @@ export function PetPage() {
           },
         });
         wakeAvatar(runtime);
-        runtime.avatar.setExpression("happy");
+        const expressionRevision = setPetExpression(runtime, "happy");
         runtime.avatar.playMotion("greet");
-        const turn: Turn = { stage: "playing", mode: openingMode, requestedEnd: null };
+        const turn: Turn = { stage: "playing", mode: openingMode, requestedEnd: null, expressionRevision };
         runtime.turn = turn;
         setStage("playing");
         try {
@@ -1256,6 +1296,7 @@ export function PetPage() {
   }
 
   function endTurn(runtime: Session) {
+    holdPetExpression(runtime, runtime.turn?.expressionRevision);
     runtime.turn = null;
     lastInteractionEndedAt.current = performance.now();
     setStage("idle");
@@ -1307,7 +1348,7 @@ export function PetPage() {
       studyReject: studyCapture?.reject,
     };
     beginTurn(runtime, turn);
-    runtime.avatar.setExpression("listening");
+    setPetExpression(runtime, "listening");
     try {
       await Promise.all([unlock, micStart]);
       if (turn.requestedEnd === "cancel") return;
@@ -1328,7 +1369,7 @@ export function PetPage() {
       } else {
         reportVoiceFailure(failure);
       }
-      runtime.avatar.setExpression("neutral");
+      setPetExpression(runtime, "neutral");
       endTurn(runtime);
     }
   }
@@ -1352,7 +1393,7 @@ export function PetPage() {
           await turn.micStart?.catch(() => undefined);
           await commands.cancelMicRecording().catch(() => undefined);
           turn.studyResolve?.(null);
-          if (isCurrent(runtime, turn)) runtime.avatar.setExpression("neutral");
+          if (isCurrent(runtime, turn)) setPetExpression(runtime, "neutral");
         });
         return;
       }
@@ -1365,7 +1406,7 @@ export function PetPage() {
       if (action === "cancel") {
         await commands.cancelMicRecording();
         turn.studyResolve?.(null);
-        if (isCurrent(runtime, turn)) runtime.avatar.setExpression("neutral");
+        if (isCurrent(runtime, turn)) setPetExpression(runtime, "neutral");
         return;
       }
       const studyModeOption: AsrStudyMode = turn.studyVoiceMode === "jpKana" ? "jpKana" : "none";
@@ -1388,7 +1429,7 @@ export function PetPage() {
       whisperWarmed.current = true;
       const trimmed = asr.text.trim();
       if (turn.studyResolve) {
-        runtime.avatar.setExpression("neutral");
+        setPetExpression(runtime, "neutral");
         turn.studyResolve(trimmed || null);
         return;
       }
@@ -1409,7 +1450,7 @@ export function PetPage() {
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "processing", mode, requestedEnd: null };
     beginTurn(runtime, turn, text);
-    runtime.avatar.setExpression("neutral");
+    setPetExpression(runtime, "neutral");
     setInput("");
     await completeTurn(runtime, turn, async () => {
       await unlock;
@@ -1427,7 +1468,7 @@ export function PetPage() {
     turn.mode = effectiveMode;
     setReply({ effectiveMode, response });
     wakeAvatar(runtime);
-    runtime.avatar.setExpression(response.expression ?? "neutral");
+    turn.expressionRevision = setPetExpression(runtime, response.expression ?? "neutral");
     runtime.avatar.playMotion("greet");
     await playSpeech(runtime, turn, response.speechText, response.expression, {
       expectedRuby: response.ruby,
@@ -1480,11 +1521,11 @@ export function PetPage() {
         setTouchReaction(undefined);
         setScreenReply(response);
         wakeAvatar(runtime);
-        runtime.avatar.setExpression(response.expression ?? "neutral");
+        const expressionRevision = setPetExpression(runtime, response.expression ?? "neutral");
         runtime.avatar.playMotion("greet");
         if (runtime.player.unlocked || await runtime.player.tryStartupUnlock().catch(() => false)) {
           if (!runtime.alive || runtime.turn || autoPeekGenerationRef.current !== gen) return;
-          const playTurn: Turn = { stage: "playing", mode: "screenPeek", requestedEnd: null };
+          const playTurn: Turn = { stage: "playing", mode: "screenPeek", requestedEnd: null, expressionRevision };
           runtime.turn = playTurn;
           setStage("playing");
           try {
@@ -1497,6 +1538,8 @@ export function PetPage() {
           } finally {
             if (isCurrent(runtime, playTurn)) endTurn(runtime);
           }
+        } else {
+          holdPetExpression(runtime, expressionRevision);
         }
       } catch {
         // Silent auto-peek discards background errors.
@@ -1510,6 +1553,7 @@ export function PetPage() {
     autoPeekGenerationRef.current++;
     const turn: Turn = { stage: "processing", mode: "screenPeek", requestedEnd: null };
     runtime.turn = turn;
+    setPetExpression(runtime, "neutral");
     setStage(turn.stage);
     const audioReady = runtime.player.tryStartupUnlock().catch(() => false);
     try {
@@ -1524,7 +1568,7 @@ export function PetPage() {
       setTouchReaction(undefined);
       setScreenReply(response);
       wakeAvatar(runtime);
-      runtime.avatar.setExpression(response.expression ?? "neutral");
+      turn.expressionRevision = setPetExpression(runtime, response.expression ?? "neutral");
       runtime.avatar.playMotion("greet");
       if (runtime.player.unlocked || await audioReady) {
         if (isCurrent(runtime, turn)) {
@@ -1550,8 +1594,8 @@ export function PetPage() {
     if (runtime.turn?.stage === "playing" || runtime.player.playing || touchBusyRef.current) {
       touchVoiceRevision.current++;
       runtime.player.stop();
+      setPetExpression(runtime, "neutral");
       if (runtime.turn?.stage === "playing") {
-        runtime.avatar.setExpression("neutral");
         endTurn(runtime);
       }
       setTouchTtsBusy(false);
@@ -1618,7 +1662,7 @@ export function PetPage() {
     } else {
       beginTurn(runtime, turn);
     }
-    runtime.avatar.setExpression(options?.expression ?? "neutral");
+    turn.expressionRevision = setPetExpression(runtime, options?.expression ?? "neutral");
     try {
       await completeTurn(runtime, turn, async () => {
         await unlock;
@@ -1703,7 +1747,9 @@ export function PetPage() {
       } else {
         reportVoiceFailure(failure, turn.touchReplay);
       }
-      runtime.avatar.setExpression("neutral");
+      if (turn.expressionRevision === undefined || turn.expressionRevision === runtime.expressionRevision) {
+        setPetExpression(runtime, "neutral");
+      }
     } finally {
       if (isCurrent(runtime, turn)) endTurn(runtime);
     }
@@ -1715,7 +1761,7 @@ export function PetPage() {
     runtime.clearing = true;
     runtime.turn = null;
     runtime.player.stop();
-    runtime.avatar.setExpression("neutral");
+    setPetExpression(runtime, "neutral");
     setStage("idle");
     setClearing(true);
     setError("");
@@ -2021,9 +2067,9 @@ export function PetPage() {
     setScreenReply(undefined);
     setTouchReaction(undefined);
     const runtime = session.current;
+    if (runtime) setPetExpression(runtime, "neutral");
     if (runtime?.turn?.stage === "playing") {
       runtime.player.stop();
-      runtime.avatar.setExpression("neutral");
       endTurn(runtime);
     }
     setMode(next);

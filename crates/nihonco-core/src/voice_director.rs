@@ -367,6 +367,40 @@ mod tests {
     }
 
     #[test]
+    fn recommended_expressions_apply_prosody_when_no_style_is_installed() {
+        use crate::llm::prompt::EXPRESSION_TAGS;
+
+        let config = TtsConfig::default();
+        let expected = [
+            ("happy", (0.03, 0.06)),
+            ("excited", (0.05, 0.08)),
+            ("playful", (0.03, 0.06)),
+            ("angry", (0.02, 0.04)),
+            ("sad", (-0.05, -0.08)),
+            ("whisper", (-0.04, -0.05)),
+            ("gentle", (-0.04, -0.05)),
+            ("surprised", (0.05, 0.08)),
+            ("calm", (-0.04, -0.05)),
+        ];
+        assert_eq!(EXPRESSION_TAGS.split('、').count(), expected.len());
+        for (tag, (speed_delta, intonation_delta)) in expected {
+            assert!(EXPRESSION_TAGS.split('、').any(|label| label == tag));
+            let result = resolve(&config, &request(Some(tag)), &[]);
+            assert_eq!(result.speaker_id, config.speaker_id, "{tag}");
+            assert_eq!(
+                result.speed_scale,
+                Some(config.speed_scale + speed_delta),
+                "{tag}"
+            );
+            assert_eq!(
+                result.intonation_scale,
+                Some(config.intonation_scale + intonation_delta),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
     fn leaves_default_style_when_emotion_has_no_installed_match() {
         let config = TtsConfig::default();
         let result = resolve(&config, &request(Some("angry")), &speakers());
