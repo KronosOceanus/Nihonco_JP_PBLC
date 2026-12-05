@@ -178,6 +178,16 @@ fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn auto_memory_extraction_defaults_off_and_round_trips() {
+    assert!(!default_config().auto_extract_memory);
+    assert!(!from_json_str(r#"{"schemaVersion": 2}"#).unwrap().auto_extract_memory);
+    let explicit = from_json_str(r#"{"autoExtractMemory": true}"#).unwrap();
+    assert!(explicit.auto_extract_memory);
+    assert_eq!(serde_json::to_value(explicit).unwrap()["autoExtractMemory"], true);
+}
+
 /// Parses an already-decoded JSON value into a complete, normalized and validated [`AppConfig`].
 pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
     if !value.is_object() {

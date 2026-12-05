@@ -89,6 +89,7 @@ impl PatternDaily {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn submit(
         &mut self,
         store: &dyn StudyStore,
@@ -98,16 +99,22 @@ impl PatternDaily {
         req: &PatternAnswerRequest,
         now: i64,
     ) -> CoreResult<PatternAnswerResult> {
+        let result = Self::generate_answer(store, data, tokenizer, config, req)?;
+        self.apply_answer(store, data, result, now)
+    }
+
+    pub(crate) fn generate_answer(
+        store: &dyn StudyStore,
+        data: &StaticData,
+        tokenizer: &dyn Tokenizer,
+        config: &LlmConfig,
+        req: &PatternAnswerRequest,
+    ) -> CoreResult<PatternAnswerResult> {
         let id = req.pattern_id.trim();
         if id.is_empty() {
             return Err(CoreError::InvalidInput("句型不能为空".into()));
         }
-        let batch = self.ensure(store, data, now)?;
-        let mut entry = all_patterns(store)?
-            .into_iter()
-            .find(|item| item.id == id)
-            .or_else(|| data.pattern_by_id(id).map(fresh))
-            .ok_or_else(|| CoreError::InvalidInput(format!("找不到句型：{id}")))?;
+        let entry = find_pattern(store, data, id)?;
         let sentence = req.user_sentence_jp.trim();
         let local_pass = matches_pattern(&entry, sentence, tokenizer);
         let mut result = PatternAnswerResult {
@@ -140,6 +147,19 @@ impl PatternDaily {
                 }
             }
         }
+        Ok(result)
+    }
+
+    pub(crate) fn apply_answer(
+        &mut self,
+        store: &dyn StudyStore,
+        data: &StaticData,
+        result: PatternAnswerResult,
+        now: i64,
+    ) -> CoreResult<PatternAnswerResult> {
+        let id = result.pattern_id.as_str();
+        let batch = self.ensure(store, data, now)?;
+        let mut entry = find_pattern(store, data, id)?;
         entry.streak = if result.passed {
             entry.streak.saturating_add(1)
         } else {
@@ -154,7 +174,7 @@ impl PatternDaily {
         store.upsert_pattern(&entry)?;
         if let Some(item) = batch.items.iter_mut().find(|item| item.id == id) {
             *item = entry;
-            batch.answered.insert(id.into());
+            batch.answered.insert(result.pattern_id.clone());
         }
         Ok(result)
     }
@@ -250,6 +270,14 @@ fn fresh(source: &crate::data::PatternEntry) -> PatternEntry {
         due_at_ms: 0,
         streak: 0,
     }
+}
+
+fn find_pattern(store: &dyn StudyStore, data: &StaticData, id: &str) -> CoreResult<PatternEntry> {
+    all_patterns(store)?
+        .into_iter()
+        .find(|item| item.id == id)
+        .or_else(|| data.pattern_by_id(id).map(fresh))
+        .ok_or_else(|| CoreError::InvalidInput(format!("找不到句型：{id}")))
 }
 
 fn all_patterns(store: &dyn StudyStore) -> CoreResult<Vec<PatternEntry>> {

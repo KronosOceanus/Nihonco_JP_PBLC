@@ -181,6 +181,8 @@ export type AppConfig_Deserialize = {
 	schemaVersion: number,
 	mode: AppMode,
 	companionMode?: CompanionMode,
+	/**  Allow background extraction of long-term memory from new conversation turns. */
+	autoExtractMemory?: boolean,
 	llm: LlmConfig_Deserialize,
 	tts: TtsConfig_Deserialize,
 	asr: AsrConfig_Deserialize,
@@ -197,6 +199,8 @@ export type AppConfig_Serialize = {
 	schemaVersion: number,
 	mode: AppMode,
 	companionMode: CompanionMode,
+	/**  Allow background extraction of long-term memory from new conversation turns. */
+	autoExtractMemory: boolean,
 	llm: LlmConfig_Serialize,
 	tts: TtsConfig_Serialize,
 	asr: AsrConfig_Serialize,

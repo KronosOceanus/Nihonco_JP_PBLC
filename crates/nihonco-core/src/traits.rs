@@ -54,6 +54,15 @@ pub trait StudyStore: Send + Sync {
     fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()>;
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>>;
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()>;
+    /// Apply extraction changes together or roll them all back. A profile update is
+    /// conditional on its original value still matching; duplicate episodes are ignored.
+    fn commit_memory_extraction(
+        &self,
+        profile: Option<(&MemoryProfile, &MemoryProfile)>,
+        episodes: &[MemoryEpisode],
+    ) -> CoreResult<()>;
+    /// Delete by stable ID and return the deleted summary for extraction race protection.
+    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>>;
     fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>>;
     /// Atomically save a new session or advance the current session's covered turn sequence.
     fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool>;

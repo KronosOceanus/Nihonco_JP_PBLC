@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,10 @@ use crate::jp::{
     lookup::{self, LookupCache},
     reading_assist,
     speech_text::normalize_speech_text,
+};
+pub use crate::llm::memory_extract::{
+    MemoryExtractionKind, MemoryExtractionSnapshot, MemoryExtractionStart, MemoryExtractionUpdate,
+    MemoryWorkStatus,
 };
 pub use crate::llm::session_summary::{
     SessionSummaryKind, SessionSummarySnapshot, SessionSummaryUpdate,
@@ -306,6 +311,46 @@ impl StudyStore for InMemoryStudyStore {
         Ok(())
     }
 
+    fn commit_memory_extraction(
+        &self,
+        profile: Option<(&MemoryProfile, &MemoryProfile)>,
+        episodes: &[MemoryEpisode],
+    ) -> CoreResult<()> {
+        let mut current = self
+            .profile
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut existing = self
+            .episodes
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if let Some((original, next)) = profile {
+            if *current == *original {
+                *current = next.clone();
+            }
+        }
+        for episode in episodes {
+            if !existing.iter().any(|row| {
+                row.id == episode.id
+                    || memory_extract::extracted_episode_id(&row.summary) == episode.id
+            }) {
+                existing.push(episode.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>> {
+        let mut episodes = self
+            .episodes
+            .write()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        Ok(episodes
+            .iter()
+            .position(|episode| episode.id == id)
+            .map(|index| episodes.remove(index).summary))
+    }
+
     fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
         self.chat_session_summary
             .read()
@@ -373,8 +418,20 @@ pub struct CoreService {
     pattern_daily: Mutex<PatternDaily>,
     lookup_cache: RwLock<Option<Arc<dyn LookupCache>>>,
     history: RwLock<ChatHistory>,
-    memory_extraction: Mutex<()>,
-    memory_write: Mutex<()>,
+    memory_extraction: Arc<AtomicBool>,
+    memory_write: Mutex<MemoryWriteState>,
+}
+
+#[derive(Default)]
+struct MemoryWriteState {
+    profile_version: u64,
+    deleted_episode_ids: Arc<HashSet<String>>,
+}
+
+/// Generated example and pending cache entry for a local commit.
+pub struct EnrichWordUpdate {
+    word: LookupResult,
+    cache_write: Option<(Arc<dyn LookupCache>, String, String)>,
 }
 
 impl CoreService {
@@ -385,7 +442,10 @@ impl CoreService {
         tokenizer: Arc<dyn Tokenizer>,
         store: Arc<dyn StudyStore>,
     ) -> Self {
-        let history = ChatHistory::new(store.get_chat_session_summary().unwrap_or_default());
+        let history = ChatHistory::new(
+            store.get_chat_session_summary().unwrap_or_default(),
+            config.auto_extract_memory,
+        );
         Self {
             config: RwLock::new(config),
             tts: RwLock::new(tts),
@@ -397,8 +457,8 @@ impl CoreService {
             pattern_daily: Mutex::new(PatternDaily::default()),
             lookup_cache: RwLock::new(None),
             history: RwLock::new(history),
-            memory_extraction: Mutex::new(()),
-            memory_write: Mutex::new(()),
+            memory_extraction: Arc::new(AtomicBool::new(false)),
+            memory_write: Mutex::new(MemoryWriteState::default()),
         }
     }
 
@@ -482,6 +542,13 @@ impl CoreService {
             .config
             .write()
             .map_err(|e| CoreError::Config(e.to_string()))?;
+        if guard.auto_extract_memory != next.auto_extract_memory {
+            self.history
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .recent_memory_users
+                .set_auto_enabled(next.auto_extract_memory);
+        }
         *guard = next.clone();
         Ok(next)
     }
@@ -731,6 +798,16 @@ impl CoreService {
     }
 
     pub fn run_chat_turn(&self, req: &ChatTurnRequest) -> CoreResult<ChatTurnResponse> {
+        let (response, log) = self.run_chat_turn_with_log(req)?;
+        let _ = self.append_chat_turn_log(&log);
+        Ok(response)
+    }
+
+    /// Model and in-memory recording phase. The returned diagnostic has no conversation text.
+    pub fn run_chat_turn_with_log(
+        &self,
+        req: &ChatTurnRequest,
+    ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
         if !matches!(req.mode, AppMode::Chat | AppMode::Explain) {
             return Err(CoreError::InvalidInput("请选择会話或解説模式".into()));
         }
@@ -756,10 +833,16 @@ impl CoreService {
             ));
         }
         let is_japanese_input = !suspect_chinese && !chinese_audio;
-        let (generation, scene, summary, recent_turns) = {
+        let (generation, scene, summary, recent_turns, auto_epoch) = {
             let history = self.history.read().unwrap_or_else(|err| err.into_inner());
             let (summary, turns) = history.prompt_context();
-            (history.generation, history.scene, summary, turns)
+            (
+                history.generation,
+                history.scene,
+                summary,
+                turns,
+                history.recent_memory_users.auto_permission(),
+            )
         };
         let effective_mode = match cfg.companion_mode {
             CompanionMode::Balanced => req.mode,
@@ -915,10 +998,8 @@ impl CoreService {
         self.history
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .record(generation, user_text, &response, screen_context);
-        // This is a blocking facade. Keep logging best-effort and persist only
-        // diagnostic metadata, not the conversation text or credentials.
-        let _ = self.store.append_log(&LogEntry {
+            .record(generation, user_text, &response, screen_context, auto_epoch);
+        let log = LogEntry {
             id: response.turn_id.clone(),
             level: "info".into(),
             category: "conv".into(),
@@ -930,8 +1011,13 @@ impl CoreService {
             })
             .to_string(),
             created_at_ms: response.created_at_ms,
-        });
-        Ok(response)
+        };
+        Ok((response, log))
+    }
+
+    /// Persist a conversation diagnostic independently of its model request.
+    pub fn append_chat_turn_log(&self, log: &LogEntry) -> CoreResult<()> {
+        self.store.append_log(log)
     }
 
     /// Analyze a screen capture JPEG via a multimodal LLM, returning Japanese commentary and
@@ -1032,16 +1118,33 @@ impl CoreService {
     /// Look up a word and any valid cached or seeded example without accessing the network.
     pub fn lookup_word(&self, query: &str) -> CoreResult<LookupResult> {
         self.lookup_word_impl(query, false)
+            .map(|update| update.word)
     }
 
     /// Generate or refresh a dictionary word's example via the configured LLM.
     /// Call this from a blocking worker. A successful refresh replaces the SQLite cache entry
     /// when a writable lookup cache is installed; failed generations leave it untouched.
     pub fn enrich_word(&self, query: &str) -> CoreResult<LookupResult> {
+        self.apply_word_enrichment(self.generate_word_enrichment(query)?)
+    }
+
+    /// Generate an example on a blocking worker without writing the lookup cache.
+    pub fn generate_word_enrichment(&self, query: &str) -> CoreResult<EnrichWordUpdate> {
         self.lookup_word_impl(query, true)
     }
 
-    fn lookup_word_impl(&self, query: &str, refresh: bool) -> CoreResult<LookupResult> {
+    pub fn apply_word_enrichment(&self, update: EnrichWordUpdate) -> CoreResult<LookupResult> {
+        if let Some((cache, key, payload)) = update.cache_write {
+            cache.put_enrich_cache(
+                &key,
+                &payload,
+                Some(now_ms().saturating_add(crate::llm::enrich::CACHE_TTL_MS)),
+            )?;
+        }
+        Ok(update.word)
+    }
+
+    fn lookup_word_impl(&self, query: &str, refresh: bool) -> CoreResult<EnrichWordUpdate> {
         let tokenizer = self
             .tokenizer
             .read()
@@ -1069,7 +1172,10 @@ impl CoreService {
             now_ms(),
         )?;
         if !refresh {
-            return Ok(word);
+            return Ok(EnrichWordUpdate {
+                word,
+                cache_write: None,
+            });
         }
         if word.gloss_zh.is_empty() {
             return Err(CoreError::NotFound("词表中没有该词的中文释义".into()));
@@ -1078,19 +1184,20 @@ impl CoreService {
         let cfg = self.get_config()?;
         let client = LlmClient::new(&cfg.llm)?;
         let generated = crate::llm::enrich::generate(&client, &word, tokenizer.as_ref())?;
-        if let Some(cache) = cache {
-            cache.put_enrich_cache(
-                &lookup::enrich_cache_key(&word.base_form),
-                &serde_json::to_string(&generated)?,
-                Some(now_ms().saturating_add(crate::llm::enrich::CACHE_TTL_MS)),
-            )?;
-        }
+        let cache_write = match cache {
+            Some(cache) => Some((
+                cache,
+                lookup::enrich_cache_key(&word.base_form),
+                serde_json::to_string(&generated)?,
+            )),
+            None => None,
+        };
         word.examples = vec![lookup::example_with_ruby(
             generated.example,
             generated.example_zh,
             tokenizer.as_ref(),
         )];
-        Ok(word)
+        Ok(EnrichWordUpdate { word, cache_write })
     }
 
     // ---- Study: Vocab & Pattern ----
@@ -1194,53 +1301,138 @@ impl CoreService {
         &self,
         req: &PatternAnswerRequest,
     ) -> CoreResult<PatternAnswerResult> {
-        let mut daily = self
-            .pattern_daily
-            .lock()
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        self.apply_pattern_answer(self.generate_pattern_answer(req)?)
+    }
+
+    /// Grade on a blocking worker. The model call does not hold the batch lock.
+    pub fn generate_pattern_answer(
+        &self,
+        req: &PatternAnswerRequest,
+    ) -> CoreResult<PatternAnswerResult> {
         let data = self.pattern_data()?;
         let tokenizer = self
             .tokenizer
             .read()
             .map_err(|err| CoreError::Tokenizer(err.to_string()))?
             .clone();
-        daily.submit(
+        PatternDaily::generate_answer(
             self.store.as_ref(),
             data.as_ref(),
             tokenizer.as_ref(),
             &self.get_config()?.llm,
             req,
-            now_ms(),
         )
+    }
+
+    /// Apply the graded answer to the latest durable progress in a short write phase.
+    pub fn apply_pattern_answer(
+        &self,
+        result: PatternAnswerResult,
+    ) -> CoreResult<PatternAnswerResult> {
+        let mut daily = self
+            .pattern_daily
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let data = self.pattern_data()?;
+        daily.apply_answer(self.store.as_ref(), data.as_ref(), result, now_ms())
     }
 
     // ---- Memory & Logs ----
 
-    /// Extract from at most six unprocessed conversation user turns. Hosts may invoke this
-    /// blocking operation explicitly or on their own schedule; it never runs on the chat path.
-    pub fn extract_memory_from_recent(&self) -> CoreResult<()> {
-        let _extraction = self
-            .memory_extraction
+    /// Scheduling state and diagnostics. This query does not take a database lock.
+    pub fn memory_work_status(&self) -> CoreResult<MemoryWorkStatus> {
+        let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+        Ok(MemoryWorkStatus {
+            generation: history.generation,
+            prefix_summary_due: history.summary_due(SessionSummaryKind::Prefix),
+            restart_summary_due: history.summary_due(SessionSummaryKind::Restart),
+            auto_extract_epoch: history.recent_memory_users.auto_epoch,
+            auto_extract_pending: history.recent_memory_users.auto_pending(),
+            extraction_in_flight: self.memory_extraction.load(Ordering::Acquire),
+            dropped_memory_turns: history.recent_memory_users.dropped,
+        })
+    }
+
+    /// Reserve a batch for one caller; manual and automatic extraction share this reservation.
+    /// No locks are retained after the snapshot is returned.
+    pub fn snapshot_memory_extraction(
+        &self,
+        kind: MemoryExtractionKind,
+    ) -> CoreResult<MemoryExtractionStart> {
+        use MemoryExtractionStart::{Busy, Empty, Ready};
+        let memory = self
+            .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        let (generation, snapshot) = {
-            let history = self.history.read().unwrap_or_else(|err| err.into_inner());
-            (history.generation, history.recent_memory_users.clone())
+        let config = self
+            .config
+            .read()
+            .map_err(|err| CoreError::Config(err.to_string()))?;
+        let history = self.history.read().unwrap_or_else(|err| err.into_inner());
+        let auto_epoch = if kind == MemoryExtractionKind::Auto {
+            let Some(epoch) = history.recent_memory_users.auto_permission() else {
+                return Ok(Empty);
+            };
+            Some(epoch)
+        } else {
+            None
         };
-        if snapshot.is_empty() {
-            return Ok(());
+        let Some(lease) = memory_extract::ExtractionLease::acquire(&self.memory_extraction) else {
+            return Ok(Busy);
+        };
+        let turns = history.recent_memory_users.snapshot(kind);
+        if turns.is_empty() {
+            return Ok(Empty);
         }
-        let patches = snapshot.extract(self.get_config()?.llm)?;
-        let _write = self
+        let generation = history.generation;
+        drop(history);
+        let llm = config.llm.clone();
+        drop(config);
+        Ok(Ready(MemoryExtractionSnapshot {
+            lease,
+            generation,
+            auto_epoch,
+            profile_version: memory.profile_version,
+            profile: self.store.get_memory_profile()?,
+            config: Box::new(llm),
+            turns,
+            deleted_episode_ids: Arc::clone(&memory.deleted_episode_ids),
+        }))
+    }
+
+    /// Commit only while the snapshot's permissions and conversation still match. If the
+    /// profile changed, skip its stale patches while still accepting unrelated episodes.
+    pub fn apply_memory_extraction(&self, update: MemoryExtractionUpdate) -> CoreResult<bool> {
+        let memory = self
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
-        // Clearing during the request invalidates the result. Hold the lock only across
-        // local persistence so clear cannot race the check; never hold it across HTTP.
-        if history.generation == generation {
-            memory_extract::apply(self.store.as_ref(), patches, now_ms())?;
-            history.recent_memory_users.consume(&snapshot);
+        if !update.lease.belongs_to(&self.memory_extraction)
+            || update.generation != history.generation
+            || (update.auto_epoch.is_some()
+                && update.auto_epoch != history.recent_memory_users.auto_permission())
+        {
+            return Ok(false);
+        }
+        let profile = (update.profile_version == memory.profile_version).then_some(&update.profile);
+        memory_extract::apply(
+            self.store.as_ref(),
+            profile,
+            &memory.deleted_episode_ids,
+            update.patches,
+            now_ms(),
+        )?;
+        history.recent_memory_users.consume(&update.turn_ids);
+        Ok(true)
+    }
+
+    /// Blocking facade for manual callers that do not use a host-wide database lock.
+    pub fn extract_memory_from_recent(&self) -> CoreResult<()> {
+        if let MemoryExtractionStart::Ready(snapshot) =
+            self.snapshot_memory_extraction(MemoryExtractionKind::Manual)?
+        {
+            self.apply_memory_extraction(snapshot.generate()?)?;
         }
         Ok(())
     }
@@ -1250,11 +1442,27 @@ impl CoreService {
     }
 
     pub fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()> {
-        let _write = self
+        let mut memory = self
             .memory_write
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        self.store.save_memory_profile(profile)
+        self.store.save_memory_profile(profile)?;
+        memory.profile_version = memory.profile_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Delete an existing episode and keep its extraction identity blocked for this run.
+    pub fn delete_memory_episode(&self, id: &str) -> CoreResult<bool> {
+        let mut memory = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let Some(summary) = self.store.delete_memory_episode(id)? else {
+            return Ok(false);
+        };
+        let deleted = Arc::make_mut(&mut memory.deleted_episode_ids);
+        deleted.insert(memory_extract::extracted_episode_id(&summary));
+        Ok(true)
     }
 
     pub fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
@@ -1299,7 +1507,13 @@ impl CoreService {
             .vocab_daily
             .lock()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        crate::storage::v1_import::import_v1_data(self.store.as_ref(), req)
+        let mut memory = self
+            .memory_write
+            .lock()
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let imported = crate::storage::v1_import::import_v1_data(self.store.as_ref(), req)?;
+        memory.profile_version = memory.profile_version.wrapping_add(1);
+        Ok(imported)
     }
 }
 
@@ -1499,10 +1713,15 @@ mod tests {
         svc.history
             .write()
             .unwrap()
-            .record(generation, "古い会話", &response, false);
+            .record(generation, "古い会話", &response, false, None);
         let history = svc.history.read().unwrap();
         assert!(history.prompt_context().1.is_empty());
-        assert!(history.recent_memory_users.is_empty());
+        assert!(
+            history
+                .recent_memory_users
+                .snapshot(MemoryExtractionKind::Manual)
+                .is_empty()
+        );
     }
 
     #[test]

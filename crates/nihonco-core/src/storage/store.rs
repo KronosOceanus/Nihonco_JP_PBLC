@@ -5,20 +5,22 @@
 //! a busy timeout absorbs short write-lock contention. Multi-connection tests cover the
 //! cross-connection visibility guarantees.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::types::Type;
-use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::de::DeserializeOwned;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::dto::{
     ChatSessionSummary, LogEntry, MemoryEpisode, MemoryProfile, PatternEntry, VocabSkill,
     WordProgress, WordStage,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::llm::memory_extract::extracted_episode_id;
 use crate::traits::StudyStore;
 
 use super::schema::{latest_schema_version, migrate};
@@ -510,22 +512,7 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn save_memory_profile(&self, profile: &MemoryProfile) -> CoreResult<()> {
-        let interests_json = encode_json(&profile.interests)?;
-        let notes_json = encode_json(&profile.notes)?;
-        self.with_conn(|conn| {
-            conn.execute(
-                UPSERT_MEMORY_PROFILE_SQL,
-                params![
-                    profile.user_name.as_deref(),
-                    profile.jlpt_target.as_deref(),
-                    interests_json.as_str(),
-                    notes_json.as_str(),
-                    profile.updated_at_ms
-                ],
-            )
-            .map_err(storage_err)?;
-            Ok(())
-        })
+        self.with_conn(|conn| write_memory_profile(conn, profile))
     }
 
     fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
@@ -563,6 +550,70 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
+    fn commit_memory_extraction(
+        &self,
+        profile: Option<(&MemoryProfile, &MemoryProfile)>,
+        episodes: &[MemoryEpisode],
+    ) -> CoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        if let Some((original, next)) = profile {
+            let current = tx
+                .query_row(GET_MEMORY_PROFILE_SQL, [], row_to_memory_profile)
+                .optional()
+                .map_err(storage_err)?
+                .unwrap_or_else(empty_memory_profile);
+            if current == *original {
+                write_memory_profile(&tx, next)?;
+            }
+        }
+        if !episodes.is_empty() {
+            // Extracted rows use the canonical ID. Legacy rows may use a different ID,
+            // so compare their canonical summaries as well.
+            let mut legacy = tx
+                .prepare("SELECT summary FROM memory_episodes WHERE id NOT GLOB 'extract-*'")
+                .map_err(storage_err)?;
+            let mut rows = legacy.query([]).map_err(storage_err)?;
+            let mut pending: HashSet<_> =
+                episodes.iter().map(|episode| episode.id.as_str()).collect();
+            while !pending.is_empty() {
+                let Some(row) = rows.next().map_err(storage_err)? else {
+                    break;
+                };
+                let summary: String = row.get(0).map_err(storage_err)?;
+                pending.remove(extracted_episode_id(&summary).as_str());
+            }
+            let mut insert = tx
+                .prepare(INSERT_EXTRACTED_EPISODE_SQL)
+                .map_err(storage_err)?;
+            for episode in episodes.iter().filter(|episode| pending.remove(episode.id.as_str())) {
+                insert
+                    .execute(params![
+                        episode.id,
+                        episode.summary,
+                        encode_json(&episode.tags)?,
+                        episode.created_at_ms
+                    ])
+                    .map_err(storage_err)?;
+            }
+        }
+        tx.commit().map_err(storage_err)
+    }
+
+    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "DELETE FROM memory_episodes WHERE id = ?1 RETURNING summary",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err)
+        })
+    }
+
     fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
         self.with_conn(|conn| {
             conn.query_row(GET_CHAT_SESSION_SUMMARY_SQL, [], |row| {
@@ -582,8 +633,9 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool> {
-        let covered_turn_seq = i64::try_from(summary.covered_turn_seq)
-            .map_err(|_| CoreError::Storage("chat session summary sequence is out of range".into()))?;
+        let covered_turn_seq = i64::try_from(summary.covered_turn_seq).map_err(|_| {
+            CoreError::Storage("chat session summary sequence is out of range".into())
+        })?;
         self.with_conn(|conn| {
             // A single statement checks the existing row and replaces it atomically.
             let changed = conn
@@ -814,6 +866,12 @@ LIMIT ?1
 const INSERT_EPISODE_SQL: &str = r#"
 INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
 VALUES (?1, ?2, ?3, ?4)
+"#;
+
+const INSERT_EXTRACTED_EPISODE_SQL: &str = r#"
+INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
+VALUES (?1, ?2, ?3, ?4)
+ON CONFLICT(id) DO NOTHING
 "#;
 
 // Imported episodes are snapshots; normal episode appends still reject duplicate IDs.
@@ -1055,6 +1113,21 @@ fn stage_from_str(raw: &str) -> CoreResult<WordStage> {
             "unknown word stage {other:?} (expected new/learning/review/mastered)"
         ))),
     }
+}
+
+fn write_memory_profile(conn: &Connection, profile: &MemoryProfile) -> CoreResult<()> {
+    conn.execute(
+        UPSERT_MEMORY_PROFILE_SQL,
+        params![
+            profile.user_name.as_deref(),
+            profile.jlpt_target.as_deref(),
+            encode_json(&profile.interests)?,
+            encode_json(&profile.notes)?,
+            profile.updated_at_ms
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
 }
 
 fn empty_memory_profile() -> MemoryProfile {

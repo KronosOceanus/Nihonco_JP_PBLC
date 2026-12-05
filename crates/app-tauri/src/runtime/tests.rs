@@ -42,6 +42,7 @@ fn app_state(dir: &Path) -> AppState {
         store,
         mic: Arc::new(NativeMicRecorder::new(cfg.mic)),
         mic_warming_up: Arc::new(AtomicBool::new(false)),
+        memory_scheduler: Arc::default(),
         database_writes: RwLock::new(()),
         config_path: dir.join("config.json"),
         config_write: Mutex::new(()),
@@ -223,6 +224,65 @@ fn backup_checkpoints_and_copies_config_and_study_progress() {
     fs::create_dir(&state.config_path).unwrap();
     assert!(state.export_data_backup(&dest).is_err());
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+}
+
+#[test]
+fn backup_completes_while_memory_model_is_still_waiting() {
+    fn reply(mut stream: TcpStream, text: &str) {
+        let body = serde_json::json!({"choices": [{"message": {"content": text}}]});
+        let body = body.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let (listener, url) = local_http();
+    let (arrived, started) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let model = thread::spawn(move || {
+        let (chat, _) = read_request(&listener);
+        reply(chat, r#"{"reply_ja":"そうですね。","reply_zh":"是啊。"}"#);
+        let (memory, _) = read_request(&listener);
+        arrived.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        reply(memory, r#"{"patches":[]}"#);
+    });
+    let mut cfg = state.core.get_config().unwrap();
+    cfg.llm.base_url = url;
+    cfg.llm.api_key = "local-test-key".into();
+    state.core.update_config(cfg).unwrap();
+    state
+        .core
+        .run_chat_turn(&nihonco_core::dto::ChatTurnRequest {
+            mode: nihonco_core::dto::AppMode::Chat,
+            user_text: "周末去了京都。".into(),
+            audio_duration_ms: None,
+        })
+        .unwrap();
+    use nihonco_core::{MemoryExtractionKind, MemoryExtractionStart};
+    let MemoryExtractionStart::Ready(snapshot) = state
+        .core
+        .snapshot_memory_extraction(MemoryExtractionKind::Manual)
+        .unwrap()
+    else {
+        panic!("expected a memory batch");
+    };
+    let network = thread::spawn(move || snapshot.generate().unwrap());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let backup = state.export_data_backup(&dir.0.join("backup")).unwrap();
+    assert!(backup.join("nihonco.db").is_file());
+    assert!(!network.is_finished());
+    release.send(()).unwrap();
+    let update = network.join().unwrap();
+    assert!(state
+        .with_database_write(|| state.core.apply_memory_extraction(update))
+        .unwrap());
+    model.join().unwrap();
 }
 
 fn local_http() -> (TcpListener, String) {
@@ -858,4 +918,27 @@ fn pet_ui_and_companion_mode_scopes_isolate_and_persist() {
     assert!(on_disk.pet_ui.menu.collapsed);
     assert_eq!(on_disk.pet_ui.bubble.font_size_px, 18);
     assert!(!on_disk.pet_ui.bubble.allow_text_select);
+}
+
+#[test]
+fn memory_scope_updates_and_persists_only_the_auto_extract_flag() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut original = state.core.get_config().unwrap();
+    original.llm.model = "existing-model".into();
+    original.tts.startup_greeting = !original.tts.startup_greeting;
+    original.pet_ui.menu.collapsed = !original.pet_ui.menu.collapsed;
+    original.companion_mode = nihonco_core::dto::CompanionMode::ChatOnly;
+    let mut expected = state.update_config(original, None).unwrap();
+    assert!(!expected.auto_extract_memory);
+    expected.auto_extract_memory = true;
+    let patch = AppConfig {
+        auto_extract_memory: true,
+        ..Default::default()
+    };
+    let saved = state.update_config(patch, Some("memory")).unwrap();
+    let expected = serde_json::to_value(expected).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), expected);
+    let on_disk = config::load(&state.config_path).unwrap();
+    assert_eq!(serde_json::to_value(on_disk).unwrap(), expected);
 }

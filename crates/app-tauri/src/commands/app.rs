@@ -59,7 +59,7 @@ pub async fn update_config(
         };
         if matches!(scope.as_deref(), None | Some("companionMode" | "petUi")) {
             window::notify_pet_ui_config(&app).map_err(window_error)?;
-        } else if scope.as_deref() != Some("shortcuts") {
+        } else if !matches!(scope.as_deref(), Some("shortcuts" | "memory")) {
             app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
                 .map_err(window_error)?;
         }

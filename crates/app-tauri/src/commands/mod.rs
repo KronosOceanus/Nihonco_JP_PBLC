@@ -18,7 +18,8 @@ use tauri::{async_runtime::spawn_blocking, AppHandle, Manager};
 
 use crate::AppState;
 
-async fn database_worker<T: Send + 'static>(
+/// Run a short database mutation under the backup guard. Model calls belong before this phase.
+pub(crate) async fn database_worker<T: Send + 'static>(
     app: AppHandle,
     work: impl FnOnce(&AppState) -> CoreResult<T> + Send + 'static,
 ) -> Result<T, ApiError> {

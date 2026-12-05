@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub mode: AppMode,
     #[serde(default)]
     pub companion_mode: CompanionMode,
+    /// Allow background extraction of long-term memory from new conversation turns.
+    #[serde(default)]
+    pub auto_extract_memory: bool,
     pub llm: LlmConfig,
     pub tts: TtsConfig,
     pub asr: AsrConfig,
@@ -74,6 +77,7 @@ impl Default for AppConfig {
             schema_version: crate::config::CONFIG_SCHEMA_VERSION,
             mode: AppMode::Chat,
             companion_mode: CompanionMode::default(),
+            auto_extract_memory: false,
             llm: LlmConfig::default(),
             tts: TtsConfig::default(),
             asr: AsrConfig::default(),
@@ -1453,7 +1457,7 @@ pub struct PatternAnswerResult {
 // Memory & Persona
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryProfile {

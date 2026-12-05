@@ -3,6 +3,7 @@
 mod aivis_runtime;
 pub mod commands;
 mod live2d;
+mod memory_scheduler;
 mod runtime;
 mod screen_peek;
 mod shortcuts;
@@ -170,14 +171,30 @@ pub fn run() {
             app.state::<AppState>()
                 .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;
+            app.state::<AppState>()
+                .memory_scheduler
+                .start(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building Nihonco V2 Tauri application")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                app.state::<AppState>().aivis.shutdown();
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { .. } => {
+                app.state::<AppState>().memory_scheduler.shutdown();
             }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == "pet" => {
+                app.state::<AppState>().memory_scheduler.shutdown();
+            }
+            tauri::RunEvent::Exit => {
+                let state = app.state::<AppState>();
+                state.memory_scheduler.shutdown();
+                state.aivis.shutdown();
+            }
+            _ => {}
         });
 }
 

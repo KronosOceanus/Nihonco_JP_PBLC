@@ -4,7 +4,7 @@ use nihonco_core::dto::{
 };
 use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use super::database_worker;
 use super::dto::{ScenePresetDto, ScenePresets};
@@ -16,7 +16,19 @@ pub async fn run_chat_turn(
     app: AppHandle,
     req: ChatTurnRequest,
 ) -> Result<ChatTurnResponse, ApiError> {
-    database_worker(app, move |state| state.core.run_chat_turn(&req)).await
+    let state = app.state::<AppState>();
+    let active = state.memory_scheduler.foreground_chat();
+    let core = state.core.clone();
+    let (response, log) = chat_worker(move || {
+        let _active = active;
+        core.run_chat_turn_with_log(&req)
+    })
+    .await?;
+    // Diagnostics are best-effort and must stay off the chat response path.
+    tauri::async_runtime::spawn(async move {
+        let _ = database_worker(app, move |state| state.core.append_chat_turn_log(&log)).await;
+    });
+    Ok(response)
 }
 
 #[tauri::command]
@@ -32,7 +44,9 @@ pub async fn lookup_word(
 #[tauri::command]
 #[specta::specta]
 pub async fn enrich_word(app: AppHandle, query: String) -> Result<LookupResult, ApiError> {
-    database_worker(app, move |state| state.core.enrich_word(&query)).await
+    let core = app.state::<AppState>().core.clone();
+    let update = chat_worker(move || core.generate_word_enrichment(&query)).await?;
+    database_worker(app, move |state| state.core.apply_word_enrichment(update)).await
 }
 
 #[tauri::command]
@@ -102,7 +116,12 @@ pub async fn list_provider_models(
 #[tauri::command]
 #[specta::specta]
 pub async fn clear_chat_history(app: AppHandle) -> Result<(), ApiError> {
-    database_worker(app, |state| state.core.clear_chat_history()).await
+    database_worker(app, |state| {
+        state.core.clear_chat_history()?;
+        state.memory_scheduler.notify();
+        Ok(())
+    })
+    .await
 }
 
 async fn chat_worker<T: Send + 'static>(

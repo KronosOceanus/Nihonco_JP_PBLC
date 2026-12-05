@@ -644,6 +644,7 @@ fn compute_bubble_physical_position(
 }
 
 pub fn quit(app: &AppHandle) {
+    app.state::<AppState>().memory_scheduler.shutdown();
     if let Err(err) = (|| -> tauri::Result<()> {
         let pet = get_window(app, "pet")?;
         app.state::<GeometryWriter>().flush(&pet)?;

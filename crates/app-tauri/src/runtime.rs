@@ -31,6 +31,7 @@ use tauri::{App, AppHandle, Emitter, Manager};
 use crate::aivis_runtime::{self, AivisRuntime};
 use crate::commands::dto::{CacheClearSummaryDto, WordbookPageDto};
 use crate::live2d::Live2dLibrary;
+use crate::memory_scheduler::MemoryScheduler;
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,7 @@ pub struct AppState {
     pub(crate) mic_warming_up: Arc<AtomicBool>,
     pub(crate) screen_peek: crate::screen_peek::ScreenPeekState,
     pub(crate) aivis: Arc<AivisRuntime>,
+    pub(crate) memory_scheduler: Arc<MemoryScheduler>,
     database_writes: RwLock<()>,
     config_path: PathBuf,
     config_write: Mutex<()>,
@@ -150,6 +152,7 @@ impl AppState {
             aivis,
             core: Arc::new(core),
             store,
+            memory_scheduler: Arc::default(),
             database_writes: RwLock::new(()),
             config_path,
             config_write: Mutex::new(()),
@@ -1106,6 +1109,10 @@ impl AppState {
                 current.companion_mode = next.companion_mode;
                 Ok(())
             }
+            Some("memory") => {
+                current.auto_extract_memory = next.auto_extract_memory;
+                Ok(())
+            }
             Some("petUi") => {
                 current.pet_ui = next.pet_ui;
                 Ok(())
@@ -1163,6 +1170,9 @@ impl AppState {
             tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config(next)?;
+        if current.auto_extract_memory != config.auto_extract_memory {
+            self.memory_scheduler.notify();
+        }
         if let Some(engine) = tts {
             self.core.set_tts_engine(engine)?;
         }

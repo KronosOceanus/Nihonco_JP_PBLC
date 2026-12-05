@@ -101,7 +101,7 @@ pub(crate) struct ChatHistory {
 }
 
 impl ChatHistory {
-    pub(crate) fn new(persisted: Option<ChatSessionSummary>) -> Self {
+    pub(crate) fn new(persisted: Option<ChatSessionSummary>, auto_extract_memory: bool) -> Self {
         let persisted = persisted
             .filter(|row| {
                 !row.session_id.trim().is_empty()
@@ -118,7 +118,7 @@ impl ChatHistory {
         Self {
             scene: None,
             generation: 0,
-            recent_memory_users: RecentUsers::default(),
+            recent_memory_users: RecentUsers::new(auto_extract_memory),
             turns: VecDeque::new(),
             session_id,
             next_seq: covered(&persisted) + 1,
@@ -146,11 +146,13 @@ impl ChatHistory {
         user: &str,
         response: &ChatTurnResponse,
         screen_context: bool,
+        auto_epoch: Option<u64>,
     ) {
         if self.generation != generation {
             return;
         }
-        self.recent_memory_users.push(&response.turn_id, user);
+        self.recent_memory_users
+            .push(&response.turn_id, user, auto_epoch);
         self.push_turn(
             TurnSource::Chat,
             user,
@@ -234,6 +236,47 @@ impl ChatHistory {
         (summary, turns)
     }
 
+    fn summary_turns(&self, after: u64) -> impl Iterator<Item = &HistoryTurn> {
+        self.turns.iter().filter(move |turn| {
+            turn.source == TurnSource::Chat
+                && turn.session_id == self.session_id
+                && turn.seq > after
+        })
+    }
+
+    fn prefix_turn_count(&self) -> usize {
+        let after = covered(&self.active_summary);
+        let count = self.summary_turns(after).count();
+        if count <= RECENT_TURNS {
+            return 0;
+        }
+        if count >= HISTORY_TURNS {
+            return count - RECENT_TURNS;
+        }
+        let history_chars = self.active_context().map_or(0, |text| text.chars().count())
+            + self
+                .turns
+                .iter()
+                .filter(|turn| turn.source == TurnSource::ScreenPeek || turn.seq > after)
+                .map(HistoryTurn::prompt_size)
+                .sum::<usize>();
+        if history_chars > HISTORY_CHARS {
+            count - RECENT_TURNS
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn summary_due(&self, kind: SessionSummaryKind) -> bool {
+        match kind {
+            SessionSummaryKind::Prefix => self.prefix_turn_count() != 0,
+            SessionSummaryKind::Restart => self
+                .summary_turns(covered(&self.persisted_summary))
+                .next()
+                .is_some(),
+        }
+    }
+
     pub(crate) fn snapshot(&self, kind: SessionSummaryKind) -> Option<SessionSummarySnapshot> {
         let previous = match kind {
             SessionSummaryKind::Prefix => &self.active_summary,
@@ -242,30 +285,14 @@ impl ChatHistory {
         // Each cursor advances strictly within one generation, so its coverage also
         // serves as its version. Restart-only saves cannot invalidate the active cursor.
         let summary_version = covered(previous);
-        let mut turns: Vec<_> = self
-            .turns
-            .iter()
-            .filter(|turn| {
-                turn.source == TurnSource::Chat
-                    && turn.session_id == self.session_id
-                    && turn.seq > summary_version
-            })
-            .collect();
-        if kind == SessionSummaryKind::Prefix {
-            let history_chars = self.active_context().map_or(0, |text| text.chars().count())
-                + self
-                    .turns
-                    .iter()
-                    .filter(|turn| {
-                        turn.source == TurnSource::ScreenPeek || turn.seq > summary_version
-                    })
-                    .map(HistoryTurn::prompt_size)
-                    .sum::<usize>();
-            if turns.len() < HISTORY_TURNS && history_chars <= HISTORY_CHARS {
-                return None;
-            }
-            turns.truncate(turns.len().saturating_sub(RECENT_TURNS));
-        }
+        let max_turns = match kind {
+            SessionSummaryKind::Prefix => self.prefix_turn_count(),
+            SessionSummaryKind::Restart => usize::MAX,
+        };
+        let turns = self
+            .summary_turns(summary_version)
+            .take(max_turns)
+            .collect::<Vec<_>>();
         let covered_turn_seq = turns.last()?.seq;
         let turns = turns
             .into_iter()
@@ -415,6 +442,10 @@ pub struct SessionSummaryUpdate {
 }
 
 impl SessionSummarySnapshot {
+    pub fn batch_size(&self) -> usize {
+        self.turns.len()
+    }
+
     /// Call on a blocking worker without holding a conversation or database lock.
     pub fn generate(self, mut config: LlmConfig) -> CoreResult<SessionSummaryUpdate> {
         #[derive(Deserialize)]

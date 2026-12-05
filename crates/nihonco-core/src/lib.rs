@@ -21,4 +21,8 @@ pub mod voice_director;
 mod test_support;
 
 pub use error::{ApiError, CoreError, CoreResult};
-pub use service::CoreService;
+pub use service::{
+    CoreService, EnrichWordUpdate, MemoryExtractionKind, MemoryExtractionSnapshot,
+    MemoryExtractionStart, MemoryExtractionUpdate, MemoryWorkStatus, SessionSummaryKind,
+    SessionSummarySnapshot, SessionSummaryUpdate,
+};

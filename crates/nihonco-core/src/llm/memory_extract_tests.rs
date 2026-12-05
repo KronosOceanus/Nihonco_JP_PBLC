@@ -2,10 +2,15 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::service::MockTokenizer;
+use crate::{MemoryExtractionKind, MemoryExtractionSnapshot, MemoryExtractionStart};
 
 fn service(base: String) -> (Arc<CoreService>, Arc<SqliteStudyStore>) {
     let store = Arc::new(SqliteStudyStore::open_in_memory().unwrap());
-    let core = CoreService::new(
+    (service_with_store(base, store.clone()), store)
+}
+
+fn service_with_store(base: String, store: Arc<SqliteStudyStore>) -> Arc<CoreService> {
+    Arc::new(CoreService::new(
         AppConfig {
             llm: config(base),
             ..Default::default()
@@ -13,9 +18,8 @@ fn service(base: String) -> (Arc<CoreService>, Arc<SqliteStudyStore>) {
         Arc::new(MockTtsEngine),
         Arc::new(MockAsrEngine),
         Arc::new(MockTokenizer),
-        store.clone(),
-    );
-    (Arc::new(core), store)
+        store,
+    ))
 }
 
 fn chat(core: &CoreService, mode: AppMode, text: &str) {
@@ -302,4 +306,326 @@ fn clearing_history_discards_inflight_extraction() {
     server.join().unwrap();
     assert!(store.get_memory_profile().unwrap().notes.is_empty());
     core.extract_memory_from_recent().unwrap();
+}
+
+fn set_auto(core: &CoreService, enabled: bool) {
+    let mut config = core.get_config().unwrap();
+    config.auto_extract_memory = enabled;
+    core.update_config(config).unwrap();
+}
+
+fn start(core: &CoreService, kind: MemoryExtractionKind) -> MemoryExtractionSnapshot {
+    match core.snapshot_memory_extraction(kind).unwrap() {
+        MemoryExtractionStart::Ready(snapshot) => snapshot,
+        MemoryExtractionStart::Empty => panic!("extraction queue is empty"),
+        MemoryExtractionStart::Busy => panic!("extraction is already running"),
+    }
+}
+
+/// Reserve an extraction using a dedicated endpoint. Subsequent foreground calls go to the
+/// original endpoint, so the test can keep the extraction blocked until all chat calls finish.
+fn gated_extraction(
+    core: &CoreService,
+    kind: MemoryExtractionKind,
+    reply: Reply,
+) -> (
+    MemoryExtractionSnapshot,
+    mpsc::Receiver<Value>,
+    mpsc::Sender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let (_, request) = read_request(&mut stream);
+        seen_tx.send(extracted_input(&request)).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        write!(stream, "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.status, reply.body.len(), reply.body).unwrap();
+    });
+    let original = core.get_config().unwrap();
+    let mut extraction = original.clone();
+    extraction.llm = config(base);
+    core.update_config(extraction).unwrap();
+    let snapshot = start(core, kind);
+    core.update_config(original).unwrap();
+    (snapshot, seen_rx, release_tx, server)
+}
+
+#[test]
+fn case_04_blocked_auto_extraction_preserves_chat_and_bounded_fifo() {
+    let chat_reply = || Reply::completion("返事だけの診断用マーカー。 ");
+    let count = 27;
+    let mut replies = (0..count).map(|_| chat_reply()).collect::<Vec<_>>();
+    replies.extend((0..4).map(|_| Reply::completion(r#"{"patches":[]}"#)));
+    let (base, server) = mock_http(replies);
+    let (core, store) = service(base);
+    set_auto(&core, true);
+    let users = (0..count)
+        .map(|n| format!("原文マーカー {n}"))
+        .collect::<Vec<_>>();
+    for user in &users[..6] {
+        chat(&core, AppMode::Chat, user);
+    }
+    let (snapshot, seen, release, extraction_server) = gated_extraction(
+        &core,
+        MemoryExtractionKind::Auto,
+        Reply::completion(r#"{"patches":[]}"#),
+    );
+    assert_eq!(snapshot.batch_size(), 6);
+    let pending = thread::spawn(move || snapshot.generate());
+    assert_eq!(
+        seen.recv_timeout(Duration::from_secs(4)).unwrap(),
+        json!(users[..6])
+    );
+    for user in &users[6..] {
+        chat(&core, AppMode::Chat, user);
+    }
+    assert!(matches!(
+        core.snapshot_memory_extraction(MemoryExtractionKind::Manual)
+            .unwrap(),
+        MemoryExtractionStart::Busy
+    ));
+    core.extract_memory_from_recent().unwrap();
+    let state = core.memory_work_status().unwrap();
+    assert!(state.extraction_in_flight);
+    assert!(state.prefix_summary_due && state.restart_summary_due);
+    assert_eq!(state.auto_extract_pending, 24);
+    assert_eq!(state.dropped_memory_turns, 3);
+    store.checkpoint().unwrap();
+    release.send(()).unwrap();
+    assert!(
+        core.apply_memory_extraction(pending.join().unwrap().unwrap())
+            .unwrap()
+    );
+    extraction_server.join().unwrap();
+    assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 21);
+    for _ in 0..4 {
+        let snapshot = start(&core, MemoryExtractionKind::Auto);
+        assert!(
+            core.apply_memory_extraction(snapshot.generate().unwrap())
+                .unwrap()
+        );
+    }
+    assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 0);
+    let requests = server.join().unwrap();
+    let tail = requests[count..]
+        .iter()
+        .flat_map(|(_, request)| extracted_input(request).as_array().unwrap().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(json!(tail), json!(users[6..]));
+    for log in core.list_recent_logs(50).unwrap() {
+        assert!(!log.message.contains("マーカー"));
+        assert!(!log.message.contains("mock-key"));
+    }
+}
+
+#[test]
+fn case_04_storage_failure_rolls_back_and_retries_same_turns() {
+    let (base, server) = mock_http(vec![
+        Reply::completion("そうだね。"),
+        patches_one(),
+        patches_one(),
+    ]);
+    let dir = TempDir::new("extract-atomic");
+    let path = dir.path().join("nihonco.db");
+    let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
+    let core = service_with_store(base, store);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_episode BEFORE INSERT ON memory_episodes BEGIN SELECT RAISE(ABORT, 'test storage failure'); END;").unwrap();
+    set_auto(&core, true);
+    chat(&core, AppMode::Chat, "映画について話した。");
+    let candidate = start(&core, MemoryExtractionKind::Auto).generate().unwrap();
+    assert!(core.apply_memory_extraction(candidate).is_err());
+    assert!(core.get_memory_profile().unwrap().interests.is_empty());
+    assert!(core.list_memory_episodes(10).unwrap().is_empty());
+    let state = core.memory_work_status().unwrap();
+    assert_eq!(state.auto_extract_pending, 1);
+    assert!(!state.extraction_in_flight);
+    db.execute_batch("DROP TRIGGER deny_episode;").unwrap();
+    let candidate = start(&core, MemoryExtractionKind::Auto).generate().unwrap();
+    assert!(core.apply_memory_extraction(candidate).unwrap());
+    assert_eq!(core.get_memory_profile().unwrap().interests, ["映画"]);
+    assert_eq!(core.list_memory_episodes(10).unwrap().len(), 1);
+    assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 0);
+    let requests = server.join().unwrap();
+    assert_eq!(
+        extracted_input(&requests[1].1),
+        extracted_input(&requests[2].1)
+    );
+}
+
+#[test]
+fn case_05_mixed_batch_only_accepts_the_explicit_n2_goal() {
+    let patches = json!({"patches": [
+        {"source_index":0,"op":"update","type":"profile","key":"level","value":"N3","confidence":0.99},
+        {"source_index":2,"op":"add","type":"episode","data":{"summary":"认真学习词汇"},"confidence":0.99},
+        {"source_index":2,"op":"add","type":"profile","key":"notes","value":"喜欢积累词汇","confidence":0.99},
+        {"source_index":2,"op":"add","type":"profile","key":"nickname","value":"小词","confidence":0.99},
+        {"source_index":1,"op":"update","type":"profile","key":"level","value":"N2","confidence":0.99}
+    ]});
+    let users = ["我过了 N3", "我过了 N3，目标是 N2", "今天背了 20 个词"];
+    let mut replies = users
+        .iter()
+        .map(|_| Reply::completion("そうだね。"))
+        .collect::<Vec<_>>();
+    replies.push(Reply::completion(&patches.to_string()));
+    let (base, server) = mock_http(replies);
+    let (core, _) = service(base);
+    set_auto(&core, true);
+    for user in users {
+        chat(&core, AppMode::Chat, user);
+    }
+    assert!(
+        core.apply_memory_extraction(start(&core, MemoryExtractionKind::Auto).generate().unwrap())
+            .unwrap()
+    );
+    let profile = core.get_memory_profile().unwrap();
+    assert_eq!(profile.jlpt_target.as_deref(), Some("N2"));
+    assert!(profile.notes.is_empty());
+    assert!(profile.user_name.is_none());
+    assert!(core.list_memory_episodes(10).unwrap().is_empty());
+    assert_eq!(extracted_input(&server.join().unwrap()[3].1), json!(users));
+}
+
+#[test]
+fn case_07_default_off_manual_works_and_enabling_skips_disabled_turns() {
+    let chat_reply = || Reply::completion("そうだね。");
+    let (base, server) = mock_http(vec![
+        chat_reply(),
+        chat_reply(),
+        patches_two(),
+        chat_reply(),
+        chat_reply(),
+        patches_one(),
+    ]);
+    let (core, _) = service(base);
+    assert!(!core.get_config().unwrap().auto_extract_memory);
+    chat(&core, AppMode::Chat, "旧発言１");
+    chat(&core, AppMode::Chat, "旧発言２");
+    assert!(matches!(
+        core.snapshot_memory_extraction(MemoryExtractionKind::Auto)
+            .unwrap(),
+        MemoryExtractionStart::Empty
+    ));
+    core.extract_memory_from_recent().unwrap();
+    assert_eq!(
+        core.get_memory_profile().unwrap().notes,
+        ["短く話すのが好き"]
+    );
+    chat(&core, AppMode::Chat, "自動化しない発言");
+    set_auto(&core, true);
+    assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 0);
+    chat(&core, AppMode::Chat, "自動化後の発言");
+    let snapshot = start(&core, MemoryExtractionKind::Auto);
+    assert!(
+        core.apply_memory_extraction(snapshot.generate().unwrap())
+            .unwrap()
+    );
+    assert_eq!(core.list_memory_episodes(10).unwrap().len(), 1);
+    assert_eq!(
+        extracted_input(&server.join().unwrap()[5].1),
+        json!(["自動化後の発言"])
+    );
+}
+
+#[test]
+fn case_07_disable_revokes_inflight_auto_but_does_not_revoke_manual() {
+    for kind in [MemoryExtractionKind::Auto, MemoryExtractionKind::Manual] {
+        let (base, server) = mock_http(vec![Reply::completion("うん。")]);
+        let (core, _) = service(base);
+        set_auto(&core, true);
+        chat(&core, AppMode::Chat, "映画を見た。");
+        let (snapshot, seen, release, extraction_server) =
+            gated_extraction(&core, kind, patches_one());
+        let task = thread::spawn(move || snapshot.generate());
+        seen.recv_timeout(Duration::from_secs(4)).unwrap();
+        let epoch = core.memory_work_status().unwrap().auto_extract_epoch;
+        set_auto(&core, false);
+        assert_ne!(core.memory_work_status().unwrap().auto_extract_epoch, epoch);
+        set_auto(&core, true);
+        assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 0);
+        release.send(()).unwrap();
+        let committed = core
+            .apply_memory_extraction(task.join().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(committed, kind == MemoryExtractionKind::Manual);
+        assert_eq!(
+            core.list_memory_episodes(10).unwrap().len(),
+            usize::from(committed)
+        );
+        extraction_server.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn case_07_inflight_auto_preserves_profile_edits_and_episode_deletion() {
+    for delete in [false, true] {
+        let (base, server) = mock_http(vec![Reply::completion("もちろん。")]);
+        let (core, store) = service(base);
+        set_auto(&core, true);
+        store
+            .append_memory_episode(&MemoryEpisode {
+                id: "legacy-episode".into(),
+                summary: "友達と映画を見た！".into(),
+                tags: Vec::new(),
+                created_at_ms: 0,
+            })
+            .unwrap();
+        chat(&core, AppMode::Chat, "映画を見に行きました。");
+        let (snapshot, seen, release, extraction_server) =
+            gated_extraction(&core, MemoryExtractionKind::Auto, patches_one());
+        let task = thread::spawn(move || snapshot.generate());
+        seen.recv_timeout(Duration::from_secs(4)).unwrap();
+        if delete {
+            assert!(core.delete_memory_episode("legacy-episode").unwrap());
+            assert!(!core.delete_memory_episode("legacy-episode").unwrap());
+        } else {
+            // Deliberately retain the old timestamp to require the core's version check.
+            let mut profile = core.get_memory_profile().unwrap();
+            profile.interests = vec!["手工修改".into()];
+            core.save_memory_profile(&profile).unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(
+            core.apply_memory_extraction(task.join().unwrap().unwrap())
+                .unwrap()
+        );
+        let profile = core.get_memory_profile().unwrap();
+        let episodes = core.list_memory_episodes(10).unwrap();
+        if delete {
+            assert!(episodes.is_empty());
+            assert_eq!(profile.interests, ["映画"]);
+        } else {
+            assert_eq!(profile.interests, ["手工修改"]);
+            assert_eq!(episodes.len(), 1);
+            assert_eq!(episodes[0].id, "legacy-episode");
+        }
+        assert_eq!(core.memory_work_status().unwrap().auto_extract_pending, 0);
+        extraction_server.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn abandoned_extraction_reservation_is_released_without_consuming_turns() {
+    let (base, server) = mock_http(vec![Reply::completion("うん。")]);
+    let (core, _) = service(base);
+    chat(&core, AppMode::Chat, "もう一度。");
+    let first = start(&core, MemoryExtractionKind::Manual);
+    assert!(matches!(
+        core.snapshot_memory_extraction(MemoryExtractionKind::Manual)
+            .unwrap(),
+        MemoryExtractionStart::Busy
+    ));
+    drop(first);
+    assert_eq!(start(&core, MemoryExtractionKind::Manual).batch_size(), 1);
+    assert!(!core.memory_work_status().unwrap().extraction_in_flight);
+    server.join().unwrap();
 }

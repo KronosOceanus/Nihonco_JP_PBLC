@@ -4,7 +4,7 @@ use nihonco_core::dto::{
 };
 use nihonco_core::traits::StudyStore;
 use nihonco_core::{ApiError, CoreError, CoreResult};
-use tauri::{async_runtime::spawn_blocking, AppHandle, State};
+use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
 
 use super::database_worker;
 use super::dto::WordbookPageDto;
@@ -57,7 +57,9 @@ pub async fn submit_pattern_answer(
     app: AppHandle,
     req: PatternAnswerRequest,
 ) -> Result<PatternAnswerResult, ApiError> {
-    database_worker(app, move |state| state.core.submit_pattern_answer(&req)).await
+    let core = app.state::<AppState>().core.clone();
+    let result = study_worker(move || core.generate_pattern_answer(&req)).await?;
+    database_worker(app, move |state| state.core.apply_pattern_answer(result)).await
 }
 
 #[tauri::command]
@@ -86,7 +88,8 @@ pub async fn list_memory_episodes(
 #[tauri::command]
 #[specta::specta]
 pub async fn extract_memory_from_recent(app: AppHandle) -> Result<(), ApiError> {
-    database_worker(app, |state| state.core.extract_memory_from_recent()).await
+    let scheduler = app.state::<AppState>().memory_scheduler.clone();
+    scheduler.extract_manually(&app).await
 }
 
 #[tauri::command]
