@@ -14,8 +14,8 @@ use nihonco_audio::tts_voicevox::{VoicevoxConfig, VoicevoxCoreEngine};
 use nihonco_core::assets;
 use nihonco_core::dto::{
     AppConfig, AsrBackendInfo, AsrBackendPreference, AsrConfig, AsrOptions, AsrProviderMode,
-    AsrResult, AssetKind, AssetStatus, LlmConfig, ReazonModelVariant, SpeakerInfo, TtsConfig,
-    TtsProviderMode, TtsRequest, TtsSynthesisResponse,
+    AsrResult, AssetKind, AssetStatus, LlmConfig, OnboardingProfile, ReazonModelVariant,
+    SpeakerInfo, TtsConfig, TtsProviderMode, TtsRequest, TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockAsrEngine, MockTtsEngine};
 use nihonco_core::traits::{AsrEngine, TtsEngine};
@@ -181,7 +181,7 @@ impl AppState {
         previous: &AppConfig,
         next: &mut TtsConfig,
         llm: &LlmConfig,
-        preparing_aivis: bool,
+        onboarding_profile: Option<OnboardingProfile>,
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
         let current = &previous.tts;
         let switching_mode = current.mode != next.mode;
@@ -202,7 +202,24 @@ impl AppState {
                     || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
                         != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
             {
-                Arc::new(open_cloud_tts(next, llm)?)
+                match open_cloud_tts(next, llm) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(error @ CoreError::Config(_))
+                        if onboarding_profile == Some(OnboardingProfile::Cloud)
+                            && llm
+                                .provider_connection(
+                                    next.cloud_base_url.as_deref(),
+                                    next.cloud_api_key.as_deref(),
+                                )
+                                .1
+                                .trim()
+                                .is_empty() =>
+                    {
+                        warn_mock("TTS", &error);
+                        Arc::new(MockTtsEngine)
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             TtsProviderMode::VoicevoxBuiltin if switching_mode => {
                 match open_voicevox(
@@ -230,7 +247,7 @@ impl AppState {
             (TtsProviderMode::CloudAi, _) => 0,
             (TtsProviderMode::ExternalHttp, _)
                 if aivis_runtime::auto_start(next)
-                    || (preparing_aivis
+                    || (onboarding_profile == Some(OnboardingProfile::Heavy)
                         && next.external_url.as_deref().and_then(aivis_runtime::local_endpoint_port)
                             == Some(next.aivis.port)) =>
             {
@@ -247,6 +264,7 @@ impl AppState {
         previous: &AppConfig,
         next: &AsrConfig,
         llm: &LlmConfig,
+        onboarding_profile: Option<OnboardingProfile>,
     ) -> CoreResult<Option<Arc<dyn AsrEngine>>> {
         let current = &previous.asr;
         let switching_mode = current.provider_mode != next.provider_mode;
@@ -259,7 +277,23 @@ impl AppState {
                     || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
                         != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
             {
-                Arc::new(super::open_cloud_asr(next, llm)?)
+                match super::open_cloud_asr(next, llm) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(error @ CoreError::Config(_))
+                        if onboarding_profile == Some(OnboardingProfile::Cloud)
+                            && llm
+                                .provider_connection(
+                                    next.cloud_base_url.as_deref(),
+                                    next.cloud_api_key.as_deref(),
+                                )
+                                .1
+                                .trim()
+                                .is_empty() =>
+                    {
+                        Arc::new(UnavailableAsr::new(next.provider_mode, error))
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             AsrProviderMode::LocalWhisper
                 if switching_mode

@@ -177,9 +177,11 @@ impl AppState {
 
     pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
         let applying_onboarding = scope == Some("onboardingVoice");
-        let preparing_aivis = applying_onboarding
-            && next.onboarding.selected_profile == Some(OnboardingProfile::Heavy);
-        let config = self.write_config_with_voice_preparation(preparing_aivis, |current| match scope {
+        let onboarding_profile = applying_onboarding
+            .then_some(next.onboarding.selected_profile)
+            .flatten();
+        let config =
+            self.write_config_with_voice_preparation(onboarding_profile, |current| match scope {
             None => {
                 *current = next;
                 Ok(())
@@ -287,12 +289,12 @@ impl AppState {
         &self,
         edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
     ) -> CoreResult<AppConfig> {
-        self.write_config_with_voice_preparation(false, edit)
+        self.write_config_with_voice_preparation(None, edit)
     }
 
     fn write_config_with_voice_preparation(
         &self,
-        preparing_aivis: bool,
+        onboarding_profile: Option<OnboardingProfile>,
         edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
     ) -> CoreResult<AppConfig> {
         // Keep concurrent IPC updates ordered across disk and the live config.
@@ -311,8 +313,8 @@ impl AppState {
         if !(5..=120).contains(&next.screen_peek.auto_interval_mins) {
             return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
         }
-        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm, preparing_aivis)?;
-        let asr = self.prepare_asr_update(&current, &next.asr, &next.llm)?;
+        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
+        let asr = self.prepare_asr_update(&current, &next.asr, &next.llm, onboarding_profile)?;
         let invalidate_tts =
             tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;

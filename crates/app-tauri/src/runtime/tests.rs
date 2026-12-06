@@ -395,7 +395,7 @@ fn whisper_model_change_reloads_and_saves_missing_selection() {
     current.asr.provider_mode = AsrProviderMode::LocalWhisper;
     state.core.update_config(current.clone()).unwrap();
     assert!(state
-        .prepare_asr_update(&current, &current.asr, &current.llm)
+        .prepare_asr_update(&current, &current.asr, &current.llm, None)
         .unwrap()
         .is_none());
 
@@ -421,7 +421,7 @@ fn whisper_model_change_reloads_and_saves_missing_selection() {
     // Once the selected file exists, a runtime error must surface.
     fs::write(models.join(filename), b"selected tier").unwrap();
     assert!(matches!(
-        state.prepare_asr_update(&current, &saved.asr, &saved.llm),
+        state.prepare_asr_update(&current, &saved.asr, &saved.llm, None),
         Err(CoreError::Asr(_))
     ));
     assert!(matches!(
@@ -702,6 +702,34 @@ fn onboarding_saves_heavy_voice_and_selection_together_before_aivis_is_installed
     let completed = state.update_config(saved, Some("onboarding")).unwrap();
     assert_eq!(completed.tts.mode, TtsProviderMode::ExternalHttp);
     assert_eq!(config::load(&state.config_path).unwrap().onboarding, completed.onboarding);
+}
+
+#[test]
+fn onboarding_saves_cloud_before_api_key_and_activates_on_llm_save() {
+    use nihonco_core::dto::OnboardingStatus;
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut next = state.core.get_config().unwrap();
+    next.tts.mode = TtsProviderMode::CloudAi;
+    next.asr.provider_mode = AsrProviderMode::CloudAi;
+    next.asr.language = "auto".into();
+    next.onboarding.selected_profile = Some(OnboardingProfile::Cloud);
+
+    let mut saved = state
+        .update_config(next, Some("onboardingVoice"))
+        .expect("cloud onboarding should save before API key is configured");
+    assert_eq!(saved.onboarding.status, OnboardingStatus::Pending);
+    assert_eq!(saved.onboarding.selected_profile, Some(OnboardingProfile::Cloud));
+    let before = state.health().unwrap();
+    assert_eq!(before.tts_engine_id, "mock-tts");
+    assert_eq!(before.asr.kind, AsrBackendKind::Mock);
+
+    saved.llm.api_key = "test-cloud-key".into();
+    state.update_config(saved, Some("llm")).unwrap();
+    let after = state.health().unwrap();
+    assert_ne!(after.tts_engine_id, "mock-tts");
+    assert_eq!(after.asr.kind, AsrBackendKind::Cloud);
 }
 
 #[test]
