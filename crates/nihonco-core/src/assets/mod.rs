@@ -8,8 +8,8 @@ mod cuda;
 mod manifest;
 pub use cuda::*;
 pub use manifest::{
-    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
-    KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
+    KWS_JA, KWS_ZH, KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
+    ZH_FILES, asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas,
 };
 
 use crate::dto::{
@@ -127,7 +127,10 @@ pub fn whisper_model_filename(model_id: &str) -> CoreResult<String> {
         .strip_prefix("COM")
         .or_else(|| device.strip_prefix("LPT"))
         .is_some_and(|n| {
-            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
         });
     if name.is_empty()
         || name.ends_with('.')
@@ -218,9 +221,10 @@ pub fn asr_archive_is_installed(kind: AssetKind, dir: &Path) -> bool {
 }
 
 pub fn kws_ja_installed(dir: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m|m.file_type().is_dir()) && manifest::JA_FILES.iter().all(|(name, len, _)| {
-        fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == *len)
-    })
+    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
+        && manifest::JA_FILES.iter().all(|(name, len, _)| {
+            fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == *len)
+        })
 }
 
 /// Existing files are streamed through the same size/hash validation as imports.
@@ -527,7 +531,10 @@ where
     let target = target_path(&options.destination_dir, definition)?;
     let _lock = AssetLock::acquire(&target)?;
     if asr_archive_dir(definition.manifest.kind).is_some()
-        || matches!(definition.manifest.kind, AssetKind::LinderaDict | AssetKind::CudaPack)
+        || matches!(
+            definition.manifest.kind,
+            AssetKind::LinderaDict | AssetKind::CudaPack
+        )
     {
         reject_symlink(&target)?;
         if validate_file(&target, definition, true, cancelled).is_ok() {
@@ -611,9 +618,11 @@ fn build_client(
         builder = builder.no_proxy();
     } else if let Some(proxy) = &options.http_proxy {
         builder =
-            builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| asset_error(e.to_string()))?);
+            builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| asset_error("代理地址格式无效"))?);
     }
-    builder.build().map_err(|e| asset_error(e.to_string()))
+    builder
+        .build()
+        .map_err(|e| asset_error(e.without_url().to_string()))
 }
 
 pub fn voice_sample_cache_keys() -> impl Iterator<Item = &'static str> {
@@ -632,7 +641,10 @@ pub fn fetch_voice_sample(
     else {
         return Err(asset_error("该角色暂无官方试听"));
     };
-    let source = format!("https://raw.githubusercontent.com/VOICEVOX/voicevox_blog/{}/src/assets/talk-audios/{key}-normal-001.wav", manifest::VOICE_SAMPLE_REVISION);
+    let source = format!(
+        "https://raw.githubusercontent.com/VOICEVOX/voicevox_blog/{}/src/assets/talk-audios/{key}-normal-001.wav",
+        manifest::VOICE_SAMPLE_REVISION
+    );
     let target = options.destination_dir.join(format!("{key}.wav"));
     let valid =
         |bytes: &[u8]| bytes.len() == size as usize && hex::encode(Sha256::digest(bytes)) == hash;
@@ -725,7 +737,7 @@ fn request(client: &Client, source: &str, offset: u64) -> CoreResult<Response> {
     }
     request
         .send()
-        .map_err(|e| asset_error(format!("HTTP request failed: {e}")))
+        .map_err(|e| asset_error(format!("HTTP request failed: {}", e.without_url())))
 }
 
 fn download_from_source<F>(
@@ -783,7 +795,7 @@ where
         check_cancelled(cancelled)?;
         let count = response
             .read(&mut buffer)
-            .map_err(|e| asset_error(format!("response interrupted: {e}")))?;
+            .map_err(|_| asset_error("asset response interrupted"))?;
         if count == 0 {
             break;
         }
@@ -1060,6 +1072,34 @@ fn resume_reazon_model_and_publish_only_after_verification() {
     assert!(completed);
     assert_eq!(fs::read_dir(&target).unwrap().count(), 4);
     assert!(!staging.exists());
+}
+
+#[cfg(test)]
+mod sanitization_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_proxy_error_does_not_echo_credentials() {
+        let mut options = DownloadOptions::new(".");
+        options.http_proxy = Some("http://user:secret@".into());
+        let error = build_client(
+            &options,
+            &["https://example.invalid/model".into()],
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("代理地址格式无效"));
+        assert!(!message.contains("secret"));
+    }
+
+    #[test]
+    fn request_error_does_not_echo_credentials_in_download_url() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let error =
+            request(&client, "http://user:download-secret@127.0.0.1:1/model", 0).unwrap_err();
+        assert!(!error.to_string().contains("download-secret"));
+    }
 }
 
 #[cfg(test)]

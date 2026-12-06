@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildOnboardingVoicePatch, getOnboardingAssetIds, getOnboardingAssets, shouldAutoOpenOnboarding,
+  buildOnboardingVoicePatch, getOnboardingAssetIds, getOnboardingAssets, onboardingSelectionMatchesApplied, shouldAutoOpenOnboarding,
 } from '../src/pages/settings/onboardingModel.ts';
 
 function freshConfig() {
@@ -116,9 +116,13 @@ for (const [profile, asrChoice, assets, ttsPatch, asrPatch] of choices) {
   });
 }
 
-test('heavy setup preserves an existing external URL and Aivis options', () => {
+test('heavy setup overrides stale external URL and completion requires applying current selection', () => {
   const config = freshConfig();
-  config.tts.externalUrl = 'http://localhost:11000';
-  const { tts } = buildOnboardingVoicePatch(config, 'heavy', 'reazonFp32');
-  assert.deepEqual(tts, { ...config.tts, mode: 'externalHttp' });
+  config.tts.externalUrl = 'https://old-voicevox.example/v1';
+  assert.equal(buildOnboardingVoicePatch(config, 'heavy', 'reazonFp32').tts.externalUrl, 'http://127.0.0.1:10101');
+  const applied = { profile: 'heavy', asrChoice: 'reazonFp32' };
+  assert.equal(onboardingSelectionMatchesApplied('heavy', 'reazonFp32', applied), true);
+  assert.equal(onboardingSelectionMatchesApplied('heavy', 'whisperLargeTurbo', applied), false);
+  assert.equal(onboardingSelectionMatchesApplied('cloud', undefined, applied), false);
+  assert.equal(onboardingSelectionMatchesApplied('heavy', 'reazonFp32', null), false);
 });

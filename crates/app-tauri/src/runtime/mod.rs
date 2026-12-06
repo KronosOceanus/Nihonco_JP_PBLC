@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_core::config;
 use nihonco_core::dto::{
-    AppConfig, AppHealth, MicKeepAliveMode, OnboardingProfile, TtsSynthesisResponse,
+    AppConfig, AppHealth, MicKeepAliveMode, OnboardingProfile, TtsProviderMode,
+    TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
@@ -28,20 +29,20 @@ use crate::live2d::Live2dLibrary;
 use crate::memory_scheduler::MemoryScheduler;
 
 pub use assets::AssetDownload;
+use assets::{AssetOperations, open_lindera};
 pub(crate) use assets::{checked_managed_removal, remove_resource_path};
-use assets::{open_lindera, AssetOperations};
-use live2d::{load_avatar_frame_rates, DEFAULT_AVATAR_FRAME_RATES};
-use voice::{open_asr, open_tts, warn_mock, UnavailableAsr};
+use live2d::{DEFAULT_AVATAR_FRAME_RATES, load_avatar_frame_rates};
 pub use voice::{
-    open_cloud_asr, open_cloud_tts, open_external_tts, ASR_ENGINE_UPDATED, MIC_WARMUP_READY,
+    ASR_ENGINE_UPDATED, MIC_WARMUP_READY, open_cloud_asr, open_cloud_tts, open_external_tts,
 };
+use voice::{UnavailableAsr, open_asr, open_tts, warn_mock};
 
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 use assets::{install_ipadic_archive, managed_ipadic_dir};
 #[cfg(test)]
-use nihonco_core::dto::{TtsConfig, TtsProviderMode, TtsRequest};
+use nihonco_core::dto::{TtsConfig, TtsRequest};
 #[cfg(test)]
 use voice::tts_cache_key;
 
@@ -364,7 +365,7 @@ impl AppState {
         edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
     ) -> CoreResult<AppConfig> {
         // Keep concurrent IPC updates ordered across disk and the live config.
-        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let mut write_guard = Some(self.config_write.lock().map_err(config_lock_error)?);
         let current = self.core.get_config()?;
         let mut next = current.clone();
         edit(&mut next)?;
@@ -379,9 +380,28 @@ impl AppState {
         if !(5..=120).contains(&next.screen_peek.auto_interval_mins) {
             return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
         }
-        let tts =
-            self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
+        let tts_needs_external_probe = next.tts.mode == TtsProviderMode::ExternalHttp
+            && (current.tts.mode != next.tts.mode
+                || current.tts.external_url != next.tts.external_url);
+        let tts = if tts_needs_external_probe {
+            // `/speakers` can block for the configured HTTP timeout; never hold the global write lock.
+            drop(write_guard.take());
+            let prepared =
+                self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
+            let guard = self.config_write.lock().map_err(config_lock_error)?;
+            let latest = self.core.get_config()?;
+            if serde_json::to_vec(&latest)? != serde_json::to_vec(&current)? {
+                return Err(CoreError::Config(
+                    "配置在外部 TTS 声线探测期间已更新，请重试".into(),
+                ));
+            }
+            write_guard = Some(guard);
+            prepared
+        } else {
+            self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?
+        };
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm, onboarding_profile)?;
+        let _write = write_guard.take().expect("config write guard retained");
         let invalidate_tts = tts.is_some()
             || current.persona != next.persona
             || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
@@ -507,9 +527,11 @@ fn official_ipadic_archive_smoke() {
     let engine = install_ipadic_archive(&archive, root.path(), &AtomicBool::new(false)).unwrap();
     let tokens = engine.tokenize("日本語を勉強します。").unwrap();
     println!("{tokens:?}");
-    assert!(tokens
-        .iter()
-        .any(|token| token.surface == "日本語" && token.reading_kana == "にほんご"));
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.surface == "日本語" && token.reading_kana == "にほんご")
+    );
     assert!(managed_ipadic_dir(root.path()).is_some());
     assert_eq!(
         open_lindera(root.path(), root.path())
@@ -519,6 +541,74 @@ fn official_ipadic_archive_smoke() {
             .len(),
         tokens.len()
     );
+}
+
+#[cfg(test)]
+mod external_probe_revision_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn concurrent_config_write_during_speaker_probe_discards_stale_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(super::tests::app_state(dir.path()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with("GET /speakers HTTP/"));
+            accepted_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let body = r#"[{"name":"Test","speaker_uuid":"speaker","styles":[{"id":888,"name":"Normal"}]}]"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let probing = state.clone();
+        let probe = std::thread::spawn(move || {
+            let mut config = probing.core.get_config().unwrap();
+            config.tts.mode = TtsProviderMode::ExternalHttp;
+            config.tts.external_url = Some(url);
+            probing.write_config(|current| {
+                current.tts = config.tts;
+                Ok(())
+            })
+        });
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut latest = state.core.get_config().unwrap();
+        latest.auto_extract_memory = !latest.auto_extract_memory;
+        let memory_setting = latest.auto_extract_memory;
+        state
+            .write_config(|current| {
+                current.auto_extract_memory = memory_setting;
+                Ok(())
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(probe.join().unwrap().is_err());
+        let saved = state.core.get_config().unwrap();
+        assert_eq!(saved.auto_extract_memory, memory_setting);
+        assert_eq!(saved.tts.mode, TtsProviderMode::VoicevoxBuiltin);
+    }
 }
 
 #[cfg(test)]

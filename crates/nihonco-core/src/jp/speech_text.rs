@@ -16,12 +16,90 @@ pub fn normalize_speech_text(text: &str) -> String {
 
 /// Apply the configured name reading before the built-in speech rules.
 pub fn normalize_speech_text_for_persona(text: &str, persona: &PersonaConfig) -> String {
-    let Some(pattern) = persona_name_pattern(persona) else {
+    if persona_name_pattern(persona).is_none() {
         return normalize_speech_text(text);
-    };
+    }
     let cleaned = strip_markdown(text);
-    let replaced = pattern.replace_all(&cleaned, regex::NoExpand(persona.reading_kana.trim()));
+    let replaced = replace_persona_name(&cleaned, persona);
     finish_speech_text(&replaced, "voicevox", "", "")
+}
+
+fn replace_persona_name(text: &str, persona: &PersonaConfig) -> String {
+    let name = persona.name.trim();
+    let reading = persona.reading_kana.trim();
+    let Some(pattern) = persona_name_pattern(persona) else {
+        return text.to_owned();
+    };
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for matched in pattern.find_iter(text) {
+        if !persona_name_match_has_boundary(text, matched.start(), matched.end(), name) {
+            continue;
+        }
+        output.push_str(&text[cursor..matched.start()]);
+        output.push_str(reading);
+        cursor = matched.end();
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+pub(super) fn persona_name_match_has_boundary(
+    text: &str,
+    start: usize,
+    end: usize,
+    name: &str,
+) -> bool {
+    if name.is_ascii() {
+        return true;
+    }
+    let previous = text[..start].chars().next_back();
+    let next = text[end..].chars().next();
+    let short = name.chars().count() <= 2;
+    let is_word = |ch: char| is_kanji_name(ch) || is_kana(ch);
+    let suffixes = [
+        "さん",
+        "ちゃん",
+        "くん",
+        "様",
+        "は",
+        "が",
+        "を",
+        "に",
+        "の",
+        "と",
+        "も",
+        "へ",
+        "で",
+        "よ",
+        "ね",
+        "って",
+        "だ",
+    ];
+    if short {
+        if previous.is_some_and(is_word) {
+            return false;
+        }
+        if let Some(next) = next {
+            if is_kanji_name(next) || matches!(next, 'ァ'..='ヺ') {
+                return false;
+            }
+            if is_kana(next)
+                && !suffixes
+                    .iter()
+                    .any(|suffix| text[end..].starts_with(suffix))
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        true
+    }
+}
+
+fn is_kanji_name(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
 pub(super) fn persona_name_pattern(persona: &PersonaConfig) -> Option<Regex> {
@@ -32,7 +110,9 @@ pub(super) fn persona_name_pattern(persona: &PersonaConfig) -> Option<Regex> {
         || name == reading
         || (name == "Nihonco" && reading == "にほんこ")
         || (name.chars().count() == 1
-            && name.chars().any(|ch| is_kana(ch) || ch.is_ascii_alphanumeric()))
+            && name
+                .chars()
+                .any(|ch| is_kana(ch) || ch.is_ascii_alphanumeric()))
     {
         return None;
     }
@@ -47,7 +127,11 @@ pub(super) fn persona_name_pattern(persona: &PersonaConfig) -> Option<Regex> {
             }
         };
         let bytes = name.as_bytes();
-        format!("(?i-u:{}{escaped}{})", edge(bytes[0]), edge(bytes[bytes.len() - 1]))
+        format!(
+            "(?i-u:{}{escaped}{})",
+            edge(bytes[0]),
+            edge(bytes[bytes.len() - 1])
+        )
     } else {
         escaped
     };
@@ -438,6 +522,23 @@ mod tests;
 #[cfg(test)]
 mod persona_tests {
     use super::*;
+
+    #[test]
+    fn short_cjk_persona_names_match_only_japanese_word_boundaries() {
+        let persona = PersonaConfig {
+            name: "星".into(),
+            reading_kana: "せい".into(),
+            ..PersonaConfig::default()
+        };
+        for (input, expected) in [
+            ("星空がきれい", "星空がきれい"),
+            ("星、おはよう", "せい、おはよう"),
+            ("星ちゃん", "せいちゃん"),
+            ("星は元気？", "せいは元気？"),
+        ] {
+            assert_eq!(normalize_speech_text_for_persona(input, &persona), expected);
+        }
+    }
 
     #[test]
     fn applies_default_and_custom_readings_safely() {

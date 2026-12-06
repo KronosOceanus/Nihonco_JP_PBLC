@@ -2,7 +2,9 @@
 
 use crate::dto::{PersonaConfig, RubySpan, Token};
 use crate::jp::lang_guard::allows_japanese_for_persona;
-use crate::jp::speech_text::{normalize_speech_text_for_persona, persona_name_pattern};
+use crate::jp::speech_text::{
+    normalize_speech_text_for_persona, persona_name_match_has_boundary, persona_name_pattern,
+};
 
 /// A validated reading disambiguation hint returned by the LLM in `light` mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,12 +223,29 @@ fn build_speech_text(
     let mut positioned = positioned_hints(reply, hints);
     if let Some(pattern) = persona_name_pattern(persona).filter(|_| !positioned.is_empty()) {
         // Model-provided ruby must not override the user's configured reading.
-        let names: Vec<_> = pattern.find_iter(reply).collect();
+        let names: Vec<_> = pattern
+            .find_iter(reply)
+            .filter(|name| {
+                persona_name_match_has_boundary(
+                    reply,
+                    name.start(),
+                    name.end(),
+                    persona.name.trim(),
+                )
+            })
+            .collect();
         positioned.retain(|&(start, end, _)| {
-            !names.iter().any(|name| start < name.end() && end > name.start())
+            !names
+                .iter()
+                .any(|name| start < name.end() && end > name.start())
         });
     }
-    let rendered = align_speech(reply, positioned, speech.unwrap_or(reply), allow_hint_rewrites);
+    let rendered = align_speech(
+        reply,
+        positioned,
+        speech.unwrap_or(reply),
+        allow_hint_rewrites,
+    );
     normalize_speech_text_for_persona(rendered.as_deref().unwrap_or(reply), persona)
 }
 
@@ -1038,12 +1057,16 @@ mod tests {
         let updated = apply_reading_hints_to_ruby(baseline, &hints);
         let joined: String = updated.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "この店は人気が高いし、開くのも早いよ。");
-        assert!(updated
-            .iter()
-            .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき")));
-        assert!(updated
-            .iter()
-            .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ")));
+        assert!(
+            updated
+                .iter()
+                .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき"))
+        );
+        assert!(
+            updated
+                .iter()
+                .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ"))
+        );
 
         let speech = build_assisted_speech_text(
             "この店は人気が高いし、開くのも早いよ。",
@@ -1132,20 +1155,38 @@ fn strips_leaked_inline_ruby_and_backfills_missing_kanji_and_sanitizes_laugh() {
 
     let full = parse_inline_ruby("彼[かれ]は人気者だよ（笑）", "彼は人気者だよ（笑）").unwrap();
     let baseline = vec![
-        RubySpan { text: "彼".into(), reading: Some("かれ".into()) },
-        RubySpan { text: "は".into(), reading: None },
-        RubySpan { text: "人気者".into(), reading: Some("にんきもの".into()) },
-        RubySpan { text: "だよ（".into(), reading: None },
-        RubySpan { text: "笑".into(), reading: Some("えみ".into()) },
-        RubySpan { text: "）".into(), reading: None },
+        RubySpan {
+            text: "彼".into(),
+            reading: Some("かれ".into()),
+        },
+        RubySpan {
+            text: "は".into(),
+            reading: None,
+        },
+        RubySpan {
+            text: "人気者".into(),
+            reading: Some("にんきもの".into()),
+        },
+        RubySpan {
+            text: "だよ（".into(),
+            reading: None,
+        },
+        RubySpan {
+            text: "笑".into(),
+            reading: Some("えみ".into()),
+        },
+        RubySpan {
+            text: "）".into(),
+            reading: None,
+        },
     ];
     let merged = sanitize_laugh_ruby(backfill_missing_kanji_ruby(full, &baseline));
-    assert!(merged
-        .iter()
-        .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの")));
-    assert!(!merged
-        .iter()
-        .any(|s| s.text == "笑" && s.reading.is_some()));
+    assert!(
+        merged
+            .iter()
+            .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの"))
+    );
+    assert!(!merged.iter().any(|s| s.text == "笑" && s.reading.is_some()));
 }
 
 #[cfg(test)]
@@ -1164,6 +1205,20 @@ fn persona_reading_takes_priority_over_model_speech_hints() {
     assert_eq!(
         build_full_speech_text_for_persona("桜だよ。", &hints, Some("桜だよ。"), &persona),
         "さくらだよ。"
+    );
+    let short = PersonaConfig {
+        name: "星".into(),
+        reading_kana: "せい".into(),
+        ..PersonaConfig::default()
+    };
+    let contextual = [ReadingHint::new("星空", "ほしぞら").unwrap()];
+    assert_eq!(
+        build_assisted_speech_text_for_persona("星空がきれい", &contextual, None, &short),
+        "ほしぞらがきれい"
+    );
+    assert_eq!(
+        build_assisted_speech_text_for_persona("星は元気？", &[], None, &short),
+        "せいは元気？"
     );
 }
 
