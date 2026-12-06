@@ -371,7 +371,29 @@ fn plan_cloud_speech_text(
             && katakana_to_hiragana(&token_kana) != baseline_hira;
 
         if risk.should_spell_in_kana(&tok.surface) || context_override {
-            out.push_str(&token_kana);
+            // Rewriting a kanji whose reading begins with `は` or `へ` (e.g. `話 → はなし`,
+            // `花 → はな`, `部屋 → へや`) into hiragana makes Japanese TTS parse `のはなし`
+            // as particle `は(わ)` + `なし` (`わなし`). Render such kanji spans in katakana
+            // (`ハナシ`) while preserving any trailing okurigana in hiragana.
+            let hira_check = katakana_to_hiragana(&token_kana);
+            if hira_check.starts_with(['は', 'へ']) {
+                let mut katakana_out = String::with_capacity(token_kana.len());
+                let mut p = span_idx;
+                while p < span_bounds.len() && span_bounds[p].0 < tok_end {
+                    let (s_start, s_end, span) = span_bounds[p];
+                    let clip_start = s_start.max(tok_start);
+                    let clip_end = s_end.min(tok_end);
+                    if let Some(reading) = span.reading.as_deref().filter(|r| !r.is_empty()) {
+                        katakana_out.push_str(&hiragana_to_katakana(reading));
+                    } else {
+                        katakana_out.push_str(&reply_jp[clip_start..clip_end]);
+                    }
+                    p += 1;
+                }
+                out.push_str(&katakana_out);
+            } else {
+                out.push_str(&token_kana);
+            }
             changed = true;
         } else {
             out.push_str(&tok.surface);
@@ -769,6 +791,16 @@ fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
         merged.push(span);
     }
     merged
+}
+
+pub fn hiragana_to_katakana(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c as u32 {
+            0x3041..=0x3096 => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
 }
 
 pub fn katakana_to_hiragana(input: &str) -> String {
@@ -1526,6 +1558,45 @@ mod cloud_speech_tests {
         assert_eq!(
             build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &persona),
             "せい、今日はひよりがあくね。"
+        );
+    }
+
+    #[test]
+    fn ha_and_he_initial_cloud_rewrites_use_katakana_to_prevent_particle_misreads() {
+        let reply = "それとも今日の天気の話？";
+        let ruby = parse_inline_ruby("それとも今日[きょう]の天気[てんき]の話[はなし]？", reply).unwrap();
+        let tokenizer = ScriptedTokenizer {
+            tokens: vec![
+                tok("それとも", "それとも"),
+                tok("今日", "きょう"),
+                tok("の", "の"),
+                tok("天気", "てんき"),
+                tok("の", "の"),
+                tok("話", "はなし"),
+                tok("？", "？"),
+            ],
+            risks: vec![
+                (
+                    "今日",
+                    SurfaceReadingRisk {
+                        dictionary_available: true,
+                        distinct_readings: 2,
+                        has_person_name: false,
+                    },
+                ),
+                (
+                    "話",
+                    SurfaceReadingRisk {
+                        dictionary_available: true,
+                        distinct_readings: 2,
+                        has_person_name: false,
+                    },
+                ),
+            ],
+        };
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &PersonaConfig::default()),
+            "それともきょうの天気のハナシ？"
         );
     }
 

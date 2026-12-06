@@ -488,8 +488,9 @@ impl AppState {
                 };
                 let active = state.active.as_mut().unwrap();
                 if let Some(prefixes) = &active.wake_prefixes {
-                    use nihonco_core::wake::{strip_wake_prefix, WakePrefixOutcome};
-                    match strip_wake_prefix(&result.text, prefixes) {
+                    use nihonco_core::wake::{strip_wake_prefix_with_tokens, WakePrefixOutcome};
+                    let tokens = self.core.tokenize(&result.text).unwrap_or_default();
+                    match strip_wake_prefix_with_tokens(&result.text, prefixes, &tokens) {
                         WakePrefixOutcome::WakeOnly => {
                             if !fast {
                                 active.wake_backup.clear();

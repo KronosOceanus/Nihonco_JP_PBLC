@@ -406,6 +406,67 @@ pub enum WakePrefixOutcome {
     WakeOnly,
     Remainder(String),
 }
+pub fn strip_wake_prefix_with_tokens(
+    text: &str,
+    registered_prefixes: &[String],
+    tokens: &[crate::dto::Token],
+) -> WakePrefixOutcome {
+    match strip_wake_prefix(text, registered_prefixes) {
+        WakePrefixOutcome::NoPrefix => {}
+        other => return other,
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || tokens.is_empty() {
+        return WakePrefixOutcome::NoPrefix;
+    }
+    let normalized_prefixes: Vec<String> = registered_prefixes
+        .iter()
+        .map(|p| normalized_kana(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if normalized_prefixes.is_empty() {
+        return WakePrefixOutcome::NoPrefix;
+    }
+    let mut offset = 0usize;
+    let mut acc_kana = String::new();
+    let mut best_end: Option<usize> = None;
+    for tok in tokens {
+        if !trimmed[offset..].starts_with(tok.surface.as_str()) {
+            let ws_len = trimmed[offset..]
+                .char_indices()
+                .take_while(|&(_, ch)| ch.is_whitespace())
+                .map(|(i, ch)| i + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            offset += ws_len;
+        }
+        let end = offset + tok.surface.len();
+        if trimmed.get(offset..end) != Some(tok.surface.as_str()) {
+            break;
+        }
+        offset = end;
+        let reading = if tok.reading_kana.trim().is_empty() {
+            tok.surface.as_str()
+        } else {
+            tok.reading_kana.as_str()
+        };
+        acc_kana.push_str(&normalized_kana(reading));
+        if normalized_prefixes.iter().any(|p| p == &acc_kana) {
+            best_end = Some(offset);
+        }
+    }
+    let Some(end) = best_end else {
+        return WakePrefixOutcome::NoPrefix;
+    };
+    let rest = trimmed[end..]
+        .trim_start_matches(|c: char| c.is_whitespace() || "、,，。!！.？?".contains(c));
+    if rest.is_empty() {
+        WakePrefixOutcome::WakeOnly
+    } else {
+        WakePrefixOutcome::Remainder(rest.into())
+    }
+}
+
 pub fn strip_wake_prefix(text: &str, registered_prefixes: &[String]) -> WakePrefixOutcome {
     let norm = normalized_kana(text);
     let Some(prefix) = registered_prefixes
@@ -545,6 +606,35 @@ mod tests {
         ] {
             assert_eq!(strip_wake_prefix(s, &names), r);
         }
+        let kanji_only = vec![crate::dto::Token {
+            surface: "日和".into(),
+            base_form: "日和".into(),
+            reading_kana: "ひより".into(),
+            pos: "名詞".into(),
+        }];
+        assert_eq!(
+            strip_wake_prefix_with_tokens("日和。", &["ひより".into()], &kanji_only),
+            WakeOnly
+        );
+        let kanji_joined = vec![
+            kanji_only[0].clone(),
+            crate::dto::Token {
+                surface: "、".into(),
+                base_form: "、".into(),
+                reading_kana: "、".into(),
+                pos: "記号".into(),
+            },
+            crate::dto::Token {
+                surface: "元気".into(),
+                base_form: "元気".into(),
+                reading_kana: "げんき".into(),
+                pos: "名詞".into(),
+            },
+        ];
+        assert_eq!(
+            strip_wake_prefix_with_tokens("日和、元気", &["ひより".into()], &kanji_joined),
+            Remainder("元気".into())
+        );
     }
     #[test]
     fn validate_and_migrate() {
