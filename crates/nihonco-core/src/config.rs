@@ -270,6 +270,15 @@ pub fn normalize(cfg: &mut AppConfig) {
     for binding in &mut cfg.voice_commands.bindings {
         trim_in_place(&mut binding.id);
         trim_in_place(&mut binding.label);
+        match &mut binding.action {
+            crate::commands::VoiceCommandAction::SetExpression { expression } => {
+                trim_in_place(expression);
+            }
+            crate::commands::VoiceCommandAction::PlayMotion { group } => {
+                trim_in_place(group);
+            }
+            _ => {}
+        }
         for alias in &mut binding.aliases {
             trim_in_place(alias);
         }

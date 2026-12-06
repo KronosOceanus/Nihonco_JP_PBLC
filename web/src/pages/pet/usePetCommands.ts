@@ -54,9 +54,11 @@ export function usePetCommands(state: PetState, controls: CommandControls, endCo
           return;
         case "playMotion": {
           const names = runtime.avatar.getCapabilities?.().motionGroups ?? [];
-          const available = names.includes(action.group);
-          if (available) runtime.avatar.playMotion(action.group);
-          state.setVoiceNotice(available ? `动作：${action.group}` : `当前模型没有动作「${action.group}」`);
+          const lower = action.group.trim().toLowerCase();
+          const matched = names.find(g => g.toLowerCase() === lower)
+            ?? names.find(g => g.toLowerCase().includes(lower));
+          if (matched) runtime.avatar.playMotion(matched);
+          state.setVoiceNotice(matched ? `动作：${matched}` : `当前模型没有动作「${action.group}」`);
           return;
         }
         case "stopContinuous": await stopContinuous(); return;

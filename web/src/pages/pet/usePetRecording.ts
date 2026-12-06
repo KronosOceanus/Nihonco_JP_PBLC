@@ -103,6 +103,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     const runtime = session.current;
     if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current ||
         event.sessionGen !== capture.current.generation || !runtime?.alive || runtime.clearing || studyMode) return;
+    whisperWarmed.current = true;
     setAsrElapsedMs(event.asrElapsedMs);
     await executeVoiceCommand(event.binding, event.text);
   }
