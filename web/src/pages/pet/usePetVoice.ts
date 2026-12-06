@@ -426,6 +426,9 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
   }
 
   function applyVoiceConfig(runtime: Session, previous: AppConfig_Serialize | null, config: AppConfig_Serialize) {
+    runtime.player.onReferenceEnvelope = config.wakeWord?.bargeInEnabled
+      ? async (id, frames) => { await commands.pushTtsReferenceEnvelope(id, frames).catch(console.error); }
+      : undefined;
     if (previous && !sameVoice(previous, config)) {
       runtime.startupGreeting = undefined;
       touchVoiceRevision.current++;

@@ -91,6 +91,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub voice_session: VoiceSessionConfig,
     #[serde(default)]
+    pub wake_word: crate::wake::WakeWordConfig,
+    #[serde(default)]
     pub voice_commands: crate::commands::VoiceCommandsConfig,
     pub avatar: AvatarConfig,
     pub window: WindowConfig,
@@ -118,6 +120,7 @@ impl Default for AppConfig {
             asr: AsrConfig::default(),
             mic: MicConfig::default(),
             voice_session: VoiceSessionConfig::default(),
+            wake_word: Default::default(),
             voice_commands: Default::default(),
             avatar: AvatarConfig::default(),
             window: WindowConfig::default(),
@@ -1616,6 +1619,7 @@ pub struct ChatSessionSummary {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum AssetKind {
+    KwsModel,
     WhisperModel,
     ReazonSpeechModel,
     SherpaOnnxRuntime,
@@ -1854,4 +1858,27 @@ pub struct AvatarCapabilitiesDto {
     pub mode: String,
     pub motion_groups: Vec<String>,
     pub expression_names: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct WakeStatusDto {
+    pub enabled: bool,
+    pub standby_active: bool,
+    pub ja_ready: bool,
+    pub zh_ready: bool,
+    pub pause_reason: Option<String>,
+    pub active_ja_count: u32,
+    pub active_zh_count: u32,
+    pub barge_in_enabled: bool,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct WakeG2pPreviewDto {
+    pub ok: bool,
+    pub tokens: Vec<String>,
+    pub formatted_line: String,
+    pub error: Option<String>,
 }

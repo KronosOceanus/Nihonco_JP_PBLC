@@ -67,6 +67,10 @@ export const commands = {
 	stopContinuousConversation: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("stop_continuous_conversation", undefined, options),
 	setHardMute: (muted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("set_hard_mute", { muted }, options),
 	notifyTtsPlaybackState: (playbackId: PlaybackId, playing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("notify_tts_playback_state", { playbackId, playing }, options),
+	getWakeStatus: (options?: InvokeOptions) => __TAURI_INVOKE<WakeStatusDto_Serialize>("get_wake_status", undefined, options),
+	testWakePhraseG2p: (language: string, reading: string, options?: InvokeOptions) => __TAURI_INVOKE<WakeG2pPreviewDto_Serialize>("test_wake_phrase_g2p", { language, reading }, options),
+	setWakeExclusiveHold: (holder: string, active: boolean, options?: InvokeOptions) => __TAURI_INVOKE<WakeStatusDto_Serialize>("set_wake_exclusive_hold", { holder, active }, options),
+	pushTtsReferenceEnvelope: (playbackId: PlaybackId, framesDbfs: (number | null)[], options?: InvokeOptions) => __TAURI_INVOKE<null>("push_tts_reference_envelope", { playbackId, framesDbfs }, options),
 	getMicStatus: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("get_mic_status", undefined, options),
 	startMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_mic_recording", undefined, options),
 	stopMicAndTranscribe: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options }, _options),
@@ -200,6 +204,7 @@ export type AppConfig_Deserialize = {
 	asr: AsrConfig_Deserialize,
 	mic?: MicConfig,
 	voiceSession?: VoiceSessionConfig_Deserialize,
+	wakeWord?: WakeWordConfig_Deserialize,
 	voiceCommands?: VoiceCommandsConfig_Deserialize,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
@@ -222,6 +227,7 @@ export type AppConfig_Serialize = {
 	asr: AsrConfig_Serialize,
 	mic: MicConfig,
 	voiceSession: VoiceSessionConfig_Serialize,
+	wakeWord: WakeWordConfig_Serialize,
 	voiceCommands: VoiceCommandsConfig_Serialize,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
@@ -365,7 +371,7 @@ export type AsrStudyMode =
 /**  Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`). */
 "zhMeaning";
 
-export type AssetKind = "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "openJtalkDict";
+export type AssetKind = "kwsModel" | "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "openJtalkDict";
 
 export type AssetManifestItem = AssetManifestItem_Serialize | AssetManifestItem_Deserialize;
 
@@ -1756,6 +1762,94 @@ export type VoiceSessionConfig_Serialize = {
 export type VoiceStyleLabel = {
 	styleJp: string,
 	styleZh: string,
+};
+
+export type WakeG2pPreviewDto = WakeG2pPreviewDto_Serialize | WakeG2pPreviewDto_Deserialize;
+
+export type WakeG2pPreviewDto_Deserialize = {
+	ok?: boolean,
+	tokens?: string[],
+	formattedLine?: string,
+	error?: string | null,
+};
+
+export type WakeG2pPreviewDto_Serialize = {
+	ok: boolean,
+	tokens: string[],
+	formattedLine: string,
+	error: string | null,
+};
+
+export type WakeKeywordEntry = WakeKeywordEntry_Serialize | WakeKeywordEntry_Deserialize;
+
+export type WakeKeywordEntry_Deserialize = {
+	id?: string,
+	label?: string,
+	reading?: string,
+	score?: number | null,
+	threshold?: number | null,
+	enabled?: boolean,
+};
+
+export type WakeKeywordEntry_Serialize = {
+	id: string,
+	label: string,
+	reading: string,
+	score: number | null,
+	threshold: number | null,
+	enabled: boolean,
+};
+
+export type WakeStatusDto = WakeStatusDto_Serialize | WakeStatusDto_Deserialize;
+
+export type WakeStatusDto_Deserialize = {
+	enabled?: boolean,
+	standbyActive?: boolean,
+	jaReady?: boolean,
+	zhReady?: boolean,
+	pauseReason?: string | null,
+	activeJaCount?: number,
+	activeZhCount?: number,
+	bargeInEnabled?: boolean,
+};
+
+export type WakeStatusDto_Serialize = {
+	enabled: boolean,
+	standbyActive: boolean,
+	jaReady: boolean,
+	zhReady: boolean,
+	pauseReason: string | null,
+	activeJaCount: number,
+	activeZhCount: number,
+	bargeInEnabled: boolean,
+};
+
+export type WakeWordConfig = WakeWordConfig_Serialize | WakeWordConfig_Deserialize;
+
+export type WakeWordConfig_Deserialize = {
+	enabled?: boolean,
+	followPersonaReading?: boolean,
+	jaEnabled?: boolean,
+	jaKeywords?: WakeKeywordEntry_Deserialize[],
+	jaReazonVerify?: boolean,
+	zhEnabled?: boolean,
+	zhKeywords?: WakeKeywordEntry_Deserialize[],
+	chimeEnabled?: boolean,
+	bargeInEnabled?: boolean,
+	bargeInDeltaDb?: number,
+};
+
+export type WakeWordConfig_Serialize = {
+	enabled: boolean,
+	followPersonaReading: boolean,
+	jaEnabled: boolean,
+	jaKeywords: WakeKeywordEntry_Serialize[],
+	jaReazonVerify: boolean,
+	zhEnabled: boolean,
+	zhKeywords: WakeKeywordEntry_Serialize[],
+	chimeEnabled: boolean,
+	bargeInEnabled: boolean,
+	bargeInDeltaDb: number,
 };
 
 export type WindowConfig = WindowConfig_Serialize | WindowConfig_Deserialize;

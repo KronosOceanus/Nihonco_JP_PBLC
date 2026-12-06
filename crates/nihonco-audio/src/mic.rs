@@ -42,6 +42,7 @@ pub struct NativeMicStatus {
     pub recording: bool,
     pub continuous_active: bool,
     pub hard_muted: bool,
+    pub standby_active: bool,
 }
 
 /// Captured utterance ready to feed directly into `AsrEngine::transcribe`.
@@ -177,6 +178,16 @@ pub struct ContinuousInput {
 }
 
 enum WorkerCmd {
+    Standby(
+        Option<mpsc::SyncSender<ContinuousChunk>>,
+        Sender<CoreResult<NativeMicStatus>>,
+    ),
+    History(u64, u64, Sender<Vec<f32>>),
+    Promote(
+        u64,
+        mpsc::SyncSender<ContinuousChunk>,
+        Sender<CoreResult<NativeMicStatus>>,
+    ),
     Continuous(
         mpsc::SyncSender<ContinuousChunk>,
         Sender<CoreResult<NativeMicStatus>>,
@@ -265,6 +276,47 @@ impl NativeMicRecorder {
             .map_err(|_| CoreError::Audio("native mic worker exited unexpectedly".into()))
     }
 
+    pub fn set_standby_enabled(
+        &self,
+        enabled: bool,
+    ) -> CoreResult<(NativeMicStatus, Option<ContinuousInput>)> {
+        let (frames, rx) = mpsc::sync_channel(160);
+        let (tx, reply) = mpsc::channel();
+        self.send(WorkerCmd::Standby(enabled.then_some(frames), tx))?;
+        let status = reply
+            .recv()
+            .map_err(|e| CoreError::Audio(e.to_string()))??;
+        Ok((
+            status,
+            enabled.then(|| ContinuousInput {
+                rx,
+                latest_captured_sample: self.latest.clone(),
+            }),
+        ))
+    }
+    pub fn read_history_range(&self, start: u64, end: u64) -> CoreResult<Vec<f32>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(WorkerCmd::History(start, end, tx))?;
+        rx.recv().map_err(|e| CoreError::Audio(e.to_string()))
+    }
+    pub fn promote_standby(
+        &self,
+        replay_start: u64,
+    ) -> CoreResult<(NativeMicStatus, ContinuousInput)> {
+        let (frames, rx) = mpsc::sync_channel(160);
+        let (tx, reply) = mpsc::channel();
+        self.send(WorkerCmd::Promote(replay_start, frames, tx))?;
+        let status = reply
+            .recv()
+            .map_err(|e| CoreError::Audio(e.to_string()))??;
+        Ok((
+            status,
+            ContinuousInput {
+                rx,
+                latest_captured_sample: self.latest.clone(),
+            },
+        ))
+    }
     pub fn start_continuous(&self) -> CoreResult<(NativeMicStatus, ContinuousInput)> {
         let (frames, rx) = mpsc::sync_channel(160);
         let (tx, reply) = mpsc::channel();
@@ -332,6 +384,7 @@ struct ActiveStream {
 }
 
 struct WorkerState {
+    standby: Option<mpsc::SyncSender<ContinuousChunk>>,
     hard_muted: bool,
     continuous: Option<mpsc::SyncSender<ContinuousChunk>>,
     recorded: Vec<f32>,
@@ -349,6 +402,7 @@ struct WorkerState {
 impl WorkerState {
     fn new(config: MicConfig, latest: Arc<AtomicU64>) -> Self {
         let mut state = Self {
+            standby: None,
             hard_muted: false,
             continuous: None,
             recorded: Vec::new(),
@@ -383,6 +437,7 @@ impl WorkerState {
             recording: self.recording,
             continuous_active: self.continuous.is_some(),
             hard_muted: self.hard_muted,
+            standby_active: self.standby.is_some(),
         }
     }
 
@@ -410,7 +465,43 @@ impl WorkerState {
         }
     }
 
+    fn detach_standby(&mut self) {
+        if self.standby.take().is_some() {
+            if let Some(s) = &mut self.stream {
+                s.gate.store(false, Ordering::Release);
+                s.buffer.drain(&mut self.scratch);
+                s.converter.reset();
+            }
+            self.history.valid = 0;
+        }
+    }
+    fn attach_standby(
+        &mut self,
+        sender: mpsc::SyncSender<ContinuousChunk>,
+    ) -> CoreResult<NativeMicStatus> {
+        self.refresh_device_info();
+        if self.hard_muted
+            || self.recording
+            || self.continuous.is_some()
+            || effective_keep_alive_mode(&self.config, self.device_name.as_deref())
+                != MicKeepAliveMode::AlwaysOn
+        {
+            return Err(CoreError::Audio("当前麦克风策略暂停语音唤醒".into()));
+        }
+        // The keep-alive policy alone owns opening the OS stream.
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| CoreError::Audio("常开麦克风不可用".into()))?;
+        stream.buffer.drain(&mut self.scratch);
+        stream.converter.reset();
+        self.history.valid = 0;
+        self.standby = Some(sender);
+        stream.gate.store(true, Ordering::Release);
+        Ok(self.status())
+    }
     fn close_stream(&mut self) {
+        self.detach_standby();
         if let Some(stream) = self.stream.take() {
             stream.gate.store(false, Ordering::Release);
             drop(stream);
@@ -520,6 +611,9 @@ impl WorkerState {
             return;
         }
         let effective = effective_keep_alive_mode(&self.config, self.device_name.as_deref());
+        if effective != MicKeepAliveMode::AlwaysOn {
+            self.detach_standby();
+        }
         match effective {
             MicKeepAliveMode::AlwaysOn => {
                 self.idle_deadline = None;
@@ -556,6 +650,7 @@ impl WorkerState {
         if self.recording || self.continuous.is_some() {
             return Err(CoreError::InvalidInput("录音已在进行中".into()));
         }
+        self.detach_standby();
         self.refresh_device_info();
         self.ensure_stream()?;
         let stream = self.stream.as_mut().unwrap();
@@ -580,6 +675,19 @@ impl WorkerState {
             return;
         };
         stream.buffer.drain(&mut self.scratch);
+        let dropped = stream.buffer.dropped_samples.swap(0, Ordering::AcqRel);
+        if dropped > 0 && !self.recording {
+            // The callback dropped input before this drain. Start a fresh resampling
+            // segment and expose a clock discontinuity to both streaming consumers.
+            self.history.valid = 0;
+            self.history.latest += (dropped + self.scratch.len() as u64)
+                * u64::from(ASR_SAMPLE_RATE)
+                / u64::from(stream.sample_rate)
+                + 1;
+            self.latest.store(self.history.latest, Ordering::Release);
+            stream.converter.reset();
+            return;
+        }
         if self.recording {
             let capacity = stream.sample_rate as usize * MAX_RECORDING_SECS;
             self.scratch.truncate(capacity - self.input_count);
@@ -594,7 +702,7 @@ impl WorkerState {
         let frame_start_sample = self.history.latest;
         self.history.append(&samples);
         self.latest.store(self.history.latest, Ordering::Release);
-        if let Some(tx) = &self.continuous {
+        if let Some(tx) = self.continuous.as_ref().or(self.standby.as_ref()) {
             // Absolute indices let the consumer discard incomplete utterances after a gap.
             let _ = tx.try_send(ContinuousChunk {
                 frame_start_sample,
@@ -636,9 +744,13 @@ impl WorkerState {
     }
 
     fn cancel_recording(&mut self) -> NativeMicStatus {
+        if !self.recording {
+            return self.status();
+        }
         self.recording = false;
         self.recorded.clear();
         self.input_count = 0;
+        self.history.valid = 0;
         if self.continuous.is_none() {
             self.release();
         }
@@ -678,7 +790,7 @@ impl WorkerState {
     }
 
     fn next_wait_timeout(&self) -> Option<Duration> {
-        if self.recording || self.continuous.is_some() {
+        if self.standby.is_some() || self.recording || self.continuous.is_some() {
             return Some(Duration::from_millis(12));
         }
         match (self.idle_deadline, self.stream.is_some()) {
@@ -711,8 +823,9 @@ impl WorkerState {
 
 fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest: Arc<AtomicU64>) {
     let mut state = WorkerState::new(initial_config, latest);
+    let mut next_device_poll = Instant::now();
     loop {
-        if state.recording || state.continuous.is_some() {
+        if state.standby.is_some() || state.recording || state.continuous.is_some() {
             state.drain();
             if state.continuous.is_some()
                 && state
@@ -728,7 +841,10 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest:
             Some(timeout) => match rx.recv_timeout(timeout) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
-                    state.on_idle_tick();
+                    if state.standby.is_none() || Instant::now() >= next_device_poll {
+                        state.on_idle_tick();
+                        next_device_poll = Instant::now() + IDLE_DEVICE_POLL_INTERVAL;
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -740,6 +856,44 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest:
         };
 
         match cmd {
+            WorkerCmd::Standby(sender, reply) => {
+                state.detach_standby();
+                let result = match sender {
+                    Some(tx) => state.attach_standby(tx),
+                    None => Ok(state.status()),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCmd::History(start, end, reply) => {
+                let _ = reply.send(if state.standby.is_some() {
+                    state.history.read_range(start, end)
+                } else {
+                    Vec::new()
+                });
+            }
+            WorkerCmd::Promote(start, tx, reply) => {
+                state.refresh_device_info();
+                let result = if start
+                    >= state
+                        .history
+                        .latest
+                        .saturating_sub(state.history.valid as u64)
+                    && state.standby.take().is_some()
+                {
+                    let end = state.history.latest;
+                    let samples = state.history.read_range(start, end);
+                    let _ = tx.try_send(ContinuousChunk {
+                        frame_start_sample: end - samples.len() as u64,
+                        samples,
+                    });
+                    state.history.valid = 0;
+                    state.continuous = Some(tx);
+                    Ok(state.status())
+                } else {
+                    Err(CoreError::Audio("唤醒待机已暂停".into()))
+                };
+                let _ = reply.send(result);
+            }
             WorkerCmd::Continuous(tx, reply) => {
                 let status = state.begin().map(|()| {
                     state.continuous = Some(tx);
@@ -880,6 +1034,28 @@ mod tests {
         assert_eq!(h.read_range(999, 1002), [1000., 1001.]);
         assert_eq!(h.read_range(31999, 32002), [31999., 32000., 32001.]);
     }
+    #[test]
+    fn standby_never_opens_timed_on_demand_or_muted_streams() {
+        for mode in [MicKeepAliveMode::OnDemand, MicKeepAliveMode::Timed] {
+            let mic = NativeMicRecorder::new(MicConfig {
+                mode,
+                ..Default::default()
+            });
+            assert!(mic.set_standby_enabled(true).is_err());
+            let status = mic.status().unwrap();
+            assert!(!status.stream_open && !status.standby_active);
+            assert!(mic.read_history_range(0, u64::MAX).unwrap().is_empty());
+            mic.set_hard_muted(true).unwrap();
+            mic.configure(MicConfig {
+                mode: MicKeepAliveMode::AlwaysOn,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(mic.set_standby_enabled(true).is_err());
+            assert!(!mic.status().unwrap().stream_open);
+        }
+    }
+
     #[test]
     fn hard_mute_blocks_both_capture_paths_without_config_changes() {
         let recorder = NativeMicRecorder::new(MicConfig {

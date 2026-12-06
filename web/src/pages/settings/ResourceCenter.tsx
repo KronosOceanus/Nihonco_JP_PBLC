@@ -12,6 +12,7 @@ const assetStatuses = {
 };
 const actionStyle = fieldStyle + " bg-white disabled:opacity-40";
 const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
+  kwsModel: "离线识别唤醒词，需要 sherpa-onnx 运行库。",
   reazonSpeechModel: "把日语录音离线转成文字，安装后搭配 sherpa-onnx 运行库使用。",
   sileroVadModel: "为 ReazonSpeech 提供抗噪人声切段，防止说话停顿时吞掉前半句并减少背景键盘/风扇干扰。",
   sherpaOnnxRuntime: "在 Windows x64 上运行 ReazonSpeech 所需的组件，安装后才能用已下载的日语模型识别录音。",
@@ -150,7 +151,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     </button>}
     <AssetDownloadControls item={item} resources={resources} disabled={importing || deleting}
       label={modelDownloadLabels[item.id]} />
-    {item.kind !== "reazonSpeechModel" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+    {item.kind !== "reazonSpeechModel" && item.id !== "kws-ja-phoneme" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
         ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
         disabled={importing || downloading || deleting} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
@@ -224,7 +225,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
     {(pathsError || openError) && <p role="status" className="mb-2 text-sm text-red-800">{pathsError || openError}</p>}
     {resources.scanStatus && <p role="status" className="mb-2 text-sm">{resources.scanStatus}</p>}
     <ResourceGroup id="resources-asr" title="日语语音识别">
-      <ul className="space-y-2">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("sileroVadModel")}{rows("whisperModel")}</ul>
+      <ul className="space-y-2">{rows("reazonSpeechModel")}{rows("sherpaOnnxRuntime")}{rows("sileroVadModel")}{rows("kwsModel")}{rows("whisperModel")}</ul>
     </ResourceGroup>
     <ResourceGroup id="resources-tts" title="本地配音（TTS）">
       <details className="rounded-lg border border-slate-200 p-3">

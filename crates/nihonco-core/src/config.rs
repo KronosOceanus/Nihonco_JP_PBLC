@@ -357,6 +357,7 @@ pub fn normalize(cfg: &mut AppConfig) {
 
 /// Full semantic validation of a configuration value.
 pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
+    crate::wake::validate_wake_word_config(&cfg.wake_word, &cfg.persona.reading_kana)?;
     crate::commands::validate_voice_commands(&cfg.voice_commands)?;
     if cfg.schema_version == 0 {
         return Err(CoreError::Config("schemaVersion must be >= 1".to_string()));

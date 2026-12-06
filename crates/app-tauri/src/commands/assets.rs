@@ -57,14 +57,17 @@ pub async fn download_asset(
                 let _ = app.emit(ASSET_DOWNLOAD_PROGRESS, event);
             }
         };
-        if kind == AssetKind::ReazonSpeechModel {
-            assets::download_reazon_model(
+        if kind == AssetKind::ReazonSpeechModel || asset_id == assets::KWS_JA {
+            assets::download_multifile_model(
                 &definition,
                 &options,
                 &download.cancelled,
                 network.prefer_hf_mirror,
                 progress,
             )?;
+            if asset_id == assets::KWS_JA {
+                return Ok(reload_engine(&app, kind).err().map(|e| e.to_string()));
+            }
             let selected = state.core.get_config()?.asr.reazon_variant;
             return Ok(if selected.asset_id() == asset_id {
                 reload_engine(&app, kind).err().map(|e| e.to_string())
@@ -172,7 +175,7 @@ fn import_selected_asset(
         state.install_ipadic(Path::new(source_path), &AtomicBool::new(false))?;
         return Ok(finish());
     }
-    if kind == AssetKind::ReazonSpeechModel {
+    if kind == AssetKind::ReazonSpeechModel || definition.manifest.id == assets::KWS_JA {
         return Err(CoreError::Asset(
             "请从资源中心下载 ReazonSpeech 模型".into(),
         ));

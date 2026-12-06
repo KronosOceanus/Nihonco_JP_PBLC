@@ -203,6 +203,7 @@ fn recording_route_requests() {
                             duration_ms: 20,
                         },
                         NativeMicStatus {
+                            standby_active: false,
                             hard_muted: false,
                             continuous_active: false,
                             device_name: None,

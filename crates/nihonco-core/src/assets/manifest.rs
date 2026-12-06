@@ -103,6 +103,89 @@ pub(super) fn reazon_definition(variant: ReazonModelVariant) -> AssetDefinition 
     }
 }
 
+pub const KWS_JA: &str = "kws-ja-phoneme";
+pub const KWS_ZH: &str = "kws-zh-wenetspeech";
+pub const KWS_ZH_DIR: &str = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01";
+pub const KWS_JA_REV: &str = "3d616c79a6775e8d95432074d626d3232aaf09d1";
+pub(super) const JA_FILES: [ModelFile; 6] = [
+    (
+        "encoder-epoch-60-avg-1-chunk-16-left-64.onnx",
+        12533711,
+        "eb3f3db94a3fb77aed1d49fb8ac85988fcc43d620f07ee147b1799342c4b7284",
+    ),
+    (
+        "decoder-epoch-60-avg-1-chunk-16-left-64.onnx",
+        479507,
+        "65c9bd816404351f125220f07eca9744dd89b53adb789cb33362aa06447a6596",
+    ),
+    (
+        "joiner-epoch-60-avg-1-chunk-16-left-64.onnx",
+        56955,
+        "bbbbb09e252cba8b177d77f131a11196d862e05f7683b6e440194575d08849d1",
+    ),
+    (
+        "tokens.txt",
+        235,
+        "18f07551806c882ada1eed9aff8bb1d449d8629623146940a6cee4390eb317b8",
+    ),
+    (
+        "LICENSE",
+        11358,
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    ),
+    (
+        "THIRD_PARTY_NOTICES.md",
+        1686,
+        "966c59a448ee8c03f4b05b6f4ddc1b463d8204d5d63a06d831799921a89a0372",
+    ),
+];
+pub const ZH_FILES: &[&str] = &[
+    "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "decoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+    "decoder-epoch-99-avg-1-chunk-16-left-64.onnx",
+    "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+    "encoder-epoch-99-avg-1-chunk-16-left-64.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+    "joiner-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+    "joiner-epoch-99-avg-1-chunk-16-left-64.onnx",
+    "README.md",
+    "tokens.txt",
+];
+
+fn kws_definitions() -> [AssetDefinition; 2] {
+    let ja = AssetManifestItem {
+        id: KWS_JA.into(),
+        kind: AssetKind::KwsModel,
+        name: "日语假名唤醒模型".into(),
+        version: KWS_JA_REV.into(),
+        size_bytes: JA_FILES.iter().map(|file| file.1).sum(),
+        sha256: "4ba9386fb08e87bf11bb05e784515051ea8090e59522c65c24a5814b73313314".into(),
+        terms_url: None,
+        requires_terms_accept: false,
+        status: AssetStatus::NotInstalled,
+        local_path: Some(KWS_JA.into()),
+    };
+    let archive = format!("{KWS_ZH_DIR}.tar.bz2");
+    let url = format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{archive}");
+    let zh = AssetManifestItem {
+        id: KWS_ZH.into(),
+        name: "中文拼音唤醒模型".into(),
+        version: "2024-01-01".into(),
+        size_bytes: 32_654_866,
+        sha256: "b2f7c89690dc8ce4c6ed6afeab7cd800c36ad1421fb6b6302b4a4b194cf7f35f".into(),
+        local_path: Some(archive),
+        ..ja.clone()
+    };
+    [
+        AssetDefinition {manifest: ja, sources: Vec::new()},
+        AssetDefinition {manifest: zh, sources: vec![url]},
+    ]
+}
+
 /// ASR assets managed by the desktop installer.
 pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
     let mut definitions = [ReazonModelVariant::Int8, ReazonModelVariant::Fp32]
@@ -143,6 +226,7 @@ pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
             "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad.onnx".into(),
         ],
     });
+    definitions.extend(kws_definitions());
     definitions
 }
 
@@ -172,7 +256,7 @@ fn reazon_manifest_matches_the_per_file_digests() {
         assert_eq!(runtime.manifest.size_bytes, 19_023_935);
         assert!(runtime.sources[0].ends_with(runtime.manifest.local_path.as_deref().unwrap()));
     } else {
-        assert_eq!(definitions.len(), 3);
+        assert_eq!(definitions.len(), 5);
     }
 }
 
@@ -558,3 +642,32 @@ pub(super) const VOICE_SAMPLES: &[(&str, &str, u32, &str)] = &[
         "f7007f9a832dd58df57768f58c14ecebf1b3f57c743d61fd33c6f11c2078f608",
     ),
 ];
+
+#[cfg(test)]
+#[test]
+fn kws_manifest_matches_verified_release() {
+    use sha2::{Digest, Sha256};
+    let [ja, zh] = kws_definitions();
+    let mut fingerprint = Sha256::new();
+    let mut bytes = 0;
+    for (_, size, hash) in JA_FILES {
+        fingerprint.update(hex::decode(hash).unwrap());
+        bytes += size;
+    }
+    assert_eq!(ja.manifest.size_bytes, bytes);
+    assert_eq!(ja.manifest.sha256, hex::encode(fingerprint.finalize()));
+    assert_eq!(zh.manifest.size_bytes, 32_654_866);
+    assert_eq!(
+        zh.manifest.sha256,
+        "b2f7c89690dc8ce4c6ed6afeab7cd800c36ad1421fb6b6302b4a4b194cf7f35f"
+    );
+    for epoch in ["12-avg-2", "99-avg-1"] {
+        for role in ["encoder", "decoder", "joiner"] {
+            for precision in ["", ".int8"] {
+                assert!(ZH_FILES.contains(
+                    &format!("{role}-epoch-{epoch}-chunk-16-left-64{precision}.onnx").as_str()
+                ));
+            }
+        }
+    }
+}

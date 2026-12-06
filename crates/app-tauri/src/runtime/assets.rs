@@ -188,7 +188,8 @@ impl AppState {
 
     pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
         match kind {
-            AssetKind::WhisperModel
+            AssetKind::KwsModel
+            | AssetKind::WhisperModel
             | AssetKind::ReazonSpeechModel
             | AssetKind::SherpaOnnxRuntime
             | AssetKind::SileroVadModel => self.user_data.join("models"),
@@ -386,8 +387,26 @@ impl AppState {
             .local_path
             .as_deref()
             .ok_or_else(|| CoreError::Asset("资源缺少托管文件名".into()))?;
+        let _wake_resources = if matches!(
+            asset.kind,
+            AssetKind::KwsModel | AssetKind::SherpaOnnxRuntime | AssetKind::ReazonSpeechModel
+        ) {
+            Some(self.suspend_wake_resources()?)
+        } else {
+            None
+        };
         let managed_file = |path: &Path| checked_managed_removal(&self.user_data, path);
         match asset.kind {
+            AssetKind::KwsModel => {
+                let path = root.join(if asset.id == assets::KWS_JA {
+                    assets::KWS_JA
+                } else {
+                    assets::KWS_ZH_DIR
+                });
+                if managed_file(&path)? {
+                    remove_resource_path(&path)?;
+                }
+            }
             AssetKind::OpenJtalkDict => {
                 let directory = root.join(OPEN_JTALK_DIR);
                 if !managed_file(&directory)? {
@@ -490,6 +509,12 @@ impl AppState {
                 reload?;
             }
             _ => return Err(CoreError::InvalidInput("此资源无法从资源中心删除".into())),
+        }
+        if matches!(
+            asset.kind,
+            AssetKind::SherpaOnnxRuntime | AssetKind::KwsModel
+        ) {
+            self.reconcile_wake_standby()?;
         }
         Ok(cfg)
     }
@@ -647,6 +672,9 @@ impl AppState {
     }
 
     pub fn reload_asset_engine(&self, kind: AssetKind) -> CoreResult<bool> {
+        if matches!(kind, AssetKind::SherpaOnnxRuntime | AssetKind::KwsModel) {
+            self.reconcile_wake_standby()?;
+        }
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {

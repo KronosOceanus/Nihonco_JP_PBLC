@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useLayoutEffect, useRef, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { commands, type AsrStudyMode } from "../../bindings";
 import { errorMessage } from "../../errors";
 import type { StudyVoiceMode } from "./DailyStudy";
@@ -8,6 +8,13 @@ import { usePetCommands, type Binding, type CommandControls } from "./usePetComm
 import type { PetState } from "./usePetState";
 import type { PetTurns } from "./usePetTurns";
 import { reportUnavailableVoice } from "./usePetVoice";
+
+import { wakeStatusText, type WakeHit, type WakeStatus } from "../wakeStatus";
+
+export function wakeHold(holder: string, active: boolean) {
+  void commands.setWakeExclusiveHold(holder, active).catch(console.error);
+  return () => { if (active) void commands.setWakeExclusiveHold(holder, false).catch(console.error); };
+}
 
 const HOLD_MS = 240;
 const MIC_START_TIMEOUT_MS = 12_000;
@@ -32,12 +39,32 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   } = state;
 
   const { capture, setHardMuted, setContinuous, setPhase } = state;
+  const [wakeStatus, setWakeStatus] = useState<WakeStatus>();
+  const lastWake = useRef(-1);
+  useEffect(() => wakeHold("study", !!studyMode), [studyMode]);
+  useEffect(() => wakeHold("screenPeek", state.peeking), [state.peeking]);
   const transitions = useRef(false);
   const minimumGeneration = useRef(0);
   const executeVoiceCommand = usePetCommands(state, controls, endContinuous, applyMute);
   const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous });
   useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous }; });
   type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
+
+  function acceptWake(hit: WakeHit) {
+    if (!session.current?.alive || capture.current.muted || hit.sessionGen <= lastWake.current ||
+        hit.sessionGen < minimumGeneration.current || hit.sessionGen < capture.current.generation) return;
+    lastWake.current = hit.sessionGen;
+    capture.current.generation = hit.sessionGen;
+    capture.current.continuous = true;
+    setContinuous(true); setPhase("listening");
+    state.setVoiceNotice("听到了，请说。");
+    if (hit.chimeEnabled && !hit.hasContinuation) session.current.player.chime();
+  }
+  function acceptBarge(event: { sessionGen: number; playbackId: number }) {
+    const player = session.current?.player;
+    if (capture.current.continuous && !capture.current.muted && event.sessionGen === capture.current.generation &&
+        player?.playbackId === event.playbackId) player.stop();
+  }
 
   function endContinuous() {
     capture.current.continuous = false;
@@ -124,6 +151,9 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   useEffect(() => {
     let active = true;
     const unlisteners = [
+      listen<WakeStatus>("wake-status-changed", ({ payload }) => { if (active) setWakeStatus(payload); }),
+      listen<WakeHit>("wake-word-triggered", ({ payload }) => { if (active) acceptWake(payload); }),
+      listen<{ sessionGen: number; playbackId: number }>("tts-barge-in-requested", ({ payload }) => { if (active) acceptBarge(payload); }),
       listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
       listen<boolean>("mic-hard-mute-changed", ({ payload }) => { if (active) handlers.current.applyMute(payload); }),
       listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),
@@ -151,6 +181,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
         }).catch(console.error);
       }),
     ];
+    void Promise.all(unlisteners).then(() => commands.getWakeStatus()).then(status => { if (active) setWakeStatus(status); }).catch(console.error);
     // Query current warmup status so mounting after startup never misses mic-warmup-ready.
     void Promise.all(unlisteners).then(() => commands.getMicStatus()).then((status) => {
       if (active) handlers.current.applyMute(status.hardMuted);
@@ -392,5 +423,5 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       void listener.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
-  return { toggleMute, toggleContinuous, applyMute, acceptCommand, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
+  return { acceptWake, acceptBarge, wakeIndicator: wakeStatus?.enabled ? wakeStatusText(wakeStatus) : undefined, toggleMute, toggleContinuous, applyMute, acceptCommand, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
 }

@@ -382,21 +382,27 @@ test('real playback pairs notifications on completion, interruption and source e
   try {
     globalThis.requestAnimationFrame = () => 1;
     globalThis.cancelAnimationFrame = () => { };
-    for (const outcome of ['finish', 'stop', 'error']) {
+    for (const envelope of [false, true]) for (const outcome of ['finish', 'stop', 'error']) {
       const started = Promise.withResolvers(), notices = [];
-      let source;
+      let source, reads = 0;
+      const envelopes = [];
       globalThis.AudioContext = class {
         state = 'running'; currentTime = 0;
         createAnalyser() { return { connect() { }, getFloatTimeDomainData() { } }; }
-        async decodeAudioData() { return { numberOfChannels: 0, sampleRate: 16000, duration: .25, length: 4000 }; }
-        createBufferSource() { return source = { connect() { }, disconnect() { }, stop() { }, start() { started.resolve(); if (outcome === 'error') throw Error('source failed'); } }; }
+        async decodeAudioData() { return { numberOfChannels: 1, sampleRate: 16000, duration: .25, length: 4000, getChannelData() { ++reads; return new Float32Array(4000).fill(0.5); } }; }
+        createBufferSource() { return source = { connect() { }, disconnect() { }, stop() { }, start() { assert.equal(envelopes.length, Number(envelope)); started.resolve(); if (outcome === 'error') throw Error('source failed'); } }; }
       };
       const player = new AvatarAudioPlayer(async (id, on) => { notices.push([id, on]); });
+      if (envelope) player.onReferenceEnvelope = (id, frames) => {
+        assert.deepEqual(notices, [[id, true]]); assert.equal(frames.length, 13);
+        assert.ok(frames.every(db => Math.abs(db + 6.0206) < 0.001)); envelopes.push(frames);
+      };
       const done = player.playWavBase64('AA==');
       await started.promise;
       if (outcome === 'stop') player.stop();
       if (outcome === 'finish') source.onended();
       if (outcome === 'error') await assert.rejects(done, /source failed/); else await done;
+      assert.equal(reads, envelope ? 2 : 1); // one start-offset scan plus optional envelope
       assert.equal(notices.length, 2);
       assert.deepEqual(notices, [[notices[0][0], true], [notices[0][0], false]]);
     }
@@ -521,4 +527,28 @@ test('a natural reply uses an available motion group matching its hint', async t
   turns.beginTurn(runtime, turn);
   await chat.respond(runtime, turn, '手を振ってください');
   assert.deepEqual(groups, ['WaveHand']);
+});
+
+test('wake events admit a generation once and interrupt only its announced playback', t => {
+  const { recording, state, runtime } = fixture(t);
+  let chimes = 0, stops = 0;
+  runtime.player.chime = () => ++chimes;
+  runtime.player.stop = () => ++stops;
+  runtime.player.playbackId = 55;
+  const hit = { sessionGen: 8, label: 'にほんこちゃん', chimeEnabled: true, hasContinuation: false };
+  recording.acceptWake(hit); recording.acceptWake(hit);
+  assert.equal(chimes, 1); assert.equal(state.capture.current.continuous, true);
+  recording.acceptBarge({sessionGen: 7, playbackId: 55});
+  recording.acceptBarge({sessionGen: 8, playbackId: 54});
+  assert.equal(stops, 0);
+  recording.acceptBarge({sessionGen: 8, playbackId: 55}); assert.equal(stops, 1);
+  recording.acceptWake({...hit, sessionGen: 9, hasContinuation: true}); assert.equal(chimes, 1);
+});
+
+test('study and screen capture release their independent wake holds', async t => {
+  const { wakeHold } = await vite.ssrLoadModule('/src/pages/pet/usePetRecording.ts');
+  const calls = []; t.mock.method(commands, 'setWakeExclusiveHold', async (...args) => calls.push(args));
+  const endStudy = wakeHold('study', true), endScreen = wakeHold('screenPeek', true);
+  endStudy(); endScreen();
+  assert.deepEqual(calls, [['study', true], ['screenPeek', true], ['study', false], ['screenPeek', false]]);
 });

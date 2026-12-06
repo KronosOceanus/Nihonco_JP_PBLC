@@ -21,6 +21,13 @@ use nihonco_core::{
 use tauri::{AppHandle, Emitter, Manager};
 
 struct Active {
+    barge: Option<nihonco_audio::barge_in::BargeInDetector>,
+    barge_pcm: Vec<f32>,
+    wake_prefixes: Option<Vec<String>>,
+    wake_backup: Vec<f32>,
+    backup_start: u64,
+    wake_end: u64,
+    quiet_until: u64,
     endpoint: Endpoint,
     clock: Arc<AtomicU64>,
     permit: Arc<AtomicBool>,
@@ -28,7 +35,7 @@ struct Active {
 
 pub(crate) struct Conversation {
     generation: u64,
-    playback: Option<u64>,
+    pub(super) playback: Option<u64>,
     playback_revision: u64,
     latest_playback_id: Option<u64>,
     active: Option<Active>,
@@ -84,16 +91,65 @@ impl AppState {
         app: &AppHandle,
         options: AsrOptions,
     ) -> CoreResult<MicStatusDto> {
-        let config = self.core.get_config()?.voice_session;
+        self.begin_conversation(app, options, None)
+    }
+
+    pub(super) fn start_conversation_from_wake(
+        &self,
+        app: &AppHandle,
+        wake: super::wake::WakeStart,
+    ) -> CoreResult<MicStatusDto> {
+        let options = AsrOptions {
+            language: self.core.get_config()?.asr.language,
+            ..Default::default()
+        };
+        self.begin_conversation(app, options, Some(wake))
+    }
+    fn begin_conversation(
+        &self,
+        app: &AppHandle,
+        options: AsrOptions,
+        wake: Option<super::wake::WakeStart>,
+    ) -> CoreResult<MicStatusDto> {
+        let cfg = self.core.get_config()?;
+        let config = cfg.voice_session;
         let mut state = self.conversation_lock()?;
         state.permit()?;
-        let (status, input) = self.mic.start_continuous()?;
+        let (status, input) = if let Some(w) = &wake {
+            let guard = self.wake_lock()?;
+            if guard.revision != w.revision
+                || !guard.holds.is_empty()
+                || state.playback.is_some()
+                || state.active.is_some()
+            {
+                return Err(CoreError::Audio("唤醒已暂停".into()));
+            }
+            self.mic.promote_standby(w.replay_start)?
+        } else {
+            self.mic.start_continuous()?
+        };
         let clock = input.latest_captured_sample.clone();
         let mut endpoint = Endpoint::new(config, clock.load(Ordering::Acquire));
         if let Some(id) = state.playback {
             endpoint.on_tts_playback_started(id);
         }
+        let mut barge = cfg.wake_word.barge_in_enabled.then(|| {
+            nihonco_audio::barge_in::BargeInDetector::new(cfg.wake_word.barge_in_delta_db)
+        });
+        if let (Some(d), Some(id)) = (&mut barge, state.playback) {
+            d.on_playback_started(id);
+        }
         state.active = Some(Active {
+            barge,
+            barge_pcm: Vec::new(),
+            wake_prefixes: wake.as_ref().map(|w| w.prefixes.clone()),
+            quiet_until: wake
+                .as_ref()
+                .filter(|w| !w.continuation)
+                .map_or(0, |w| w.replay_start),
+            backup_start: wake.as_ref().map_or(0, |w| w.backup_start),
+            wake_end: wake.as_ref().map_or(0, |w| w.hit.wake_end_sample),
+            wake_backup: wake.as_ref().map(|w| w.backup.clone()).unwrap_or_default(),
             endpoint,
             clock,
             permit: Arc::new(true.into()),
@@ -109,10 +165,16 @@ impl AppState {
             },
             "",
         );
+        if let Some(w) = &wake {
+            let payload = serde_json::json!({"sessionGen":generation,"language":w.hit.lang,"label":w.hit.label,"hasContinuation":w.continuation,"chimeEnabled":cfg.wake_word.chime_enabled});
+            for window in ["pet", "settings"] {
+                let _ = app.emit_to(window, "wake-word-triggered", &payload);
+            }
+        }
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<AppState>();
-            let result = state.consume(&app, generation, input, options);
+            let result = state.consume(&app, generation, input, options, wake.map(|w| w.replay));
             if let Ok(mut session) = state.conversation_lock() {
                 if session.generation == generation && session.active.is_some() {
                     session.invalidate();
@@ -160,10 +222,32 @@ impl AppState {
         if muted {
             state.phase(app, "idle", "hardMute");
         }
+        drop(state);
+        self.reconcile_wake_standby()?;
         let _ = app.emit_to("pet", "mic-hard-mute-changed", muted);
         Ok(mic_status_dto(status, false))
     }
 
+    pub(super) fn configure_barge_in(&self, enabled: bool, delta: u8) -> CoreResult<()> {
+        let mut state = self.conversation_lock()?;
+        if let Some(active) = state.active.as_mut() {
+            active.barge_pcm.clear();
+            // A newly enabled detector starts at the next playback announcement.
+            active.barge = enabled.then(|| nihonco_audio::barge_in::BargeInDetector::new(delta));
+        }
+        Ok(())
+    }
+    pub(crate) fn push_reference(&self, id: u64, frames: &[f32]) -> CoreResult<()> {
+        if let Some(d) = self
+            .conversation_lock()?
+            .active
+            .as_mut()
+            .and_then(|a| a.barge.as_mut())
+        {
+            d.push_reference_frames(id, frames);
+        }
+        Ok(())
+    }
     pub(crate) fn playback_state(&self, id: u64, playing: bool) -> CoreResult<()> {
         let mut state = self.conversation_lock()?;
         if playing {
@@ -177,8 +261,19 @@ impl AppState {
         } else {
             return Ok(());
         }
+        if playing {
+            self.mic.set_standby_enabled(false)?;
+        }
         state.playback_revision += 1;
         if let Some(active) = &mut state.active {
+            active.barge_pcm.clear();
+            if let Some(d) = &mut active.barge {
+                if playing {
+                    d.on_playback_started(id)
+                } else {
+                    d.on_playback_ended(id)
+                }
+            }
             if playing {
                 active.endpoint.on_tts_playback_started(id);
             } else {
@@ -199,6 +294,7 @@ impl AppState {
         generation: u64,
         input: ContinuousInput,
         options: AsrOptions,
+        replay: Option<nihonco_audio::mic::ContinuousChunk>,
     ) -> CoreResult<String> {
         let models = self.user_data.join("models");
         let mut vad = StreamingSileroVad::new(
@@ -209,16 +305,23 @@ impl AppState {
         let mut next = 0;
         let mut revision = 0;
         let mut discard_before = 0;
-        for chunk in input.rx {
+        for chunk in replay.into_iter().chain(input.rx) {
             let mut state = self.conversation_lock()?;
             if state.generation != generation || state.active.is_none() {
                 break;
             }
             let gap = chunk.frame_start_sample != next || state.playback_revision != revision;
             revision = state.playback_revision;
+            let playback = state.playback;
             let active = state.active.as_mut().unwrap();
             if gap {
                 pending.clear();
+                active.barge_pcm.clear();
+                if chunk.frame_start_sample != next {
+                    if let (Some(id), Some(d)) = (playback, &mut active.barge) {
+                        d.on_playback_ended(id);
+                    }
+                }
                 active.endpoint.reset_audio();
                 vad.reset();
             }
@@ -230,8 +333,37 @@ impl AppState {
             let start = end;
             for frame in pending.as_chunks::<FRAME>().0 {
                 end += FRAME as u64;
+                if let (Some(id), Some(d)) = (playback, &mut active.barge) {
+                    let speech = vad.is_speech(frame);
+                    active.barge_pcm.extend_from_slice(frame);
+                    let mut consumed = 0;
+                    for window in active.barge_pcm.as_chunks::<320>().0 {
+                        consumed += 320;
+                        if d.process_mic_frame(nihonco_audio::barge_in::rms_dbfs(window), speech) {
+                            let _ = app.emit_to(
+                                "pet",
+                                "tts-barge-in-requested",
+                                serde_json::json!({"playbackId":id,"sessionGen":generation}),
+                            );
+                        }
+                    }
+                    active.barge_pcm.drain(..consumed);
+                }
                 if end <= discard_before || active.endpoint.suppressed(end - FRAME as u64) {
                     continue;
+                }
+                if active.quiet_until > 0 {
+                    if end <= active.quiet_until {
+                        active.endpoint.process(SpeechFrame {
+                            samples: frame,
+                            frame_end_sample: end,
+                            latest_captured_sample: active.clock.load(Ordering::Acquire),
+                            is_speech: vad.is_speech(frame),
+                        });
+                        continue;
+                    }
+                    active.endpoint.reset_audio();
+                    active.quiet_until = 0;
                 }
                 let was_speaking = active.endpoint.speaking();
                 let event = active.endpoint.process(SpeechFrame {
@@ -275,6 +407,19 @@ impl AppState {
             }
             pending.drain(..(end - start) as usize);
             if let Some((pcm, speech_ms)) = utterance {
+                let pcm_start = end.saturating_sub(pcm.len() as u64);
+                let pcm = if pcm_start <= active.wake_end + 5760 {
+                    let count = pcm_start.saturating_sub(active.backup_start) as usize;
+                    if let Some(prefix) = active.wake_backup.get(..count) {
+                        let mut full = prefix.to_vec();
+                        full.extend(pcm);
+                        full
+                    } else {
+                        pcm
+                    }
+                } else {
+                    pcm
+                };
                 let permit = active.permit.clone();
                 state.phase(app, "thinking", "");
                 drop(state);
@@ -298,7 +443,7 @@ impl AppState {
                     continue;
                 }
                 let fast = fast_route.is_some();
-                let result = match result {
+                let mut result = match result {
                     Ok(result) => result,
                     Err(_) if fast => {
                         state.phase(app, "listening", "");
@@ -306,10 +451,33 @@ impl AppState {
                     }
                     Err(error) => return Err(error),
                 };
+                let active = state.active.as_mut().unwrap();
+                if let Some(prefixes) = &active.wake_prefixes {
+                    use nihonco_core::wake::{strip_wake_prefix, WakePrefixOutcome};
+                    match strip_wake_prefix(&result.text, prefixes) {
+                        WakePrefixOutcome::WakeOnly => {
+                            if !fast {
+                                active.wake_backup.clear();
+                                active.wake_prefixes = None;
+                            }
+                            state.phase(app, "listening", "");
+                            continue;
+                        }
+                        WakePrefixOutcome::Remainder(clean) => result.text = clean,
+                        WakePrefixOutcome::NoPrefix => {}
+                    }
+                    if !fast {
+                        active.wake_prefixes = None;
+                        active.wake_backup.clear();
+                    }
+                }
                 let config = self.core.get_config()?.voice_commands;
                 if let Some(binding) = match_voice_command(&config, &result.text, fast) {
                     if fast {
-                        state.active.as_mut().unwrap().endpoint.commit_fast_match();
+                        let a = state.active.as_mut().unwrap();
+                        a.wake_prefixes = None;
+                        a.wake_backup.clear();
+                        a.endpoint.commit_fast_match();
                     }
                     let _ = app.emit_to("pet", "continuous-command-matched", serde_json::json!({
                         "sessionGen":generation, "text":result.text, "binding":binding,

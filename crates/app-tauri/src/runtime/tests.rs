@@ -53,6 +53,9 @@ pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppSt
     AppState {
         app: None,
         avatar_capabilities: Default::default(),
+        wake: Default::default(),
+        wake_changed: Default::default(),
+        wake_resources: Default::default(),
         conversation: Default::default(),
         core: Arc::new(CoreService::new(
             cfg.clone(),

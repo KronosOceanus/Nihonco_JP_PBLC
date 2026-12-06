@@ -497,7 +497,7 @@ export function PetPage() {
             {studyMode ? "语音输入" : recordLabel}
           </button>
         <button type="button" data-pet-control disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
-          onClick={() => void recording.toggleContinuous()}>连续对话</button></>}
+          title={recording.wakeIndicator} onClick={() => void recording.toggleContinuous()}>连续对话</button></>}
           {!studyMode && (stage === "starting" || stage === "recording") && (
             <button type="button" data-pet-control aria-label="取消语音输入"
               onClick={() => void finishRecording("cancel")}>取消</button>

@@ -71,7 +71,39 @@ function startOffset(buffer: AudioBuffer): number {
   return Math.max(0, silentFrames / buffer.sampleRate - 0.01);
 }
 
+export function referenceEnvelope(buffer: AudioBuffer, offset: number, silence: number): number[] {
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+  const width = Math.max(1, Math.round(buffer.sampleRate * 0.020));
+  const frames: number[] = [];
+  for (let at = Math.round(offset * buffer.sampleRate); at < buffer.length; at += width) {
+    const end = Math.min(at + width, buffer.length);
+    let power = 0;
+    for (let i = at; i < end; ++i) {
+      let mono = 0;
+      for (const samples of channels) mono += samples[i];
+      power += (mono / channels.length) ** 2;
+    }
+    frames.push(10 * Math.log10(Math.max(1e-10, power / (end - at))));
+  }
+  for (let i = 0; i < Math.round(silence / 0.02); ++i) frames.push(-100);
+  return frames;
+}
+
 export class AvatarAudioPlayer {
+  onReferenceEnvelope?: (id: number, framesDbfs: number[]) => void | Promise<void>;
+  get playbackId() { return this.playback?.id; }
+
+  chime() {
+    const context = this.context;
+    if (!context || context.state !== "running") return;
+    const oscillator = context.createOscillator(), gain = context.createGain();
+    oscillator.frequency.value = 740;
+    gain.gain.setValueAtTime(0.018, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.06);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.onended = () => { oscillator.disconnect(); gain.disconnect(); };
+    oscillator.start(); oscillator.stop(context.currentTime + 0.065);
+  }
   constructor(private readonly notifyPlayback?: (id: number, playing: boolean) => Promise<void>) { }
   private context: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -169,9 +201,9 @@ export class AvatarAudioPlayer {
       const buffer = await context.decodeAudioData(bytes.buffer);
       if (this.playback !== playback) return false;
 
-      if (index === 0 && this.notifyPlayback) {
+      if (index === 0 && (this.notifyPlayback || this.onReferenceEnvelope)) {
         playback.id = ++nextPlaybackId;
-        playback.announced = this.notifyPlayback(playback.id, true);
+        playback.announced = this.notifyPlayback?.(playback.id, true);
         await playback.announced;
         if (this.playback !== playback) return false;
       }
@@ -180,11 +212,16 @@ export class AvatarAudioPlayer {
       source.connect(analyser);
       const start = Math.max(playback.nextStart, context.currentTime);
       const offset = index === 0 ? startOffset(buffer) : 0;
-      source.start(start, offset);
       // Leave a natural breath pause between sentences so cloud/neural TTS clips never rush together.
       const hasMore = index + 1 < sentences.length;
       const pauseSec = !hasMore ? 0 : /[。！？!?…]+["」』）)]*$/u.test(sentence.trim()) ? 0.26 : 0.15;
-      playback.nextStart = start + buffer.duration - offset + pauseSec;
+      if (playback.id !== undefined && this.onReferenceEnvelope) {
+        await this.onReferenceEnvelope(playback.id, referenceEnvelope(buffer, offset, pauseSec));
+        if (this.playback !== playback) { source.disconnect(); return false; }
+      }
+      const actualStart = Math.max(context.currentTime, start);
+      source.start(actualStart, offset);
+      playback.nextStart = actualStart + buffer.duration - offset + pauseSec;
       const wasPlaying = this.playing;
       playback.sources.add(source);
       finished.push(new Promise<void>((resolve) => {

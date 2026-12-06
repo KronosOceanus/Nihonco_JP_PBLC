@@ -6,8 +6,8 @@
 
 mod manifest;
 pub use manifest::{
-    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, REAZON_MODEL_DIR,
-    SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
+    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
+    KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
 };
 
 use crate::dto::{
@@ -147,6 +147,7 @@ pub fn whisper_model_filename(model_id: &str) -> CoreResult<String> {
 
 pub fn asr_archive_dir(kind: AssetKind) -> Option<&'static str> {
     match kind {
+        AssetKind::KwsModel => Some(KWS_ZH_DIR),
         AssetKind::SherpaOnnxRuntime => Some(SHERPA_RUNTIME_DIR),
         _ => None,
     }
@@ -204,11 +205,20 @@ pub fn asr_archive_is_installed(kind: AssetKind, dir: &Path) -> bool {
         return false;
     }
     match kind {
+        AssetKind::KwsModel => ZH_FILES
+            .iter()
+            .all(|name| regular_nonempty_file(&dir.join(name))),
         AssetKind::SherpaOnnxRuntime => ["sherpa-onnx-c-api.dll", "onnxruntime.dll"]
             .iter()
             .all(|name| regular_nonempty_file(&dir.join(name))),
         _ => false,
     }
+}
+
+pub fn kws_ja_installed(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m|m.file_type().is_dir()) && manifest::JA_FILES.iter().all(|(name, len, _)| {
+        fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == *len)
+    })
 }
 
 /// Existing files are streamed through the same size/hash validation as imports.
@@ -221,7 +231,11 @@ pub fn scan_definitions(
         .map(|definition| {
             let mut item = definition.manifest.clone();
             let root = root.as_ref();
-            let folder = if item.kind == AssetKind::ReazonSpeechModel {
+            let folder = if item.id == KWS_JA {
+                let path = root.join(KWS_JA);
+                let installed = kws_ja_installed(&path);
+                Some((path, installed))
+            } else if item.kind == AssetKind::ReazonSpeechModel {
                 reazon_variant(&item.id).map(|variant| {
                     let path = reazon_model_dir(root, variant);
                     let installed = reazon_model_files(&path, variant).is_ok();
@@ -301,7 +315,9 @@ where
     result
 }
 
-pub fn download_reazon_model(
+pub use download_multifile_model as download_reazon_model;
+
+pub fn download_multifile_model(
     definition: &AssetDefinition,
     options: &DownloadOptions,
     cancelled: &AtomicBool,
@@ -309,20 +325,28 @@ pub fn download_reazon_model(
     mut progress: impl FnMut(&DownloadProgressEvent),
 ) -> CoreResult<PathBuf> {
     let id = &definition.manifest.id;
-    let variant = reazon_variant(id).ok_or_else(|| asset_error("未知 ReazonSpeech 版本"))?;
+    let variant = reazon_variant(id);
+    let members = match variant {
+        Some(v) => manifest::reazon_files(v).to_vec(),
+        None if id == KWS_JA => manifest::JA_FILES.to_vec(),
+        None => return Err(asset_error("未知多文件模型")),
+    };
     let root = &options.destination_dir;
     let total = Some(definition.manifest.size_bytes);
-    let mut downloaded = [0; 4];
+    let mut downloaded = vec![0; members.len()];
     let result: CoreResult<PathBuf> = (|| {
         check_cancelled(cancelled)?;
-        let installed = reazon_model_dir(root, variant);
-        if reazon_model_files(&installed, variant).is_ok() {
+        let installed = variant.map_or_else(|| root.join(id), |v| reazon_model_dir(root, v));
+        if variant.map_or_else(
+            || kws_ja_installed(&installed),
+            |v| reazon_model_files(&installed, v).is_ok(),
+        ) {
             return Ok(installed);
         }
         fs::create_dir_all(root)?;
         let target = root.join(id);
         let _lock = AssetLock::acquire(&target)?;
-        let staging = reazon_download_dir(root, variant);
+        let staging = root.join(format!("{id}.download"));
         let files = staging.join("files");
         for dir in [&staging, &files] {
             match fs::create_dir(dir) {
@@ -337,19 +361,26 @@ pub fn download_reazon_model(
             destination_dir: files.clone(),
             ..options.clone()
         };
-        let definitions = manifest::reazon_files(variant).map(|(name, bytes, digest)| {
+        let definitions = members.into_iter().map(|(name, bytes, digest)| {
             let mut member = definition.clone();
             member.manifest.local_path = Some(name.into());
             member.manifest.size_bytes = bytes;
             member.manifest.sha256 = digest.into();
             member.sources = ["https://hf-mirror.com", "https://huggingface.co"]
-                .map(|host| format!("{host}/{}/resolve/main/{name}", manifest::REAZON_HF_REPO))
+                .map(|host| {
+                    if id == KWS_JA {
+                        let prefix = if matches!(name, "LICENSE" | "THIRD_PARTY_NOTICES.md") { "" } else { "sherpa-onnx/" };
+                        format!("{host}/mitsu-h/icefall-ja-phoneme-kws-cv25/resolve/{}/{prefix}{name}", manifest::KWS_JA_REV)
+                    } else {
+                        format!("{host}/{}/resolve/main/{name}", manifest::REAZON_HF_REPO)
+                    }
+                })
                 .to_vec();
             if !prefer_hf_mirror {
                 member.sources.reverse();
             }
             member
-        });
+        }).collect::<Vec<_>>();
         for (index, member) in definitions.iter().enumerate() {
             let path = target_path(&files, member)?;
             downloaded[index] = [&path, &suffixed(&path, ".part")]

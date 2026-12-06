@@ -410,3 +410,54 @@ mod tests {
         assert_eq!(encode_base64(&[0xfb, 0xff, 0xff]), "+///");
     }
 }
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_wake_status(
+    state: State<'_, AppState>,
+) -> Result<nihonco_core::dto::WakeStatusDto, ApiError> {
+    Ok(state.wake_status()?)
+}
+#[tauri::command]
+#[specta::specta]
+pub fn test_wake_phrase_g2p(
+    language: String,
+    reading: String,
+) -> Result<nihonco_core::dto::WakeG2pPreviewDto, ApiError> {
+    use nihonco_core::{dto::WakeG2pPreviewDto, wake::*};
+    let result = match language.as_str() {
+        "ja" => kana_to_ja_phonemes(&reading),
+        "zh" => pinyin_to_zh_ppinyin(&reading),
+        _ => Err(CoreError::InvalidInput("请选择日语或中文".into())),
+    };
+    Ok(match result {
+        Ok(tokens) => WakeG2pPreviewDto {
+            ok: true,
+            formatted_line: tokens.join(" "),
+            tokens,
+            error: None,
+        },
+        Err(e) => WakeG2pPreviewDto {
+            error: Some(e.to_string()),
+            ..Default::default()
+        },
+    })
+}
+#[tauri::command]
+#[specta::specta]
+pub fn set_wake_exclusive_hold(
+    state: State<'_, AppState>,
+    holder: String,
+    active: bool,
+) -> Result<nihonco_core::dto::WakeStatusDto, ApiError> {
+    Ok(state.set_wake_hold(holder, active)?)
+}
+#[tauri::command]
+#[specta::specta]
+pub fn push_tts_reference_envelope(
+    state: State<'_, AppState>,
+    playback_id: PlaybackId,
+    frames_dbfs: Vec<f32>,
+) -> Result<(), ApiError> {
+    Ok(state.push_reference(playback_id.0, &frames_dbfs)?)
+}

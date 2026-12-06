@@ -78,6 +78,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::audio::stop_continuous_conversation,
             commands::audio::set_hard_mute,
             commands::audio::notify_tts_playback_state,
+            commands::audio::get_wake_status,
+            commands::audio::test_wake_phrase_g2p,
+            commands::audio::set_wake_exclusive_hold,
+            commands::audio::push_tts_reference_envelope,
             commands::audio::get_mic_status,
             commands::audio::start_mic_recording,
             commands::audio::stop_mic_and_transcribe,
@@ -178,6 +182,7 @@ pub fn run() {
             builder.mount_events(app);
             app.state::<AppState>().set_pet_visible(true)?;
             window::init_windows(app)?;
+            runtime::wake::start(app.handle().clone())?;
             app.state::<AppState>()
                 .start_mic_warmup(app.handle().clone());
             tray::setup_tray(app)?;

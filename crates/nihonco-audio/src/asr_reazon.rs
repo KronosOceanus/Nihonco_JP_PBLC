@@ -224,7 +224,7 @@ enum OfflineStream {}
 
 type Destroy<T> = unsafe extern "C" fn(*const T);
 
-struct SherpaApi {
+pub(crate) struct SherpaApi {
     create_recognizer:
         unsafe extern "C" fn(*const OfflineRecognizerConfig) -> *const OfflineRecognizer,
     destroy_recognizer: Destroy<OfflineRecognizer>,
@@ -235,13 +235,13 @@ struct SherpaApi {
     get_result: unsafe extern "C" fn(*const OfflineStream) -> *const OfflineRecognizerResult,
     destroy_result: Destroy<OfflineRecognizerResult>,
     // Drop the C API before its dependencies.
-    library: Library,
+    pub(crate) library: Library,
     _providers: Option<Library>,
     _onnxruntime: Library,
 }
 
 impl SherpaApi {
-    fn load(dir: &Path) -> CoreResult<Self> {
+    pub(crate) fn load(dir: &Path) -> CoreResult<Self> {
         if !asr_archive_is_installed(AssetKind::SherpaOnnxRuntime, dir) {
             return Err(CoreError::Asr(
                 "请在设置的资源中心下载 sherpa-onnx 运行库。".into(),
@@ -286,7 +286,7 @@ impl SherpaApi {
     }
 }
 
-unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> CoreResult<T> {
+pub(crate) unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> CoreResult<T> {
     Ok(*library.get(name).map_err(|error| {
         CoreError::Asr(format!(
             "sherpa-onnx 缺少入口 {}: {error}",
@@ -1026,6 +1026,10 @@ pub fn install_archive(kind: AssetKind, archive: &Path, cancelled: &AtomicBool) 
     if !asr_archive_is_installed(kind, &files) {
         return Err(CoreError::Asset("ASR 压缩包缺少必需文件".into()));
     }
+    if kind == AssetKind::KwsModel {
+        fs::write(files.join("LICENSE"), include_bytes!("kws-apache-2.0.txt"))?;
+        fs::write(files.join("NOTICE"),"WenetSpeech KWS 3.3M (pkufool), distributed by k2-fsa/sherpa-onnx. See README.md for model provenance.")?;
+    }
     check_install_cancelled(cancelled)?;
     let previous = staging.path().join("previous");
     let replacing = match fs::symlink_metadata(&target) {
@@ -1103,6 +1107,12 @@ fn extract_archive(
 
 fn archive_filename(kind: AssetKind, path: &str) -> Option<&str> {
     match kind {
+        AssetKind::KwsModel => {
+            let (root, name) = path.split_once('/')?;
+            (root == nihonco_core::assets::KWS_ZH_DIR
+                && nihonco_core::assets::ZH_FILES.contains(&name))
+            .then_some(name)
+        }
         AssetKind::SherpaOnnxRuntime => {
             let (root, path) = path.split_once('/')?;
             let name = path.strip_prefix("lib/")?;

@@ -12,7 +12,9 @@
 pub mod asr_cloud;
 pub mod asr_reazon;
 pub mod asr_whisper;
+pub mod barge_in;
 pub mod endpoint;
+pub mod kws;
 pub mod loopback;
 pub mod mic;
 pub mod tokenizer;

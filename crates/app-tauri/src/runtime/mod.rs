@@ -3,6 +3,7 @@ mod backup;
 mod live2d;
 mod voice;
 pub(crate) mod conversation;
+pub(crate) mod wake;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,9 @@ use voice::tts_cache_key;
 pub struct AppState {
     app: Option<tauri::AppHandle>,
     pub(crate) avatar_capabilities: Mutex<nihonco_core::dto::AvatarCapabilitiesDto>,
+    wake: Mutex<wake::WakeState>,
+    wake_changed: std::sync::Condvar,
+    wake_resources: RwLock<()>,
     pub(crate) conversation: Mutex<conversation::Conversation>,
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
@@ -151,6 +155,9 @@ impl AppState {
         Ok(Self {
             app: Some(app.handle().clone()),
             avatar_capabilities: Default::default(),
+            wake: Default::default(),
+            wake_changed: Default::default(),
+            wake_resources: Default::default(),
             conversation: Default::default(),
             mic,
             recording: Arc::default(),
@@ -244,6 +251,10 @@ impl AppState {
                     // Persist the selection together with its voice settings for interrupted setup.
                     current.onboarding = next.onboarding;
                 }
+                Ok(())
+            }
+            Some("wakeWord") => {
+                current.wake_word = next.wake_word;
                 Ok(())
             }
             Some("voiceCommands") => {
@@ -359,6 +370,25 @@ impl AppState {
             config.mic.auto_downgrade_bluetooth,
         ) {
             self.mic.configure(config.mic.clone())?;
+        }
+        if (
+            current.wake_word.barge_in_enabled,
+            current.wake_word.barge_in_delta_db,
+        ) != (
+            config.wake_word.barge_in_enabled,
+            config.wake_word.barge_in_delta_db,
+        ) {
+            self.configure_barge_in(
+                config.wake_word.barge_in_enabled,
+                config.wake_word.barge_in_delta_db,
+            )?;
+        }
+        if current.wake_word != config.wake_word
+            || current.persona.reading_kana != config.persona.reading_kana
+            || current.mic.mode != config.mic.mode
+            || current.mic.auto_downgrade_bluetooth != config.mic.auto_downgrade_bluetooth
+        {
+            self.reconcile_wake_standby()?;
         }
         if current.tts.mode != config.tts.mode
             || current.tts.speaker_id != config.tts.speaker_id
