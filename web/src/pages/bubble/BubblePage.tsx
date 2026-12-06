@@ -141,21 +141,13 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
       } else if (saveRequested) {
         saveRequested = false;
         if (!geometry || (!sizeChanged && !offsetChanged)) return;
-        const latest = await commands.getConfig();
         const { width, height, scale, offsetY } = geometry;
-        const bubble = latest.petUi.bubble;
-        const saved = await commands.updateConfig({
-          ...latest,
-          petUi: {
-            ...latest.petUi,
-            bubble: {
-              ...bubble,
-              ...(sizeChanged ? { width, height, scale } : {}),
-              ...(offsetChanged ? { offsetY } : {}),
-              ...(autoFontSize !== undefined && bubble.fontSizeMode === "auto" ? { fontSizePx: autoFontSize } : {}),
-            },
+        const saved = await commands.patchPetUi({
+          bubble: {
+            ...(sizeChanged ? { width, height, scale } : {}),
+            ...(offsetChanged ? { offsetY } : {}),
           },
-        }, "petUi");
+        }, autoFontSize ?? null);
         sizeChanged = false;
         offsetChanged = false;
         autoFontSize = undefined;
@@ -540,6 +532,7 @@ export function BubblePage() {
       if (closing) return;
       closing = true;
       const dismissed = current;
+      void emitTo("pet", BUBBLE_CLOSED_EVENT, { generation: generation.current }).catch(console.error);
       sampleDismissed = true;
       lastDismissedAt = performance.timeOrigin + performance.now();
       setPreviewDismissed(true);
@@ -553,7 +546,6 @@ export function BubblePage() {
           await commands.setBubbleVisible(false);
           if (mounted && current === dismissed) {
             receiveContent({ ...emptyContent, generation: generation.current });
-            await emitTo("pet", BUBBLE_CLOSED_EVENT, { generation: generation.current });
           }
         } finally {
           closing = false;

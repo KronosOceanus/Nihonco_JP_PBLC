@@ -34,6 +34,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::app::get_avatar_frame_rates,
             commands::app::save_avatar_frame_rates,
             commands::app::update_config,
+            commands::app::patch_pet_ui,
+            commands::audio::synthesize_wake_reply,
             commands::app::get_shortcut_defaults,
             commands::app::get_inactive_shortcuts,
             commands::app::open_settings_window,

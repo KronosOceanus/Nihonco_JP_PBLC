@@ -396,6 +396,8 @@ fn service_builds_chat_explain_and_chinese_echo_with_live_config() {
     assert!(service.test_llm_connection().unwrap().ok);
     let requests = server.join().unwrap();
     let chat_messages = requests[0].1["messages"].as_array().unwrap();
+    assert_eq!(chat_messages.len(), 2);
+    assert!(chat_messages[0]["content"].as_str().unwrap().contains("reply_ja"));
     assert!(
         chat_messages[0]["content"]
             .as_str()
@@ -671,18 +673,8 @@ fn common_chinese_phrases_and_japanese_kanji_take_different_routes() {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(all_system.contains("【中文输入】"), i < 3, "{}", inputs[i]);
-        if i >= 3 {
-            assert_eq!(
-                messages[1],
-                json!({"role": "user", "content": "今日は疲れました。"})
-            );
-            assert!(
-                messages[2]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("お疲れさまです。")
-            );
-        }
+        assert_eq!(messages.last().unwrap(), &json!({"role": "user", "content": inputs[i]}));
+        assert!(!messages.iter().any(|message| message["content"] == "今日は疲れました。"));
     }
 }
 
@@ -852,7 +844,9 @@ fn service_injects_switches_and_clears_scenes_without_losing_history() {
     assert!(!system(0).contains("对话场景"));
     assert!(system(1).contains("对话场景：カフェ"));
     assert!(system(1).contains("【闲聊模式立场】"));
-    assert_eq!(messages(0)[1..7], messages(1)[1..7]); // V1 chat examples are unchanged.
+    for i in 0..4 {
+        assert_eq!(messages(i).len(), 2 + 2 * i); // System, real history, and the current user.
+    }
     assert!(system(2).contains("对话场景：旅行"));
     assert!(system(2).contains("讲解模式"));
     assert!(!system(2).contains("对话场景：カフェ"));

@@ -280,6 +280,8 @@ pub struct TtsConfig {
     pub cloud_model: Option<String>,
     #[serde(default)]
     pub cloud_voice: Option<String>,
+    #[serde(default = "default_true")]
+    pub cloud_split_sentences: bool,
 }
 
 impl Default for TtsConfig {
@@ -305,6 +307,7 @@ impl Default for TtsConfig {
             cloud_api_key: None,
             cloud_model: None,
             cloud_voice: None,
+            cloud_split_sentences: true,
         }
     }
 }
@@ -672,6 +675,10 @@ pub struct PetMenuConfig {
     pub show_text_input_button: bool,
     #[serde(default = "default_true")]
     pub show_settings_button: bool,
+    #[serde(default = "default_true")]
+    pub show_continuous_button: bool,
+    #[serde(default)]
+    pub show_hard_mute_button: bool,
 }
 
 impl Default for PetMenuConfig {
@@ -685,6 +692,8 @@ impl Default for PetMenuConfig {
             show_screen_peek_button: true,
             show_text_input_button: true,
             show_settings_button: true,
+            show_continuous_button: true,
+            show_hard_mute_button: false,
         }
     }
 }

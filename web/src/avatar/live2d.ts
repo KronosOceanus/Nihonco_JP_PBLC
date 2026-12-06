@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Application, Rectangle, Renderer } from "pixi.js";
-import type { Live2DModel } from "pixi-live2d-display/cubism4";
+import type { Cubism4InternalModel, Live2DModel } from "pixi-live2d-display/cubism4";
 import type { AvatarController, AvatarFrameRates, AvatarReactionKind, AvatarZone } from "./controller";
 
 interface TouchImpulse {
@@ -33,6 +33,40 @@ const expressionAliases: Record<string, string[]> = {
   listening: ["listen", "think", "curious", "neutral", "normal"],
   neutral: ["neutral", "normal", "default"],
 };
+
+const maxFrameStepMs = 50;
+const idleBlinkGraceSecs = 0.45;
+
+function avoidOverlappingIdleBlinks(internal: Cubism4InternalModel) {
+  const { motionManager, eyeBlink } = internal;
+  if (!eyeBlink) return;
+  let idleDrivesEyes = false;
+  let grace = 0;
+  const finishMotion = () => {
+    if (idleDrivesEyes) grace = idleBlinkGraceSecs;
+    idleDrivesEyes = false;
+  };
+  motionManager.on("motionFinish", finishMotion);
+  motionManager.on("motionStart", (group: string, index: number) => {
+    finishMotion();
+    if (group !== motionManager.groups.idle) return;
+    const motion = motionManager.motionGroups[group]?.[index];
+    idleDrivesEyes = motion?._motionData.curves.some(({ id }) =>
+      id === "ParamEyeLOpen" || id === "ParamEyeROpen" || id === "EyeBlink" || motionManager.eyeBlinkIds.includes(id),
+    ) ?? false;
+  });
+  // Cubism skips automatic blinks on frames updated by a motion. Keep them
+  // out of the short hand-off between eye-animated idle clips as well.
+  const autoBlink = eyeBlink.updateParameters.bind(eyeBlink);
+  eyeBlink.updateParameters = (core, dt) => {
+    if (idleDrivesEyes) return;
+    if (grace > 0) {
+      grace -= Math.min(dt, maxFrameStepMs / 1000);
+      return;
+    }
+    autoBlink(core, Math.min(dt, maxFrameStepMs / 1000));
+  };
+}
 
 let loadedCore: { path: string; ready: Promise<void> } | undefined;
 
@@ -199,6 +233,7 @@ export class Live2dAvatar implements AvatarController {
       if (!(internal instanceof live2d.Cubism4InternalModel)) {
         throw new Error("需要 Cubism 3 或 4 的 .model3.json 模型");
       }
+      avoidOverlappingIdleBlinks(internal);
       // Discover real motion groups & expressions declared by this model3.json.
       const defs = internal.motionManager.definitions as Record<string, unknown[] | undefined> | undefined;
       this.motionGroups = defs
@@ -251,7 +286,7 @@ export class Live2dAvatar implements AvatarController {
       let gazeY = 0;
       // Cubism restores saved motion parameters each frame. Apply gaze & touch impulse during its focus pass.
       internal.updateFocus = () => {
-        const blend = 1 - Math.exp(-app.ticker.deltaMS / 130);
+        const blend = 1 - Math.exp(-Math.min(app.ticker.deltaMS, maxFrameStepMs) / 130);
         gazeX += (this.lookTarget.x - gazeX) * blend;
         gazeY += (this.lookTarget.y - gazeY) * blend;
         const core = internal.coreModel;
@@ -309,7 +344,7 @@ export class Live2dAvatar implements AvatarController {
         internal.coreModel.setParameterValueById("ParamMouthOpenY", this.mouth);
       });
       app.stage.addChild(model);
-      app.ticker.add(() => model.update(app.ticker.deltaMS));
+      app.ticker.add(() => model.update(Math.min(app.ticker.deltaMS, maxFrameStepMs)));
       app.view.style.pointerEvents = "none";
       app.view.style.display = "block";
       container.append(app.view);

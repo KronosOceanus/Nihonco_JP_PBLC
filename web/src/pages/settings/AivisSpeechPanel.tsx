@@ -114,7 +114,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
   cudaPackStatus?: string;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   refreshSpeakers: (url: string, builtin: boolean) => Promise<void>;
-  onApplyVoice: (patch: Partial<TtsConfig_Serialize>, speakers: SpeakerInfo[]) => Promise<void>;
+  onApplyVoice: (patch: Pick<TtsConfig_Serialize, "mode" | "externalUrl" | "speakerId">, speakers: SpeakerInfo[]) => Promise<void>;
 }) {
   const [status, setStatus] = useState<AivisStatus>();
   const [operation, setOperation] = useState<"start" | "stop">();
@@ -192,7 +192,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
         const selected = styles.find(({ id }) => id === speakerIdRef.current) ?? styles[0];
         if (!selected) throw new Error("AivisSpeech 暂无可用声线，无法应用配音");
         await onApplyVoice({
-          mode: "externalHttp", externalUrl: managedUrl, aivis: config, speakerId: selected.id,
+          mode: "externalHttp", externalUrl: managedUrl, speakerId: selected.id,
         }, speakers);
         if (revision === engineOperation.current) setAppliedEndpoint(managedUrl);
       } else {

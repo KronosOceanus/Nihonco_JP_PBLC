@@ -100,17 +100,19 @@ export class AvatarAudioPlayer {
   onReferenceEnvelope?: (id: number, framesDbfs: number[]) => void | Promise<void>;
   get playbackId() { return this.playback?.id; }
 
-  chime() {
+  async chime() {
     const context = this.context;
-    if (!context || context.state !== "running") return;
-    const oscillator = context.createOscillator(), gain = context.createGain();
-    oscillator.frequency.value = 740;
-    gain.gain.setValueAtTime(0.018, context.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.06);
-    oscillator.connect(gain).connect(context.destination);
-    oscillator.onended = () => { oscillator.disconnect(); gain.disconnect(); };
-    oscillator.start(); oscillator.stop(context.currentTime + 0.065);
+    if (context?.state !== "running") return;
+    const duration = 0.065;
+    const clip = context.createBuffer(1, Math.ceil(context.sampleRate * duration), context.sampleRate);
+    const samples = clip.getChannelData(0);
+    for (let index = 0; index < samples.length; index++) {
+      const time = index / context.sampleRate;
+      samples[index] = Math.sin(2 * Math.PI * 740 * time) * 0.018 * Math.exp(-86 * time);
+    }
+    await this.playSequence([""], async () => clip);
   }
+
   constructor(private readonly notifyPlayback?: (id: number, playing: boolean) => Promise<void>) { }
   private context: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -171,7 +173,8 @@ export class AvatarAudioPlayer {
 
   async playSequence(
     sentences: readonly string[],
-    synthesize: (sentence: string, index: number) => Promise<string>,
+    synthesize: (sentence: string, index: number) => Promise<string | AudioBuffer>,
+    { requireAudible = false } = {},
   ): Promise<boolean> {
     if (!sentences.length) return false;
     this.stop();
@@ -180,7 +183,7 @@ export class AvatarAudioPlayer {
     const playback: Playback = { stopped, cancel, nextStart: 0, sources: new Set() };
     this.playback = playback;
     try {
-      return await Promise.race([this.schedule(playback, sentences, synthesize), stopped.then(() => false)]);
+      return await Promise.race([this.schedule(playback, sentences, synthesize, requireAudible), stopped.then(() => false)]);
     } finally {
       if (this.playback === playback) this.stop();
       if (playback.id !== undefined) {
@@ -192,7 +195,8 @@ export class AvatarAudioPlayer {
   private async schedule(
     playback: Playback,
     sentences: readonly string[],
-    synthesize: (sentence: string, index: number) => Promise<string>,
+    synthesize: (sentence: string, index: number) => Promise<string | AudioBuffer>,
+    requireAudible: boolean,
   ): Promise<boolean> {
     await this.unlock();
     const finished: Promise<void>[] = [];
@@ -204,8 +208,13 @@ export class AvatarAudioPlayer {
       if (this.playback !== playback) return false;
       const context = this.context!;
       const analyser = this.analyser!;
-      const bytes = Uint8Array.from(atob(wav), (character) => character.charCodeAt(0));
-      const buffer = await context.decodeAudioData(bytes.buffer);
+      const buffer = typeof wav === "string"
+        ? await context.decodeAudioData(Uint8Array.from(atob(wav), (character) => character.charCodeAt(0)).buffer)
+        : wav;
+      if (requireAudible && !Array.from({ length: buffer.numberOfChannels }, (_, channel) => channel)
+        .some((channel) => buffer.getChannelData(channel).some((sample) => Math.abs(sample) > 0.001))) {
+        throw new Error("唤醒短回应没有声音");
+      }
       if (this.playback !== playback) return false;
 
       if (index === 0 && (this.notifyPlayback || this.onReferenceEnvelope)) {

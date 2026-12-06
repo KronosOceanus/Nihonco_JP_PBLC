@@ -2,7 +2,7 @@
 name = "app-tauri"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Nihonco V2 Tauri v2 desktop shell and typed IPC command bridge"
 default-run = "Nihonco"
 

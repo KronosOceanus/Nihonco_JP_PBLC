@@ -208,7 +208,7 @@ impl AppState {
                 return result;
             }
         }
-        self.synthesize_shared(req, None, epoch)
+        self.synthesize_shared(req, None, epoch, false)
     }
 
     fn render_preview(
@@ -219,7 +219,7 @@ impl AppState {
         flight.check(self.voice_epoch())?;
         self.check_tts_ready(&self.core.get_config()?.tts)?;
         let request = self.core.resolve_tts_request(input)?;
-        self.synthesize_shared(&request, Some(flight), flight.epoch)
+        self.synthesize_shared(&request, Some(flight), flight.epoch, false)
     }
 
     pub(crate) fn preview_first_sentence(

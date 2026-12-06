@@ -5,7 +5,7 @@ import {
 } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
-import { commands, type AivisStatus_Serialize } from "../../bindings";
+import { commands, type AivisStatus_Serialize, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { resolveBubbleThemeVars } from "../../theme/bubbleTheme";
 import { CHAT_CLEARED_EVENT, ChatGeneration } from "./chatGeneration";
@@ -27,6 +27,13 @@ const stageLabels: Record<Stage, string> = {
   processing: "思考中…",
   playing: "打断并输入",
 };
+export function petMicMenuVisibility(menu: PetMenuConfig_Serialize | undefined, continuous: boolean, hardMuted: boolean) {
+  return {
+    continuousButton: continuous || (menu?.showContinuousButton ?? true),
+    hardMuteButton: hardMuted || (menu?.showHardMuteButton ?? false),
+  };
+}
+
 export function PetPage() {
   const lastMiddleClickAt = useRef(0);
   const auxItemRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -48,7 +55,7 @@ export function PetPage() {
   const voice = usePetVoice(state, turns);
   const chat = usePetChat(state, turns, voice);
   const bridge = useLive2dBridge(state);
-  const recording = usePetRecording(state, turns, chat.respond, { ...chat, ...bridge });
+  const recording = usePetRecording(state, turns, chat.respond, { ...chat, ...bridge }, voice.playWakeReply);
   const {
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, avatarGesture,
     modeSelected, whisperWarmed, ready, setReady, micWarmingUp, stage, audioPlaying, touchTtsBusy,
@@ -214,12 +221,11 @@ export function PetPage() {
     studyLayoutSaveTimer.current = window.setTimeout(() => {
       const runtime = session.current;
       if (!runtime?.alive) return;
-      void writePetUi(runtime, (ui) => ({
-        ...ui,
+      void writePetUi(runtime, {
         ...(next.offsetY !== undefined ? { studyCardOffsetY: clamp(Math.round(next.offsetY), 0, 900) } : {}),
         ...(next.width !== undefined ? { studyCardWidth: next.width === null ? null : clamp(Math.round(next.width), 220, 640) } : {}),
         ...(next.height !== undefined ? { studyCardHeight: next.height === null ? null : clamp(Math.round(next.height), 160, 720) } : {}),
-      })).catch(() => undefined);
+      }).catch(() => undefined);
     }, 240);
   }, []);
 
@@ -368,6 +374,7 @@ export function PetPage() {
           ? (isLocalWhisper && !whisperWarmed.current ? "加载识别模型…" : "转写中…")
           : `${(asrElapsedMs / 1000).toFixed(2)}s · 思考中…`;
   const { continuous, hardMuted, phase } = state;
+  const { continuousButton, hardMuteButton } = petMicMenuVisibility(menu, continuous, hardMuted);
   const activePhase = stage === "playing" || audioPlaying || phase === "playing" ? "播报中" :
     stage === "processing" || phase === "thinking" ? "思考中" : phase === "speaking" ? "说话中" : "聆听中";
   const lockHint = continuous ? "连续对话中，请先结束对话" : undefined;
@@ -465,11 +472,10 @@ export function PetPage() {
 
   const recordControls = (
     <div key="record" className="pet-toolbar-main">
-      <button type="button" data-pet-control className="pet-mute" aria-pressed={hardMuted}
-        title={hardMuted ? "已彻底闭麦（麦克风已断开）" : "彻底闭麦"} onClick={() => void recording.toggleMute()}>
-        {hardMuted ? "⊘ 闭麦" : "闭麦"}
-      </button>
-      {audioPlaying && <button type="button" data-pet-control onClick={() => session.current?.player.stop()}>停播</button>}
+      {hardMuteButton && <button type="button" data-pet-control className="pet-mute" aria-pressed={hardMuted}
+        title={hardMuted ? "已彻底闭麦，点击解除" : "彻底闭麦"} onClick={() => void recording.toggleMute()}>
+        {hardMuted ? "⊘ 解除闭麦" : "闭麦"}
+      </button>}
       {continuous ? <button type="button" data-pet-control className="pet-record" data-recording="true"
         onClick={() => void recording.toggleContinuous()}>结束对话 · {activePhase}</button> : <>
           <button
@@ -496,8 +502,8 @@ export function PetPage() {
           >
             {studyMode ? "语音输入" : recordLabel}
           </button>
-        <button type="button" data-pet-control disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
-          title={recording.wakeIndicator} onClick={() => void recording.toggleContinuous()}>连续对话</button></>}
+        {continuousButton && <button type="button" data-pet-control disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
+          title={recording.wakeIndicator} onClick={() => void recording.toggleContinuous()}>连续对话</button>}</>}
           {!studyMode && (stage === "starting" || stage === "recording") && (
             <button type="button" data-pet-control aria-label="取消语音输入"
               onClick={() => void finishRecording("cancel")}>取消</button>
@@ -536,7 +542,7 @@ export function PetPage() {
         lastMiddleClickAt.current = now;
         const runtime = session.current;
         if (runtime?.config) void writePetUi(runtime, (ui) => ({
-          ...ui, menu: { ...ui.menu, collapsed: !ui.menu.collapsed },
+          menu: { collapsed: !ui.menu.collapsed },
         })).catch((failure) => setError(errorMessage(failure)));
       }}
       onAuxClickCapture={(event) => { if (event.button === 1) event.preventDefault(); }}

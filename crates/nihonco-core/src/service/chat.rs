@@ -197,20 +197,7 @@ impl CoreService {
             role: "system",
             content: &system,
         }];
-        if is_japanese_input {
-            for &(user, assistant) in prompt::few_shot_for_level(effective_mode, level) {
-                messages.extend([
-                    Message {
-                        role: "user",
-                        content: user,
-                    },
-                    Message {
-                        role: "assistant",
-                        content: assistant,
-                    },
-                ]);
-            }
-        } else {
+        if !is_japanese_input {
             messages.push(Message {
                 role: "system",
                 content: prompt::chinese_input_patch(cfg.companion_mode),

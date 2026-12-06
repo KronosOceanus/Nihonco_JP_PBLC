@@ -24,6 +24,7 @@ function voiceSignature(config: AppConfig_Serialize | null) {
     tts.cloudBaseUrl?.trim() || llm.baseUrl,
     tts.cloudModel,
     tts.cloudVoice,
+    tts.mode === "cloudAi" && tts.cloudSplitSentences,
     tts.speedScale,
     tts.pitchScale,
     tts.cloudPitchScale,
@@ -233,6 +234,26 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     }
   }
 
+  async function playWakeReply(runtime: Session, text: string, generation: number, chimeEnabled: boolean) {
+    const { player } = runtime;
+    const revision = touchVoiceRevision.current;
+    const stillListening = () => runtime.alive && !runtime.turn && !runtime.clearing &&
+      touchVoiceRevision.current === revision && state.capture.current.continuous &&
+      !state.capture.current.muted && state.capture.current.generation === generation;
+    try {
+      if ((!player.unlocked && !await player.tryStartupUnlock()) || !stillListening() || player.playing) return;
+      await player.playSequence([text], async (phrase) => {
+        const speech = await commands.synthesizeWakeReply(phrase);
+        if (!stillListening() || speech.engineId === "mock-tts" || !speech.wavBase64) {
+          throw new Error("唤醒短回应不可用");
+        }
+        return speech.wavBase64;
+      }, { requireAudible: true });
+    } catch {
+      if (chimeEnabled && stillListening() && !player.playing) await player.chime().catch(() => undefined);
+    }
+  }
+
   async function playSpeech(
     runtime: Session,
     turn: Turn,
@@ -247,7 +268,10 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
       bubbleKey?: string;
     },
   ) {
-    const sentences = turn.mode === "chat" || turn.mode === "explain" ? splitChatSpeech(text) : splitSpeech(text);
+    const tts = runtime.config?.tts;
+    const sentences = tts?.mode === "cloudAi" && tts.cloudSplitSentences === false
+      ? (text.trim() ? [text] : [])
+      : turn.mode === "chat" || turn.mode === "explain" ? splitChatSpeech(text) : splitSpeech(text);
     if (!sentences.length) return;
     const sceneId = options?.sceneIdOverride !== undefined ? options.sceneIdOverride : activeScene;
 
@@ -456,7 +480,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     }
   }
 
-  return { restartAivis, notifyPlayback, applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, attachStartupVoice };
+  return { restartAivis, notifyPlayback, applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, playWakeReply, attachStartupVoice };
 }
 
 export type PetVoice = ReturnType<typeof usePetVoice>;

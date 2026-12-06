@@ -1,7 +1,7 @@
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import type { AvatarController, AvatarReactionKind } from "../../avatar/controller";
 import {
-  commands, type AppConfig_Serialize, type AppMode, type MicStatusDto, type PetUiConfig_Serialize,
+  commands, type AppConfig_Serialize, type AppMode, type MicStatusDto, type PetUiConfig_Serialize, type PetMenuConfig_Serialize,
 } from "../../bindings";
 import { ChatGeneration, MicCommandQueue } from "./chatGeneration";
 import type { StudyVoiceMode } from "./DailyStudy";
@@ -90,10 +90,14 @@ export class MissingVoiceModel extends Error {
   }
 }
 
-export function writePetUi(runtime: Session, update: (ui: PetUiConfig_Serialize) => PetUiConfig_Serialize) {
+type PetLayoutPatch = Partial<Pick<PetUiConfig_Serialize, "studyCardOffsetY" | "studyCardWidth" | "studyCardHeight">> & {
+  menu?: Partial<PetMenuConfig_Serialize>;
+};
+
+export function writePetUi(runtime: Session, patch: PetLayoutPatch | ((ui: PetUiConfig_Serialize) => PetLayoutPatch)) {
   const write = runtime.uiWrites.then(async () => {
-    const latest = await commands.getConfig();
-    return commands.updateConfig({ ...latest, petUi: update(latest.petUi) }, "petUi");
+    const edits = typeof patch === "function" ? patch((await commands.getConfig()).petUi) : patch;
+    return commands.patchPetUi(edits, null);
   });
   runtime.uiWrites = write.then(() => undefined, () => undefined);
   return write;

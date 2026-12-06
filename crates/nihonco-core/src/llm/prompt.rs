@@ -267,52 +267,6 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
     }
 }
 
-/// V1 behavior examples as `(user, assistant JSON)` pairs, in dialogue order.
-/// For an explain turn with no card, omit the examples rather than showing a conflicting card.
-pub fn few_shot(mode: AppMode) -> &'static [(&'static str, &'static str)] {
-    match mode {
-        AppMode::Chat => &[
-            (
-                "今日は仕事で疲れた。ちょっと落ち込んでる。",
-                r#"{"reply_ja":"そっか。今日はもう無理に頑張らなくていいよ。話したかったら聞くし、一人でいたかったらそう言って。","reply_zh":"这样啊。今天不用勉强自己撑着了。想说的话我听，想一个人待着也可以直接说。","corrections":[],"explain_zh":"","next_question_ja":"","next_question_zh":""}"#,
-            ),
-            (
-                "また寝坊した。",
-                r#"{"reply_ja":"またか。そろそろ目覚まし時計に謝ったほうがいいよ。","reply_zh":"又睡过头了啊。差不多该跟闹钟道个歉了。","corrections":[],"explain_zh":"","next_question_ja":"今日は間に合った？","next_question_zh":"今天赶上了吗？"}"#,
-            ),
-            (
-                "うん。",
-                r#"{"reply_ja":"うん、そっか。","reply_zh":"嗯，这样啊。","corrections":[],"explain_zh":"","next_question_ja":"","next_question_zh":""}"#,
-            ),
-        ],
-        AppMode::Explain => &[(
-            "何もど",
-            r#"{"reply_ja":"あ、そう言いたかったんだ。伝わったよ。","reply_zh":"啊，原来是想说这个。我明白了。","corrections":[{"wrong":"何もど","right":"何もない","why_zh":"「何も」后面要接否定动词"}],"explain_zh":"「何も＋否定」是固定搭配：何もない、何も食べない。","next_question_ja":"","next_question_zh":""}"#,
-        )],
-        _ => &[],
-    }
-}
-
-pub(crate) fn few_shot_for_level(
-    mode: AppMode,
-    level: Option<&str>,
-) -> &'static [(&'static str, &'static str)] {
-    if level.map(str::trim) != Some("N5") {
-        return few_shot(mode);
-    }
-    match mode {
-        AppMode::Chat => &[(
-            "今日は疲れました。",
-            r#"{"reply_ja":"お疲れさまです。少し休みましょう。","reply_zh":"辛苦了。休息一下吧。","corrections":[],"explain_zh":"","next_question_ja":"","next_question_zh":""}"#,
-        )],
-        AppMode::Explain => &[(
-            "学校を行きます。",
-            r#"{"reply_ja":"学校に行くんですね。","reply_zh":"您要去学校啊。","corrections":[{"wrong":"学校を行きます。","right":"学校に行きます。","why_zh":"「行く」的目的地用「に」"}],"explain_zh":"例：駅に行きます。","next_question_ja":"","next_question_zh":""}"#,
-        )],
-        _ => &[],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,37 +386,5 @@ mod tests {
         assert!(companion_mode_patch(CompanionMode::StudyOnly)
             .unwrap()
             .contains(teaching_isolation!()));
-    }
-
-    #[test]
-    fn n5_examples_use_polite_replies_in_both_modes() {
-        for (mode, ending) in [
-            (AppMode::Chat, "ましょう。"),
-            (AppMode::Explain, "ですね。"),
-        ] {
-            let (_, reply) = few_shot_for_level(mode, Some("N5"))[0];
-            let reply: Value = serde_json::from_str(reply).unwrap();
-            assert!(reply["reply_ja"].as_str().unwrap().ends_with(ending));
-            assert_eq!(few_shot_for_level(mode, Some("N4")), few_shot(mode));
-        }
-    }
-
-    #[test]
-    fn chat_examples_show_three_behaviors_without_cards_or_letter_laughs() {
-        let chat = few_shot(AppMode::Chat);
-        assert_eq!(chat.len(), 3);
-        assert!(chat[0].0.contains("落ち込んで"));
-        assert!(chat[1].0.contains("寝坊"));
-        assert_eq!(chat[2].0, "うん。");
-        for (_, reply) in chat {
-            let json: Value = serde_json::from_str(reply).unwrap();
-            assert!(json["corrections"].as_array().unwrap().is_empty());
-            assert_eq!(json["explain_zh"], "");
-            assert!(!json["reply_ja"].as_str().unwrap().contains(['w', 'ｗ']));
-            assert!(json.get("words").is_none());
-        }
-        let (_, reply) = few_shot(AppMode::Explain)[0];
-        let json: Value = serde_json::from_str(reply).unwrap();
-        assert_eq!(json["corrections"].as_array().unwrap().len(), 1);
     }
 }

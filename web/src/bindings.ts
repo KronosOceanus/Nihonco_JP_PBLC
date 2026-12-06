@@ -19,6 +19,8 @@ export const commands = {
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
+	patchPetUi: (patch: PetUiPatch, autoFontSizePx: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("patch_pet_ui", { patch, autoFontSizePx }, options),
+	synthesizeWakeReply: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_wake_reply", { text }, options),
 	getShortcutDefaults: (options?: InvokeOptions) => __TAURI_INVOKE<ShortcutConfig_Serialize>("get_shortcut_defaults", undefined, options),
 	getInactiveShortcuts: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("get_inactive_shortcuts", undefined, options),
 	openSettingsWindow: (section: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_settings_window", { section }, options),
@@ -1119,6 +1121,8 @@ export type PetMenuConfig_Deserialize = {
 	showScreenPeekButton?: boolean,
 	showTextInputButton?: boolean,
 	showSettingsButton?: boolean,
+	showContinuousButton?: boolean,
+	showHardMuteButton?: boolean,
 };
 
 export type PetMenuConfig_Serialize = {
@@ -1130,6 +1134,8 @@ export type PetMenuConfig_Serialize = {
 	showScreenPeekButton: boolean,
 	showTextInputButton: boolean,
 	showSettingsButton: boolean,
+	showContinuousButton: boolean,
+	showHardMuteButton: boolean,
 };
 
 export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
@@ -1169,6 +1175,8 @@ export type PetUiConfig_Serialize = {
 	/**  Saved custom height (logical px) for the pet study card; `None` fits content automatically. */
 	studyCardHeight: number | null,
 };
+
+export type PetUiPatch = { [key in string]: unknown };
 
 export type PlaybackId = number;
 
@@ -1383,6 +1391,7 @@ export type TtsConfig_Deserialize = {
 	cloudApiKey?: string | null,
 	cloudModel?: string | null,
 	cloudVoice?: string | null,
+	cloudSplitSentences?: boolean,
 };
 
 export type TtsConfig_Serialize = {
@@ -1405,6 +1414,7 @@ export type TtsConfig_Serialize = {
 	cloudApiKey: string | null,
 	cloudModel: string | null,
 	cloudVoice: string | null,
+	cloudSplitSentences: boolean,
 };
 
 export type TtsProviderMode = "voicevoxBuiltin" | "externalHttp" | "cloudAi";

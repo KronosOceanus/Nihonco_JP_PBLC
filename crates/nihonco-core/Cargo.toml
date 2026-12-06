@@ -2,7 +2,7 @@
 name = "nihonco-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "100% pure Rust, platform-agnostic domain core for Nihonco V2"
 
 [features]

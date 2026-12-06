@@ -7,7 +7,7 @@ import { isCurrent, micCommands, setPetExpression, type Session, type Turn } fro
 import { usePetCommands, type Binding, type CommandControls } from "./usePetCommands";
 import type { PetState } from "./usePetState";
 import type { PetTurns } from "./usePetTurns";
-import { reportUnavailableVoice } from "./usePetVoice";
+import { reportUnavailableVoice, type PetVoice } from "./usePetVoice";
 
 import { wakeStatusText, type WakeHit, type WakeStatus } from "../wakeStatus";
 
@@ -16,6 +16,7 @@ export function wakeHold(holder: string, active: boolean) {
   return () => { if (active) void commands.setWakeExclusiveHold(holder, false).catch(console.error); };
 }
 
+const wakeReplies = ["どうしたの？", "いるよ", "なになに"] as const;
 const HOLD_MS = 240;
 const MIC_START_TIMEOUT_MS = 12_000;
 export const transcribeTimeout = (provider: string, warmed: boolean) =>
@@ -30,11 +31,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-export function usePetRecording(state: PetState, turns: PetTurns, respond: (runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) => Promise<void>, controls: CommandControls) {
+export function usePetRecording(state: PetState, turns: PetTurns, respond: (runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) => Promise<void>, controls: CommandControls, playWakeReply: PetVoice["playWakeReply"]) {
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
   const {
     setResourceHint, setMicWarmingUp, session, shortcutTurn, recordGesture, whisperWarmed, ready, micWarmingUp,
-    setError, setTranscript, setAsrElapsedMs, mode, setShowLlmSetup, sceneBusy, studyMode,
+    setError, setAsrElapsedMs, mode, setShowLlmSetup, sceneBusy, studyMode,
     canRecordStudy,
   } = state;
 
@@ -53,28 +54,20 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
 
   function acceptWake(hit: WakeHit) {
     const runtime = session.current;
-    if (!session.current?.alive || capture.current.muted || hit.sessionGen <= lastWake.current ||
+    if (!runtime?.alive || capture.current.muted || hit.sessionGen <= lastWake.current ||
         hit.sessionGen < minimumGeneration.current || hit.sessionGen < capture.current.generation) return;
     lastWake.current = hit.sessionGen;
-    if ((runtime?.turn && !runtime.turn.continuous) || runtime?.pendingRecord || studyMode) {
+    if ((runtime.turn && !runtime.turn.continuous) || runtime.pendingRecord || studyMode) {
       void commands.stopContinuousConversation().catch(console.error);
       return;
     }
     capture.current.generation = hit.sessionGen;
     capture.current.continuous = true;
     setContinuous(true); setPhase("listening");
-    state.setVoiceNotice("听到了，请说。");
-    if (hit.chimeEnabled && !hit.hasContinuation) {
-      const player = session.current.player;
-      if (player.unlocked || !player.tryStartupUnlock) {
-        player.chime();
-      } else {
-        void player.tryStartupUnlock().then((ready) => {
-          if (ready && session.current?.alive && capture.current.continuous && capture.current.generation === hit.sessionGen) {
-            player.chime();
-          }
-        }, () => {});
-      }
+    if (!hit.hasContinuation) {
+      const reply = wakeReplies[Math.floor(Math.random() * wakeReplies.length)];
+      state.setVoiceNotice(reply);
+      void playWakeReply(runtime, reply, hit.sessionGen, hit.chimeEnabled);
     }
   }
   function acceptBarge(event: { sessionGen: number; playbackId: number }) {
@@ -84,13 +77,12 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   }
 
   function endContinuous() {
+    const wasContinuous = capture.current.continuous;
     capture.current.continuous = false;
     setContinuous(false);
     const runtime = session.current;
-    if (runtime?.turn?.continuous) {
-      runtime.player.stop();
-      turns.endTurn(runtime);
-    }
+    if (runtime && wasContinuous && (!runtime.turn || runtime.turn.continuous)) runtime.player.stop();
+    if (runtime?.turn?.continuous) turns.endTurn(runtime);
   }
 
   function applyMute(muted: boolean, seq: number | null = lastMuteSeq.current) {
@@ -168,7 +160,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     void turns.completeTurn(runtime, turn, () => respond(runtime, turn, event.text, event.durationMs));
   }
 
-  const { setTurnStage, beginTurn, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
+  const { setTurnStage, beginTurn, prepareTurnBubble, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
   useEffect(() => {
     let active = true;
     const unlisteners = [
@@ -382,7 +374,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       }
       if (!trimmed) throw new Error("没有识别到内容，请再试一次");
       setAsrElapsedMs(asr.elapsedMs);
-      setTranscript(asr.text);
+      prepareTurnBubble(turn, asr.text);
       const binding = await commands.matchVoiceCommand(trimmed);
       if (!isCurrent(runtime, turn) || capture.current.muted) return;
       if (binding) {

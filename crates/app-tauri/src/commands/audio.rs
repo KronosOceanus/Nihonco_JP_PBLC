@@ -181,6 +181,12 @@ pub async fn synthesize_tts(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn synthesize_wake_reply(app: AppHandle, text: String) -> Result<TtsSynthesisResponse, ApiError> {
+    audio_worker(move || app.state::<AppState>().synthesize_wake_reply(text)).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_mic_status(app: AppHandle) -> Result<MicStatusDto, ApiError> {
     audio_worker(move || {
         let state = app.state::<AppState>();

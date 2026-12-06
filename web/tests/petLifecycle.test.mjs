@@ -46,7 +46,7 @@ function fixture(t, options = {}) {
     const voice = usePetVoice(state, turns);
     const chat = usePetChat(state, turns, voice);
     const bridge = useLive2dBridge(state);
-    hooks = { state, turns, voice, chat, bridge, recording: usePetRecording(state, turns, chat.respond, { ...bridge, ...chat, ...options.controls }) };
+    hooks = { state, turns, voice, chat, bridge, recording: usePetRecording(state, turns, chat.respond, { ...bridge, ...chat, ...options.controls }, voice.playWakeReply) };
     return null;
   }
   renderToStaticMarkup(createElement(Probe));
@@ -56,6 +56,7 @@ function fixture(t, options = {}) {
   mock('reportAvatarCapabilities', async () => {});
   mock('resolveTtsRequest', async request => request);
   mock('synthesizeTts', async request => ({ wavBase64: request.text }));
+  mock('synthesizeWakeReply', async text => ({ wavBase64: text, engineId: 'fixture-tts' }));
   t.after(() => clearTimeout(runtime.expressionResetTimer));
   return { ...hooks, mock, config, runtime, writes, audio, expressions };
 }
@@ -397,12 +398,14 @@ test('real playback pairs notifications on completion, interruption and source e
         assert.deepEqual(notices, [[id, true]]); assert.equal(frames.length, 13);
         assert.ok(frames.every(db => Math.abs(db + 6.0206) < 0.001)); envelopes.push(frames);
       };
-      const done = player.playWavBase64('AA==');
+      const done = envelope
+        ? player.playSequence(['いるよ'], async () => 'AA==', { requireAudible: true })
+        : player.playWavBase64('AA==');
       await started.promise;
       if (outcome === 'stop') player.stop();
       if (outcome === 'finish') source.onended();
       if (outcome === 'error') await assert.rejects(done, /source failed/); else await done;
-      assert.equal(reads, envelope ? 2 : 1); // one start-offset scan plus optional envelope
+      assert.equal(reads, envelope ? 3 : 1); // start-offset scan plus optional audibility and envelope
       assert.equal(notices.length, 2);
       assert.deepEqual(notices, [[notices[0][0], true], [notices[0][0], false]]);
     }
@@ -529,20 +532,39 @@ test('a natural reply uses an available motion group matching its hint', async t
   assert.deepEqual(groups, ['WaveHand']);
 });
 
-test('wake events admit a generation once and interrupt only its announced playback', t => {
-  const { recording, state, runtime } = fixture(t);
-  let chimes = 0, stops = 0;
-  runtime.player.chime = () => ++chimes;
+test('pure wakes pick and play only the three short replies without calling chat', async t => {
+  const notices = [], fallback = [];
+  const { recording, state, runtime, mock, audio } = fixture(t, { setVoiceNotice: text => notices.push(text) });
+  const chatCall = mock('runChatTurn', async () => assert.fail('wake must not call chat'));
+  const random = t.mock.method(Math, 'random', () => 0);
+  runtime.player.chime = async () => { fallback.push('chime'); };
+  let stops = 0;
   runtime.player.stop = () => ++stops;
   runtime.player.playbackId = 55;
   const hit = { sessionGen: 8, label: 'にほんこちゃん', chimeEnabled: true, hasContinuation: false };
-  recording.acceptWake(hit); recording.acceptWake(hit);
-  assert.equal(chimes, 1); assert.equal(state.capture.current.continuous, true);
-  recording.acceptBarge({sessionGen: 7, playbackId: 55});
-  recording.acceptBarge({sessionGen: 8, playbackId: 54});
+  recording.acceptWake(hit);
+  recording.acceptWake(hit);
+  await flush();
+  assert.deepEqual(audio, ['どうしたの？']);
+  assert.equal(state.capture.current.continuous, true);
+  recording.acceptBarge({ sessionGen: 7, playbackId: 55 });
+  recording.acceptBarge({ sessionGen: 8, playbackId: 54 });
   assert.equal(stops, 0);
-  recording.acceptBarge({sessionGen: 8, playbackId: 55}); assert.equal(stops, 1);
-  recording.acceptWake({...hit, sessionGen: 9, hasContinuation: true}); assert.equal(chimes, 1);
+  recording.acceptBarge({ sessionGen: 8, playbackId: 55 });
+  assert.equal(stops, 1);
+  recording.acceptWake({ ...hit, sessionGen: 9, hasContinuation: true });
+  random.mock.mockImplementation(() => 0.5);
+  recording.acceptWake({ ...hit, sessionGen: 10, chimeEnabled: false });
+  await flush();
+  assert.deepEqual(audio, ['どうしたの？', 'いるよ']);
+  random.mock.mockImplementation(() => 0.99);
+  mock('synthesizeWakeReply', async () => { throw new Error('cache miss'); });
+  recording.acceptWake({ ...hit, sessionGen: 11 });
+  await flush();
+  assert.deepEqual(notices, ['どうしたの？', 'いるよ', 'なになに']);
+  assert.deepEqual(fallback, ['chime']);
+  assert.equal(chatCall.mock.callCount(), 0);
+  assert.equal(state.capture.current.continuous, true);
 });
 
 test('study and screen capture release their independent wake holds', async t => {
@@ -579,6 +601,53 @@ test('chat playback keeps a short first sentence and preserves internal commas',
   turns.beginTurn(runtime, turn);
   await chat.respond(runtime, turn, 'こんにちは');
   assert.deepEqual(audio, ['うん。', '今日は、いい天気だね。']);
+});
+
+test('closing the current bubble stops playback and clears its content', t => {
+  const { chat, runtime, writes, state } = fixture(t);
+  const stop = t.mock.method(runtime.player, 'stop', () => {});
+  const revision = state.touchVoiceRevision.current;
+  chat.dismissBubble('1');
+  assert.equal(stop.mock.callCount(), 0);
+  chat.dismissBubble(runtime.generation.current);
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(state.touchVoiceRevision.current, revision + 1);
+  assert.deepEqual(writes, [undefined]);
+});
+
+test('starting and canceling PTT stops speech while leaving the previous bubble readable', async t => {
+  const { recording, runtime, writes, mock } = fixture(t);
+  const stop = t.mock.method(runtime.player, 'stop', () => {});
+  mock('startMicRecording', async () => {});
+  mock('cancelMicRecording', async () => {});
+  await recording.startRecording();
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(runtime.turn.stage, 'recording');
+  assert.deepEqual(writes, []);
+  await recording.finishRecording('cancel');
+  assert.deepEqual(writes, []);
+});
+
+test('bottom menu respects both preferences and keeps active session and mute recovery controls', async () => {
+  const { petMicMenuVisibility } = await vite.ssrLoadModule('/src/pages/pet/PetPage.tsx');
+  assert.deepEqual(petMicMenuVisibility(undefined, false, false), { continuousButton: true, hardMuteButton: false });
+  const hidden = { showContinuousButton: false, showHardMuteButton: false };
+  assert.deepEqual(petMicMenuVisibility(hidden, false, false), { continuousButton: false, hardMuteButton: false });
+  assert.deepEqual(petMicMenuVisibility(hidden, true, true), { continuousButton: true, hardMuteButton: true });
+  const visible = { showContinuousButton: true, showHardMuteButton: true };
+  assert.deepEqual(petMicMenuVisibility(visible, false, false), { continuousButton: true, hardMuteButton: true });
+});
+
+test('disabling cloud sentence splitting synthesizes the whole reply once', async t => {
+  const { chat, turns, runtime, mock, audio } = fixture(t);
+  runtime.config.tts.mode = 'cloudAi';
+  runtime.config.tts.cloudSplitSentences = false;
+  const speechText = 'うん。今日は、いい天気だね。';
+  mock('runChatTurn', async () => ({ speechText, expression: 'happy', ruby: [] }));
+  const turn = { stage: 'processing', mode: 'chat', requestedEnd: null };
+  turns.beginTurn(runtime, turn);
+  await chat.respond(runtime, turn, 'こんにちは');
+  assert.deepEqual(audio, [speechText]);
 });
 
 test('out-of-order hard mute notifications ignore stale sequence numbers', t => {

@@ -31,7 +31,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   const bubbleSyncQueue = useRef(Promise.resolve());
   const {
     session, autoPeek, speakFromBubble, replayFromBubble, latestBubblePayload, generation,
-    modeSelected, touchBusyRef, autoPeekInFlightRef, autoPeekGenerationRef, lastInteractionEndedAt,
+    modeSelected, touchBusyRef, touchVoiceRevision, autoPeekInFlightRef, autoPeekGenerationRef, lastInteractionEndedAt,
     bubbleInteractingRef, stage, setStage, audioPlaying, touchTtsBusy, bubbleInteracting,
     setBubbleInteracting, error, setError, voiceNotice, setVoiceNotice, avatarError, transcript,
     setTranscript, setMode, input, setInput, furigana, reply, setReply, screenReply, setScreenReply,
@@ -168,6 +168,22 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     config?.petUi.bubble.touchAutoHideSecs,
   ]);
 
+  function dismissBubble(generation: string) {
+    const runtime = session.current;
+    if (!runtime?.alive || generation !== runtime.generation.current) return;
+    runtime.startupGreeting = undefined;
+    touchVoiceRevision.current++;
+    runtime.player.stop();
+    bubbleInteractingRef.current = false;
+    setBubbleInteracting(false);
+    setTouchReaction(undefined);
+    setReply(undefined);
+    setScreenReply(undefined);
+    setTranscript("");
+    setError("");
+    setVoiceNotice("");
+  }
+
   useEffect(() => {
     let active = true;
     const unlisteners = [
@@ -177,15 +193,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
         if (payload.generation === session.current?.generation.current) void emitTo("bubble", BUBBLE_CONTENT_EVENT, payload).catch(console.error);
       }),
       listen<{ generation: string }>(BUBBLE_CLOSED_EVENT, ({ payload }) => {
-        if (!active || payload?.generation !== session.current?.generation.current) return;
-        bubbleInteractingRef.current = false;
-        setBubbleInteracting(false);
-        setTouchReaction(undefined);
-        setReply(undefined);
-        setScreenReply(undefined);
-        setTranscript("");
-        setError("");
-        setVoiceNotice("");
+        if (active && payload?.generation) dismissBubble(payload.generation);
       }),
       listen<BubbleInteractionPayload>(BUBBLE_INTERACTION_EVENT, ({ payload }) => {
         if (!active || payload?.generation !== session.current?.generation.current) return;
@@ -494,5 +502,5 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     }
   }
 
-  return { applyChatConfig, changeScene, submitText, respond, peekScreen, chooseMode };
+  return { dismissBubble, applyChatConfig, changeScene, submitText, respond, peekScreen, chooseMode };
 }

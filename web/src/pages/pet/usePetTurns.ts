@@ -28,9 +28,15 @@ export function usePetTurns(state: PetState) {
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
     setResourceHint(undefined);
-    setTouchReaction(undefined);
+    touchVoiceRevision.current++;
     runtime.player.stop();
     wakeAvatar(runtime);
+    if (turn.stage !== "starting") prepareTurnBubble(turn, text);
+    setStage(turn.stage);
+  }
+
+  function prepareTurnBubble(turn: Turn, text: string) {
+    setTouchReaction(undefined);
     setError("");
     setVoiceNotice("");
     if (turn.mode === "chat" || turn.mode === "explain") {
@@ -38,7 +44,6 @@ export function usePetTurns(state: PetState) {
       setReply(undefined);
       setScreenReply(undefined);
     }
-    setStage(turn.stage);
   }
 
   function reportVoiceFailure(failure: unknown, touch = false) {
@@ -138,7 +143,7 @@ export function usePetTurns(state: PetState) {
       if (runtime.alive) setClearing(false);
     }
   }
-  return { setTurnStage, beginTurn, reportVoiceFailure, endTurn, completeTurn, observeGeneration, admitOperation, clearHistory };
+  return { setTurnStage, beginTurn, prepareTurnBubble, reportVoiceFailure, endTurn, completeTurn, observeGeneration, admitOperation, clearHistory };
 }
 
 export type PetTurns = ReturnType<typeof usePetTurns>;

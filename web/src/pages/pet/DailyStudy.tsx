@@ -176,11 +176,7 @@ export function useDailyStudy(mode: StudyMode | null) {
     setSavingPreference(true);
     setFailure("");
     try {
-      const latest = await commands.getConfig();
-      const saved = await commands.updateConfig({
-        ...latest,
-        petUi: { ...latest.petUi, vocabNoSpeakingMode: value },
-      }, "petUi");
+      const saved = await commands.patchPetUi({ vocabNoSpeakingMode: value }, null);
       if (request === revision.current) setNoSpeakingPreference(saved.petUi.vocabNoSpeakingMode);
     } catch (error) {
       if (request === revision.current) setFailure(errorMessage(error));

@@ -76,6 +76,29 @@ pub async fn update_config(
     .map_err(|error| CoreError::Config(format!("config worker failed: {error}")))?
 }
 
+#[derive(serde::Deserialize, specta::Type)]
+#[serde(transparent)]
+pub struct PetUiPatch(
+    #[specta(type = std::collections::HashMap<String, specta_typescript::Unknown>)]
+    serde_json::Map<String, serde_json::Value>,
+);
+
+#[tauri::command]
+#[specta::specta]
+pub async fn patch_pet_ui(
+    app: AppHandle,
+    patch: PetUiPatch,
+    auto_font_size_px: Option<u32>,
+) -> Result<AppConfig, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = app.state::<AppState>().patch_pet_ui(patch.0, auto_font_size_px)?;
+        window::notify_pet_ui_config(&app).map_err(window_error)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("config worker failed: {error}")))?
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn get_shortcut_defaults() -> ShortcutConfig {

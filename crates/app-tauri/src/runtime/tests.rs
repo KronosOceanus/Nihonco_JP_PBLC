@@ -1089,6 +1089,125 @@ fn pet_ui_and_companion_mode_scopes_isolate_and_persist() {
 }
 
 #[test]
+fn pet_ui_patches_merge_concurrent_writes_and_keep_manual_font_size() {
+    use serde_json::json;
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let patch = |value: serde_json::Value, auto_font_size_px| {
+        state.patch_pet_ui(value.as_object().unwrap().clone(), auto_font_size_px).unwrap()
+    };
+    let auto = patch(json!({"bubble": {"width": 410, "height": 240}}), Some(18));
+    assert_eq!(auto.pet_ui.bubble.font_size_px, 18);
+
+    let barrier = std::sync::Barrier::new(3);
+    thread::scope(|threads| {
+        threads.spawn(|| {
+            barrier.wait();
+            patch(json!({"bubble": {"width": 480, "height": 260, "scale": 1.25, "offsetY": -36}}), Some(20));
+        });
+        threads.spawn(|| {
+            barrier.wait();
+            patch(json!({"vocabNoSpeakingMode": true}), None);
+        });
+        threads.spawn(|| {
+            barrier.wait();
+            patch(json!({
+                "menu": {"showContinuousButton": false, "showHardMuteButton": true},
+                "bubble": {"fontSizeMode": "manual", "fontSizePx": 17, "opacity": 0.8},
+                "studyCardWidth": 350
+            }), None);
+        });
+    });
+    let live = state.core.get_config().unwrap();
+    let saved = config::load(&state.config_path).unwrap();
+    assert_eq!(serde_json::to_value(live).unwrap(), serde_json::to_value(&saved).unwrap());
+    let ui = saved.pet_ui;
+    assert!(ui.vocab_no_speaking_mode);
+    assert!(!ui.menu.show_continuous_button);
+    assert!(ui.menu.show_hard_mute_button);
+    assert_eq!(ui.study_card_width, Some(350));
+    assert_eq!((ui.bubble.width, ui.bubble.height), (480, 260));
+    assert_eq!(ui.bubble.scale, 1.25);
+    assert_eq!(ui.bubble.offset_y, -36.0);
+    assert_eq!(ui.bubble.opacity, 0.8);
+    assert_eq!(ui.bubble.font_size_px, 17);
+    assert!(patch(json!({"studyCardWidth": null}), None).pet_ui.study_card_width.is_none());
+}
+
+#[test]
+fn aivis_voice_selection_keeps_the_resource_centers_new_directory() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let (listener, endpoint) = local_http();
+    let server = thread::spawn(move || {
+        let (mut stream, request) = read_request(&listener);
+        assert!(request.starts_with("GET /speakers HTTP/"));
+        let body = r#"[{"name":"Test","speaker_uuid":"speaker","styles":[{"id":19,"name":"Normal"}]}]"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    });
+    let mut startup = state.core.get_config().unwrap();
+    startup.tts.mode = TtsProviderMode::ExternalHttp;
+    startup.tts.external_url = Some(endpoint.clone());
+    startup.tts.speaker_id = 19;
+    startup.tts.aivis.engine_dir = Some("C:/old-aivis".into());
+    let mut download = state.core.get_config().unwrap();
+    download.tts.aivis.engine_dir = Some("C:/new-aivis".into());
+    let latest = state.update_config(download, Some("aivisDirectory")).unwrap();
+    let saved = state.update_config(startup, Some("aivisVoice")).unwrap();
+    server.join().unwrap();
+    assert_eq!(saved.tts.aivis, latest.tts.aivis);
+    assert_eq!(saved.tts.mode, TtsProviderMode::ExternalHttp);
+    assert_eq!(saved.tts.external_url.as_deref(), Some(endpoint.as_str()));
+    assert_eq!(saved.tts.speaker_id, 19);
+}
+
+#[test]
+fn cloud_sentence_splitting_persists_through_all_voice_scopes() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    for scope in ["tts", "voice", "onboardingVoice"] {
+        let mut cfg = state.core.get_config().unwrap();
+        cfg.tts.cloud_split_sentences = false;
+        let saved = state.update_config(cfg, Some(scope)).unwrap();
+        assert!(!saved.tts.cloud_split_sentences, "{scope}");
+        assert!(!config::load(&state.config_path).unwrap().tts.cloud_split_sentences);
+        assert!(state.update_config(AppConfig::default(), Some("tts")).unwrap().tts.cloud_split_sentences);
+    }
+}
+
+#[test]
+fn wake_reply_can_use_a_cloud_cache_hit_and_never_synthesizes_a_cloud_miss() {
+    use nihonco_core::dto::TtsResolveRequest;
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut cfg = state.core.get_config().unwrap();
+    cfg.tts.mode = TtsProviderMode::CloudAi;
+    state.core.update_config(cfg).unwrap();
+    let text = "どうしたの？";
+    let fail = state.synthesize_wake_reply(text.into()).unwrap_err();
+    assert!(fail.to_string().contains("唤醒短回应未缓存"));
+    let request = state.core.resolve_tts_request(&TtsResolveRequest {
+        text: text.into(),
+        mode: None,
+        scene_id: None,
+        expression: None,
+        instruction_override: None,
+        expected_ruby: None,
+        use_cache: true,
+    }).unwrap();
+    let seeded = state.synthesize_tts_cached(&request).unwrap();
+    let hit = state.synthesize_wake_reply(text.into()).unwrap();
+    assert_eq!(seeded.wav_base64, hit.wav_base64);
+    assert_eq!(hit.elapsed_ms, 0);
+}
+
+#[test]
 fn memory_scope_updates_and_persists_only_the_auto_extract_flag() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);

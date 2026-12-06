@@ -14,6 +14,8 @@ const menuLabels = {
   showScreenPeekButton: "看屏",
   showTextInputButton: "文字输入",
   showSettingsButton: "设置",
+  showContinuousButton: "连续对话",
+  showHardMuteButton: "彻底闭麦（默认隐藏，可用快捷键或托盘切换）",
 } as const;
 
 const readingAssistModes = {
@@ -38,12 +40,13 @@ type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "
 type BubblePreview = { active: false } | (Omit<Extract<BubblePreviewPayload, { active: true }>, "sentAt"> & BubbleTheme);
 type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
 
-export function PetUiSettings({ config, active, busy, hideRevision, save }: {
+export function PetUiSettings({ config, active, busy, hideRevision, save, onConfig }: {
   config: AppConfig_Serialize;
   active: boolean;
   busy: boolean;
   hideRevision: number;
-  save: (config: AppConfig_Serialize, scope: "petUi" | "companionMode", report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
+  onConfig: (config: AppConfig_Serialize) => void;
+  save: (config: AppConfig_Serialize, scope: "companionMode", report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
 }) {
   const [menuEdits, setMenuEdits] = useState<Partial<PetMenuConfig_Serialize>>({});
   const [bubbleEdits, setBubbleEdits] = useState<Partial<BubbleAppearance>>({});
@@ -152,33 +155,27 @@ export function PetUiSettings({ config, active, busy, hideRevision, save }: {
     if (disabled) return;
     setSavingAppearance(true);
     try {
-      const latest = await commands.getConfig();
-      const saved = await save({
-        ...latest,
-        petUi: {
-          ...latest.petUi,
-          touchInteractionEnabled: touchEdit ?? latest.petUi.touchInteractionEnabled,
-          vocabNoSpeakingMode: noSpeakingEdit ?? latest.petUi.vocabNoSpeakingMode,
-          touchCooldownSecs: Number(timingEdits.touchCooldownSecs ?? latest.petUi.touchCooldownSecs),
-          jpReadingAssistMode: readingAssistEdit ?? latest.petUi.jpReadingAssistMode,
-          menu: { ...latest.petUi.menu, ...menuEdits },
-          bubble: {
-            ...latest.petUi.bubble,
-            ...bubbleEditsRef.current,
-            autoHideSecs: Number(timingEdits.autoHideSecs ?? latest.petUi.bubble.autoHideSecs),
-            touchAutoHideSecs: Number(timingEdits.touchAutoHideSecs ?? latest.petUi.bubble.touchAutoHideSecs),
-          },
+      const saved = await commands.patchPetUi({
+        ...(touchEdit === undefined ? {} : { touchInteractionEnabled: touchEdit }),
+        ...(noSpeakingEdit === undefined ? {} : { vocabNoSpeakingMode: noSpeakingEdit }),
+        ...(readingAssistEdit === undefined ? {} : { jpReadingAssistMode: readingAssistEdit }),
+        ...(timingEdits.touchCooldownSecs === undefined ? {} : { touchCooldownSecs: Number(timingEdits.touchCooldownSecs) }),
+        menu: menuEdits,
+        bubble: {
+          ...bubbleEditsRef.current,
+          ...(timingEdits.autoHideSecs === undefined ? {} : { autoHideSecs: Number(timingEdits.autoHideSecs) }),
+          ...(timingEdits.touchAutoHideSecs === undefined ? {} : { touchAutoHideSecs: Number(timingEdits.touchAutoHideSecs) }),
         },
-      }, "petUi", setUiStatus);
-      if (saved) {
-        sendPreview({ active: false });
-        setMenuEdits({});
-        updateBubbleEdits({});
-        setTimingEdits({});
-        setTouchEdit(undefined);
-        setNoSpeakingEdit(undefined);
-        setReadingAssistEdit(undefined);
-      }
+      }, null);
+      onConfig(saved);
+      setUiStatus("已保存并应用");
+      sendPreview({ active: false });
+      setMenuEdits({});
+      updateBubbleEdits({});
+      setTimingEdits({});
+      setTouchEdit(undefined);
+      setNoSpeakingEdit(undefined);
+      setReadingAssistEdit(undefined);
     } catch (failure) {
       setUiStatus(errorMessage(failure));
     } finally {

@@ -229,6 +229,12 @@ impl AppState {
                     current.tts = next.tts;
                     Ok(())
                 }
+                Some("aivisVoice") => {
+                    current.tts.mode = next.tts.mode;
+                    current.tts.external_url = next.tts.external_url;
+                    current.tts.speaker_id = next.tts.speaker_id;
+                    Ok(())
+                }
                 Some("aivisDirectory") => {
                     current.tts.aivis.engine_dir = next.tts.aivis.engine_dir;
                     Ok(())
@@ -252,6 +258,7 @@ impl AppState {
                     current.tts.cloud_api_key = next.tts.cloud_api_key;
                     current.tts.cloud_model = next.tts.cloud_model;
                     current.tts.cloud_voice = next.tts.cloud_voice;
+                    current.tts.cloud_split_sentences = next.tts.cloud_split_sentences;
                     current.asr.provider_mode = next.asr.provider_mode;
                     current.asr.reazon_variant = next.asr.reazon_variant;
                     current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
@@ -331,6 +338,24 @@ impl AppState {
         edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
     ) -> CoreResult<AppConfig> {
         self.write_config_with_voice_preparation(None, edit)
+    }
+
+    pub(crate) fn patch_pet_ui(
+        &self,
+        patch: serde_json::Map<String, serde_json::Value>,
+        auto_font_size_px: Option<u32>,
+    ) -> CoreResult<AppConfig> {
+        self.write_config(|current| {
+            let mut ui = serde_json::to_value(&current.pet_ui)?;
+            merge_pet_ui(&mut ui, serde_json::Value::Object(patch));
+            current.pet_ui = serde_json::from_value(ui)?;
+            if let Some(px) = auto_font_size_px.filter(|_| {
+                current.pet_ui.bubble.font_size_mode == nihonco_core::dto::BubbleFontSizeMode::Auto
+            }) {
+                current.pet_ui.bubble.font_size_px = px;
+            }
+            Ok(())
+        })
     }
 
     fn write_config_with_voice_preparation(
@@ -418,6 +443,17 @@ impl AppState {
             self.preload_builtin_voice(&config.tts);
         }
         Ok(config)
+    }
+}
+
+fn merge_pet_ui(current: &mut serde_json::Value, patch: serde_json::Value) {
+    match (current, patch) {
+        (serde_json::Value::Object(current), serde_json::Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge_pet_ui(current.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (current, value) => *current = value,
     }
 }
 

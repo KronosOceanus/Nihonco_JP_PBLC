@@ -1,33 +1,35 @@
 # Third-Party Notices
 
-本仓库的**源代码**以 [PolyForm Noncommercial License 1.0.0](LICENSE) 提供（source-available，**禁止商业使用**；不是 OSI 开源许可证）。
-以下组件/资产各自适用其原有许可证；仓库不包含不可再分发的资产。
+Nihonco V2 源代码适用 [PolyForm Noncommercial License 1.0.0](LICENSE)。项目版权声明见 [NOTICE](NOTICE)。下列组件与资产适用各自的许可证及条款。
 
-## 运行时依赖
+## 随 Windows 安装包分发
 
-| 组件 | 许可证 | 说明 |
-|---|---|---|
-| [Electron](https://www.electronjs.org/) | MIT | 桌面运行时 |
-| [kuromoji](https://github.com/takuyaa/kuromoji.js) | Apache-2.0 | 日语分词；词典基于 IPADIC（其条目另有说明） |
-| [PixiJS](https://pixijs.com/) | MIT | 渲染 |
-| [@pixi/unsafe-eval](https://www.npmjs.com/package/@pixi/unsafe-eval) | MIT | Pixi 扩展 |
-| [pixi-live2d-display-lipsyncpatch](https://github.com/RaSan147/pixi-live2d-display) | MIT | Live2D 显示与口型 |
-| [Live2D Cubism Core](https://www.live2d.com/sdk/) | 专有（Cubism SDK Proprietary Software License） | **不随仓库分发**；用户从官方 SDK 取 `live2dcubismcore.min.js` 放到 `lib/` |
+| 组件 | 许可证与说明 |
+|---|---|
+| [Tauri 2](https://github.com/tauri-apps/tauri) 与 [Tauri 插件](https://github.com/tauri-apps/plugins-workspace) | MIT 或 Apache-2.0。 |
+| [React](https://github.com/facebook/react)、[Zustand](https://github.com/pmndrs/zustand)、[Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | MIT。 |
+| [PixiJS](https://github.com/pixijs/pixijs)、[pixi-live2d-display](https://github.com/guansss/pixi-live2d-display) | MIT。 |
+| [VOICEVOX Core 0.16.3](https://github.com/VOICEVOX/voicevox_core/releases/tag/0.16.3) | MIT。安装包提供 Windows x64 C API 动态库。配音技术署名为 VOICEVOX。 |
+| [VOICEVOX ONNX Runtime 1.17.3](https://github.com/VOICEVOX/onnxruntime-builder/releases/tag/voicevox_onnxruntime-1.17.3) | 上游 [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/v1.17.3/LICENSE) 为 MIT。随包提供的 VOICEVOX CPU 变体适用发布页的 VOICEVOX ONNX Runtime 使用条款，允许集成分发并须注明 VOICEVOX。使用所生成的音频还须遵守所选声库条款。 |
+| [Whisper.net.Runtime.Vulkan 1.9.1](https://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.1) | MIT。安装包使用其中的 [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/master/LICENSE) Windows x64 动态库及 GGML Vulkan、CPU 动态库。 |
+| [Lindera](https://github.com/lindera/lindera) | MIT。分词器随程序编译，IPADIC 词典在资源中心另行获取。 |
 
-## 语音
+## 按需下载或由用户导入
 
-| 组件 | 许可证 / 条款 | 是否随仓库分发 |
-|---|---|---|
-| [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | MIT | 否（脚本下载/本地构建） |
-| Whisper 模型权重 | MIT（OpenAI） | 否（脚本下载） |
-| [VOICEVOX 引擎](https://github.com/VOICEVOX/voicevox_engine) | LGPL-3.0；另受 VOICEVOX 软件利用规约约束 | **否**（用户自行安装） |
-| 小夜 / SAYO 声库 | 声库自身条款（VirVox） | **否**（用户自行安装） |
-| [AivisSpeech Engine](https://github.com/Aivis-Project/AivisSpeech-Engine) | LGPL-3.0（以官方仓库为准） | **否**（用户自行安装） |
-| Aivis 声线 `.aivmx` | 各声线自身条款 | **否**（用户自行安装） |
-| Aivis 日语 BERT 模型 | HuggingFace 模型仓库条款 | **否**（首次启动由引擎下载） |
-
-VOICEVOX 软件利用规约禁止未经许可再分发；本项目只调用用户本机安装的引擎。
-AivisSpeech 及其声线、BERT 模型同样不随仓库分发；生成音频的使用需遵守对应声库/模型条款。
+| 组件 | 许可证与说明 |
+|---|---|
+| [VOICEVOX VVM 声库](https://github.com/VOICEVOX/voicevox_vvm) | 适用 VVM 使用条款与对应角色条款。发布合成音频时按角色要求署名，例如 `VOICEVOX:小夜/SAYO`。 |
+| [Whisper 模型权重](https://github.com/openai/whisper/blob/main/LICENSE) | MIT。 |
+| [IPADIC](https://github.com/lindera/mecab-ipadic/blob/main/COPYING) | 词典适用其 COPYING 中的 NAIST 与 ICOT 条款。 |
+| [Open JTalk 1.11 及词典](https://open-jtalk.sourceforge.net/) | Modified BSD。词典归档的 COPYING 包含 NAIST、UniDic 和 Open JTalk 的版权与许可声明。 |
+| [sherpa-onnx 1.12.29](https://github.com/k2-fsa/sherpa-onnx/tree/v1.12.29) | Apache-2.0。其 Windows 动态运行库内的 ONNX Runtime 适用 [Microsoft ONNX Runtime 的 MIT 许可证](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)。 |
+| [ReazonSpeech v2.1](https://research.reazon.jp/blog/2024-08-01-ReazonSpeech.html) | [ReazonSpeech-k2-v2 ONNX 权重](https://huggingface.co/csukuangfj/reazonspeech-k2-v2) 为 Apache-2.0。训练语料适用 [ReazonSpeech 数据集单独条款](https://research.reazon.jp/projects/ReazonSpeech/)。 |
+| [Silero VAD](https://github.com/snakers4/silero-vad/blob/master/LICENSE) | MIT。 |
+| [icefall-ja-phoneme-kws-cv25](https://huggingface.co/mitsu-h/icefall-ja-phoneme-kws-cv25/blob/main/THIRD_PARTY_NOTICES.md) | 日语 KWS 权重及运行配置为 Apache-2.0。Common Voice 训练语料有独立条款。 |
+| [WenetSpeech KWS 3.3M](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/) | 中文 KWS。发布者的 [ModelScope 模型卡](https://www.modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01) 标注 Apache-2.0。[WenetSpeech 训练语料](https://wenet-e2e.github.io/WenetSpeech/#license)有独立条款与原始音频版权。 |
+| [AivisSpeech Engine](https://github.com/Aivis-Project/AivisSpeech-Engine) | LGPL-3.0。AIVMX 声线、引擎用到的 BERT 模型及其他依赖适用各自条款。 |
+| [NVIDIA CUDA 12.8](https://docs.nvidia.com/cuda/archive/12.8.0/eula/index.html) 与 [NVIDIA cuDNN 9](https://docs.nvidia.com/cudnn/latest/reference/eula/) | NVIDIA 专有 EULA/SLA。可选 CUDA 加速组件通过资源中心另行获取。 |
+| [Live2D Cubism Core](https://www.live2d.com/sdk/) | Cubism SDK Proprietary Software License。由用户从官方 SDK 获取并导入。 |
 
 ## Live2D 模型
 

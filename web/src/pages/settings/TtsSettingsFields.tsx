@@ -81,7 +81,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   resources: ReturnType<typeof useVoiceAssets>;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   onApplyVoice: () => Promise<void>;
-  onApplyAivisVoice: (patch: Partial<TtsConfig_Serialize>) => Promise<void>;
+  onApplyAivisVoice: (patch: Pick<TtsConfig_Serialize, "mode" | "externalUrl" | "speakerId">) => Promise<void>;
   packStatus: string;
 }) {
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
@@ -340,6 +340,14 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
         </select>
       </label>
       <p className="text-slate-600">把桌宠的文字回复读出声，可选本机配音、云端配音或已有的外部服务。</p>
+      {cloud && <div className="grid gap-1">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={tts.cloudSplitSentences}
+            onChange={(event) => onChange({ cloudSplitSentences: event.target.checked })} />
+          分句加速首字开口
+        </label>
+        <p className="text-xs text-slate-600">开启后按句号分段提前合成，首字开口更快。若声音复刻在短句上出现语速飘忽，可取消勾选改为整段合成。</p>
+      </div>}
       {external && (
         <>
           <label className="grid gap-1">

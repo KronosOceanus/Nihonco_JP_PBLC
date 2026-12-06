@@ -1,6 +1,6 @@
 use nihonco_core::dto::{
     ChatTurnRequest, ChatTurnResponse, ListModelsRequest, ListModelsResponse, LlmTestResult,
-    LookupResult,
+    LookupResult, TtsConfig, TtsProviderMode,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
@@ -21,13 +21,16 @@ pub async fn run_chat_turn(
     let active = state.memory_scheduler.foreground_chat();
     let core = state.core.clone();
     let epoch = state.voice_epoch();
+    let preview_enabled = first_sentence_preview_enabled(&core.get_config()?.tts);
     let preview_app = app.clone();
     let admission = core.admit_chat_turn();
     check_generation(expected_generation.as_deref(), admission.generation())?;
     let (response, log) = chat_worker(move || {
         let _active = active;
         core.run_chat_with_preview(&req, admission, |request| {
-            preview_app.state::<AppState>().preview_first_sentence(&preview_app, epoch, request);
+            if preview_enabled {
+                preview_app.state::<AppState>().preview_first_sentence(&preview_app, epoch, request);
+            }
         })
     })
     .await?;
@@ -36,6 +39,10 @@ pub async fn run_chat_turn(
         let _ = database_worker(app, move |state| state.core.append_chat_turn_log(&log)).await;
     });
     Ok(response)
+}
+
+fn first_sentence_preview_enabled(tts: &TtsConfig) -> bool {
+    tts.mode != TtsProviderMode::CloudAi || tts.cloud_split_sentences
 }
 
 #[tauri::command]
@@ -163,4 +170,22 @@ async fn chat_worker<T: Send + 'static>(
         .await
         .map_err(|error| CoreError::Llm(format!("chat worker failed: {error}")))?
         .map_err(ApiError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_cloud_splitting_skips_first_sentence_previews() {
+        let mut tts = TtsConfig {
+            mode: TtsProviderMode::CloudAi,
+            ..TtsConfig::default()
+        };
+        assert!(first_sentence_preview_enabled(&tts));
+        tts.cloud_split_sentences = false;
+        assert!(!first_sentence_preview_enabled(&tts));
+        tts.mode = TtsProviderMode::VoicevoxBuiltin;
+        assert!(first_sentence_preview_enabled(&tts));
+    }
 }

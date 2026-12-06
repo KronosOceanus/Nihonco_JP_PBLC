@@ -353,7 +353,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "wakeWord" | "voiceCommands" | "voiceSession" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
+    scope: "tts" | "wakeWord" | "voiceCommands" | "voiceSession" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "companionMode" | "memory" | "persona",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -484,18 +484,16 @@ export function SettingsPage() {
     }
   }
 
-  async function applyAivisVoice(patch: Partial<TtsConfig_Serialize>) {
+  async function applyAivisVoice(patch: Pick<TtsConfig_Serialize, "mode" | "externalUrl" | "speakerId">) {
     setSaving(true);
     setVoiceStatus("");
     setVoicePackStatus("");
     try {
       const latest = await commands.getConfig();
-      const saved = await commands.updateConfig({ ...latest, tts: { ...latest.tts, ...patch } }, "tts");
-      setConfig(saved);
-      setTtsDraft((draft) => draft && {
-        ...draft, mode: saved.tts.mode, externalUrl: saved.tts.externalUrl,
-        aivis: saved.tts.aivis, speakerId: saved.tts.speakerId,
-      });
+      const saved = await commands.updateConfig({ ...latest, tts: { ...latest.tts, ...patch } }, "aivisVoice");
+      const selection = { mode: saved.tts.mode, externalUrl: saved.tts.externalUrl, speakerId: saved.tts.speakerId };
+      setConfig((current) => current ? { ...current, tts: { ...current.tts, ...selection } } : saved);
+      setTtsDraft((draft) => draft && { ...draft, ...selection });
     } finally {
       void refreshHealth();
       setSaving(false);
@@ -712,7 +710,7 @@ export function SettingsPage() {
                 {config && <WakeWordSettings config={config.wakeWord} busy={saving} resources={() => navigate("resources")}
                   save={async (wakeWord, report) => { await saveConfig({ ...config, wakeWord }, "wakeWord", report); }} />}
                 {config && <VoiceCommandsSettings config={config} busy={saving} active={page === "voice" && subtabs.voice === "handsfree"} hideRevision={hideRevision}
-                  onSave={async (voiceCommands, report) => { await saveConfig({ ...config, voiceCommands }, "voiceCommands", report); }} />}
+                  onSave={(voiceCommands, report) => saveConfig({ ...config, voiceCommands }, "voiceCommands", report)} />}
               </div>
               <form hidden={subtabs.voice === "handsfree"} id="voice-settings" className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}
                 onInvalidCapture={revealInvalidField}>
@@ -813,7 +811,7 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="pet-ui" page={page}>
-              {config && <PetUiSettings config={config} active={page === "pet-ui"} busy={saving} hideRevision={hideRevision} save={saveConfig} />}
+              {config && <PetUiSettings config={config} active={page === "pet-ui"} busy={saving} hideRevision={hideRevision} save={saveConfig} onConfig={setConfig} />}
               <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
             </SettingsSection>
 

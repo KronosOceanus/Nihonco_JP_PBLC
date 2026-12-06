@@ -29,7 +29,7 @@ function KeywordRow({ entry, language, change, remove }: {
     <label>{language === "ja" ? "假名读音" : "拼音读音"} <input required className={fieldStyle} value={entry.reading}
       placeholder={language === "ja" ? "にほんこちゃん" : "xiao3 ri4 he2"} onChange={e => change({ ...entry, reading: e.target.value })} /></label>
     <output className="font-mono text-xs">{preview}</output>
-    <label>触发阈值 {threshold.toFixed(2)} <input type="range" min="0.05" max="0.95" step="0.01" value={threshold}
+    <label>触发阈值 {threshold.toFixed(2)} · 数值越低越灵敏，越高越防误触 <input type="range" min="0.05" max="0.95" step="0.01" value={threshold}
       onChange={e => change({ ...entry, threshold: Number(e.target.value) })} /></label>
     <button type="button" className="justify-self-start underline" onClick={remove}>移除词条</button>
   </div>;
@@ -85,7 +85,7 @@ export function WakeWordSettings({ config, busy, save, resources }: {
       {toggle("enabled", "开启语音唤醒")}
       <p role="status">{wakeStatusText(status)}</p>
       {languagePanel("ja")}{languagePanel("zh")}
-      {toggle("chimeEnabled", "仅在单独呼唤后播放短提示音")}
+      {toggle("chimeEnabled", "唤醒语音回应不可用时播放短提示音")}
       {toggle("bargeInEnabled", "实验性大声打断")}
       <label>打断门限 <select className={fieldStyle} value={draft.bargeInDeltaDb} disabled={!draft.bargeInEnabled}
         onChange={e => setDraft({ ...draft, bargeInDeltaDb: Number(e.target.value) })}>

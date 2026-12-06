@@ -130,45 +130,6 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
 
   return (
     <div className="space-y-3 text-sm">
-      <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700 space-y-1">
-        <p><strong>Live2D</strong>：支持眨眼、口型同步和眼神跟随的动态 2D 桌宠模型格式（<code>.model3.json</code>）。</p>
-        <p><strong>Cubism Core</strong>：Live2D 官方提供的网页播放内核脚本（<code>live2dcubismcore.min.js</code>）；因官方授权限制未内置，需在官网免费下载后本地导入一次。</p>
-      </div>
-      <ol className="space-y-2 rounded-lg bg-slate-50 p-2.5 text-slate-800">
-        <li>
-          <p><strong>第一步（必需 · 播放引擎）</strong>{" "}
-            <a className="text-teal-800 underline" href={sdkUrl} onClick={(event) => {
-              event.preventDefault();
-              openDownload(sdkUrl);
-            }}>下载 Live2D Cubism SDK for Web</a>
-          </p>
-          <p className="text-xs text-slate-700">
-            SDK 内含 <code>live2dcubismcore.min.js</code>，将官方 SDK 拖到下方导入框即可安装，也可使用「安装 Cubism Core」按钮。
-          </p>
-        </li>
-        <li>
-          <p><strong>第二步（模型素材）</strong>{" "}
-            <a className="text-teal-800 underline" href={sampleUrl} onClick={(event) => {
-              event.preventDefault();
-              openDownload(sampleUrl);
-            }}>下载官方示例模型</a>
-          </p>
-          <p className="text-xs text-slate-700">
-            多模型包（如 <code>hiyori_zh-Hans.zip</code>）可直接导入，会自动跳过 <code>.cmo3</code> / <code>.can3</code> 工程文件并优先启用 Pro 模型。
-          </p>
-        </li>
-      </ol>
-      <ResourceDropZone title="拖入导入 Live2D 资源" dragging={dragging} busy={busy} report={dropReport}
-        supportedHint="支持 Cubism SDK ZIP、live2dcubismcore.min.js，以及 Live2D 模型 ZIP、文件夹和 .model3.json。导入的模型副本会保存到 Nihonco 本地模型库。" />
-      <div className="flex flex-wrap gap-2">
-        <BrowseButton disabled={disabled} options={{ title: "选择 Cubism SDK ZIP 或 Core 脚本", filters: coreFilter }}
-          onSelect={importCore} onError={reportError}>安装 Cubism Core（ZIP / .js）</BrowseButton>
-        <BrowseButton disabled={disabled} options={{ title: "选择模型 ZIP 或 .model3.json", filters: modelFilter }}
-          onSelect={importModel} onError={reportError}>导入 Live2D 模型（ZIP / JSON）</BrowseButton>
-        <BrowseButton disabled={disabled} options={{ title: "选择 Live2D 模型文件夹", directory: true }}
-          onSelect={importModel} onError={reportError}>导入 Live2D 模型文件夹</BrowseButton>
-      </div>
-      <p className="text-slate-600">{savedCorePath ? "已配置 Cubism Core" : "尚未配置 Cubism Core"}</p>
       <div className="flex flex-wrap items-end gap-2">
         <label className="grid gap-1">
           当前形象
@@ -189,6 +150,54 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
           尚未导入 Cubism Core，请先导入第一步的 SDK 才能显示 Live2D。
         </p>}
       </div>
+      <details className="rounded-lg border border-slate-200 p-3">
+        <summary className="cursor-pointer font-medium text-slate-800">
+          导入 Live2D 模型与 Cubism Core（点击展开导入说明与工具）
+          <span className="float-right ml-2 rounded bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-700">
+            {savedCorePath ? "Cubism Core 已就绪" : "尚未导入 Cubism Core"}
+          </span>
+        </summary>
+        <div className="mt-3 space-y-3">
+          <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700 space-y-1">
+            <p><strong>Live2D</strong>：支持眨眼、口型同步和眼神跟随的动态 2D 桌宠模型格式（<code>.model3.json</code>）。</p>
+            <p><strong>Cubism Core</strong>：Live2D 官方提供的网页播放内核脚本（<code>live2dcubismcore.min.js</code>）；因官方授权限制未内置，需在官网免费下载后本地导入一次。</p>
+          </div>
+          <ol className="space-y-2 rounded-lg bg-slate-50 p-2.5 text-slate-800">
+            <li>
+              <p><strong>第一步（必需 · 播放引擎）</strong>{" "}
+                <a className="text-teal-800 underline" href={sdkUrl} onClick={(event) => {
+                  event.preventDefault();
+                  openDownload(sdkUrl);
+                }}>下载 Live2D Cubism SDK for Web</a>
+              </p>
+              <p className="text-xs text-slate-700">
+                SDK 内含 <code>live2dcubismcore.min.js</code>，将官方 SDK 拖到下方导入框即可安装，也可使用「安装 Cubism Core」按钮。
+              </p>
+            </li>
+            <li>
+              <p><strong>第二步（模型素材）</strong>{" "}
+                <a className="text-teal-800 underline" href={sampleUrl} onClick={(event) => {
+                  event.preventDefault();
+                  openDownload(sampleUrl);
+                }}>下载官方示例模型</a>
+              </p>
+              <p className="text-xs text-slate-700">
+                多模型包（如 <code>hiyori_zh-Hans.zip</code>）可直接导入，会自动跳过 <code>.cmo3</code> / <code>.can3</code> 工程文件并优先启用 Pro 模型。
+              </p>
+            </li>
+          </ol>
+          <ResourceDropZone title="拖入导入 Live2D 资源" dragging={dragging} busy={busy} report={dropReport}
+            supportedHint="支持 Cubism SDK ZIP、live2dcubismcore.min.js，以及 Live2D 模型 ZIP、文件夹和 .model3.json。导入的模型副本会保存到 Nihonco 本地模型库。" />
+          <div className="flex flex-wrap gap-2">
+            <BrowseButton disabled={disabled} options={{ title: "选择 Cubism SDK ZIP 或 Core 脚本", filters: coreFilter }}
+              onSelect={importCore} onError={reportError}>安装 Cubism Core（ZIP / .js）</BrowseButton>
+            <BrowseButton disabled={disabled} options={{ title: "选择模型 ZIP 或 .model3.json", filters: modelFilter }}
+              onSelect={importModel} onError={reportError}>导入 Live2D 模型（ZIP / JSON）</BrowseButton>
+            <BrowseButton disabled={disabled} options={{ title: "选择 Live2D 模型文件夹", directory: true }}
+              onSelect={importModel} onError={reportError}>导入 Live2D 模型文件夹</BrowseButton>
+          </div>
+        </div>
+      </details>
       <div className="flex flex-wrap items-end gap-2">
         <label className="grid gap-1">
           删除已导入模型

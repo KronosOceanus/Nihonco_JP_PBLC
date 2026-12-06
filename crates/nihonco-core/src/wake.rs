@@ -59,7 +59,7 @@ impl Default for WakeWordConfig {
                 threshold: 0.25,
                 enabled: true,
             }],
-            chime_enabled: false,
+            chime_enabled: true,
             barge_in_enabled: false,
             barge_in_delta_db: 9,
         }
