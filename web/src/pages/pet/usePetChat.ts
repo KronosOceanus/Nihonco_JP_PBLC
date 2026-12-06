@@ -21,6 +21,11 @@ function effectiveChatMode(mode: ChatMode, companionMode: AppConfig_Serialize["c
   return mode;
 }
 
+const hintMotions: Record<string, string[]> = {
+  greet: ["greet", "tap", "wave"], nod: ["nod", "head"], happy: ["happy", "joy"],
+  shy: ["shy", "face"], angry: ["angry", "shake"], surprised: ["surprised", "shock"],
+};
+
 export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   const manualPeekRevision = useRef(0);
   const bubbleSyncQueue = useRef(Promise.resolve());
@@ -232,6 +237,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
             explanationZh: null,
             echoJp: null,
             echoRuby: [],
+            motionHint: null,
             expression: "happy",
             createdAtMs: Date.now(),
           },
@@ -296,7 +302,12 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     setReply({ effectiveMode, response });
     wakeAvatar(runtime);
     turn.expressionRevision = setPetExpression(runtime, response.expression ?? "neutral");
-    runtime.avatar.playMotion("greet");
+    const hint = response.motionHint || "greet";
+    const groups = runtime.avatar.getCapabilities?.().motionGroups ?? [];
+    const group = (Object.hasOwn(hintMotions, hint) ? hintMotions[hint] : [hint]).map(name =>
+      groups.find(group => group.toLowerCase() === name) ?? groups.find(group => group.toLowerCase().includes(name))
+    ).find(Boolean);
+    runtime.avatar.playMotion(group ?? hint);
     await playSpeech(runtime, turn, response.speechText, response.expression, {
       expectedRuby: response.ruby,
       bubbleKey: bubbleAudioKey(runtime.config, effectiveMode, response.speechText),

@@ -524,6 +524,10 @@ export class Live2dAvatar implements AvatarController {
     }
   }
 
+  getCapabilities() {
+    return { motionGroups: [...this.motionGroups], expressionNames: [...this.expressionNames] };
+  }
+
   playMotion(group: string, index?: number): void {
     if (!this.model || !this.motionGroups.length) return;
     const lower = group.trim().toLowerCase();

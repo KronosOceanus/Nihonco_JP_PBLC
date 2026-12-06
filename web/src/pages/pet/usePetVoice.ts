@@ -400,7 +400,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
             isStartupGreeting: true,
             effectiveMode: "chat",
             response: {
-              turnId: `greeting-${now}`, createdAtMs: now, replyJp: greetingJp, replyZh: greetingZh,
+              turnId: `greeting-${now}`, createdAtMs: now, motionHint: null, replyJp: greetingJp, replyZh: greetingZh,
               speechText: greetingJp, ruby: [], correction: null, echoJp: null, echoRuby: [], explanationZh: null, expression: null,
             },
           });

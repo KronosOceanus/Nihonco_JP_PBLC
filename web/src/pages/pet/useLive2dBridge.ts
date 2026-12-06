@@ -290,6 +290,43 @@ export function useLive2dBridge(state: PetState) {
     })();
   }
 
+  const zoomQueue = useRef(Promise.resolve());
+  function queueZoom(apply: (runtime: Session) => Promise<void>) {
+    const runtime = session.current;
+    const next = zoomQueue.current.then(async () => {
+      if (!runtime?.alive) return;
+      await apply(runtime);
+      if (runtime.alive) scheduleDialog();
+    });
+    zoomQueue.current = next.catch(() => {});
+    return next;
+  }
+  function zoomBy(factor: number) {
+    return queueZoom(async runtime => {
+      if (factor < 1 && runtime.zoomScale > 1) {
+        const previous = runtime.zoomScale;
+        runtime.zoomScale = Math.max(1, previous * factor);
+        runtime.avatar.setZoom?.(runtime.zoomScale);
+        factor *= previous / runtime.zoomScale;
+      }
+      if (Math.abs(factor - 1) > 0.001) {
+        const applied = await commands.zoomPetWindow(factor);
+        if (runtime.alive && factor > 1 && applied !== null && applied > 0 && applied < factor) {
+          runtime.zoomScale = Math.min(3, runtime.zoomScale * factor / applied);
+          runtime.avatar.setZoom?.(runtime.zoomScale);
+        }
+      }
+    });
+  }
+  function resetZoom() {
+    return queueZoom(async runtime => {
+      await commands.resetPetWindowZoom();
+      if (!runtime.alive) return;
+      runtime.zoomScale = 1;
+      runtime.avatar.setZoom?.(1);
+    });
+  }
+
   function attachAvatar(runtime: Session, fallback: FallbackSpriteAvatar, container: HTMLElement, report: (failure: unknown) => void) {
     const dialogObserver = new ResizeObserver(scheduleDialog);
     dialogObserver.observe(container);
@@ -307,13 +344,22 @@ export function useLive2dBridge(state: PetState) {
 
     let frameRates: AvatarFrameRates = [60, 60];
 
+    function reportCapabilities(mode: string) {
+      const capabilities = runtime.avatar.getCapabilities?.();
+      if (capabilities) void commands.reportAvatarCapabilities({ mode, ...capabilities }).catch(report);
+    }
+
     async function showFallback() {
+      const revision = avatarRevision;
       if (!runtime.alive) return;
       fallback.setOffsetY(runtime.offsetY);
       fallback.setZoom(runtime.zoomScale);
       try {
         await fallback.mount(container);
-        if (runtime.alive) scheduleDialog();
+        if (runtime.alive && avatarRevision === revision && runtime.avatar === fallback) {
+          reportCapabilities("sprite");
+          scheduleDialog();
+        }
       } catch (failure) {
         report(failure);
       }
@@ -356,6 +402,7 @@ export function useLive2dBridge(state: PetState) {
         avatar.setZoom(runtime.zoomScale);
         fallback.dispose();
         runtime.avatar = avatar;
+        reportCapabilities("live2d");
         avatar.setActive(runtime.player.playing || nativeDrag.current || !!avatarGesture.current ||
           performance.now() - runtime.lastActivity < IDLE_AFTER_MS);
         candidate = undefined;
@@ -386,21 +433,7 @@ export function useLive2dBridge(state: PetState) {
         while (runtime.alive && zoomPending) {
           const amount = Math.max(-1, Math.min(1, zoomPending));
           zoomPending = 0;
-          let factor = Math.exp(amount);
-          if (factor < 1 && runtime.zoomScale > 1) {
-            const previous = runtime.zoomScale;
-            runtime.zoomScale = Math.max(1, previous * factor);
-            runtime.avatar.setZoom?.(runtime.zoomScale);
-            factor *= previous / runtime.zoomScale;
-          }
-          if (Math.abs(factor - 1) > 0.001) {
-            const applied = await commands.zoomPetWindow(factor);
-            if (runtime.alive && factor > 1 && applied !== null && applied > 0 && applied < factor) {
-              runtime.zoomScale = Math.min(3, runtime.zoomScale * factor / applied);
-              runtime.avatar.setZoom?.(runtime.zoomScale);
-            }
-          }
-          if (runtime.alive) scheduleDialog();
+          await zoomBy(Math.exp(amount));
         }
       } catch (failure) {
         report(failure);
@@ -543,5 +576,5 @@ export function useLive2dBridge(state: PetState) {
       },
     };
   }
-  return { scheduleDialog, setAvatarOffset, handleTouchReaction, onAvatarDown, onAvatarMove, onAvatarEnd, attachAvatar };
+  return { zoomBy, resetZoom, scheduleDialog, setAvatarOffset, handleTouchReaction, onAvatarDown, onAvatarMove, onAvatarEnd, attachAvatar };
 }

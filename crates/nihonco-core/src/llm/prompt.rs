@@ -102,7 +102,8 @@ const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON �
   "next_question_ja": "独立的纯日语追问，最多 20 字",
   "next_question_zh": "next_question_ja 的简短中文翻译（15 字以内）",
   "echo_jp": "仅按本轮「中文输入」规则填写日语回显，其余情况留空字符串",
-  "expression": "贴合本轮回复语气的表情名（不需要时留空字符串）"
+  "expression": "贴合本轮回复语气的表情名（不需要时留空字符串）",
+  "motion_hint": "可选轻动作提示（greet/nod/happy/shy/angry/surprised，无需动作时留空字符串）。用户要求笑一个、挥挥手或生气给我看时，可自然配合回复填写。"
 }
 若 reply_ja 已含追问，或本轮无需追问，next_question_ja 和 next_question_zh 都留空。
 不主动加「（笑）」「w」「www」等网络笑声标记。

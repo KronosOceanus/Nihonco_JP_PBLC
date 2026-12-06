@@ -19,6 +19,18 @@ pub(super) struct AsrRoute {
 }
 
 impl CoreService {
+    pub fn fast_voice_commands_enabled(&self) -> CoreResult<bool> {
+        self.config.read().map(|cfg| crate::commands::has_fast_path_commands(&cfg.voice_commands))
+            .map_err(|e| CoreError::Config(e.to_string()))
+    }
+
+    /// Pin an actual local engine under the same route lock used by transcription.
+    pub fn local_asr_route_version(&self) -> CoreResult<Option<u64>> {
+        use crate::dto::AsrBackendKind::{Cpu, Cuda, Vulkan};
+        let route = self.asr.read().map_err(|e| CoreError::Asr(e.to_string()))?;
+        Ok(matches!(route.engine.active_backend().kind, Cpu | Cuda | Vulkan).then_some(route.version))
+    }
+
     pub fn asr_route_version(&self) -> CoreResult<u64> {
         self.asr
             .read()

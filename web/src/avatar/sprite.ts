@@ -140,6 +140,10 @@ export class FallbackSpriteAvatar implements AvatarController {
     });
   }
 
+  getCapabilities() {
+    return { motionGroups: [], expressionNames: ["happy", "excited", "playful", "angry", "sad", "whisper", "gentle", "surprised", "calm", "shy", "neutral"] };
+  }
+
   playMotion(group: string): void {
     if (group === "greet" && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       this.sway?.cancel();

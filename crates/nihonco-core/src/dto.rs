@@ -90,6 +90,8 @@ pub struct AppConfig {
     pub mic: MicConfig,
     #[serde(default)]
     pub voice_session: VoiceSessionConfig,
+    #[serde(default)]
+    pub voice_commands: crate::commands::VoiceCommandsConfig,
     pub avatar: AvatarConfig,
     pub window: WindowConfig,
     #[serde(default)]
@@ -116,6 +118,7 @@ impl Default for AppConfig {
             asr: AsrConfig::default(),
             mic: MicConfig::default(),
             voice_session: VoiceSessionConfig::default(),
+            voice_commands: Default::default(),
             avatar: AvatarConfig::default(),
             window: WindowConfig::default(),
             pet_ui: PetUiConfig::default(),
@@ -1251,6 +1254,8 @@ pub struct ChatTurnResponse {
     pub echo_jp: Option<String>,
     #[serde(default)]
     pub echo_ruby: Vec<RubySpan>,
+    #[serde(default)]
+    pub motion_hint: Option<String>,
     pub expression: Option<String>,
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub created_at_ms: i64,
@@ -1818,4 +1823,35 @@ pub struct LogEntry {
     pub message: String,
     #[cfg_attr(feature = "specta", specta(type = f64))]
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct SmtcSessionInfo {
+    pub aumid: String,
+    pub title: String,
+    pub artist: String,
+    pub playback_status: String,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct SmtcCommandResult {
+    pub ok: bool,
+    pub target_aumid: Option<String>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarCapabilitiesDto {
+    pub mode: String,
+    pub motion_groups: Vec<String>,
+    pub expression_names: Vec<String>,
 }

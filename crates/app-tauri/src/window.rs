@@ -762,6 +762,49 @@ pub fn zoom_pet(app: &AppHandle, factor: f64) -> tauri::Result<f64> {
     Ok(factor)
 }
 
+pub fn reset_pet_zoom(app: &AppHandle) -> tauri::Result<()> {
+    let pet = get_window(app, "pet")?;
+    let (Some(old), Some(monitor)) = (Geometry::capture(&pet)?, pet.current_monitor()?) else {
+        return Ok(());
+    };
+    let defaults = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "pet")
+        .ok_or_else(|| io::Error::other("找不到桌宠默认窗口尺寸"))?;
+    let area = monitor.work_area();
+    let dpi = monitor.scale_factor();
+    let size = PhysicalSize::new(
+        ((defaults.width * dpi).round() as u32).min(area.size.width),
+        ((defaults.height * dpi).round() as u32).min(area.size.height),
+    );
+    let width = f64::from(old.size.width);
+    let height = f64::from(old.size.height);
+    let position = PhysicalPosition::new(
+        zoom_origin(
+            f64::from(old.position.x) + width / 2.,
+            old.position.x,
+            width,
+            size.width,
+            area.position.x,
+            area.size.width,
+        ),
+        zoom_origin(
+            f64::from(old.position.y) + height,
+            old.position.y,
+            height,
+            size.height,
+            area.position.y,
+            area.size.height,
+        ),
+    );
+    pet.set_size(size)?;
+    pet.set_position(position)?;
+    sync_bubble_to_pet(app).map(drop)
+}
+
 fn zoom_origin(cursor: f64, origin: i32, old_size: f64, size: u32, edge: i32, extent: u32) -> i32 {
     let anchor = ((cursor - f64::from(origin)) / old_size).clamp(0.0, 1.0);
     let position = (cursor - anchor * f64::from(size)).round() as i32;

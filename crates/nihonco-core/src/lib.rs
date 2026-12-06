@@ -5,6 +5,7 @@
 //! - `specta` is strictly an optional feature enabled by desktop shells for TypeScript export.
 
 pub mod assets;
+pub mod commands;
 pub mod config;
 pub mod data;
 pub mod dto;

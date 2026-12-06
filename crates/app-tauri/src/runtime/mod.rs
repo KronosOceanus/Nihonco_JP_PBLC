@@ -44,6 +44,7 @@ use voice::tts_cache_key;
 
 pub struct AppState {
     app: Option<tauri::AppHandle>,
+    pub(crate) avatar_capabilities: Mutex<nihonco_core::dto::AvatarCapabilitiesDto>,
     pub(crate) conversation: Mutex<conversation::Conversation>,
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
@@ -149,6 +150,7 @@ impl AppState {
 
         Ok(Self {
             app: Some(app.handle().clone()),
+            avatar_capabilities: Default::default(),
             conversation: Default::default(),
             mic,
             recording: Arc::default(),
@@ -242,6 +244,10 @@ impl AppState {
                     // Persist the selection together with its voice settings for interrupted setup.
                     current.onboarding = next.onboarding;
                 }
+                Ok(())
+            }
+            Some("voiceCommands") => {
+                current.voice_commands = next.voice_commands;
                 Ok(())
             }
             Some("voiceSession") => {

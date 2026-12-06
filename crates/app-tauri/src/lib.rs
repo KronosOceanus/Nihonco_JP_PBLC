@@ -7,6 +7,7 @@ mod memory_scheduler;
 mod runtime;
 mod screen_peek;
 mod shortcuts;
+mod smtc;
 #[cfg(windows)]
 mod single_instance;
 pub mod tray;
@@ -23,6 +24,12 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             commands::app::get_app_health,
+            commands::voice_commands::list_smtc_sessions,
+            commands::voice_commands::execute_smtc_command,
+            commands::voice_commands::match_voice_command,
+            commands::voice_commands::report_avatar_capabilities,
+            commands::voice_commands::get_avatar_capabilities,
+            commands::voice_commands::reset_pet_window_zoom,
             commands::app::get_config,
             commands::app::get_avatar_frame_rates,
             commands::app::save_avatar_frame_rates,

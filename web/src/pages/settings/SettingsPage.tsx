@@ -43,6 +43,7 @@ import {
 
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
 
+import { VoiceCommandsSettings } from "./VoiceCommandsSettings";
 import { VoiceSessionSettings } from "./VoiceSessionSettings";
 
 const subtabOptions = {
@@ -351,7 +352,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "voiceSession" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
+    scope: "tts" | "voiceCommands" | "voiceSession" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -707,6 +708,8 @@ export function SettingsPage() {
                 {config && <VoiceSessionSettings config={config} busy={saving} onSave={async (voiceSession, report) => {
                   await saveConfig({ ...config, voiceSession }, "voiceSession", report);
                 }} />}
+                {config && <VoiceCommandsSettings config={config} busy={saving} active={page === "voice" && subtabs.voice === "handsfree"} hideRevision={hideRevision}
+                  onSave={async (voiceCommands, report) => { await saveConfig({ ...config, voiceCommands }, "voiceCommands", report); }} />}
               </div>
               <form hidden={subtabs.voice === "handsfree"} id="voice-settings" className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}
                 onInvalidCapture={revealInvalidField}>

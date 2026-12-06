@@ -12,6 +12,7 @@ pub(crate) mod dto;
 pub mod live2d;
 pub mod study;
 pub mod voice_clone;
+pub mod voice_commands;
 
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::{async_runtime::spawn_blocking, AppHandle, Manager};

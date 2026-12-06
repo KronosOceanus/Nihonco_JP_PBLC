@@ -13,6 +13,7 @@ use nihonco_audio::{
 };
 use nihonco_core::{
     assets,
+    commands::match_voice_command,
     dto::{AsrOptions, MicStatusDto},
     traits::AsrInputEvidence,
     CoreError, CoreResult,
@@ -146,7 +147,7 @@ impl AppState {
             state.capture.store(false, Ordering::Release);
             state.invalidate();
             let status = self.mic.set_hard_muted(true)?;
-            self.recording.cancel(|| Ok(()))?;
+            self.recording.cancel(None, || Ok(()))?;
             status
         } else {
             let status = self.mic.set_hard_muted(false)?;
@@ -166,7 +167,9 @@ impl AppState {
     pub(crate) fn playback_state(&self, id: u64, playing: bool) -> CoreResult<()> {
         let mut state = self.conversation_lock()?;
         if playing {
-            if state.latest_playback_id.is_some_and(|last| id <= last) { return Ok(()); }
+            if state.latest_playback_id.is_some_and(|last| id <= last) {
+                return Ok(());
+            }
             state.latest_playback_id = Some(id);
             state.playback = Some(id);
         } else if state.playback == Some(id) {
@@ -223,21 +226,20 @@ impl AppState {
             pending.extend(chunk.samples);
             let mut end = next - pending.len() as u64;
             let mut utterance = None;
+            let mut fast_route = None;
+            let start = end;
             for frame in pending.as_chunks::<FRAME>().0 {
                 end += FRAME as u64;
                 if end <= discard_before || active.endpoint.suppressed(end - FRAME as u64) {
                     continue;
                 }
                 let was_speaking = active.endpoint.speaking();
-                let event = active.endpoint.process(
-                    SpeechFrame {
-                        samples: frame,
-                        frame_end_sample: end,
-                        latest_captured_sample: active.clock.load(Ordering::Acquire),
-                        is_speech: vad.is_speech(frame),
-                    },
-                    false,
-                );
+                let event = active.endpoint.process(SpeechFrame {
+                    samples: frame,
+                    frame_end_sample: end,
+                    latest_captured_sample: active.clock.load(Ordering::Acquire),
+                    is_speech: vad.is_speech(frame),
+                });
                 if was_speaking != active.endpoint.speaking() {
                     let phase = if active.endpoint.speaking() {
                         "speaking"
@@ -252,15 +254,34 @@ impl AppState {
                         utterance = Some((pcm_16k, speech_ms));
                         break;
                     }
-                    None => {}
+                    None => {
+                        let latest = active.clock.load(Ordering::Acquire);
+                        if active.endpoint.fast_probe_due(end, latest)
+                            && self.core.fast_voice_commands_enabled()?
+                        {
+                            if let Some(version) = self.core.local_asr_route_version()? {
+                                utterance = active.endpoint.fast_probe_candidate(
+                                    end,
+                                    active.clock.load(Ordering::Acquire),
+                                );
+                                if utterance.is_some() {
+                                    fast_route = Some(version);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            pending.drain(..pending.len() / FRAME * FRAME);
+            pending.drain(..(end - start) as usize);
             if let Some((pcm, speech_ms)) = utterance {
                 let permit = active.permit.clone();
                 state.phase(app, "thinking", "");
                 drop(state);
-                let version = self.core.asr_route_version()?;
+                let version = match fast_route {
+                    Some(version) => version,
+                    None => self.core.asr_route_version()?,
+                };
                 let result = with_capture_permit(permit, || {
                     self.core.transcribe_pcm_on_route(
                         &pcm,
@@ -268,20 +289,48 @@ impl AppState {
                         AsrInputEvidence::Endpointed { speech_ms },
                         Some(version),
                     )
-                })?;
-                let state = self.conversation_lock()?;
+                });
+                let mut state = self.conversation_lock()?;
                 if state.generation != generation || state.active.is_none() || state.hard_muted {
                     break;
                 }
-                discard_before = input.latest_captured_sample.load(Ordering::Acquire);
-                if state.playback_revision == revision && !result.text.trim().is_empty() {
+                if state.playback_revision != revision {
+                    continue;
+                }
+                let fast = fast_route.is_some();
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) if fast => {
+                        state.phase(app, "listening", "");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let config = self.core.get_config()?.voice_commands;
+                if let Some(binding) = match_voice_command(&config, &result.text, fast) {
+                    if fast {
+                        state.active.as_mut().unwrap().endpoint.commit_fast_match();
+                    }
+                    let _ = app.emit_to("pet", "continuous-command-matched", serde_json::json!({
+                        "sessionGen":generation, "text":result.text, "binding":binding,
+                        "durationMs":pcm.len()/16, "asrElapsedMs":result.elapsed_ms, "fastPath":fast
+                    }));
+                } else if fast {
+                    // Keep both the endpoint's utterance and unprocessed frames from this chunk.
+                    state.phase(app, "listening", "");
+                    continue;
+                } else if !result.text.trim().is_empty() {
                     let _ = app.emit_to("pet","continuous-utterance-ready",serde_json::json!({
                         "sessionGen":generation,"text":result.text,"durationMs":pcm.len()/16,"asrElapsedMs":result.elapsed_ms
                     }));
                 }
-                if state.playback.is_none() {
-                    state.phase(app, "listening", "");
+                state.phase(app, "listening", "");
+                if fast {
+                    discard_before = end;
+                    vad.reset();
+                    continue;
                 }
+                discard_before = input.latest_captured_sample.load(Ordering::Acquire);
                 pending.clear();
                 vad.reset();
             }

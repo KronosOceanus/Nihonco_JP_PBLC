@@ -193,39 +193,57 @@ pub async fn get_mic_status(state: State<'_, AppState>) -> Result<MicStatusDto, 
 
 /// Serialize the native capture transition and its route token, including concurrent IPC callers.
 #[derive(Default)]
-pub(crate) struct MicSegment(std::sync::Mutex<Option<u64>>);
+pub(crate) struct MicSegment(std::sync::Mutex<Option<(String, u64)>>);
 
 impl MicSegment {
     pub(crate) fn start<T>(
         &self,
         core: &nihonco_core::CoreService,
+        owner: &str,
         start: impl FnOnce() -> CoreResult<T>,
     ) -> CoreResult<T> {
         let mut segment = self.0.lock().map_err(|e| CoreError::Audio(e.to_string()))?;
+        if segment.is_some() {
+            return Err(CoreError::Audio("其他录音正在进行中".into()));
+        }
         let version = core.asr_route_version()?;
         let status = start()?;
-        *segment = Some(version);
+        *segment = Some((owner.into(), version));
         Ok(status)
     }
 
     // Both stop and cancel consume the token, even when the recorder rejects the captured samples.
-    fn end<T>(&self, finish: impl FnOnce() -> CoreResult<T>) -> CoreResult<(T, Option<u64>)> {
+    fn end<T>(
+        &self,
+        owner: Option<&str>,
+        finish: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<(T, Option<u64>)> {
         let mut segment = self.0.lock().map_err(|e| CoreError::Audio(e.to_string()))?;
-        let version = segment.take();
+        if let (Some(expected), Some((actual, _))) = (owner, segment.as_ref()) {
+            if expected != actual {
+                return Err(CoreError::Audio("录音属于另一个窗口".into()));
+            }
+        }
+        let version = segment.take().map(|(_, version)| version);
         Ok((finish()?, version))
     }
 
-    pub(crate) fn cancel<T>(&self, cancel: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
-        self.end(cancel).map(|(status, _)| status)
+    pub(crate) fn cancel<T>(
+        &self,
+        owner: Option<&str>,
+        cancel: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        self.end(owner, cancel).map(|(status, _)| status)
     }
 
     pub(crate) fn submit(
         &self,
         core: &nihonco_core::CoreService,
+        owner: &str,
         options: AsrOptions,
         stop: impl FnOnce() -> CoreResult<(CapturedAudio, NativeMicStatus)>,
     ) -> CoreResult<MicTranscribeResult> {
-        let ((captured, status), version) = self.end(stop)?;
+        let ((captured, status), version) = self.end(Some(owner), stop)?;
         let version =
             version.ok_or_else(|| CoreError::InvalidInput("录音已取消，请重新录音。".into()))?;
         let asr = core.transcribe_pcm_on_route(
@@ -244,7 +262,10 @@ impl MicSegment {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+pub async fn start_mic_recording(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<MicStatusDto, ApiError> {
     if state.is_mic_warming_up() {
         return Err(CoreError::Audio("语音输入正在冷启动预热，请稍候…".into()).into());
     }
@@ -257,7 +278,7 @@ pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatus
             return Err(CoreError::Audio("语音输入正在冷启动预热，请稍候…".into()));
         }
         recording
-            .start(&core, || mic.start_recording())
+            .start(&core, window.label(), || mic.start_recording())
             .map(|s| mic_status_dto(s, false))
     })
     .await
@@ -266,6 +287,7 @@ pub async fn start_mic_recording(state: State<'_, AppState>) -> Result<MicStatus
 #[tauri::command]
 #[specta::specta]
 pub async fn stop_mic_and_transcribe(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     options: AsrOptions,
 ) -> Result<MicTranscribeResult, ApiError> {
@@ -275,7 +297,7 @@ pub async fn stop_mic_and_transcribe(
     let permit = state.conversation_lock()?.permit()?;
     audio_worker(move || {
         nihonco_audio::asr_cloud::with_capture_permit(permit, || {
-            recording.submit(&core, options, || mic.stop_recording())
+            recording.submit(&core, window.label(), options, || mic.stop_recording())
         })
     })
     .await
@@ -283,14 +305,17 @@ pub async fn stop_mic_and_transcribe(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatusDto, ApiError> {
+pub async fn cancel_mic_recording(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<MicStatusDto, ApiError> {
     let mic = state.mic.clone();
     let warming = state.mic_warming_up.clone();
     let recording = state.recording.clone();
     audio_worker(move || {
         let is_warming = warming.load(std::sync::atomic::Ordering::Acquire);
         recording
-            .cancel(|| mic.cancel_recording())
+            .cancel(Some(window.label()), || mic.cancel_recording())
             .map(|s| mic_status_dto(s, is_warming))
     })
     .await

@@ -128,7 +128,10 @@ fn recording_route_requests() {
     struct Local(Arc<AtomicU32>);
     impl AsrEngine for Local {
         fn active_backend(&self) -> AsrBackendInfo {
-            MockAsrEngine.active_backend()
+            AsrBackendInfo {
+                kind: nihonco_core::dto::AsrBackendKind::Cpu,
+                ..MockAsrEngine.active_backend()
+            }
         }
         fn transcribe(&self, pcm: &[f32], options: &AsrOptions) -> CoreResult<AsrResult> {
             assert_eq!(pcm.len(), 320);
@@ -166,20 +169,34 @@ fn recording_route_requests() {
         if !matches!(case, "local-cloud" | "local") {
             switch(&a);
         }
-        state.recording.start(&state.core, || Ok(())).unwrap();
+        let local_route = state.core.local_asr_route_version().unwrap();
+        assert_eq!(
+            local_route.is_some(),
+            matches!(case, "local-cloud" | "local")
+        );
+        state
+            .recording
+            .start(&state.core, "pet", || Ok(()))
+            .unwrap();
+        assert!(state
+            .recording
+            .cancel(Some("settings"), || -> CoreResult<()> {
+                panic!("another window cancelled the pet's mic")
+            })
+            .is_err());
         match case {
             "local-cloud" | "cloud-cloud" => switch(&b),
             "away-back" => {
                 switch(&b);
                 switch(&a);
             }
-            "cancel" => state.recording.cancel(|| Ok(())).unwrap(),
+            "cancel" => state.recording.cancel(Some("pet"), || Ok(())).unwrap(),
             _ => {}
         }
         let submit = || {
             state
                 .recording
-                .submit(&state.core, AsrOptions::default(), || {
+                .submit(&state.core, "pet", AsrOptions::default(), || {
                     Ok((
                         CapturedAudio {
                             pcm_16k: vec![0.125; 320],

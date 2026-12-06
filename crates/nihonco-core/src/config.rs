@@ -266,6 +266,14 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
 /// This is intentionally forgiving (whitespace/dedup), while range violations stay fatal in
 /// [`validate`] so users get an actionable error instead of silent clamping.
 pub fn normalize(cfg: &mut AppConfig) {
+    normalize_optional_string(&mut cfg.voice_commands.smtc_target_aumid);
+    for binding in &mut cfg.voice_commands.bindings {
+        trim_in_place(&mut binding.id);
+        trim_in_place(&mut binding.label);
+        for alias in &mut binding.aliases {
+            trim_in_place(alias);
+        }
+    }
     if cfg.schema_version < CONFIG_SCHEMA_VERSION {
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
     }
@@ -340,6 +348,7 @@ pub fn normalize(cfg: &mut AppConfig) {
 
 /// Full semantic validation of a configuration value.
 pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
+    crate::commands::validate_voice_commands(&cfg.voice_commands)?;
     if cfg.schema_version == 0 {
         return Err(CoreError::Config("schemaVersion must be >= 1".to_string()));
     }

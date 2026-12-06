@@ -45,12 +45,15 @@ function fixture(t, options = {}) {
     const turns = usePetTurns(state);
     const voice = usePetVoice(state, turns);
     const chat = usePetChat(state, turns, voice);
-    hooks = { state, turns, voice, chat, bridge: useLive2dBridge(state), recording: usePetRecording(state, turns, chat.respond) };
+    const bridge = useLive2dBridge(state);
+    hooks = { state, turns, voice, chat, bridge, recording: usePetRecording(state, turns, chat.respond, { ...bridge, ...chat, ...options.controls }) };
     return null;
   }
   renderToStaticMarkup(createElement(Probe));
   const mock = (name, fn) => t.mock.method(commands, name, fn);
   mock('getChatGeneration', async () => runtime.generation.current);
+  mock('matchVoiceCommand', async () => null);
+  mock('reportAvatarCapabilities', async () => {});
   mock('resolveTtsRequest', async request => request);
   mock('synthesizeTts', async request => ({ wavBase64: request.text }));
   t.after(() => clearTimeout(runtime.expressionResetTimer));
@@ -419,4 +422,103 @@ test('only the active continuous generation starts one reply while listening', a
   reply.resolve({ speechText:'stale' });
   await flush();
   assert.equal(runtime.turn,null);
+});
+
+function matched(action, fastPath = false) {
+  return { text: '测试口令', durationMs: 700, asrElapsedMs: 15, sessionGen: 3, fastPath,
+    binding: { id: 'fixture', label: '测试动作', aliases: ['测试口令'], enabled: true, fastPath, action } };
+}
+
+test('PTT consumes a local command without a chat key or a chat call', async t => {
+  const notices = [];
+  const { mock, runtime, recording } = fixture(t, { setVoiceNotice: message => notices.push(message) });
+  runtime.config.llm.apiKey = '';
+  runtime.config.voiceCommands = { enabled: true };
+  const chat = mock('runChatTurn', assert.fail);
+  const hit = matched({ kind: 'mediaPause' });
+  mock('startMicRecording', async () => {});
+  mock('stopMicAndTranscribe', async () => ({ durationMs: 500, asr: { text: ' 暂停！ ', elapsedMs: 10, backend: { kind: 'cpu' } } }));
+  mock('matchVoiceCommand', async text => { assert.equal(text, '暂停！'); return hit.binding; });
+  const media = mock('executeSmtcCommand', async action => {
+    assert.deepEqual(action, hit.binding.action);
+    return { ok: true, message: '已暂停' };
+  });
+  await recording.startRecording();
+  await recording.finishRecording();
+  assert.equal(media.mock.callCount(), 1);
+  assert.equal(chat.mock.callCount(), 0);
+  assert.equal(notices.at(-1), '已暂停');
+  assert.equal(runtime.turn, null);
+});
+
+for (const [kind, expected] of [['openVocab','vocab'], ['openPattern','pattern'], ['peekScreen',false]]) {
+  test('continuous ' + kind + ' releases mic before changing mode or peeking', async t => {
+    const order = [], stopped = Promise.withResolvers();
+    const { mock, recording, state } = fixture(t, { controls: {
+      chooseMode: mode => order.push(mode), peekScreen: async auto => order.push(auto),
+    } });
+    Object.assign(state.capture.current, { generation: 3, continuous: true });
+    const chat = mock('runChatTurn', assert.fail);
+    mock('stopContinuousConversation', async () => { order.push('stop'); await stopped.promise; });
+    const done = recording.acceptCommand(matched({ kind }, kind === 'openVocab'));
+    assert.deepEqual(order, ['stop']);
+    stopped.resolve();
+    await done;
+    assert.deepEqual(order, ['stop', expected]);
+    assert.equal(state.capture.current.continuous, false);
+    assert.equal(chat.mock.callCount(), 0);
+  });
+}
+
+test('stale commands are ignored and hard mute terminates the live session immediately', async t => {
+  const { mock, recording, state } = fixture(t);
+  Object.assign(state.capture.current, { generation: 3, continuous: true });
+  const chat = mock('runChatTurn', assert.fail), muted = Promise.withResolvers();
+  const mute = mock('setHardMute', async value => { assert.equal(value, true); return muted.promise; });
+  const event = matched({ kind: 'hardMute' });
+  await recording.acceptCommand({ ...event, sessionGen: 2 });
+  assert.equal(mute.mock.callCount(), 0);
+  const done = recording.acceptCommand(event);
+  assert.equal(state.capture.current.muted, true);
+  assert.equal(state.capture.current.continuous, false);
+  muted.resolve({ hardMuted: true });
+  await done;
+  assert.equal(mute.mock.callCount(), 1);
+  assert.equal(chat.mock.callCount(), 0);
+});
+
+test('local avatar, zoom and hide commands work with missing motion groups', async t => {
+  const calls = [], cleared = new Set(), notices = [];
+  const fields = ['setReply','setScreenReply','setTouchReaction','setTranscript','setError','setVoiceNotice'];
+  const { mock, recording, state, runtime, expressions } = fixture(t, {
+    ...Object.fromEntries(fields.map(k => [k, v => { if (!v) cleared.add(k); if (k === 'setVoiceNotice') notices.push(v); }])),
+    controls: { zoomBy: n => calls.push(n), resetZoom: () => calls.push('reset') },
+  });
+  const chat = mock('runChatTurn', assert.fail);
+  Object.assign(state.capture.current, { generation: 3, continuous: true });
+  runtime.avatar.getCapabilities = () => ({ motionGroups: ['wave'], expressionNames: ['happy'] });
+  runtime.avatar.playMotion = group => calls.push(group);
+  for (const action of [{kind:'zoomIn'},{kind:'zoomOut'},{kind:'resetZoom'},{kind:'setExpression',expression:'happy'},
+    {kind:'playMotion',group:'wave'},{kind:'playMotion',group:'absent'}]) {
+    await recording.acceptCommand(matched(action));
+  }
+  assert.deepEqual(calls, [1.15, 0.87, 'reset', 'wave']);
+  assert.deepEqual(expressions, ['happy']);
+  assert.match(notices.at(-1), /没有动作/);
+  cleared.clear();
+  await recording.acceptCommand(matched({kind:'hideBubble'}));
+  assert.deepEqual(cleared, new Set(fields));
+  assert.equal(chat.mock.callCount(), 0);
+});
+
+test('a natural reply uses an available motion group matching its hint', async t => {
+  const { runtime, chat, turns, mock } = fixture(t);
+  const groups = [];
+  runtime.avatar.playMotion = group => groups.push(group);
+  runtime.avatar.getCapabilities = () => ({ motionGroups: ['Idle', 'WaveHand'], expressionNames: [] });
+  mock('runChatTurn', async () => ({ speechText: 'はい。', replyJp: 'はい。', ruby: [], motionHint: 'greet' }));
+  const turn = { stage: 'processing', mode: 'chat', requestedEnd: null };
+  turns.beginTurn(runtime, turn);
+  await chat.respond(runtime, turn, '手を振ってください');
+  assert.deepEqual(groups, ['WaveHand']);
 });

@@ -9,6 +9,12 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getAppHealth: (options?: InvokeOptions) => __TAURI_INVOKE<AppHealth_Serialize>("get_app_health", undefined, options),
+	listSmtcSessions: (options?: InvokeOptions) => __TAURI_INVOKE<SmtcSessionInfo[]>("list_smtc_sessions", undefined, options),
+	executeSmtcCommand: (action: VoiceCommandAction, options?: InvokeOptions) => __TAURI_INVOKE<SmtcCommandResult_Serialize>("execute_smtc_command", { action }, options),
+	matchVoiceCommand: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCommandBinding_Serialize | null>("match_voice_command", { text }, options),
+	reportAvatarCapabilities: (capabilities: AvatarCapabilitiesDto, options?: InvokeOptions) => __TAURI_INVOKE<null>("report_avatar_capabilities", { capabilities }, options),
+	getAvatarCapabilities: (options?: InvokeOptions) => __TAURI_INVOKE<AvatarCapabilitiesDto>("get_avatar_capabilities", undefined, options),
+	resetPetWindowZoom: (options?: InvokeOptions) => __TAURI_INVOKE<null>("reset_pet_window_zoom", undefined, options),
 	getConfig: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("get_config", undefined, options),
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
@@ -194,6 +200,7 @@ export type AppConfig_Deserialize = {
 	asr: AsrConfig_Deserialize,
 	mic?: MicConfig,
 	voiceSession?: VoiceSessionConfig_Deserialize,
+	voiceCommands?: VoiceCommandsConfig_Deserialize,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
 	petUi?: PetUiConfig_Deserialize,
@@ -215,6 +222,7 @@ export type AppConfig_Serialize = {
 	asr: AsrConfig_Serialize,
 	mic: MicConfig,
 	voiceSession: VoiceSessionConfig_Serialize,
+	voiceCommands: VoiceCommandsConfig_Serialize,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
 	petUi: PetUiConfig_Serialize,
@@ -407,6 +415,12 @@ export type AssetPathsDto_Serialize = {
 
 export type AssetStatus = "notInstalled" | "downloading" | "installed" | "error";
 
+export type AvatarCapabilitiesDto = {
+	mode: string,
+	motionGroups: string[],
+	expressionNames: string[],
+};
+
 export type AvatarConfig = AvatarConfig_Serialize | AvatarConfig_Deserialize;
 
 export type AvatarConfig_Deserialize = {
@@ -567,6 +581,7 @@ export type ChatTurnResponse_Deserialize = {
 	explanationZh?: string | null,
 	echoJp?: string | null,
 	echoRuby?: RubySpan_Deserialize[],
+	motionHint?: string | null,
 	expression?: string | null,
 	createdAtMs: number | null,
 };
@@ -581,6 +596,7 @@ export type ChatTurnResponse_Serialize = {
 	explanationZh: string | null,
 	echoJp: string | null,
 	echoRuby: RubySpan_Serialize[],
+	motionHint: string | null,
 	expression: string | null,
 	createdAtMs: number | null,
 };
@@ -1255,6 +1271,32 @@ export type ShortcutConfig_Serialize = {
 	hoverPushToTalkKey: string,
 };
 
+export type SmtcCommandResult = SmtcCommandResult_Serialize | SmtcCommandResult_Deserialize;
+
+export type SmtcCommandResult_Deserialize = {
+	ok: boolean,
+	targetAumid?: string | null,
+	title?: string | null,
+	artist?: string | null,
+	message: string,
+};
+
+export type SmtcCommandResult_Serialize = {
+	ok: boolean,
+	targetAumid: string | null,
+	title: string | null,
+	artist: string | null,
+	message: string,
+};
+
+export type SmtcSessionInfo = {
+	aumid: string,
+	title: string,
+	artist: string,
+	playbackStatus: string,
+	isCurrent: boolean,
+};
+
 export type SpeakerInfo = {
 	name: string,
 	uuid: string,
@@ -1580,6 +1622,42 @@ export type VoiceCloneSampleDto_Serialize = {
 	sizeBytes: number,
 	durationSecs: number | null,
 	previewDataUri: string | null,
+};
+
+export type VoiceCommandAction = { kind: "mediaNext" } | { kind: "mediaPrev" } | { kind: "mediaPause" } | { kind: "mediaPlay" } | { kind: "mediaNowPlaying" } | { kind: "openVocab" } | { kind: "openPattern" } | { kind: "openSettings" } | { kind: "peekScreen" } | { kind: "hideBubble" } | { kind: "zoomIn" } | { kind: "zoomOut" } | { kind: "resetZoom" } | { kind: "setExpression"; expression: string } | { kind: "playMotion"; group: string } | { kind: "stopContinuous" } | { kind: "hardMute" };
+
+export type VoiceCommandBinding = VoiceCommandBinding_Serialize | VoiceCommandBinding_Deserialize;
+
+export type VoiceCommandBinding_Deserialize = {
+	id?: string,
+	label?: string,
+	action?: VoiceCommandAction,
+	aliases?: string[],
+	fastPath?: boolean,
+	enabled?: boolean,
+};
+
+export type VoiceCommandBinding_Serialize = {
+	id: string,
+	label: string,
+	action: VoiceCommandAction,
+	aliases: string[],
+	fastPath: boolean,
+	enabled: boolean,
+};
+
+export type VoiceCommandsConfig = VoiceCommandsConfig_Serialize | VoiceCommandsConfig_Deserialize;
+
+export type VoiceCommandsConfig_Deserialize = {
+	enabled?: boolean,
+	smtcTargetAumid?: string | null,
+	bindings?: VoiceCommandBinding_Deserialize[],
+};
+
+export type VoiceCommandsConfig_Serialize = {
+	enabled: boolean,
+	smtcTargetAumid: string | null,
+	bindings: VoiceCommandBinding_Serialize[],
 };
 
 /**  Curated Chinese persona metadata linking a VOICEVOX speaker to its official `.vvm` asset pack. */

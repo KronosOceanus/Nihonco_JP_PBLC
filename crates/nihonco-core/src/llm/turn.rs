@@ -66,6 +66,7 @@ struct ModelTurn {
     echo_ruby_ja: String,
     echo_reading_hints: Vec<ReadingHint>,
     expression: String,
+    motion_hint: String,
     correction: Option<CorrectionCard>,
     explanation_zh: String,
     reading_hints: Vec<ReadingHint>,
@@ -222,6 +223,9 @@ pub(crate) fn build_chat_turn_for_input(
         echo_jp,
         echo_ruby: Vec::new(),
         expression: nonempty(turn.expression),
+        motion_hint: nonempty(turn.motion_hint.trim().to_ascii_lowercase()).filter(|hint| {
+            hint.len() <= 32 && hint.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }),
         created_at_ms,
     };
     Ok((response, assist))
@@ -352,6 +356,7 @@ fn from_object(value: &Value) -> ModelTurn {
         next_jp: str_field(value, NEXT_JP).to_owned(),
         next_zh: str_field(value, NEXT_ZH).to_owned(),
         echo_jp: str_field(value, ECHO_JP).to_owned(),
+        motion_hint: str_field(value, &["motion_hint", "motionHint"]).to_owned(),
         expression: str_field(value, EXPRESSION).to_owned(),
         correction: correction_card(value),
         explanation_zh: str_field(value, EXPLAIN_ZH).to_owned(),
@@ -462,6 +467,7 @@ fn recover_turn(text: &str) -> ModelTurn {
             key if NEXT_JP.contains(&key) => &mut turn.next_jp,
             key if NEXT_ZH.contains(&key) => &mut turn.next_zh,
             key if ECHO_JP.contains(&key) => &mut turn.echo_jp,
+            "motion_hint" | "motionHint" => &mut turn.motion_hint,
             key if EXPRESSION.contains(&key) => &mut turn.expression,
             _ => continue,
         };
@@ -851,6 +857,19 @@ mod tests {
             true,
         );
         assert!(turn.echo_jp.is_none() && turn.expression.is_none());
+    }
+
+    #[test]
+    fn validates_motion_hint() {
+        for key in ["motion_hint", "motionHint"] {
+            for (value, expected) in [
+                (" WaVe ", Some("wave")), ("", None), ("a.b", None),
+                ("abcdefghijklmnopqrstuvwxyz1234567", None),
+            ] {
+                let raw = serde_json::json!({"reply_ja":"はい",key:value});
+                assert_eq!(build(&raw.to_string(), AppMode::Chat, true).motion_hint.as_deref(), expected);
+            }
+        }
     }
 
     #[test]

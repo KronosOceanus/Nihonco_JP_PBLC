@@ -20,6 +20,7 @@ export interface AvatarController {
   react?(kind: AvatarReactionKind): void;
   tap(): void;
   setExpression(name: string): void;
+  getCapabilities?(): { motionGroups: string[]; expressionNames: string[] };
   playMotion(group: string, index?: number): void;
   hitTest(clientX: number, clientY: number): boolean;
   dispose(): void;

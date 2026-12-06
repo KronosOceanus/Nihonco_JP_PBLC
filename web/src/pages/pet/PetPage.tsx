@@ -47,8 +47,8 @@ export function PetPage() {
   const turns = usePetTurns(state);
   const voice = usePetVoice(state, turns);
   const chat = usePetChat(state, turns, voice);
-  const recording = usePetRecording(state, turns, chat.respond);
   const bridge = useLive2dBridge(state);
+  const recording = usePetRecording(state, turns, chat.respond, { ...chat, ...bridge });
   const {
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, avatarGesture,
     modeSelected, whisperWarmed, ready, setReady, micWarmingUp, stage, audioPlaying, touchTtsBusy,

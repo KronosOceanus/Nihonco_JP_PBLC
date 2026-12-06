@@ -4,6 +4,7 @@ import { commands, type AsrStudyMode } from "../../bindings";
 import { errorMessage } from "../../errors";
 import type { StudyVoiceMode } from "./DailyStudy";
 import { isCurrent, micCommands, setPetExpression, type Session, type Turn } from "./petSession";
+import { usePetCommands, type Binding, type CommandControls } from "./usePetCommands";
 import type { PetState } from "./usePetState";
 import type { PetTurns } from "./usePetTurns";
 import { reportUnavailableVoice } from "./usePetVoice";
@@ -22,7 +23,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-export function usePetRecording(state: PetState, turns: PetTurns, respond: (runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) => Promise<void>) {
+export function usePetRecording(state: PetState, turns: PetTurns, respond: (runtime: Session, turn: Turn, userText: string, audioDurationMs?: number) => Promise<void>, controls: CommandControls) {
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
   const {
     setResourceHint, setMicWarmingUp, session, shortcutTurn, recordGesture, whisperWarmed, ready, micWarmingUp,
@@ -33,8 +34,9 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   const { capture, setHardMuted, setContinuous, setPhase } = state;
   const transitions = useRef(false);
   const minimumGeneration = useRef(0);
-  const handlers = useRef({ toggleContinuous, acceptUtterance, applyMute, endContinuous });
-  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, applyMute, endContinuous }; });
+  const executeVoiceCommand = usePetCommands(state, controls, endContinuous, applyMute);
+  const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous });
+  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous }; });
   type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
 
   function endContinuous() {
@@ -85,7 +87,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       }
       if (!ready || micWarmingUp || capture.current.muted || studyMode || sceneBusy || state.peeking ||
         state.autoPeekInFlightRef.current || !runtime?.config || runtime.turn || runtime.pendingRecord || runtime.clearing) return;
-      if (!runtime.config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
+      if (!runtime.config.voiceCommands?.enabled && !runtime.config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
       minimumGeneration.current = capture.current.generation + 1;
       capture.current.continuous = true;
       setContinuous(true);
@@ -97,10 +99,19 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     finally { transitions.current = false; }
   }
 
+  async function acceptCommand(event: Utterance & { binding: Binding; fastPath: boolean }) {
+    const runtime = session.current;
+    if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current ||
+        event.sessionGen !== capture.current.generation || !runtime?.alive || runtime.clearing || studyMode) return;
+    setAsrElapsedMs(event.asrElapsedMs);
+    await executeVoiceCommand(event.binding, event.text);
+  }
+
   function acceptUtterance(event: Utterance) {
     const runtime = session.current;
     if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current || event.sessionGen !== capture.current.generation ||
       !runtime?.alive || runtime.clearing || runtime.turn || runtime.player.playing || state.touchBusyRef.current || studyMode || !event.text.trim()) return;
+    if (!runtime.config?.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
     const turn: Turn = { stage: "processing", mode, requestedEnd: null, continuous: true };
     whisperWarmed.current = true;
     turns.beginTurn(runtime, turn, event.text);
@@ -115,6 +126,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
       listen<boolean>("mic-hard-mute-changed", ({ payload }) => { if (active) handlers.current.applyMute(payload); }),
       listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),
+      listen<Utterance & { binding: Binding; fastPath: boolean }>("continuous-command-matched", ({ payload }) => { if (active) void handlers.current.acceptCommand(payload); }),
       listen<Utterance>("continuous-utterance-ready", ({ payload }) => { if (active) handlers.current.acceptUtterance(payload); }),
       listen<{ active: boolean; phase: string; sessionGen: number; reason: string }>("continuous-conversation-state", ({ payload }) => {
         if (!active || payload.sessionGen < minimumGeneration.current || payload.sessionGen < capture.current.generation) return;
@@ -189,7 +201,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       : commands.getAppHealth().then((health) => {
           if (health.asr.kind === "mock") return reportUnavailableVoice("whisperModel");
         });
-    if (!studyMode && !runtime.config.llm.apiKey.trim()) {
+    if (!studyMode && !runtime.config.voiceCommands?.enabled && !runtime.config.llm.apiKey.trim()) {
       setShowLlmSetup(true);
       void voiceReady.catch((failure) => { if (runtime.alive) reportVoiceFailure(failure); });
       studyCapture?.resolve(null);
@@ -317,6 +329,15 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       if (!trimmed) throw new Error("没有识别到内容，请再试一次");
       setAsrElapsedMs(asr.elapsedMs);
       setTranscript(asr.text);
+      const binding = await commands.matchVoiceCommand(trimmed);
+      if (!isCurrent(runtime, turn) || capture.current.muted) return;
+      if (binding) {
+        setPetExpression(runtime, "neutral");
+        endTurn(runtime);
+        await executeVoiceCommand(binding, trimmed);
+        return;
+      }
+      if (!config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
       await respond(runtime, turn, asr.text, recording.durationMs);
     });
   }
@@ -370,5 +391,5 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       void listener.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
-  return { toggleMute, toggleContinuous, applyMute, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
+  return { toggleMute, toggleContinuous, applyMute, acceptCommand, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
 }
