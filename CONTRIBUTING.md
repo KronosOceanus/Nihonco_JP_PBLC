@@ -1,62 +1,45 @@
 # 贡献指南
 
-感谢愿意帮忙。这个项目是单人维护的桌面日语学习工具，**PR 请先开 Issue 说明要改什么**，避免白做。
+感谢愿意参与 Nihonco V2。提交较大改动前，**请先开 Issue 说明动机与边界**，避免重复劳动。
 
-## 环境
+## 开发环境
 
-| 平台 | 需要 |
-|---|---|
-| macOS | Node 18+、Python 3.13（`npm run setup` 建 `.venv`） |
-| Windows | Node 18+、whisper.cpp 模型、VOICEVOX（可选，但日语朗读需要） |
+目前 V2 桌面端面向 Windows x64（Tauri v2 + Rust workspace + React/Vite）。详细的工具链准备、运行时拉取（`.dev-runtime`）与构建启动步骤见 [README.md](README.md)。
 
-```bash
-npm ci
-cp .env.example .env     # 填 LLM_API_KEY
-npm start
-```
-
-Windows 的安装/打包细节见 [docs/windows/WINDOWS.md](docs/windows/WINDOWS.md)。
+模块职责、数据流与修改禁区见 [代码资产目录](docs/V2-ASSET-MAP.md) 与 [V2 架构地图](ARCHITECTURE.md)。
 
 ## 许可证
 
-本项目采用 PolyForm Noncommercial License 1.0.0（禁止商业使用，source-available）。
+本项目采用 PolyForm Noncommercial License 1.0.0（禁止商业使用，source-available），条款见 [LICENSE](LICENSE)。
 提交 PR 即表示你同意贡献内容按同一许可证发布。
 
-## 提交前必须跑
+## 提交前必须通过的门禁
 
-```bash
-npm test        # 行为测试
-npm run scan    # 结构/契约检查
-npm run smoke   # 端到端冒烟（需要图形界面）
+```powershell
+cargo check --locked -p nihonco-core --no-default-features
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+npm.cmd --prefix web run typecheck
+$webTestFiles = @(Get-ChildItem -LiteralPath '.\web\tests' -Filter '*.test.mjs' -File |
+    Select-Object -ExpandProperty FullName)
+node --experimental-strip-types --test @webTestFiles
 ```
 
-- 三条全绿再提 PR
-- 改了判分、黄卡、回显、SRS、prompt 后处理，请补对应测试
-- 改了 `build.files` / 数据白名单，务必跑 scan（它会检查不一致）
+- 修改 Rust IPC 命令或 DTO 后，运行 `cargo test --locked -p app-tauri export_typescript_bindings` 重新生成 [web/src/bindings.ts](web/src/bindings.ts)（严禁手改）。
+- 修改核心业务规则、记忆边界或语音引擎逻辑时，请补充对应单测。
 
-## 不要提交
+## 严禁提交的内容
 
-```
-.env
-data/            # 学习进度、日志、缓存
-dist/            # 打包产物
-model/           # Live2D 模型（条款不允许再分发）
-.whisper/ .voicevox/ .venv/
-```
+- 任何密钥、API Key、`.env` 或个人 `config.json` / `nihonco.db`
+- 构建与本地运行目录：`target/`、`.dev-runtime/`、`web/dist/`、`web/node_modules/`
+- 大型或第三方专有资产：`.vvm`、`.onnx`、`ggml-*.bin`、`.aivmx`、`AivisSpeech-Engine`、词典归档、Live2D 模型、`live2dcubismcore.min.js`
 
-模型与语音资产由用户自行从官方渠道获取，见 [docs/ASSETS.md](docs/ASSETS.md) 的「模型与语音资产（需自备）」。
-
-## 代码约定
-
-- 渲染层是经典脚本，共享全局词法环境：**跨文件变量只在 `renderer/state.js` 声明**
-- 主进程模块通过 `ctx` 注入依赖，不要裸用 `main.js` 的变量
-- 新增 IPC：优先挂在对应域的 `register` 里，并加 `fromSettings` / `fromPet` 守卫
-- 新依赖：说明用途、许可证、打包体积影响
+资产分发三层边界详见 [docs/V2-ASSET-MAP.md](docs/V2-ASSET-MAP.md)。
 
 ## PR 检查清单
 
-- [ ] 说明动机与行为变化
-- [ ] `npm test` / `npm run scan` / `npm run smoke` 通过
-- [ ] 新增/修改的规则有测试
-- [ ] 更新相关文档（`docs/` 或 `NOTES.md`）
-- [ ] 没有提交密钥、个人路径、学习数据或第三方资产
+- [ ] 说明改动动机、影响范围与验证结果
+- [ ] 上述 Rust / Clippy / 前端类型检查与测试全部通过
+- [ ] `crates/nihonco-core` 保持平台无关（`--no-default-features` 0 警告）
+- [ ] 如有行为或模块边界变化，同步更新文档
+- [ ] 未包含密钥、个人路径、学习数据或第三方受限资产

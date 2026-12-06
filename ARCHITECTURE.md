@@ -1,6 +1,6 @@
 # Nihonco V2 架构地图
 
-V2 桌面端使用 Windows、Tauri v2、Rust workspace 和 React/Vite。当前结构基于 `v2` 的 M5.7 基线（标签 `v2-m5.7-done` `2eba9a2` 及后续本地维护）。模块清单与边界见 [代码资产目录](docs/V2-ASSET-MAP.md)，旧版 Electron 架构见 [历史架构文档](docs/ARCHITECTURE.md)。
+V2 桌面端使用 Windows、Tauri v2、Rust workspace 和 React/Vite。当前结构基于 `v2` 的 M5.7 基线（标签 `v2-m5.7-done` `2eba9a2` 及后续本地维护）。模块清单与边界见 [代码资产目录](docs/V2-ASSET-MAP.md)。
 
 ## 组件与窗口
 
