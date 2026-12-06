@@ -1,8 +1,8 @@
 //! AI-assisted furigana and TTS reading disambiguation helpers (pure Rust, zero desktop deps).
 
-use crate::dto::{RubySpan, Token};
-use crate::jp::lang_guard::allows_japanese;
-use crate::jp::speech_text::normalize_speech_text;
+use crate::dto::{PersonaConfig, RubySpan, Token};
+use crate::jp::lang_guard::allows_japanese_for_persona;
+use crate::jp::speech_text::{normalize_speech_text_for_persona, persona_name_pattern};
 
 /// A validated reading disambiguation hint returned by the LLM in `light` mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,16 +177,34 @@ pub fn build_assisted_speech_text(
     hints: &[ReadingHint],
     speech_ja: Option<&str>,
 ) -> String {
-    build_speech_text(reply_jp, hints, speech_ja, true)
+    build_assisted_speech_text_for_persona(reply_jp, hints, speech_ja, &PersonaConfig::default())
+}
+
+pub fn build_assisted_speech_text_for_persona(
+    reply_jp: &str,
+    hints: &[ReadingHint],
+    speech_ja: Option<&str>,
+    persona: &PersonaConfig,
+) -> String {
+    build_speech_text(reply_jp, hints, speech_ja, true, persona)
 }
 
 /// Full mode permits pause changes in speech_ja. Validated ruby hints are applied afterward.
-pub(crate) fn build_full_speech_text(
+pub fn build_full_speech_text(
     reply_jp: &str,
     hints: &[ReadingHint],
     speech_ja: Option<&str>,
 ) -> String {
-    build_speech_text(reply_jp, hints, speech_ja, false)
+    build_full_speech_text_for_persona(reply_jp, hints, speech_ja, &PersonaConfig::default())
+}
+
+pub fn build_full_speech_text_for_persona(
+    reply_jp: &str,
+    hints: &[ReadingHint],
+    speech_ja: Option<&str>,
+    persona: &PersonaConfig,
+) -> String {
+    build_speech_text(reply_jp, hints, speech_ja, false, persona)
 }
 
 fn build_speech_text(
@@ -194,24 +212,33 @@ fn build_speech_text(
     hints: &[ReadingHint],
     speech: Option<&str>,
     allow_hint_rewrites: bool,
+    persona: &PersonaConfig,
 ) -> String {
     let speech = speech.map(str::trim).filter(|speech| !speech.is_empty());
-    if speech.is_some_and(|speech| !allows_japanese(speech)) {
-        return normalize_speech_text(reply);
+    if speech.is_some_and(|speech| !allows_japanese_for_persona(speech, persona)) {
+        return normalize_speech_text_for_persona(reply, persona);
     }
-    let rendered = align_speech(reply, hints, speech.unwrap_or(reply), allow_hint_rewrites);
-    normalize_speech_text(rendered.as_deref().unwrap_or(reply))
+    let mut positioned = positioned_hints(reply, hints);
+    if let Some(pattern) = persona_name_pattern(persona).filter(|_| !positioned.is_empty()) {
+        // Model-provided ruby must not override the user's configured reading.
+        let names: Vec<_> = pattern.find_iter(reply).collect();
+        positioned.retain(|&(start, end, _)| {
+            !names.iter().any(|name| start < name.end() && end > name.start())
+        });
+    }
+    let rendered = align_speech(reply, positioned, speech.unwrap_or(reply), allow_hint_rewrites);
+    normalize_speech_text_for_persona(rendered.as_deref().unwrap_or(reply), persona)
 }
 
 fn align_speech(
     reply: &str,
-    hints: &[ReadingHint],
+    hints: Vec<(usize, usize, &ReadingHint)>,
     mut remaining: &str,
     allow_hint_rewrites: bool,
 ) -> Option<String> {
     let mut output = String::with_capacity(remaining.len());
     let mut cursor = 0;
-    for (start, end, hint) in positioned_hints(reply, hints) {
+    for (start, end, hint) in hints {
         output.push_str(take_speech_prefix(&mut remaining, &reply[cursor..start])?);
         if let Some(original) = take_speech_prefix(&mut remaining, &reply[start..end]) {
             let start = original.len() - original.trim_start_matches(is_speech_pause).len();
@@ -1116,4 +1143,23 @@ fn strips_leaked_inline_ruby_and_backfills_missing_kanji_and_sanitizes_laugh() {
     assert!(!merged
         .iter()
         .any(|s| s.text == "笑" && s.reading.is_some()));
+}
+
+#[cfg(test)]
+#[test]
+fn persona_reading_takes_priority_over_model_speech_hints() {
+    let persona = PersonaConfig {
+        name: "桜".into(),
+        reading_kana: "さくら".into(),
+        ..PersonaConfig::default()
+    };
+    let hints = [ReadingHint::new("桜", "おう").unwrap()];
+    assert_eq!(
+        build_assisted_speech_text_for_persona("桜だよ。", &hints, Some("おうだよ。"), &persona),
+        "さくらだよ。"
+    );
+    assert_eq!(
+        build_full_speech_text_for_persona("桜だよ。", &hints, Some("桜だよ。"), &persona),
+        "さくらだよ。"
+    );
 }

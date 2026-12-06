@@ -4,10 +4,11 @@ use base64::Engine as _;
 
 use super::{now_ms, CoreService, TURN_SEQUENCE};
 use crate::dto::{
-    AppConfig, LlmConfig, LogEntry, ScreenPeekConfig, ScreenPeekRequest, ScreenPeekResponse,
+    AppConfig, LlmConfig, LogEntry, PersonaConfig, ScreenPeekConfig, ScreenPeekRequest,
+    ScreenPeekResponse,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::jp::speech_text::normalize_speech_text;
+use crate::jp::speech_text::normalize_speech_text_for_persona;
 use crate::llm::client::LlmClient;
 
 use crate::llm::session_summary::ChatHistory;
@@ -18,6 +19,7 @@ pub struct ScreenPeekAdmission {
     auto_revision: Option<u64>,
     settings: ScreenPeekConfig,
     vision: LlmConfig,
+    persona: PersonaConfig,
 }
 
 fn vision_config(cfg: &AppConfig) -> LlmConfig {
@@ -103,6 +105,7 @@ impl CoreService {
             auto_revision: auto.then_some(history.auto_peek_revision),
             settings: cfg.screen_peek.clone(),
             vision: vision_config(&cfg),
+            persona: cfg.persona.clone(),
         })
     }
 
@@ -158,12 +161,13 @@ impl CoreService {
             title,
             req.user_hint.as_deref(),
             encoded,
+            &admission.persona,
         )?;
         let created_at_ms = now_ms();
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let response = ScreenPeekResponse {
             turn_id: format!("peek-{created_at_ms}-{seq}"),
-            speech_text: normalize_speech_text(&output.reply_jp),
+            speech_text: normalize_speech_text_for_persona(&output.reply_jp, &admission.persona),
             ruby: self.furigana(&output.reply_jp)?,
             reply_jp: output.reply_jp,
             reply_zh: output.reply_zh,

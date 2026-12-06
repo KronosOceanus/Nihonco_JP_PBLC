@@ -3,12 +3,55 @@
 use regex::{Captures, Regex};
 use std::{borrow::Cow, sync::LazyLock};
 
+use crate::config::is_kana;
+use crate::dto::PersonaConfig;
+
 /// Version of the ordered normalization rules, for consumers that cache speech.
 pub const RULES_VERSION: u32 = 2;
 
 /// Normalize text for speech using the default VOICEVOX rules, without a nickname override.
 pub fn normalize_speech_text(text: &str) -> String {
     normalize_speech_text_with_options(text, "voicevox", "", "")
+}
+
+/// Apply the configured name reading before the built-in speech rules.
+pub fn normalize_speech_text_for_persona(text: &str, persona: &PersonaConfig) -> String {
+    let Some(pattern) = persona_name_pattern(persona) else {
+        return normalize_speech_text(text);
+    };
+    let cleaned = strip_markdown(text);
+    let replaced = pattern.replace_all(&cleaned, regex::NoExpand(persona.reading_kana.trim()));
+    finish_speech_text(&replaced, "voicevox", "", "")
+}
+
+pub(super) fn persona_name_pattern(persona: &PersonaConfig) -> Option<Regex> {
+    let name = persona.name.trim();
+    let reading = persona.reading_kana.trim();
+    if name.is_empty()
+        || reading.is_empty()
+        || name == reading
+        || (name == "Nihonco" && reading == "にほんこ")
+        || (name.chars().count() == 1
+            && name.chars().any(|ch| is_kana(ch) || ch.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    let escaped = regex::escape(name);
+    let pattern = if name.is_ascii() {
+        // The outside of both edges must be non-word, even for a name ending in punctuation.
+        let edge = |byte: u8| {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                r"\b"
+            } else {
+                r"\B"
+            }
+        };
+        let bytes = name.as_bytes();
+        format!("(?i-u:{}{escaped}{})", edge(bytes[0]), edge(bytes[bytes.len() - 1]))
+    } else {
+        escaped
+    };
+    Regex::new(&pattern).ok()
 }
 
 /// Prepare a JLPT grammar pattern label (e.g. `〜は`, `〜が（subject）`, `〜たり〜たりする`)
@@ -57,7 +100,11 @@ pub fn normalize_speech_text_with_options(
     user_reading: &str,
 ) -> String {
     let cleaned = strip_markdown(text);
-    let prepared = prepare_v1(&cleaned, engine, user_name, user_reading);
+    finish_speech_text(&cleaned, engine, user_name, user_reading)
+}
+
+fn finish_speech_text(text: &str, engine: &str, user_name: &str, user_reading: &str) -> String {
+    let prepared = prepare_v1(text, engine, user_name, user_reading);
     let prepared = strip_parentheticals(&prepared);
     SPACES
         .replace_all(&prepared, " ")
@@ -387,3 +434,34 @@ fn year_to_kanji(n: u16) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod persona_tests {
+    use super::*;
+
+    #[test]
+    fn applies_default_and_custom_readings_safely() {
+        assert_eq!(
+            normalize_speech_text_for_persona("Nihoncoだよ。", &PersonaConfig::default()),
+            "にほんこだよ。"
+        );
+        for (name, reading, input, expected) in [
+            ("Nihonco", "ニホンコ", "NIHONCOだよ。", "ニホンコだよ。"),
+            ("桜", "さくら", "桜だよ。", "さくらだよ。"),
+            ("Luna", "ルナ", "lunaだよ。", "ルナだよ。"),
+            ("A.I.+", "エーアイ", "A.I.+だよ。", "エーアイだよ。"),
+            ("A.I.+", "エーアイ", "AxIiiだよ。", "AxIiiだよ。"),
+            ("Mi", "ミ", "smileとMI。", "smileとミ。"),
+            ("あ", "ア", "あ、ありがとう。", "あ、ありがとう。"),
+            ("A", "エー", "AとA。", "AとA。"),
+            ("Luna", "$0", "Lunaだよ。", "$0だよ。"),
+        ] {
+            let persona = PersonaConfig {
+                name: name.into(),
+                reading_kana: reading.into(),
+                ..PersonaConfig::default()
+            };
+            assert_eq!(normalize_speech_text_for_persona(input, &persona), expected);
+        }
+    }
+}

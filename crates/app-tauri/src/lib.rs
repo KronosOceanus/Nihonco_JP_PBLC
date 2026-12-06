@@ -81,6 +81,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::chat::get_active_scene,
             commands::chat::set_active_scene,
             commands::chat::test_llm_connection,
+            commands::chat::generate_persona_reading,
             commands::chat::list_provider_models,
             commands::chat::clear_chat_history,
             commands::chat::get_chat_generation,

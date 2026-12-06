@@ -24,6 +24,7 @@ import { MemorySettings } from "./MemorySettings";
 import { NetworkSettingsCard } from "./NetworkSettingsCard";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { useProviderModels } from "./ProviderModels";
+import { PersonaSettingsPanel } from "./PersonaSettingsPanel";
 import { PetUiSettings } from "./PetUiSettings";
 import { ResourceCenter } from "./ResourceCenter";
 import { ScreenPeekSettings } from "./ScreenPeekSettings";
@@ -329,7 +330,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory",
+    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -704,6 +705,12 @@ export function SettingsPage() {
                   </div>
                 </div>
               </form>
+            </SettingsSection>
+
+            <SettingsSection id="persona" page={page}>
+              {config ? <PersonaSettingsPanel config={config} active={page === "persona"} saving={saving}
+                save={(persona, report) => saveConfig({ ...config, persona }, "persona", report)} />
+                : <p role="status" className="text-sm text-slate-600">正在读取配置…</p>}
             </SettingsSection>
 
             <SettingsSection id="avatar" page={page}>

@@ -101,6 +101,16 @@ pub(crate) fn select_scene(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn generate_persona_reading(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<String, ApiError> {
+    let core = state.core.clone();
+    chat_worker(move || core.generate_persona_reading(&name)).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn test_llm_connection(state: State<'_, AppState>) -> Result<LlmTestResult, ApiError> {
     let core = state.core.clone();
     chat_worker(move || core.test_llm_connection()).await

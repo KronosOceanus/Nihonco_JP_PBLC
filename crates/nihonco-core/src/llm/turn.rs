@@ -4,12 +4,14 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
-use crate::dto::{AppMode, ChatTurnResponse, CompanionMode, CorrectionCard};
+use crate::dto::{AppMode, ChatTurnResponse, CompanionMode, CorrectionCard, PersonaConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::jp::lang_guard::allows_japanese;
 use crate::jp::reading_assist::{self, ReadingHint};
-use crate::jp::speech_text::normalize_speech_text;
+use crate::jp::speech_text::normalize_speech_text_for_persona;
+use crate::traits::Tokenizer;
 
 const REPLY_JP: &[&str] = &["reply_ja", "reply_jp", "replyJp", "replyJa"];
 const REPLY_ZH: &[&str] = &["reply_zh", "replyZh"];
@@ -95,24 +97,35 @@ pub fn build_chat_turn_with_assist(
 ) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
     build_chat_turn_for_input(
         raw,
-        mode,
-        CompanionMode::Balanced,
-        is_japanese_input,
-        "",
+        ChatTurnInput {
+            mode,
+            companion_mode: CompanionMode::Balanced,
+            is_japanese_input,
+            user_text: "",
+        },
         turn_id,
         created_at_ms,
+        None,
+        &PersonaConfig::default(),
     )
+}
+
+pub(crate) struct ChatTurnInput<'a> {
+    pub mode: AppMode,
+    pub companion_mode: CompanionMode,
+    pub is_japanese_input: bool,
+    pub user_text: &'a str,
 }
 
 pub(crate) fn build_chat_turn_for_input(
     raw: &str,
-    mode: AppMode,
-    companion_mode: CompanionMode,
-    is_japanese_input: bool,
-    user_text: &str,
+    input: ChatTurnInput<'_>,
     turn_id: String,
     created_at_ms: i64,
+    tokenizer: Option<&dyn Tokenizer>,
+    persona: &PersonaConfig,
 ) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
+    let ChatTurnInput { mode, companion_mode, is_japanese_input, user_text } = input;
     if !matches!(mode, AppMode::Chat | AppMode::Explain) {
         return Err(CoreError::InvalidInput(format!(
             "not a conversation mode: {mode:?}"
@@ -135,11 +148,7 @@ pub(crate) fn build_chat_turn_for_input(
         None
     };
     if explanation_zh.is_some() {
-        turn.next_jp.clear();
-        turn.next_zh.clear();
-        turn.next_ruby_ja.clear();
-        // Model-provided speech covers both fields and could still contain the removed question.
-        turn.speech_ja.clear();
+        clear_follow_up(&mut turn);
     } else if chinese_learning && promises_explanation_card(&turn.reply_jp, user_text) {
         echo_jp = None;
         turn = ModelTurn {
@@ -172,14 +181,14 @@ pub(crate) fn build_chat_turn_for_input(
             turn.next_ruby_ja = salvaged;
         }
     }
-    normalize_follow_up(&mut turn);
+    normalize_follow_up(&mut turn, tokenizer);
     if explanation_zh.is_some() {
         turn.reading_hints
             .retain(|hint| turn.reply_jp.contains(&hint.surface));
     }
     let reply_jp = join_reply(turn.reply_jp, &turn.next_jp);
     let reply_zh = join_reply(turn.reply_zh, &turn.next_zh);
-    let speech_text = normalize_speech_text(&reply_jp);
+    let speech_text = normalize_speech_text_for_persona(&reply_jp, persona);
     let inline_ruby_ja = if turn.reply_ruby_ja.is_empty() {
         None
     } else if !turn.next_jp.is_empty() && !turn.next_ruby_ja.is_empty() {
@@ -355,7 +364,7 @@ fn from_object(value: &Value) -> ModelTurn {
     }
 }
 
-fn strip_fence(raw: &str) -> &str {
+pub(super) fn strip_fence(raw: &str) -> &str {
     let text = raw.trim_matches(space);
     let text = if let Some(inner) = text.strip_prefix("```") {
         if inner
@@ -471,9 +480,11 @@ fn space(c: char) -> bool {
 }
 
 fn normalized(text: &str) -> String {
-    text.chars()
-        .filter(|c| !space(*c) && !"。、，．,.!！?？「」『』（）()・…".contains(*c))
-        .collect()
+    let folded: String = text
+        .nfkc()
+        .filter(|c| !c.is_whitespace() && !space(*c) && !"。、,.!?「」『』()・…:;“”‘’【】《》".contains(*c))
+        .collect();
+    reading_assist::katakana_to_hiragana(&folded)
 }
 
 fn normalized_contains(text: &str, query: &str) -> bool {
@@ -481,13 +492,39 @@ fn normalized_contains(text: &str, query: &str) -> bool {
     !query.is_empty() && normalized(text).contains(&query)
 }
 
-fn normalize_follow_up(turn: &mut ModelTurn) {
-    if normalized_contains(&turn.reply_jp, &turn.next_jp) {
-        turn.next_jp.clear();
-        turn.next_zh.clear();
-    } else if normalized_contains(&turn.reply_zh, &turn.next_zh) {
-        turn.next_zh.clear();
+fn clear_follow_up(turn: &mut ModelTurn) {
+    turn.next_jp.clear();
+    turn.next_zh.clear();
+    turn.next_ruby_ja.clear();
+    // Model-provided speech can still contain the removed question.
+    turn.speech_ja.clear();
+}
+
+fn normalize_follow_up(turn: &mut ModelTurn, tokenizer: Option<&dyn Tokenizer>) {
+    if normalized_contains(&turn.reply_jp, &turn.next_jp)
+        || normalized_contains(&turn.reply_zh, &turn.next_zh)
+        || tokenizer.is_some_and(|tokenizer| {
+            !turn.next_jp.is_empty()
+                && reading_contains(tokenizer, &turn.reply_jp, &turn.next_jp)
+        })
+    {
+        clear_follow_up(turn);
     }
+}
+
+fn reading_contains(tokenizer: &dyn Tokenizer, reply: &str, next: &str) -> bool {
+    let reading = |text| {
+        let spans = tokenizer.furigana(text).ok()?;
+        let kana: String = spans
+            .iter()
+            .map(|span| span.reading.as_deref().unwrap_or(&span.text))
+            .collect();
+        Some(normalized(&kana).replace("なんか", "なにか"))
+    };
+    let Some(query) = reading(next).filter(|query| !query.is_empty()) else {
+        return false;
+    };
+    reading(reply).is_some_and(|text| text.contains(&query))
 }
 
 fn is_w(c: char) -> bool {
@@ -676,18 +713,69 @@ mod tests {
     }
 
     #[test]
-    fn unique_follow_ups_are_joined_and_chinese_only_duplicate_does_not_drop_japanese() {
-        let turn = bilingual_reply(
-            "いいね、それで？",
-            "不错，然后呢？",
-            "週末は何する？",
-            "周末做什么？",
-        );
-        assert_eq!(turn.reply_jp, "いいね、それで？ 週末は何する？");
-        assert_eq!(turn.reply_zh, "不错，然后呢？ 周末做什么？");
-        let turn = bilingual_reply("はい。", "电影是什么故事？", "映画は？", "电影是什么故事？");
-        assert_eq!(turn.reply_jp, "はい。 映画は？");
-        assert_eq!(turn.reply_zh, "电影是什么故事？");
+    fn unique_follow_ups_are_joined() {
+        let turn = bilingual_reply("またか。", "又来了。", "今日は間に合った？", "今天赶上了吗？");
+        assert_eq!(turn.reply_jp, "またか。 今日は間に合った？");
+        assert_eq!(turn.reply_zh, "又来了。 今天赶上了吗？");
+        assert_eq!(turn.speech_text, "またか。 今日は間に合った？");
+    }
+
+    #[test]
+    fn japanese_duplicate_folds_width_and_kana_script() {
+        let turn = bilingual_reply("ライトをつける？", "", "らいと を つける?", "开灯吗？");
+        assert_eq!(turn.reply_jp, "ライトをつける？");
+        assert!(turn.reply_zh.is_empty());
+        assert!(normalized_contains("ｿｳﾀﾞﾈ、ライト？", "そうだね・らいと"));
+    }
+
+    #[test]
+    fn chinese_and_reading_duplicates_drop_the_question_and_its_speech() {
+        use crate::dto::{RubySpan, Token};
+
+        struct QuestionTokenizer;
+        impl Tokenizer for QuestionTokenizer {
+            fn tokenize(&self, _: &str) -> CoreResult<Vec<Token>> {
+                unreachable!("deduplication only uses furigana")
+            }
+
+            fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>> {
+                Ok(vec![RubySpan {
+                    text: text.into(),
+                    reading: (text == "何かあるの？").then(|| "ナニカアルノ？".into()),
+                }])
+            }
+        }
+
+        for (reply, translation, next_translation, tokenizer) in [
+            ("どうしたの？なんかあるの？", "怎么了？有什么事吗？", "有什么事吗？", None),
+            ("どうしたの？なにかあるの？", "怎么了？有事吗？", "发生什么事了吗？", Some(&QuestionTokenizer as &dyn Tokenizer)),
+            ("どうしたの？なんかあるの？", "怎么了？有事吗？", "发生什么事了吗？", Some(&QuestionTokenizer as &dyn Tokenizer)),
+        ] {
+            let raw = json!({
+                "reply_ja": reply, "reply_zh": translation,
+                "next_question_ja": "何かあるの？", "next_question_zh": next_translation,
+                "reply_ruby_ja": reply, "next_question_ruby_ja": "何[なに]かあるの？",
+                "speech_ja": format!("{reply}なにかあるの？"),
+            });
+            let (turn, assist) = build_chat_turn_for_input(
+                &raw.to_string(),
+                ChatTurnInput {
+                    mode: AppMode::Chat,
+                    companion_mode: CompanionMode::Balanced,
+                    is_japanese_input: true,
+                    user_text: "",
+                },
+                "test".into(),
+                0,
+                tokenizer,
+                &PersonaConfig::default(),
+            ).unwrap();
+            assert_eq!(turn.reply_jp, reply);
+            assert_eq!(turn.reply_zh, translation);
+            assert_eq!(turn.speech_text, reply);
+            assert_eq!(assist.inline_ruby_ja.as_deref(), Some(reply));
+            assert!(assist.speech_ja.is_none());
+        }
     }
 
     #[test]
@@ -704,7 +792,7 @@ mod tests {
         }
         let turn = bilingual_reply("はいはいｗ", "", "で、何するｗ", "");
         assert_eq!(turn.reply_jp, "はいはい（笑） で、何する（笑）");
-        assert_eq!(turn.speech_text, normalize_speech_text(&turn.reply_jp));
+        assert_eq!(turn.speech_text, crate::jp::speech_text::normalize_speech_text(&turn.reply_jp));
         assert_eq!(turn.speech_text.matches("あはは").count(), 2);
         let turn = bilingual_reply("で、何する（笑）", "", "で、何するｗ", "然后做什么？");
         assert_eq!(turn.reply_jp, "で、何する（笑）");

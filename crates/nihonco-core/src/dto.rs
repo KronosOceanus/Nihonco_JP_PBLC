@@ -69,6 +69,8 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     #[serde(default)]
     pub screen_peek: ScreenPeekConfig,
+    #[serde(default)]
+    pub persona: PersonaConfig,
 }
 
 impl Default for AppConfig {
@@ -88,6 +90,28 @@ impl Default for AppConfig {
             shortcuts: ShortcutConfig::default(),
             network: NetworkConfig::default(),
             screen_peek: ScreenPeekConfig::default(),
+            persona: PersonaConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct PersonaConfig {
+    pub name: String,
+    pub reading_kana: String,
+    pub first_person_ja: String,
+    pub style_prompt: String,
+}
+
+impl Default for PersonaConfig {
+    fn default() -> Self {
+        Self {
+            name: "Nihonco".to_owned(),
+            reading_kana: "にほんこ".to_owned(),
+            first_person_ja: "私".to_owned(),
+            style_prompt: String::new(),
         }
     }
 }

@@ -232,6 +232,10 @@ impl AppState {
                 current.llm = next.llm;
                 Ok(())
             }
+            Some("persona") => {
+                current.persona = next.persona;
+                Ok(())
+            }
             Some("screenPeek") => {
                 current.screen_peek = next.screen_peek;
                 Ok(())

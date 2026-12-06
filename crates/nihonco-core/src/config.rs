@@ -76,6 +76,28 @@ const MAX_SCREEN_BLOCKED_KEYWORD_CHARS: usize = 64;
 const SCREEN_PEEK_INTERVAL_RANGE: (u32, u32) = (5, 120);
 pub const SCREEN_PEEK_MAX_WIDTH_RANGE: (u32, u32) = (512, 1920);
 
+pub const PERSONA_NAME_MAX_CHARS: usize = 24;
+pub const PERSONA_READING_MAX_CHARS: usize = 40;
+pub const PERSONA_FIRST_PERSON_MAX_CHARS: usize = 12;
+pub const PERSONA_STYLE_MAX_CHARS: usize = 300;
+
+pub(crate) fn is_kana(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3041}'..='\u{3096}' | '\u{309d}'..='\u{309f}' |
+        '\u{30a1}'..='\u{30fa}' | '\u{30fc}'..='\u{30ff}'
+    )
+}
+
+/// Check a reading for kana letters and the permitted separators.
+pub fn is_pure_kana(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().any(is_kana)
+        && text
+            .chars()
+            .all(|ch| is_kana(ch) || matches!(ch, '・' | ' ' | '\u{3000}'))
+}
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolves the canonical `config.json` path inside an app data directory.
@@ -234,6 +256,19 @@ pub fn normalize(cfg: &mut AppConfig) {
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
     }
 
+    let persona = &mut cfg.persona;
+    trim_in_place(&mut persona.name);
+    trim_in_place(&mut persona.reading_kana);
+    trim_in_place(&mut persona.first_person_ja);
+    persona.style_prompt.retain(|ch| ch == '\n' || !ch.is_control());
+    trim_in_place(&mut persona.style_prompt);
+    if persona.reading_kana.is_empty() && is_pure_kana(&persona.name) {
+        persona.reading_kana.clone_from(&persona.name);
+    }
+    if persona.first_person_ja.is_empty() {
+        persona.first_person_ja = "私".to_owned();
+    }
+
     trim_in_place(&mut cfg.llm.base_url);
     trim_in_place(&mut cfg.llm.api_key);
     trim_in_place(&mut cfg.llm.model);
@@ -296,6 +331,38 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         return Err(CoreError::Config(format!(
             "schemaVersion {} is newer than the supported version {CONFIG_SCHEMA_VERSION}",
             cfg.schema_version
+        )));
+    }
+
+    let persona = &cfg.persona;
+    if persona.name.trim().is_empty() || persona.name.chars().count() > PERSONA_NAME_MAX_CHARS {
+        return Err(CoreError::Config(format!(
+            "角色名字不能为空，且最多 {PERSONA_NAME_MAX_CHARS} 字"
+        )));
+    }
+    let reading_is_kana = is_pure_kana(&persona.reading_kana);
+    if !is_pure_kana(&persona.name) && !reading_is_kana {
+        return Err(CoreError::Config(
+            "角色名包含非假名字符时，必须填写纯假名日语读音（平假名或片假名）".into(),
+        ));
+    }
+    if !persona.reading_kana.is_empty()
+        && (!reading_is_kana || persona.reading_kana.chars().count() > PERSONA_READING_MAX_CHARS)
+    {
+        return Err(CoreError::Config(format!(
+            "日语读音必须是纯假名（平假名或片假名），且最多 {PERSONA_READING_MAX_CHARS} 字"
+        )));
+    }
+    if persona.first_person_ja.trim().is_empty()
+        || persona.first_person_ja.chars().count() > PERSONA_FIRST_PERSON_MAX_CHARS
+    {
+        return Err(CoreError::Config(format!(
+            "日语自称不能为空，且最多 {PERSONA_FIRST_PERSON_MAX_CHARS} 字"
+        )));
+    }
+    if persona.style_prompt.chars().count() > PERSONA_STYLE_MAX_CHARS {
+        return Err(CoreError::Config(format!(
+            "性格与说话风格最多 {PERSONA_STYLE_MAX_CHARS} 字"
         )));
     }
 
@@ -1518,5 +1585,57 @@ mod tests {
         assert!(from_json_str(r#"{"petUi":{"bubble":{"autoHideSecs":601}}}"#).is_err());
         assert!(from_json_str(r#"{"petUi":{"bubble":{"touchAutoHideSecs":601}}}"#).is_err());
         assert!(from_json_str(r#"{"petUi":{"touchCooldownSecs":31}}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod persona_tests {
+    use super::*;
+    use crate::dto::PersonaConfig;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_configs_default_to_nihonco() {
+        let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("persona");
+        let deserialized: AppConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(deserialized.persona, PersonaConfig::default());
+        assert_eq!(from_json_value(legacy).unwrap().persona, PersonaConfig::default());
+    }
+
+    #[test]
+    fn normalizes_kana_name_and_optional_fields() {
+        let cfg = from_json_value(json!({"persona": {
+            "name": "　るな  ", "readingKana": " ", "firstPersonJa": "",
+            "stylePrompt": " \rやさしい\r\n穏やか\t\u{007f}  "
+        }})).unwrap();
+        assert_eq!(cfg.persona.name, "るな");
+        assert_eq!(cfg.persona.reading_kana, "るな");
+        assert_eq!(cfg.persona.first_person_ja, "私");
+        assert_eq!(cfg.persona.style_prompt, "やさしい\n穏やか");
+    }
+
+    #[test]
+    fn strict_kana_accepts_only_letters_and_allowed_separators() {
+        for reading in [" ルナ・さくら　さん ", "ゝヾ", "エー アイ"] {
+            assert!(is_pure_kana(reading), "{reading:?}");
+        }
+        for reading in ["", "・　", "さくらA", "桜", "あ1", "ハ!", "あ😊", "さ\tく", "ｻｸﾗ"] {
+            assert!(!is_pure_kana(reading), "{reading:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_readings_and_overlong_style() {
+        for (name, reading) in [("桜", ""), ("Luna", ""), ("るな", "ルナA"), ("Luna", "月")] {
+            assert!(matches!(
+                from_json_value(json!({"persona": {"name": name, "readingKana": reading}})),
+                Err(CoreError::Config(message)) if message.contains("纯假名")
+            ));
+        }
+        assert!(matches!(
+            from_json_value(json!({"persona": {"stylePrompt": "優".repeat(301)}})),
+            Err(CoreError::Config(message)) if message.contains("300")
+        ));
     }
 }

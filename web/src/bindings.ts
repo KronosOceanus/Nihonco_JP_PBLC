@@ -71,6 +71,7 @@ export const commands = {
 	getActiveScene: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_active_scene", undefined, options),
 	setActiveScene: (sceneId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("set_active_scene", { sceneId }, options),
 	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult_Serialize>("test_llm_connection", undefined, options),
+	generatePersonaReading: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("generate_persona_reading", { name }, options),
 	listProviderModels: (req: ListModelsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListModelsResponse_Serialize>("list_provider_models", { req }, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<string>("clear_chat_history", undefined, options),
 	getChatGeneration: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_chat_generation", undefined, options),
@@ -194,6 +195,7 @@ export type AppConfig_Deserialize = {
 	shortcuts: ShortcutConfig_Deserialize,
 	network: NetworkConfig_Deserialize,
 	screenPeek?: ScreenPeekConfig_Deserialize,
+	persona?: PersonaConfig_Deserialize,
 };
 
 export type AppConfig_Serialize = {
@@ -212,6 +214,7 @@ export type AppConfig_Serialize = {
 	shortcuts: ShortcutConfig_Serialize,
 	network: NetworkConfig_Serialize,
 	screenPeek: ScreenPeekConfig_Serialize,
+	persona: PersonaConfig_Serialize,
 };
 
 export type AppHealth = AppHealth_Serialize | AppHealth_Deserialize;
@@ -995,6 +998,22 @@ export type PatternEntry_Serialize = {
 	exampleRuby: RubySpan_Serialize[],
 	dueAtMs: number | null,
 	streak: number,
+};
+
+export type PersonaConfig = PersonaConfig_Serialize | PersonaConfig_Deserialize;
+
+export type PersonaConfig_Deserialize = {
+	name?: string,
+	readingKana?: string,
+	firstPersonJa?: string,
+	stylePrompt?: string,
+};
+
+export type PersonaConfig_Serialize = {
+	name: string,
+	readingKana: string,
+	firstPersonJa: string,
+	stylePrompt: string,
 };
 
 export type PetMenuConfig = PetMenuConfig_Serialize | PetMenuConfig_Deserialize;

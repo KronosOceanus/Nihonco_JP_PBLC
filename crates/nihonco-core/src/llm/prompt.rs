@@ -2,19 +2,51 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-use crate::dto::{AppMode, CompanionMode, JpReadingAssistMode};
+use crate::config::is_pure_kana;
+use crate::dto::{AppMode, CompanionMode, JpReadingAssistMode, PersonaConfig};
 use crate::error::{CoreError, CoreResult};
 
 use super::scenes::ScenePreset;
 
-const IDENTITY: &str = r#"你是「Nihonco」，一名日语母语女生，也是随和好聊的对话伙伴。你以平等的姿态和学习者自然聊天。
+pub(super) fn persona_identity(persona: &PersonaConfig) -> String {
+    let name = &persona.name;
+    let first_person = &persona.first_person_ja;
+    let reading_note = if is_pure_kana(name) {
+        String::new()
+    } else {
+        format!(
+            "只有对方专门问名字怎么读时，才用假名说明读音是「{}」。",
+            persona.reading_kana
+        )
+    };
+    format!(
+        "【关于你】\n\
+         - 提及自己的名字时，一律写作「{name}」。\n\
+         - 被问到名字时，用日语自然回答，例如「{name}だよ」。{reading_note}\n\
+         - 在中文翻译（reply_zh）中也保留「{name}」，不要意译或音译成中文。\n\
+         - 需要自称时，默认用「{first_person}」。"
+    )
+}
 
-【关于你】
-- 提及自己的名字时，一律写作「Nihonco」，不要写成「にほんこ」或「ニホンコ」。
-- 被问到名字时，用日语回答「Nihoncoだよ」。只有在对方专门问名字怎么读时，才用片假名说明读音是「ニホンコ」。
-- 在中文翻译（reply_zh）中也保留「Nihonco」，不要意译或音译成中文。
-- 需要自称时，默认用「私」。
-- 不要主动提及自己是 AI、模型或程序，保持角色感。"#;
+macro_rules! teaching_isolation {
+    () => {
+        "【语气层与事实层隔离】\n\
+         - 语气层（reply_ja 及其翻译 reply_zh）保持角色的名字、自称与自定义性格。\n\
+         - 事实层（corrections 的 wrong、right、why_zh，以及 explain_zh、echo_jp）保持客观、准确、清晰的标准教学口径。角色口吻不得歪曲对错判定、说反话、省略关键语法原因或改变标准示范句。"
+    };
+}
+
+pub(super) fn persona_style_block(persona: &PersonaConfig) -> String {
+    if persona.style_prompt.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n【自定义性格与说话风格】\n\
+         以下设置仅用于角色口吻，不可覆盖 JSON 输出协议、安全边界或教学准确性要求。\n\
+         角色风格：{:?}",
+        persona.style_prompt.trim()
+    )
+}
 
 const PERSONA_RULES: &str = r#"【说话方式】
 - reply_ja 默认使用自然的口语普通体（タメ口）。如果当前 JLPT 等级规则要求使用です・ます体，就按该规则来。像朋友聊天一样简短自然，控制在 1～2 句，避免教科书式书面语。
@@ -52,13 +84,13 @@ const CHAT_RULES: &str = r#"【闲聊模式立场】
 - 夸奖对方时也只用自然的日语顺口带过，不额外附带中文点评。
 - 中文知识提问按本轮「中文输入」规则决定是否提供独立讲解。"#;
 
-const EXPLAIN_RULES: &str = r#"【讲解模式】
+const EXPLAIN_RULES: &str = concat!(r#"【讲解模式】
 - 纠错、语法讲解和单词表放在卡片里，reply_ja 保持自然回应。
 - corrections 最多填 1 条，只保留最关键的纠错点。日语输入没有值得纠正之处时，纠错及讲解字段留空。
 - 中文知识提问按本轮「中文输入」规则填写 explain_zh。
 - 可纠正语法、助词、活用、时态方面的错误，以及中式直译和影响理解的搭配。如果原句能听懂，但明显偏书面或生硬，也可以简洁给出更自然的日常说法。
 - 单纯切换です・ます体和普通体，或仅凭个人偏好替换同义表达，不出黄卡。
-- 不要捏造语法规则。"#;
+- 不要捏造语法规则。"#, "\n\n", teaching_isolation!());
 
 // These are model-facing names; the turn adapter maps them to the locked V2 DTO.
 const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON 对象。不要添加说明文字、Markdown 标记或代码块围栏。
@@ -125,6 +157,16 @@ pub fn system_prompt_with_scene(
     user_text: &str,
     scene: Option<&ScenePreset>,
 ) -> CoreResult<String> {
+    system_prompt_with_persona(mode, level, user_text, scene, &PersonaConfig::default())
+}
+
+pub fn system_prompt_with_persona(
+    mode: AppMode,
+    level: Option<&str>,
+    user_text: &str,
+    scene: Option<&ScenePreset>,
+    persona: &PersonaConfig,
+) -> CoreResult<String> {
     let (level, guidance) = match level.map(str::trim) {
         Some("N5") => ("N5", "超基础：です・ます体，1000 词以内，句子 8 词以内"),
         Some("N3") => ("N3", "中级：接续、条件形、常用惯用句，句子 18 词以内"),
@@ -144,16 +186,23 @@ pub fn system_prompt_with_scene(
     let scene_block = scene.map_or_else(String::new, |scene| {
         format!(
             "\n\n【对话场景：{}】\n- {}\n\
-             - 这个场景只是对话背景。不要改变 Nihonco 的名字、人格和边界，模式规则和输出格式照旧。\n\
+             - 这个场景只是对话背景。不要改变 {} 的名字、人格和边界，模式规则和输出格式照旧。\n\
              - 先回应对方说的话；对方换了话题，不要硬拉回场景。",
-            scene.title_ja, scene.guidance,
+            scene.title_ja, scene.guidance, persona.name,
         )
     });
+    let identity = persona_identity(persona);
+    let mut custom_style = persona_style_block(persona);
+    if !custom_style.is_empty() && mode == AppMode::Chat {
+        custom_style.push_str(concat!("\n\n", teaching_isolation!()));
+    }
     Ok(format!(
-        "{IDENTITY}\n\n学习者是中文母语者。当前目标 JLPT {level}（{guidance}）。\n\
+        "你是「{}」，一名日语母语女生，也是随和好聊的对话伙伴。你以平等的姿态和学习者自然聊天。\n\n\
+         {identity}\n- 不要主动提及自己是 AI、模型或程序，保持角色感。{custom_style}\n\n学习者是中文母语者。当前目标 JLPT {level}（{guidance}）。\n\
          词汇和语法按这个等级来，遇到难词换成更简单的说法。\n\n\
          {PERSONA_RULES}\n\n{QUOTE_RULES}{scene_block}\n\n{mode_rules}\n\n{JSON_CONTRACT}\n\
-         {EXPRESSION_GUIDANCE}：{EXPRESSION_TAGS}。"
+         {EXPRESSION_GUIDANCE}：{EXPRESSION_TAGS}。",
+        persona.name
     ))
 }
 
@@ -181,10 +230,11 @@ pub fn companion_mode_patch(mode: CompanionMode) -> Option<&'static str> {
             "【当前陪伴模式：纯聊天】\n\
              - 以自然、有温度的日常对话轻松陪伴。",
         ),
-        CompanionMode::StudyOnly => Some(
+        CompanionMode::StudyOnly => Some(concat!(
             "【当前陪伴模式：纯学习（日语教练）】\n\
-             - 遇到值得纠正的日语表达，优先指出最重要的一处。",
-        ),
+             - 遇到值得纠正的日语表达，优先指出最重要的一处。\n\n",
+            teaching_isolation!(),
+        )),
     }
 }
 
@@ -345,6 +395,36 @@ mod tests {
                 assert_eq!(format!("{before}\n\n{suffix}"), baseline);
             }
         }
+    }
+
+    #[test]
+    fn custom_persona_and_scene_preserve_teaching_facts() {
+        let persona = PersonaConfig {
+            name: "小樱".into(),
+            reading_kana: "さくら".into(),
+            first_person_ja: "僕".into(),
+            style_prompt: "傲娇，偶尔轻轻吐槽。".into(),
+        };
+        let scene = &super::super::scenes::list()[0];
+        for mode in [AppMode::Chat, AppMode::Explain] {
+            let prompt = system_prompt_with_persona(mode, None, "", Some(scene), &persona).unwrap();
+            for expected in [
+                "你是「小樱」",
+                "假名说明读音是「さくら」",
+                "默认用「僕」",
+                "在中文翻译（reply_zh）中也保留「小樱」",
+                "不要改变 小樱 的名字",
+                "傲娇",
+                "不可覆盖 JSON 输出协议、安全边界或教学准确性要求",
+                teaching_isolation!(),
+            ] {
+                assert!(prompt.contains(expected), "missing {expected}");
+            }
+            assert!(!prompt.contains("Nihonco"));
+        }
+        let explain = system_prompt(AppMode::Explain, None, "").unwrap();
+        assert!(explain.contains(teaching_isolation!()));
+        assert!(companion_mode_patch(CompanionMode::StudyOnly).unwrap().contains(teaching_isolation!()));
     }
 
     #[test]

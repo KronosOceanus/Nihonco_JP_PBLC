@@ -7,13 +7,13 @@ use crate::dto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
-    lang_guard::{allows_japanese, looks_chinese_input},
+    lang_guard::{allows_japanese, allows_japanese_for_persona, looks_chinese_input},
     reading_assist,
-    speech_text::normalize_speech_text,
+    speech_text::normalize_speech_text_for_persona,
 };
 use crate::llm::{
     client::{LlmClient, Message},
-    memory_extract, prompt,
+    memory_extract, persona_reading, prompt,
     scenes::{self, ScenePreset},
     turn,
 };
@@ -100,6 +100,11 @@ impl CoreService {
             .dropped_turns
     }
 
+    /// Suggest a Japanese kana reading using the configured conversation model when needed.
+    pub fn generate_persona_reading(&self, name: &str) -> CoreResult<String> {
+        persona_reading::generate(name, || Ok(self.get_config()?.llm))
+    }
+
     pub fn run_chat_turn(&self, req: &ChatTurnRequest) -> CoreResult<ChatTurnResponse> {
         let (response, log) = self.run_chat_turn_with_log(req)?;
         let _ = self.append_chat_turn_log(&log);
@@ -165,7 +170,8 @@ impl CoreService {
         };
         let profile = self.store.get_memory_profile().ok();
         let level = profile.as_ref().and_then(|p| p.jlpt_target.as_deref());
-        let mut system = prompt::system_prompt_with_scene(effective_mode, level, user_text, scene)?;
+        let mut system =
+            prompt::system_prompt_with_persona(effective_mode, level, user_text, scene, &cfg.persona)?;
         if let Some(patch) = prompt::companion_mode_patch(cfg.companion_mode) {
             system.push_str("\n\n");
             system.push_str(patch);
@@ -229,20 +235,29 @@ impl CoreService {
         let raw = client.complete(&messages)?;
         let created_at_ms = now_ms();
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let tokenizer = self
+            .tokenizer
+            .read()
+            .map_err(|e| CoreError::Tokenizer(e.to_string()))?
+            .clone();
         let (mut response, mut assist) = turn::build_chat_turn_for_input(
             &raw,
-            effective_mode,
-            cfg.companion_mode,
-            is_japanese_input,
-            user_text,
+            turn::ChatTurnInput {
+                mode: effective_mode,
+                companion_mode: cfg.companion_mode,
+                is_japanese_input,
+                user_text,
+            },
             format!("turn-{created_at_ms}-{seq}"),
             created_at_ms,
+            Some(tokenizer.as_ref()),
+            &cfg.persona,
         )?;
-        if !allows_japanese(&response.reply_jp) {
+        if !allows_japanese_for_persona(&response.reply_jp, &cfg.persona) {
             // As in V1, never send a contaminated reply through the Japanese voice.
             response.reply_jp = "ごめん、今ちょっとうまく言えなかった。もう一回いい？".into();
             response.reply_zh = "抱歉，刚才没组织好。能再说一次吗？".into();
-            response.speech_text = normalize_speech_text(&response.reply_jp);
+            response.speech_text = normalize_speech_text_for_persona(&response.reply_jp, &cfg.persona);
             response.correction = None;
             response.expression = None;
             assist.inline_ruby_ja = None;
@@ -252,11 +267,6 @@ impl CoreService {
         response.correction = response
             .correction
             .filter(|card| allows_japanese(&card.corrected));
-        let tokenizer = self
-            .tokenizer
-            .read()
-            .map_err(|e| CoreError::Tokenizer(e.to_string()))?
-            .clone();
         if let Some(echo) = response.echo_jp.as_deref() {
             let baseline = tokenizer.furigana(echo).unwrap_or_default();
             let ruby = match reading_assist_mode {
@@ -283,10 +293,11 @@ impl CoreService {
                     baseline_ruby,
                     &assist.reading_hints,
                 );
-                response.speech_text = reading_assist::build_assisted_speech_text(
+                response.speech_text = reading_assist::build_assisted_speech_text_for_persona(
                     &response.reply_jp,
                     &assist.reading_hints,
                     assist.speech_ja.as_deref(),
+                    &cfg.persona,
                 );
             }
             JpReadingAssistMode::Full => {
@@ -305,20 +316,22 @@ impl CoreService {
                         }
                     }
                     response.ruby = full_ruby;
-                    response.speech_text = reading_assist::build_full_speech_text(
+                    response.speech_text = reading_assist::build_full_speech_text_for_persona(
                         &response.reply_jp,
                         &diff_hints,
                         assist.speech_ja.as_deref(),
+                    &cfg.persona,
                     );
                 } else {
                     response.ruby = reading_assist::apply_reading_hints_to_ruby(
                         baseline_ruby,
                         &assist.reading_hints,
                     );
-                    response.speech_text = reading_assist::build_full_speech_text(
+                    response.speech_text = reading_assist::build_full_speech_text_for_persona(
                         &response.reply_jp,
                         &assist.reading_hints,
                         assist.speech_ja.as_deref(),
+                    &cfg.persona,
                     );
                 }
             }

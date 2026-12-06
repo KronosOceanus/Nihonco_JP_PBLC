@@ -4,6 +4,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::dto::PersonaConfig;
+
 /// Characters that V1 treats as simplified Chinese rather than standard Japanese.
 pub const SIMPLIFIED_ONLY: &[char] = &[
     '这', '说', '时', '们', '个', '么', '还', '过', '对', '开', '发', '关', '话', '见', '让', '为',
@@ -156,6 +158,14 @@ pub(crate) fn looks_chinese_input(text: &str) -> bool {
 /// Like the V1 guard, empty or apparently Chinese text cannot fill a Japanese field.
 pub(crate) fn allows_japanese(text: &str) -> bool {
     !text.trim().is_empty() && !looks_chinese(text)
+}
+
+/// Exempt the configured proper name from contamination checks on dialogue fields.
+pub(crate) fn allows_japanese_for_persona(text: &str, persona: &PersonaConfig) -> bool {
+    allows_japanese(text)
+        || (!persona.name.is_empty()
+            && text.contains(&persona.name)
+            && allows_japanese(&text.replace(&persona.name, &persona.reading_kana)))
 }
 
 #[cfg(test)]
