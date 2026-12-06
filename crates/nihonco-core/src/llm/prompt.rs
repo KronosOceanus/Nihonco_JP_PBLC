@@ -111,7 +111,8 @@ const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON �
 }
 若 reply_ja 已含追问，或本轮无需追问，next_question_ja 和 next_question_zh 都留空。
 不主动加「（笑）」「w」「www」等网络笑声标记。
-无纠错时 corrections=[]；按本轮「中文输入」规则，中文知识提问可独立填写 explain_zh；无教学内容时 explain_zh 留空。"#;
+无纠错时 corrections=[]；按本轮「中文输入」规则，中文知识提问可独立填写 explain_zh；无教学内容时 explain_zh 留空。
+无论用户输入多短（哪怕只有 1～2 个字或只喊了名字），都严禁直接输出纯文本，必须返回包含 reply_ja 和 reply_zh 的合法 JSON；严禁在 reply_ja 或 next_question_ja 中手写「漢字(よみ)」「漢字（よみ）」这类括号注音（界面会自动标注振假名）。"#;
 
 pub(crate) const EXPRESSION_TAGS: &str =
     "happy、excited、playful、angry、sad、whisper、gentle、surprised、calm";
@@ -383,6 +384,8 @@ mod tests {
         }
         let explain = system_prompt(AppMode::Explain, None, "").unwrap();
         assert!(explain.contains(teaching_isolation!()));
+        assert!(explain.contains("严禁直接输出纯文本"));
+        assert!(explain.contains("严禁在 reply_ja 或 next_question_ja 中手写"));
         assert!(companion_mode_patch(CompanionMode::StudyOnly)
             .unwrap()
             .contains(teaching_isolation!()));

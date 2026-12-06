@@ -482,7 +482,7 @@ pub fn strip_wake_prefix(text: &str, registered_prefixes: &[String]) -> WakePref
         let part = normalized_kana(&text[..end]);
         if part == prefix {
             let rest = text[end..]
-                .trim_start_matches(|c: char| c.is_whitespace() || "、,，。!！.".contains(c));
+                .trim_start_matches(|c: char| c.is_whitespace() || "、,，。!！.？?".contains(c));
             return if rest.is_empty() {
                 WakePrefixOutcome::WakeOnly
             } else {
@@ -597,6 +597,8 @@ mod tests {
         for (s, r) in [
             ("にほんこちゃん、次の曲", Remainder("次の曲".into())),
             ("にほんこちゃん！", WakeOnly),
+            ("にほんこちゃん？", WakeOnly),
+            ("にほんこちゃん?", WakeOnly),
             (
                 "ニホンコチャン今日天気いいね",
                 Remainder("今日天気いいね".into()),

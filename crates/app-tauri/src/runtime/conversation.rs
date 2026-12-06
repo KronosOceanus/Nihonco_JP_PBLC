@@ -25,10 +25,6 @@ struct Active {
     barge: Option<nihonco_audio::barge_in::BargeInDetector>,
     barge_pcm: Vec<f32>,
     wake_prefixes: Option<Vec<String>>,
-    wake_backup: Vec<f32>,
-    backup_start: u64,
-    wake_end: u64,
-    quiet_until: u64,
     endpoint: Endpoint,
     clock: Arc<AtomicU64>,
     permit: Arc<AtomicBool>,
@@ -149,13 +145,6 @@ impl AppState {
             barge,
             barge_pcm: Vec::new(),
             wake_prefixes: wake.as_ref().map(|w| w.prefixes.clone()),
-            quiet_until: wake
-                .as_ref()
-                .filter(|w| !w.continuation)
-                .map_or(0, |w| w.replay_start),
-            backup_start: wake.as_ref().map_or(0, |w| w.backup_start),
-            wake_end: wake.as_ref().map_or(0, |w| w.hit.wake_end_sample),
-            wake_backup: wake.as_ref().map(|w| w.backup.clone()).unwrap_or_default(),
             endpoint,
             clock,
             permit: Arc::new(true.into()),
@@ -172,15 +161,17 @@ impl AppState {
             "",
         );
         if let Some(w) = &wake {
-            let payload = serde_json::json!({"sessionGen":generation,"language":w.hit.lang,"label":w.hit.label,"hasContinuation":w.continuation,"chimeEnabled":cfg.wake_word.chime_enabled});
+            let payload = serde_json::json!({"sessionGen":generation,"language":w.hit.lang,"label":w.hit.label,"hasContinuation":false,"chimeEnabled":cfg.wake_word.chime_enabled});
             for window in ["pet", "settings"] {
                 let _ = app.emit_to(window, "wake-word-triggered", &payload);
             }
         }
+        let initial_discard_before = wake.as_ref().map(|w| w.discard_before);
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<AppState>();
-            let result = state.consume(&app, generation, input, options, wake.map(|w| w.replay));
+            let result =
+                state.consume(&app, generation, input, options, initial_discard_before);
             if let Ok(mut session) = state.conversation_lock() {
                 if session.generation == generation && session.active.is_some() {
                     session.invalidate();
@@ -310,7 +301,7 @@ impl AppState {
         generation: u64,
         input: ContinuousInput,
         options: AsrOptions,
-        replay: Option<nihonco_audio::mic::ContinuousChunk>,
+        initial_discard_before: Option<u64>,
     ) -> CoreResult<String> {
         let models = self.user_data.join("models");
         let mut vad = StreamingSileroVad::new(
@@ -320,9 +311,9 @@ impl AppState {
         let mut pending = Vec::new();
         let mut next = 0;
         let mut revision = 0;
-        let mut skip_opening = replay.is_none();
-        let mut discard_before = 0;
-        for chunk in replay.into_iter().chain(input.rx) {
+        let mut skip_opening = initial_discard_before.is_none();
+        let mut discard_before = initial_discard_before.unwrap_or(0);
+        for chunk in input.rx {
             let mut state = self.conversation_lock()?;
             if state.generation != generation || state.active.is_none() {
                 break;
@@ -343,9 +334,7 @@ impl AppState {
                 let _ = app.emit_to("pet", "continuous-conversation-state", serde_json::json!({
                     "active": true, "sessionGen": generation, "phase": if playback.is_some() {"playing"} else {"listening"}, "reason": ""
                 }));
-                active.wake_backup.clear();
                 active.wake_prefixes = None;
-                active.quiet_until = 0;
             }
             if gap || switched {
                 pending.clear();
@@ -385,19 +374,6 @@ impl AppState {
                 let frame_start = end - FRAME as u64;
                 if frame_start < discard_before || active.endpoint.suppressed(frame_start) {
                     continue;
-                }
-                if active.quiet_until > 0 {
-                    if end <= active.quiet_until {
-                        active.endpoint.process(SpeechFrame {
-                            samples: frame,
-                            frame_end_sample: end,
-                            latest_captured_sample: active.clock.load(Ordering::Acquire),
-                            is_speech: vad.is_speech(frame),
-                        });
-                        continue;
-                    }
-                    active.endpoint.reset_audio();
-                    active.quiet_until = 0;
                 }
                 let was_speaking = active.endpoint.speaking();
                 let event = active.endpoint.process(SpeechFrame {
@@ -439,19 +415,6 @@ impl AppState {
             }
             pending.drain(..(end - start) as usize);
             if let Some((pcm, speech_ms)) = utterance {
-                let pcm_start = end.saturating_sub(pcm.len() as u64);
-                let pcm = if pcm_start <= active.wake_end + 5760 {
-                    let count = pcm_start.saturating_sub(active.backup_start) as usize;
-                    if let Some(prefix) = active.wake_backup.get(..count) {
-                        let mut full = prefix.to_vec();
-                        full.extend(pcm);
-                        full
-                    } else {
-                        pcm
-                    }
-                } else {
-                    pcm
-                };
                 if !fast
                     && self.core.get_config()?.asr.provider_mode
                         == nihonco_core::dto::AsrProviderMode::CloudAi
@@ -493,7 +456,6 @@ impl AppState {
                     match strip_wake_prefix_with_tokens(&result.text, prefixes, &tokens) {
                         WakePrefixOutcome::WakeOnly => {
                             if !fast {
-                                active.wake_backup.clear();
                                 active.wake_prefixes = None;
                             }
                             state.phase(app, "listening", "");
@@ -504,7 +466,6 @@ impl AppState {
                     }
                     if !fast {
                         active.wake_prefixes = None;
-                        active.wake_backup.clear();
                     }
                 }
                 let config = self.core.get_config()?.voice_commands;
@@ -512,7 +473,6 @@ impl AppState {
                     if fast {
                         let a = state.active.as_mut().unwrap();
                         a.wake_prefixes = None;
-                        a.wake_backup.clear();
                         a.endpoint.commit_fast_match();
                     }
                     let _ = app.emit_to("pet", "continuous-command-matched", serde_json::json!({

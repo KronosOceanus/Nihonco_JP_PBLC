@@ -95,6 +95,52 @@ pub struct WakeDetection {
     pub wake_start_sample: u64,
     pub wake_end_sample: u64,
     pub detected_at_sample: u64,
+    pub timestamps_reliable: bool,
+}
+/// sherpa-onnx v1.12.29 internally resets decoder `frame_offset` after >1.5s of trailing blanks
+/// without advancing `start_frame_index_`, causing reported token timestamps to point seconds or
+/// minutes into the past while `detected_at_sample` tracks the true capture clock.
+pub fn timestamps_are_reliable(
+    origin: u64,
+    first: Option<u64>,
+    last: Option<u64>,
+    detected_at: u64,
+) -> bool {
+    let (Some(first), Some(last)) = (first, last) else {
+        return false;
+    };
+    first >= origin
+        && first <= last
+        && last <= detected_at
+        && detected_at.saturating_sub(last) <= 9_600
+        && last.saturating_sub(first) <= 48_000
+}
+/// Validates freshness against the monotonic capture clock (`detected_at_sample`) rather than
+/// sherpa's reset-prone token timestamps.
+pub fn hit_is_fresh(detected_at: u64, history_start: u64, latest: u64) -> bool {
+    detected_at >= history_start
+        && detected_at <= latest
+        && latest.saturating_sub(detected_at) <= 48_000
+}
+/// Bounds the audio slice fed to ReazonSpeech secondary verification (`にほん`-family keywords).
+/// When sherpa token timestamps are stale, falls back to a bounded fresh window ending near `D`.
+pub fn verifier_slice_bounds(hit: &WakeDetection, history_start: u64, latest: u64) -> (u64, u64) {
+    let lo = history_start.min(latest);
+    if hit.timestamps_reliable {
+        let start = hit.wake_start_sample.saturating_sub(2560).clamp(lo, latest);
+        let end = hit.wake_end_sample.saturating_add(2560).clamp(start, latest);
+        (start, end)
+    } else {
+        let start = hit
+            .detected_at_sample
+            .saturating_sub(32_000)
+            .clamp(lo, latest);
+        let end = hit
+            .detected_at_sample
+            .saturating_add(2560)
+            .clamp(start, latest);
+        (start, end)
+    }
 }
 pub fn replay_slice_bounds(start: u64, end: u64, latest: u64, history: u64) -> (u64, u64) {
     let lo = history.min(latest);
@@ -250,15 +296,20 @@ impl KeywordSpotterEngine {
                         let t = if last { a.last()? } else { a.first()? }.as_f64()?;
                         Some((self.origin_sample + ((base + t) * 16000.) as u64).min(end))
                     };
-                    let first = stamp(false).unwrap_or(start);
+                    let first_raw = stamp(false);
+                    let last_raw = stamp(true);
+                    let timestamps_reliable =
+                        timestamps_are_reliable(self.origin_sample, first_raw, last_raw, end);
+                    let first = first_raw.unwrap_or(start);
                     WakeDetection {
                         lang: self.lang,
                         entry_id: entry.id.clone(),
                         label: entry.label.clone(),
                         reading: entry.reading.clone(),
                         wake_start_sample: first,
-                        wake_end_sample: stamp(true).unwrap_or(end).max(first),
+                        wake_end_sample: last_raw.unwrap_or(end).max(first),
                         detected_at_sample: end,
+                        timestamps_reliable,
                     }
                 });
                 (self.api.free_result)(p);
@@ -325,6 +376,51 @@ mod tests {
         for word in ["日本語", "にほんご", "日本", "にほん", "こんにちは"] {
             assert!(!verified_kana(word, "にほんこ"));
         }
+    }
+    #[test]
+    fn clock_desync_freshness_and_verifier_slice_bounds() {
+        // Fresh hit with reliable timestamps (0s lead silence: A=200ms, T=520ms, D=792ms).
+        assert!(timestamps_are_reliable(0, Some(3_200), Some(8_320), 12_672));
+        // 4s lead silence: sherpa resets frame_offset so A=1.0s, T=1.36s while D=4.956s.
+        assert!(!timestamps_are_reliable(
+            0,
+            Some(16_000),
+            Some(21_760),
+            79_296
+        ));
+        // 20s lead silence: A=1.0s falls outside 4s ring [16.952s, 20.952s], but D=20.952s is fresh.
+        let latest = 335_424u64;
+        let history_start = latest - 64_000;
+        let d = 335_232u64;
+        assert!(!timestamps_are_reliable(0, Some(16_000), Some(21_760), d));
+        assert!(hit_is_fresh(d, history_start, latest));
+        assert!(!hit_is_fresh(history_start - 1, history_start, latest));
+        let stale_hit = WakeDetection {
+            lang: "ja",
+            entry_id: "ja-default".into(),
+            label: "にほんこちゃん".into(),
+            reading: "にほんこちゃん".into(),
+            wake_start_sample: 16_000,
+            wake_end_sample: 21_760,
+            detected_at_sample: d,
+            timestamps_reliable: false,
+        };
+        let (v_start, v_end) = verifier_slice_bounds(&stale_hit, history_start, latest);
+        assert_eq!(v_start, d - 32_000);
+        assert_eq!(v_end, latest);
+        assert!(v_start >= history_start && v_end > v_start);
+
+        let reliable_hit = WakeDetection {
+            wake_start_sample: 3_200,
+            wake_end_sample: 8_320,
+            detected_at_sample: 12_672,
+            timestamps_reliable: true,
+            ..stale_hit
+        };
+        assert_eq!(
+            verifier_slice_bounds(&reliable_hit, 0, 16_000),
+            (640, 10_880)
+        );
     }
     #[test]
     fn chinese_official_sample() {

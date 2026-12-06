@@ -1,8 +1,9 @@
 use super::AppState;
 use nihonco_audio::{
-    asr_reazon::{ReazonSpeechEngine, StreamingSileroVad},
+    asr_reazon::ReazonSpeechEngine,
     kws::{
-        replay_slice_bounds, verified_kana, DualKwsSpotter, KeywordSpotterEngine, WakeDetection,
+        hit_is_fresh, verified_kana, verifier_slice_bounds, DualKwsSpotter, KeywordSpotterEngine,
+        WakeDetection,
     },
 };
 use nihonco_core::{
@@ -30,11 +31,8 @@ pub(super) struct WakeStart {
     pub revision: u64,
     pub hit: WakeDetection,
     pub replay_start: u64,
-    pub replay: nihonco_audio::mic::ContinuousChunk,
-    pub backup_start: u64,
-    pub backup: Vec<f32>,
+    pub discard_before: u64,
     pub prefixes: Vec<String>,
-    pub continuation: bool,
 }
 
 fn entries(cfg: &AppConfig) -> (Vec<WakeKeywordEntry>, Vec<WakeKeywordEntry>) {
@@ -236,7 +234,6 @@ impl AppState {
         };
         status.standby_active = true;
         self.publish_wake(revision, status)?;
-        let mut continuation_vad = StreamingSileroVad::new(&runtime, &root.join("silero_vad.onnx"));
         loop {
             let chunk = match input.rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(x) => x,
@@ -254,58 +251,73 @@ impl AppState {
             let Some(hit) = spotter.accept_chunk(chunk.frame_start_sample, &chunk.samples) else {
                 continue;
             };
-            // Wait for sufficient post-word audio to distinguish a pure wake from joined speech.
-            let target = hit.wake_end_sample + 7200;
-            while input.latest_captured_sample.load(Ordering::Acquire) < target {
-                if input.rx.recv_timeout(Duration::from_millis(400)).is_err() {
-                    return Ok(());
-                }
-            }
-            let latest = input.latest_captured_sample.load(Ordering::Acquire);
-            let (trial, full) = replay_slice_bounds(
-                hit.wake_start_sample,
-                hit.wake_end_sample,
-                latest,
-                latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64),
-            );
-            let captured = self.mic.read_history_range(full.min(trial), latest)?;
-            let full = latest - captured.len() as u64;
-            if captured.is_empty() || hit.wake_start_sample < full {
-                break;
-            }
-            let trial = trial.max(full);
-            let tail = &captured[(hit.wake_end_sample.clamp(full, latest) - full) as usize..];
-            continuation_vad.reset();
-            let continuation = detect_continuation(tail, |frame| continuation_vad.is_speech(frame));
-            if let Some(engine) = verifier
+            let verifier_engine = verifier
                 .as_ref()
-                .filter(|_| hit.lang == "ja" && needs_ja_reazon_verify(&hit.reading))
-            {
-                let end = if continuation {
-                    hit.wake_end_sample
-                } else {
-                    hit.wake_end_sample + 2560
-                };
-                let start = hit.wake_start_sample.saturating_sub(2560).max(full);
-                let slice =
-                    &captured[(start - full) as usize..(end.clamp(start, latest) - full) as usize];
-                if slice.is_empty() {
+                .filter(|_| hit.lang == "ja" && needs_ja_reazon_verify(&hit.reading));
+            if let Some(engine) = verifier_engine {
+                let target = hit.detected_at_sample.saturating_add(2560);
+                while input.latest_captured_sample.load(Ordering::Acquire) < target {
+                    if input.rx.recv_timeout(Duration::from_millis(400)).is_err() {
+                        break;
+                    }
+                }
+                let latest = input.latest_captured_sample.load(Ordering::Acquire);
+                let history_floor =
+                    latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64);
+                let (req_start, req_end) = verifier_slice_bounds(&hit, history_floor, latest);
+                let slice = self.mic.read_history_range(req_start, req_end)?;
+                let actual_start = req_end.saturating_sub(slice.len() as u64);
+                if slice.is_empty() || !hit_is_fresh(hit.detected_at_sample, actual_start, latest) {
+                    tracing::info!(
+                        entry_id = %hit.entry_id,
+                        lang = hit.lang,
+                        detected_at = hit.detected_at_sample,
+                        latest,
+                        reliable = hit.timestamps_reliable,
+                        "唤醒命中过旧，继续待机"
+                    );
                     continue;
                 }
-                let raw = engine.transcribe(slice, &AsrOptions::default())?.text;
+                let raw = engine.transcribe(&slice, &AsrOptions::default())?.text;
                 let kana = nihonco_core::jp::reading_assist::tokens_to_study_kana(
                     &self.core.tokenize(&raw)?,
                 );
                 if !(verified_kana(&raw, &hit.reading) || verified_kana(&kana, &hit.reading)) {
+                    tracing::info!(
+                        entry_id = %hit.entry_id,
+                        lang = hit.lang,
+                        detected_at = hit.detected_at_sample,
+                        reliable = hit.timestamps_reliable,
+                        "唤醒复核未通过，继续待机"
+                    );
                     continue;
                 }
             }
-            let split = (trial - full) as usize;
-            let replay = nihonco_audio::mic::ContinuousChunk {
-                frame_start_sample: trial,
-                samples: captured[split..].to_vec(),
-            };
-            let backup = if continuation { captured } else { Vec::new() };
+            let latest = input.latest_captured_sample.load(Ordering::Acquire);
+            let history_floor = latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64);
+            if !hit_is_fresh(hit.detected_at_sample, history_floor, latest) {
+                tracing::info!(
+                    entry_id = %hit.entry_id,
+                    lang = hit.lang,
+                    detected_at = hit.detected_at_sample,
+                    latest,
+                    reliable = hit.timestamps_reliable,
+                    "唤醒命中滞后，继续待机"
+                );
+                continue;
+            }
+            // Pure-wake-first (Option A): consume the wake utterance locally, always emit the
+            // greeting, and guard post-detection audio so wake tails never leak to Cloud ASR.
+            let discard_before = pure_wake_discard_before(hit.detected_at_sample, latest);
+            tracing::info!(
+                entry_id = %hit.entry_id,
+                lang = hit.lang,
+                detected_at = hit.detected_at_sample,
+                latest,
+                reliable = hit.timestamps_reliable,
+                discard_before,
+                "唤醒命中并转入纯唤醒首轮"
+            );
             let prefixes = wake_prefixes_for_hit(&cfg, &hit.label, &hit.reading);
             self.start_conversation_from_wake(
                 app,
@@ -315,10 +327,7 @@ impl AppState {
                     prefixes,
                     hit,
                     replay_start: latest,
-                    replay,
-                    backup_start: full,
-                    backup,
-                    continuation,
+                    discard_before,
                 },
             )?;
             break;
@@ -388,23 +397,10 @@ pub(crate) fn start(app: AppHandle) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Requires sustained post-wake speech so a 32-96ms trailing breath or click never suppresses
-/// the pure-wake greeting or leaks the wake phrase into Cloud ASR.
-fn detect_continuation(tail: &[f32], mut is_speech: impl FnMut(&[f32; 512]) -> bool) -> bool {
-    let mut run = 0usize;
-    let mut quiet = false;
-    for frame in tail.as_chunks::<512>().0 {
-        if is_speech(frame) {
-            run += 512;
-            if run >= 5760 || (quiet && run >= 3072) {
-                return true;
-            }
-        } else {
-            run = 0;
-            quiet = true;
-        }
-    }
-    false
+/// Guards 240ms past the KWS detection edge (and never earlier than `latest`) so trailing
+/// wake-word breath or energy never enters the continuous Endpoint or leaks to Cloud ASR.
+fn pure_wake_discard_before(detected_at_sample: u64, latest: u64) -> u64 {
+    latest.max(detected_at_sample.saturating_add(3840))
 }
 
 /// ReazonSpeech secondary verification guards against `にほんこ` colliding with `日本語`
@@ -431,26 +427,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn continuation_ignores_short_post_wake_noise_and_keeps_sustained_speech() {
-        let frames = |pattern: &[bool]| -> (Vec<f32>, usize) {
-            (vec![0.0; pattern.len() * 512], 0)
-        };
-        // Pure wake followed by silence and a 2-frame (64ms) exhale/click must NOT be continuation.
-        let noise_blip = [false, false, true, true, false, false, false, false];
-        let (buf, mut idx) = frames(&noise_blip);
-        assert!(!detect_continuation(&buf, |_| {
-            let v = noise_blip[idx];
-            idx += 1;
-            v
-        }));
-        // Real joined speech after a brief pause (6 consecutive frames = 192ms) IS continuation.
-        let joined = [false, true, true, true, true, true, true, false];
-        let (buf, mut idx) = frames(&joined);
-        assert!(detect_continuation(&buf, |_| {
-            let v = joined[idx];
-            idx += 1;
-            v
-        }));
+    fn pure_wake_discard_guard_never_rewinds_before_latest_or_post_detection_tail() {
+        assert_eq!(pure_wake_discard_before(10_000, 10_192), 13_840);
+        assert_eq!(pure_wake_discard_before(10_000, 15_000), 15_000);
     }
 
     #[test]
