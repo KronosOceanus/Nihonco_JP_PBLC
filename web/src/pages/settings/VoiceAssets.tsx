@@ -124,7 +124,7 @@ export function AssetDownloadControls({ item, resources, disabled, label = "下�
             setError(`无法打开浏览器（已尝试复制链接 ${item.termsUrl}）：${errorMessage(failure)}`);
           });
         }}>{item.kind === "cudaPack" ? "NVIDIA CUDA 许可条款" : "角色使用条款"}</a>}
-        {item.status !== "installed" && !downloading && <label className="flex items-center gap-2">
+        {item.status !== "installed" && !downloading && <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
           <input type="checkbox" checked={terms} onChange={(event) => setTerms(event.target.checked)} />
           我已阅读并同意使用条款
         </label>}

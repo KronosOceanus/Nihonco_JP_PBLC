@@ -182,10 +182,11 @@ mod tests {
             mode: TtsProviderMode::CloudAi,
             ..TtsConfig::default()
         };
-        assert!(first_sentence_preview_enabled(&tts));
-        tts.cloud_split_sentences = false;
         assert!(!first_sentence_preview_enabled(&tts));
+        tts.cloud_split_sentences = true;
+        assert!(first_sentence_preview_enabled(&tts));
         tts.mode = TtsProviderMode::VoicevoxBuiltin;
+        tts.cloud_split_sentences = false;
         assert!(first_sentence_preview_enabled(&tts));
     }
 }

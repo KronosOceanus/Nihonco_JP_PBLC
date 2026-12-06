@@ -54,6 +54,34 @@ pub trait AsrEngine: Send + Sync {
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult>;
 }
 
+/// Dictionary-backed pronunciation ambiguity evidence for a single morphological token surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SurfaceReadingRisk {
+    /// True when an external morphological dictionary was actually queried (`false` for MockTokenizer).
+    pub dictionary_available: bool,
+    /// Number of distinct hiragana readings registered for this exact token surface.
+    /// `0` indicates an out-of-vocabulary word when `dictionary_available == true`.
+    pub distinct_readings: u32,
+    /// True when the dictionary lists a proper person-name entry (`名詞,固有名詞,人名`) for this surface.
+    pub has_person_name: bool,
+}
+
+impl SurfaceReadingRisk {
+    /// Returns true when black-box cloud TTS should receive kana for this kanji token rather than raw kanji:
+    /// - polyphonic surface with >= 2 distinct readings in the dictionary (`日和`, `人気`, `開く`, `辛い`, ...),
+    /// - out-of-vocabulary unknown kanji word (`distinct_readings == 0`), or
+    /// - single-kanji surface also registered as a proper person name (`栞`, `葵`, `楓`, `凛`, ...).
+    pub fn should_spell_in_kana(self, surface: &str) -> bool {
+        if !self.dictionary_available {
+            return false;
+        }
+        if self.distinct_readings >= 2 || self.distinct_readings == 0 {
+            return true;
+        }
+        self.has_person_name && surface.chars().count() == 1
+    }
+}
+
 /// Japanese morphological tokenizer & furigana aligner contract.
 ///
 /// Implemented by Track B (`lindera` with external IPADIC dictionary)
@@ -61,6 +89,11 @@ pub trait AsrEngine: Send + Sync {
 pub trait Tokenizer: Send + Sync {
     fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>>;
     fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>>;
+    /// Inspect dictionary reading ambiguity for an exact morphological token surface.
+    /// Defaults to `dictionary_available: false` so mock/fallback tokenizers never trigger mass rewriting.
+    fn reading_risk(&self, _surface: &str) -> SurfaceReadingRisk {
+        SurfaceReadingRisk::default()
+    }
 }
 
 /// Persistence contract backed by SQLite (`nihonco.db`) in Track A.

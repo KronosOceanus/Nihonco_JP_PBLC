@@ -280,7 +280,7 @@ pub struct TtsConfig {
     pub cloud_model: Option<String>,
     #[serde(default)]
     pub cloud_voice: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub cloud_split_sentences: bool,
 }
 
@@ -307,7 +307,7 @@ impl Default for TtsConfig {
             cloud_api_key: None,
             cloud_model: None,
             cloud_voice: None,
-            cloud_split_sentences: true,
+            cloud_split_sentences: false,
         }
     }
 }

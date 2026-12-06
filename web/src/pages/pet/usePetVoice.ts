@@ -269,7 +269,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     },
   ) {
     const tts = runtime.config?.tts;
-    const sentences = tts?.mode === "cloudAi" && tts.cloudSplitSentences === false
+    const sentences = tts?.mode === "cloudAi" && !tts.cloudSplitSentences
       ? (text.trim() ? [text] : [])
       : turn.mode === "chat" || turn.mode === "explain" ? splitChatSpeech(text) : splitSpeech(text);
     if (!sentences.length) return;

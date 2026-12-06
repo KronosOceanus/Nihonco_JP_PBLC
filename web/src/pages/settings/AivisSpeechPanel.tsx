@@ -68,7 +68,7 @@ function CudaSettings({ config, status, packStatus, disabled, onChange }: {
     onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="cursor-pointer font-medium">可选 NVIDIA CUDA 12.8 加速</summary>
     <div className="mt-2 grid gap-2">
-      <label className="inline-flex items-center gap-2">
+      <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={config.preferCuda} disabled={disabled}
           onChange={(event) => onChange({ aivis: { ...config, preferCuda: event.target.checked } })} />
         优先使用 NVIDIA CUDA 加速（失败自动回退官方 DirectML）
@@ -328,7 +328,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
     </div>
     <details className="text-sm" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
       <summary className="cursor-pointer text-slate-700">高级设置（自定义端口，默认 10101）</summary>
-      <label className="mt-2 flex items-center gap-2">端口
+      <label className="mt-2 inline-flex w-fit justify-self-start items-center gap-2">端口
         <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required disabled={!!operation}
           value={port || ""} onChange={(event) => {
             const nextPort = event.target.valueAsNumber || 0;
@@ -468,7 +468,7 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     {directory && external && <p className="text-slate-600">仅取消关联，不会删除原目录文件。</p>}
     {directory && confirmDelete && <div className="grid gap-2">
       <p>确认卸载 AivisSpeech 引擎？</p>
-      <label className="flex items-center gap-2">
+      <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={clearCache} disabled={!!action}
           onChange={(event) => setClearCache(event.target.checked)} />
         同时清理 AivisSpeech 默认声线与 BERT 模型缓存（约 1.2 GB）

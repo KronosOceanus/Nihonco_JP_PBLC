@@ -341,7 +341,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
       </label>
       <p className="text-slate-600">把桌宠的文字回复读出声，可选本机配音、云端配音或已有的外部服务。</p>
       {cloud && <div className="grid gap-1">
-        <label className="flex items-center gap-2">
+        <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
           <input type="checkbox" checked={tts.cloudSplitSentences}
             onChange={(event) => onChange({ cloudSplitSentences: event.target.checked })} />
           分句加速首字开口

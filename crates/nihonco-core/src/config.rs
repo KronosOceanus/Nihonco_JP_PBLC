@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(cfg.tts.speaker_id, 3);
         assert_eq!(cfg.tts.speed_scale, 1.25);
         assert!(cfg.tts.auto_emotion_style);
-        assert!(cfg.tts.cloud_split_sentences);
+        assert!(!cfg.tts.cloud_split_sentences);
         assert!(cfg.tts.voice_rules.is_empty());
         assert!(cfg.tts.cloud_base_url.is_none() && cfg.tts.cloud_model.is_none());
         assert!(cfg.tts.cloud_api_key.is_none() && cfg.tts.cloud_voice.is_none());

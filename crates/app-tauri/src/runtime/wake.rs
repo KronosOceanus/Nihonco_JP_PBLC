@@ -9,7 +9,7 @@ use nihonco_core::{
     assets,
     dto::{AppConfig, AsrOptions, AssetKind, MicKeepAliveMode, ReazonModelVariant, WakeStatusDto},
     traits::AsrEngine,
-    wake::{kana_to_ja_phonemes, WakeKeywordEntry},
+    wake::{kana_to_ja_phonemes, normalized_kana, WakeKeywordEntry},
     CoreError, CoreResult,
 };
 use std::{
@@ -276,22 +276,11 @@ impl AppState {
             let trial = trial.max(full);
             let tail = &captured[(hit.wake_end_sample.clamp(full, latest) - full) as usize..];
             continuation_vad.reset();
-            let mut run = 0;
-            let mut quiet = false;
-            let mut continuation = false;
-            for frame in tail.as_chunks::<512>().0 {
-                if continuation_vad.is_speech(frame) {
-                    run += 512;
-                    if run >= 5760 || quiet {
-                        continuation = true;
-                        break;
-                    }
-                } else {
-                    run = 0;
-                    quiet = true;
-                }
-            }
-            if let Some(engine) = verifier.as_ref().filter(|_| hit.lang == "ja") {
+            let continuation = detect_continuation(tail, |frame| continuation_vad.is_speech(frame));
+            if let Some(engine) = verifier
+                .as_ref()
+                .filter(|_| hit.lang == "ja" && needs_ja_reazon_verify(&hit.reading))
+            {
                 let end = if continuation {
                     hit.wake_end_sample
                 } else {
@@ -317,12 +306,13 @@ impl AppState {
                 samples: captured[split..].to_vec(),
             };
             let backup = if continuation { captured } else { Vec::new() };
+            let prefixes = wake_prefixes_for_hit(&cfg, &hit.label, &hit.reading);
             self.start_conversation_from_wake(
                 app,
                 WakeStart {
                     route,
                     revision,
-                    prefixes: vec![hit.label.clone(), hit.reading.clone()],
+                    prefixes,
                     hit,
                     replay_start: latest,
                     replay,
@@ -396,4 +386,86 @@ pub(crate) fn start(app: AppHandle) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(350));
         })?;
     Ok(())
+}
+
+/// Requires sustained post-wake speech so a 32-96ms trailing breath or click never suppresses
+/// the pure-wake greeting or leaks the wake phrase into Cloud ASR.
+fn detect_continuation(tail: &[f32], mut is_speech: impl FnMut(&[f32; 512]) -> bool) -> bool {
+    let mut run = 0usize;
+    let mut quiet = false;
+    for frame in tail.as_chunks::<512>().0 {
+        if is_speech(frame) {
+            run += 512;
+            if run >= 5760 || (quiet && run >= 3072) {
+                return true;
+            }
+        } else {
+            run = 0;
+            quiet = true;
+        }
+    }
+    false
+}
+
+/// ReazonSpeech secondary verification guards against `にほんこ` colliding with `日本語`
+/// without falsely rejecting custom wake names like `ひより` that ASR may render as kanji.
+fn needs_ja_reazon_verify(reading: &str) -> bool {
+    let kana = normalized_kana(reading).replace("にっぽん", "にほん");
+    kana.contains("にほん")
+}
+
+fn wake_prefixes_for_hit(cfg: &AppConfig, label: &str, reading: &str) -> Vec<String> {
+    let mut prefixes = vec![label.to_owned(), reading.to_owned()];
+    let persona_name = cfg.persona.name.trim();
+    if !persona_name.is_empty()
+        && normalized_kana(&cfg.persona.reading_kana) == normalized_kana(reading)
+        && !prefixes.iter().any(|p| p == persona_name)
+    {
+        prefixes.push(persona_name.to_owned());
+    }
+    prefixes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_ignores_short_post_wake_noise_and_keeps_sustained_speech() {
+        let frames = |pattern: &[bool]| -> (Vec<f32>, usize) {
+            (vec![0.0; pattern.len() * 512], 0)
+        };
+        // Pure wake followed by silence and a 2-frame (64ms) exhale/click must NOT be continuation.
+        let noise_blip = [false, false, true, true, false, false, false, false];
+        let (buf, mut idx) = frames(&noise_blip);
+        assert!(!detect_continuation(&buf, |_| {
+            let v = noise_blip[idx];
+            idx += 1;
+            v
+        }));
+        // Real joined speech after a brief pause (6 consecutive frames = 192ms) IS continuation.
+        let joined = [false, true, true, true, true, true, true, false];
+        let (buf, mut idx) = frames(&joined);
+        assert!(detect_continuation(&buf, |_| {
+            let v = joined[idx];
+            idx += 1;
+            v
+        }));
+    }
+
+    #[test]
+    fn reazon_verify_targets_nihon_collisions_and_prefixes_include_matching_persona_name() {
+        assert!(needs_ja_reazon_verify("にほんこ"));
+        assert!(needs_ja_reazon_verify("にほんこちゃん"));
+        assert!(!needs_ja_reazon_verify("ひより"));
+        assert!(!needs_ja_reazon_verify("さくら"));
+
+        let mut cfg = AppConfig::default();
+        cfg.persona.name = "日和".into();
+        cfg.persona.reading_kana = "ひより".into();
+        let prefixes = wake_prefixes_for_hit(&cfg, "hiyori", "ひより");
+        assert!(prefixes.contains(&"日和".to_owned()));
+        assert!(prefixes.contains(&"ひより".to_owned()));
+        assert!(prefixes.contains(&"hiyori".to_owned()));
+    }
 }

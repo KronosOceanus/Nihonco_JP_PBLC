@@ -6,7 +6,7 @@ use base64::Engine as _;
 use super::CoreService;
 use crate::dto::{
     AsrIntonationHint, AsrOptions, AsrResult, AsrStudyMode, AsrTranscribeRequest, RubySpan,
-    SpeakerInfo, Token, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
+    SpeakerInfo, Token, TtsProviderMode, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{lang_guard::looks_chinese, reading_assist};
@@ -93,16 +93,31 @@ impl CoreService {
     /// Resolve a high-level TTS request into concrete speaker/style/prosody/cloud parameters
     /// using the active `TtsConfig`, user routing rules, and available speakers.
     pub fn resolve_tts_request(&self, req: &TtsResolveRequest) -> CoreResult<TtsRequest> {
-        let cfg = self.get_config()?.tts;
-        let rule = voice_director::best_rule(&cfg, req);
-        let speakers = if voice_director::auto_emotion(&cfg, req, rule).is_some() {
+        let app_cfg = self.get_config()?;
+        let cfg = &app_cfg.tts;
+        let rule = voice_director::best_rule(cfg, req);
+        let speakers = if voice_director::auto_emotion(cfg, req, rule).is_some() {
             self.list_tts_speakers()?
         } else {
             Vec::new()
         };
-        Ok(voice_director::resolve_tts_request(
-            &cfg, req, rule, &speakers,
-        ))
+        let mut resolved = voice_director::resolve_tts_request(cfg, req, rule, &speakers);
+        if cfg.mode == TtsProviderMode::CloudAi {
+            if let Some(ruby) = resolved.expected_ruby.as_deref() {
+                let tokenizer = self
+                    .tokenizer
+                    .read()
+                    .map_err(|e| CoreError::Tokenizer(e.to_string()))?
+                    .clone();
+                resolved.text = reading_assist::build_cloud_speech_text_for_persona(
+                    &resolved.text,
+                    ruby,
+                    tokenizer.as_ref(),
+                    &app_cfg.persona,
+                );
+            }
+        }
+        Ok(resolved)
     }
 
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {

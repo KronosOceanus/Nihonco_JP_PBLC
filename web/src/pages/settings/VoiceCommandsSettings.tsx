@@ -140,7 +140,7 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
   return <section className="mt-4 grid gap-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
     <h3 className="font-semibold">本地语音口令</h3>
     <fieldset disabled={busy} className="grid gap-3">
-      <label><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /> 启用本地口令（命中后直接执行，不消耗聊天模型额度）</label>
+      <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /> 启用本地口令（命中后直接执行，不消耗聊天模型额度）</label>
       <label className="grid gap-1">目标播放器
         <select className={fieldStyle} value={locked?.toLowerCase() ?? ""} onChange={e => setDraft({ ...draft, smtcTargetAumid: playerIds.get(e.target.value)?.aumid ?? null })}>
           <option value="">跟随系统当前媒体（默认）</option>
@@ -159,11 +159,11 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
               {bindings.map(b => <fieldset key={b.id} className="grid min-w-0 gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
                 <legend>{b.label}</legend>
                 <span>{labels[b.action.kind]}{b.action.kind === "playMotion" ? ` · ${b.action.group}` : b.action.kind === "setExpression" ? ` · ${b.action.expression}` : ""}</span>
-                <label><input type="checkbox" checked={b.enabled} onChange={e => patch(b.id, { enabled: e.target.checked })} /> 启用</label>
-                <label>名称 <input className={fieldStyle} value={b.label} onChange={e => patch(b.id, { label: e.target.value })} /></label>
+                <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer"><input type="checkbox" checked={b.enabled} onChange={e => patch(b.id, { enabled: e.target.checked })} /> 启用</label>
+                <label className="inline-flex w-fit justify-self-start items-center gap-2">名称 <input className={fieldStyle} value={b.label} onChange={e => patch(b.id, { label: e.target.value })} /></label>
                 <label className="grid gap-1">别名<textarea className={fieldStyle} rows={2} value={b.aliases.join("\n")}
                   onChange={e => patch(b.id, { aliases: e.target.value.split(/[,，\n]/u) })} /></label>
-                <label><input type="checkbox" checked={b.fastPath} onChange={e => patch(b.id, { fastPath: e.target.checked })} /> 480 ms 快速通道</label>
+                <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer"><input type="checkbox" checked={b.fastPath} onChange={e => patch(b.id, { fastPath: e.target.checked })} /> 480 ms 快速通道</label>
                 <div className="flex flex-wrap items-center gap-2">
                   <button className={fieldStyle} disabled={waiting || (!!recordingId && recordingId !== b.id)} onClick={() => void record(b.id)}>
                     {recordingId === b.id ? "停止并转写" : "说一次绑定"}</button>
@@ -176,7 +176,7 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
         </details>;
       })}
       <div className="flex flex-wrap items-center gap-2">
-        <label>新增动作 <select className={fieldStyle} value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
+        <label className="inline-flex w-fit items-center gap-2">新增动作 <select className={fieldStyle} value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
           {Object.entries(labels).map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></label>
         {needsTarget && <select aria-label="当前模型目标" className={fieldStyle} value={selected} onChange={e => setTarget(e.target.value)}>
           {!targets.length && <option value="">当前模型未提供{kind === "playMotion" ? "动作组" : "表情"}</option>}

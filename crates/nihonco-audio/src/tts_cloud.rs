@@ -574,7 +574,8 @@ fn japanese_speech_text(req: &TtsRequest) -> Cow<'_, str> {
         .chars()
         .any(|ch| ch.is_whitespace() || "、。！？!?…「」『』（）()・,.;:".contains(ch));
     // Only convert isolated pure-kanji words (e.g. 五月, 図書館) into kana so cloud TTS
-    // never reads them in Mandarin; normal Japanese sentences keep kanji & punctuation.
+    // never reads them in Mandarin; sentence-level polyphonic disambiguation happens
+    // per-position in nihonco-core using Lindera IPADIC dictionary risk + context ruby.
     if text.chars().any(is_kanji) && !has_kana && !has_punct_or_space && text.chars().count() <= 8 {
         if let Some(spans) = req
             .expected_ruby

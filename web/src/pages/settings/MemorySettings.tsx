@@ -273,7 +273,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     <div className="space-y-4">
       <section className={panel} aria-labelledby="auto-memory-heading">
         <h2 id="auto-memory-heading" className="font-semibold">自动提取长期记忆</h2>
-        <label className="inline-flex w-fit cursor-pointer items-center gap-2">
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
           <input type="checkbox" checked={autoExtractMemory ?? false} disabled={autoExtractMemory === undefined || configSaving}
             aria-describedby="auto-memory-description"
             onChange={(event) => void onAutoExtractChange(event.target.checked, setConfigStatus)} />

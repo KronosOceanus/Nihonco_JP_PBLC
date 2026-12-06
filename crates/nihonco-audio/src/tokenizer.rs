@@ -12,7 +12,7 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use nihonco_core::dto::{RubySpan, Token};
 pub use nihonco_core::jp::reading_assist::katakana_to_hiragana;
-use nihonco_core::traits::Tokenizer;
+use nihonco_core::traits::{SurfaceReadingRisk, Tokenizer};
 use nihonco_core::{CoreError, CoreResult};
 
 /// Thread-safe Japanese morphological tokenizer backed by an external mmap IPADIC dictionary.
@@ -108,6 +108,40 @@ impl Tokenizer for LinderaTokenizer {
             align_token_ruby(&tok.surface, &tok.reading_kana, &mut raw_spans);
         }
         Ok(merge_plain_spans(raw_spans))
+    }
+
+    fn reading_risk(&self, surface: &str) -> SurfaceReadingRisk {
+        if surface.is_empty() {
+            return SurfaceReadingRisk {
+                dictionary_available: true,
+                distinct_readings: 0,
+                has_person_name: false,
+            };
+        }
+        let dict = &self.segmenter.dictionary;
+        let mut readings: Vec<String> = Vec::new();
+        let mut has_person_name = false;
+        for entry in dict.prefix_dictionary.find_surface_iter(surface) {
+            let mut details = dict.word_details_iter(entry.word_id().id() as usize);
+            let pos0 = details.next();
+            let pos1 = details.next();
+            let pos2 = details.next();
+            if pos0 == Some("名詞") && pos1 == Some("固有名詞") && pos2 == Some("人名") {
+                has_person_name = true;
+            }
+            // IPADIC schema details[7] is reading (after consuming 0, 1, 2 -> nth(4)).
+            if let Some(raw) = details.nth(4).filter(|s| !s.is_empty() && *s != "*") {
+                let hira = katakana_to_hiragana(raw);
+                if !readings.iter().any(|r| r == &hira) {
+                    readings.push(hira);
+                }
+            }
+        }
+        SurfaceReadingRisk {
+            dictionary_available: true,
+            distinct_readings: readings.len() as u32,
+            has_person_name,
+        }
     }
 }
 
@@ -385,5 +419,44 @@ mod tests {
         // Reconstructing plain text must be lossless!
         let reconstructed: String = ruby.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(reconstructed, "今日は新しい日本語を食べます。");
+    }
+
+    #[test]
+    fn external_ipadic_reading_risk_and_cloud_speech_real() {
+        let dir = dev_ipadic_dir();
+        if !dir.is_dir() {
+            eprintln!("skipping real lindera risk test: {} not present", dir.display());
+            return;
+        }
+        let tok = LinderaTokenizer::from_dir(&dir).expect("should load external IPADIC");
+        // Polyphonic surfaces -> >= 2 distinct readings
+        for poly in ["日和", "人気", "開く", "辛い", "生物", "日本"] {
+            let risk = tok.reading_risk(poly);
+            assert!(risk.dictionary_available && risk.distinct_readings >= 2, "{poly}: {risk:?}");
+            assert!(risk.should_spell_in_kana(poly), "{poly}");
+        }
+        // Single-kanji person-name surface (`栞`) -> caught by person_name + single-kanji rule
+        let shiori = tok.reading_risk("栞");
+        assert!(shiori.dictionary_available && shiori.has_person_name, "{shiori:?}");
+        assert!(shiori.should_spell_in_kana("栞"));
+        // Single-reading everyday morphemes -> stay kanji
+        for safe in ["駅", "学校", "今度", "名前", "可愛い"] {
+            let risk = tok.reading_risk(safe);
+            assert!(risk.dictionary_available && risk.distinct_readings == 1, "{safe}: {risk:?}");
+            assert!(!risk.should_spell_in_kana(safe), "{safe}: {risk:?}");
+        }
+        // End-to-end Astra Route 1 on the user's real screenshot sentence!
+        let sentence = "しおり？ 今度は栞？ 日和としおり、なんか名前みたいで可愛いね。";
+        let ruby = tok.furigana(sentence).unwrap();
+        let cloud = nihonco_core::jp::reading_assist::build_cloud_speech_text_for_persona(
+            sentence,
+            &ruby,
+            &tok,
+            &nihonco_core::dto::PersonaConfig::default(),
+        );
+        assert_eq!(
+            cloud,
+            "しおり？ 今度はしおり？ ひよりとしおり、なんか名前みたいで可愛いね。"
+        );
     }
 }

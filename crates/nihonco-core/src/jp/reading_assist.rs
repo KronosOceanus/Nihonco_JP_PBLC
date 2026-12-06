@@ -5,6 +5,7 @@ use crate::jp::lang_guard::allows_japanese_for_persona;
 use crate::jp::speech_text::{
     normalize_speech_text_for_persona, persona_name_match_has_boundary, persona_name_pattern,
 };
+use crate::traits::Tokenizer;
 
 /// A validated reading disambiguation hint returned by the LLM in `light` mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +208,180 @@ pub fn build_full_speech_text_for_persona(
     persona: &PersonaConfig,
 ) -> String {
     build_speech_text(reply_jp, hints, speech_ja, false, persona)
+}
+
+/// Build position-aligned Japanese speech text tailored for black-box Cloud AI TTS.
+///
+/// Unlike local VOICEVOX / AivisSpeech (which expose `/audio_query` mora inspection),
+/// cloud engines receive text directly. Rather than converting every kanji to pure kana
+/// (which strips word boundaries) or relying on a static rare-word list, this planner
+/// queries the already-loaded morphological dictionary (`Tokenizer::reading_risk`) per
+/// full token and rewrites ONLY positions where:
+/// 1. the dictionary flags ambiguity (polyphonic `>= 2` readings, out-of-vocabulary unknown
+///    kanji, or single-kanji person-name surfaces such as `栞`), OR
+/// 2. the verified context-disambiguated `ruby` for that exact position differs from the
+///    tokenizer's baseline reading.
+///
+/// Everyday single-reading words (`今度`, `名前`, `可愛い`, `駅`, `学校`) remain kanji to
+/// preserve natural word boundaries and pitch accent. When no dictionary is loaded
+/// (`dictionary_available == false`), only explicit context overrides are applied, never
+/// mass-converting the sentence to kana.
+pub fn build_cloud_speech_text_for_persona(
+    reply_jp: &str,
+    ruby: &[RubySpan],
+    tokenizer: &dyn Tokenizer,
+    persona: &PersonaConfig,
+) -> String {
+    let rewritten = plan_cloud_speech_text(reply_jp, ruby, tokenizer, persona);
+    normalize_speech_text_for_persona(rewritten.as_deref().unwrap_or(reply_jp), persona)
+}
+
+fn plan_cloud_speech_text(
+    reply_jp: &str,
+    ruby: &[RubySpan],
+    tokenizer: &dyn Tokenizer,
+    persona: &PersonaConfig,
+) -> Option<String> {
+    if reply_jp.is_empty() || ruby.is_empty() {
+        return None;
+    }
+    // Align ruby spans onto `reply_jp`, tolerating whitespace omitted by morphological tokenizers
+    // (e.g. Lindera IPADIC skips ASCII spaces such as the space between sentences or follow-ups).
+    let mut span_bounds = Vec::with_capacity(ruby.len());
+    let mut offset = 0usize;
+    for span in ruby {
+        if !reply_jp[offset..].starts_with(span.text.as_str()) {
+            let ws_len = reply_jp[offset..]
+                .char_indices()
+                .take_while(|&(_, ch)| ch.is_whitespace())
+                .map(|(i, ch)| i + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            offset += ws_len;
+        }
+        let end = offset + span.text.len();
+        if reply_jp.get(offset..end) != Some(span.text.as_str()) {
+            return None;
+        }
+        span_bounds.push((offset, end, span));
+        offset = end;
+    }
+    if !reply_jp[offset..].trim().is_empty() {
+        return None;
+    }
+
+    let tokens = tokenizer.tokenize(reply_jp).ok()?;
+    let mut token_bounds = Vec::with_capacity(tokens.len());
+    let mut tok_offset = 0usize;
+    for tok in &tokens {
+        if !reply_jp[tok_offset..].starts_with(tok.surface.as_str()) {
+            let ws_len = reply_jp[tok_offset..]
+                .char_indices()
+                .take_while(|&(_, ch)| ch.is_whitespace())
+                .map(|(i, ch)| i + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            tok_offset += ws_len;
+        }
+        let end = tok_offset + tok.surface.len();
+        if reply_jp.get(tok_offset..end) != Some(tok.surface.as_str()) {
+            return None;
+        }
+        token_bounds.push((tok_offset, end, tok));
+        tok_offset = end;
+    }
+    if !reply_jp[tok_offset..].trim().is_empty() {
+        return None;
+    }
+
+    let persona_ranges: Vec<(usize, usize)> = persona_name_pattern(persona)
+        .map(|pattern| {
+            pattern
+                .find_iter(reply_jp)
+                .filter(|m| {
+                    persona_name_match_has_boundary(reply_jp, m.start(), m.end(), persona.name.trim())
+                })
+                .map(|m| (m.start(), m.end()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = String::with_capacity(reply_jp.len() + 16);
+    let mut changed = false;
+    let mut span_idx = 0usize;
+    let mut cursor = 0usize;
+
+    for (tok_start, tok_end, tok) in token_bounds {
+        if tok_start > cursor {
+            out.push_str(&reply_jp[cursor..tok_start]);
+        }
+        cursor = tok_end;
+        while span_idx < span_bounds.len() && span_bounds[span_idx].1 <= tok_start {
+            span_idx += 1;
+        }
+        let overlaps_persona = persona_ranges
+            .iter()
+            .any(|&(ps, pe)| tok_start < pe && tok_end > ps);
+        if overlaps_persona || !tok.surface.chars().any(is_kanji) {
+            out.push_str(&tok.surface);
+            continue;
+        }
+
+        // Collect all ruby spans overlapping this token; kanji spans with readings must sit
+        // strictly inside the token, while plain merged spans (`reading: None`) slice cleanly.
+        let mut covered_end = tok_start;
+        let mut token_kana = String::with_capacity(tok.surface.len());
+        let mut has_verified_reading = false;
+        let mut valid = true;
+        let mut probe = span_idx;
+        while probe < span_bounds.len() && span_bounds[probe].0 < tok_end {
+            let (s_start, s_end, span) = span_bounds[probe];
+            let clip_start = s_start.max(tok_start);
+            let clip_end = s_end.min(tok_end);
+            if clip_start != covered_end || clip_start >= clip_end {
+                valid = false;
+                break;
+            }
+            if let Some(reading) = span.reading.as_deref().filter(|r| !r.is_empty()) {
+                if s_start < tok_start || s_end > tok_end {
+                    valid = false;
+                    break;
+                }
+                token_kana.push_str(reading);
+                has_verified_reading = true;
+            } else {
+                token_kana.push_str(&reply_jp[clip_start..clip_end]);
+            }
+            covered_end = clip_end;
+            probe += 1;
+        }
+        if !valid
+            || covered_end != tok_end
+            || !has_verified_reading
+            || token_kana.chars().any(is_kanji)
+        {
+            out.push_str(&tok.surface);
+            continue;
+        }
+
+        let risk = tokenizer.reading_risk(&tok.surface);
+        let baseline_hira = katakana_to_hiragana(&tok.reading_kana);
+        let context_override = !baseline_hira.is_empty()
+            && !baseline_hira.chars().any(is_kanji)
+            && katakana_to_hiragana(&token_kana) != baseline_hira;
+
+        if risk.should_spell_in_kana(&tok.surface) || context_override {
+            out.push_str(&token_kana);
+            changed = true;
+        } else {
+            out.push_str(&tok.surface);
+        }
+    }
+    if cursor < reply_jp.len() {
+        out.push_str(&reply_jp[cursor..]);
+    }
+
+    changed.then_some(out)
 }
 
 fn build_speech_text(
@@ -1234,4 +1409,134 @@ fn empty_baseline_never_rewrites_all_kanji_to_kana() {
     let hints = diff_ruby_hints(&baseline, &full);
     assert!(hints.is_empty());
     assert_eq!(build_full_speech_text(reply, &hints, None), reply);
+}
+
+#[cfg(test)]
+mod cloud_speech_tests {
+    use super::*;
+    use crate::error::CoreResult;
+    use crate::traits::SurfaceReadingRisk;
+
+    struct ScriptedTokenizer {
+        tokens: Vec<Token>,
+        risks: Vec<(&'static str, SurfaceReadingRisk)>,
+    }
+
+    impl Tokenizer for ScriptedTokenizer {
+        fn tokenize(&self, _text: &str) -> CoreResult<Vec<Token>> {
+            Ok(self.tokens.clone())
+        }
+        fn furigana(&self, _text: &str) -> CoreResult<Vec<RubySpan>> {
+            Ok(Vec::new())
+        }
+        fn reading_risk(&self, surface: &str) -> SurfaceReadingRisk {
+            self.risks
+                .iter()
+                .find(|(k, _)| *k == surface)
+                .map(|(_, r)| *r)
+                .unwrap_or(SurfaceReadingRisk {
+                    dictionary_available: true,
+                    distinct_readings: 1,
+                    has_person_name: false,
+                })
+        }
+    }
+
+    fn tok(surface: &str, reading_kana: &str) -> Token {
+        Token {
+            surface: surface.into(),
+            base_form: surface.into(),
+            reading_kana: reading_kana.into(),
+            pos: "名詞".into(),
+        }
+    }
+
+    #[test]
+    fn rewrites_polyphonic_positions_independently_and_keeps_unambiguous_kanji() {
+        let reply = "人気の店も夜は人気がない。";
+        let ruby = parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", reply).unwrap();
+        let tokenizer = ScriptedTokenizer {
+            tokens: vec![
+                tok("人気", "にんき"),
+                tok("の", "の"),
+                tok("店", "みせ"),
+                tok("も", "も"),
+                tok("夜", "よる"),
+                tok("は", "は"),
+                tok("人気", "にんき"),
+                tok("が", "が"),
+                tok("ない", "ない"),
+                tok("。", "。"),
+            ],
+            risks: vec![(
+                "人気",
+                SurfaceReadingRisk {
+                    dictionary_available: true,
+                    distinct_readings: 2,
+                    has_person_name: false,
+                },
+            )],
+        };
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &PersonaConfig::default()),
+            "にんきの店も夜はひとけがない。"
+        );
+    }
+
+    #[test]
+    fn persona_replacement_preserves_neighboring_cloud_disambiguation_and_okurigana() {
+        let reply = "星、今日は日和が開くね。";
+        let ruby = parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
+        let tokenizer = ScriptedTokenizer {
+            tokens: vec![
+                tok("星", "ほし"),
+                tok("、", "、"),
+                tok("今日", "きょう"),
+                tok("は", "は"),
+                tok("日和", "ひより"),
+                tok("が", "が"),
+                tok("開く", "ひらく"),
+                tok("ね", "ね"),
+                tok("。", "。"),
+            ],
+            risks: vec![
+                (
+                    "日和",
+                    SurfaceReadingRisk {
+                        dictionary_available: true,
+                        distinct_readings: 2,
+                        has_person_name: false,
+                    },
+                ),
+                (
+                    "開く",
+                    SurfaceReadingRisk {
+                        dictionary_available: true,
+                        distinct_readings: 2,
+                        has_person_name: false,
+                    },
+                ),
+            ],
+        };
+        let persona = PersonaConfig {
+            name: "星".into(),
+            reading_kana: "せい".into(),
+            ..PersonaConfig::default()
+        };
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &persona),
+            "せい、今日はひよりがあくね。"
+        );
+    }
+
+    #[test]
+    fn missing_dictionary_never_mass_converts_kanji_for_cloud_tts() {
+        let reply = "今日は可愛い名前だね。";
+        let ruby = parse_inline_ruby("今日[きょう]は可愛[かわい]い名前[なまえ]だね。", reply).unwrap();
+        let mock = crate::service::MockTokenizer;
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &ruby, &mock, &PersonaConfig::default()),
+            reply
+        );
+    }
 }

@@ -1172,11 +1172,11 @@ fn cloud_sentence_splitting_persists_through_all_voice_scopes() {
     let state = app_state(&dir.0);
     for scope in ["tts", "voice", "onboardingVoice"] {
         let mut cfg = state.core.get_config().unwrap();
-        cfg.tts.cloud_split_sentences = false;
+        cfg.tts.cloud_split_sentences = true;
         let saved = state.update_config(cfg, Some(scope)).unwrap();
-        assert!(!saved.tts.cloud_split_sentences, "{scope}");
-        assert!(!config::load(&state.config_path).unwrap().tts.cloud_split_sentences);
-        assert!(state.update_config(AppConfig::default(), Some("tts")).unwrap().tts.cloud_split_sentences);
+        assert!(saved.tts.cloud_split_sentences, "{scope}");
+        assert!(config::load(&state.config_path).unwrap().tts.cloud_split_sentences);
+        assert!(!state.update_config(AppConfig::default(), Some("tts")).unwrap().tts.cloud_split_sentences);
     }
 }
 

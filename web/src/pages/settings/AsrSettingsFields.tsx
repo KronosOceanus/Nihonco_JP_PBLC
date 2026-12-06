@@ -125,7 +125,7 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
         })}
       </div>
       <div className="space-y-1 sm:col-span-2">
-        <label className="inline-flex cursor-pointer items-center gap-2">
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
           <input type="checkbox" checked={asr.reazonVadEnabled}
             onChange={(event) => patch({ reazonVadEnabled: event.target.checked })} />
           抗噪人声分段（Silero VAD）
@@ -222,7 +222,7 @@ export function MicKeepAliveFields({ mode, setMode, releaseSeconds, setReleaseSe
         );
       })}
       {mode === "timed" && (
-        <label className="flex items-center gap-2">
+        <label className="inline-flex w-fit justify-self-start items-center gap-2">
           释放延迟（5–3600 秒）
           <input className="w-24 rounded border border-slate-300 px-2 py-1" type="number" min={5} max={3600} required
             value={releaseSeconds} onChange={(event) => setReleaseSeconds(event.target.value)} />

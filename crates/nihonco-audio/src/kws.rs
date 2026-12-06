@@ -314,7 +314,7 @@ mod tests {
         };
         assert_eq!(
             keyword_lines("ja", &[e]).unwrap(),
-            "n i h o N k o ch a N :1.5 #0.45 @kw0\n"
+            "n i h o N k o ch a N :1.5 #0.25 @kw0\n"
         );
         assert!(verified_kana("ニホンコ。", "にほんこ"));
         assert!(verified_kana(

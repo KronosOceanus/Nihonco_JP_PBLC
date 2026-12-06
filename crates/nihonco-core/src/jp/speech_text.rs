@@ -55,7 +55,8 @@ pub(super) fn persona_name_match_has_boundary(
     }
     let previous = text[..start].chars().next_back();
     let next = text[end..].chars().next();
-    let short = name.chars().count() <= 2;
+    let len = name.chars().count();
+    let short = len <= 2;
     let is_word = |ch: char| is_kanji_name(ch) || is_kana(ch);
     let suffixes = [
         "さん",
@@ -77,7 +78,12 @@ pub(super) fn persona_name_match_has_boundary(
         "だ",
     ];
     if short {
-        if previous.is_some_and(is_word) {
+        let prev_blocks = if len == 1 {
+            previous.is_some_and(is_word)
+        } else {
+            previous.is_some_and(|ch| is_kanji_name(ch) || matches!(ch, 'ァ'..='ヺ'))
+        };
+        if prev_blocks {
             return false;
         }
         if let Some(next) = next {
@@ -534,6 +540,18 @@ mod persona_tests {
             ("星は元気？", "せいは元気？"),
         ] {
             assert_eq!(normalize_speech_text_for_persona(input, &persona), expected);
+        }
+        let hiyori = PersonaConfig {
+            name: "日和".into(),
+            reading_kana: "ひより".into(),
+            ..PersonaConfig::default()
+        };
+        for (input, expected) in [
+            ("小春日和だね", "小春日和だね"),
+            ("わたしは日和だよ", "わたしはひよりだよ"),
+            ("日和としおり", "ひよりとしおり"),
+        ] {
+            assert_eq!(normalize_speech_text_for_persona(input, &hiyori), expected);
         }
     }
 

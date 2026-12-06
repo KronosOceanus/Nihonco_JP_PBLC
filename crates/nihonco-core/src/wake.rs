@@ -21,7 +21,7 @@ impl Default for WakeKeywordEntry {
             label: "にほんこちゃん".into(),
             reading: "にほんこちゃん".into(),
             score: 1.5,
-            threshold: 0.45,
+            threshold: 0.25,
             enabled: true,
         }
     }

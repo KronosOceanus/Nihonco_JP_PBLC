@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use super::{CoreService, TURN_SEQUENCE, now_ms};
 use crate::dto::{
     AppMode, ChatTurnRequest, ChatTurnResponse, CompanionMode, JpReadingAssistMode, LogEntry,
-    MemoryEpisode, MemoryProfile, TtsResolveRequest,
+    MemoryEpisode, MemoryProfile, TtsProviderMode, TtsResolveRequest,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -347,6 +347,14 @@ impl CoreService {
             }
         }
         response.ruby = reading_assist::sanitize_laugh_ruby(response.ruby);
+        if cfg.tts.mode == TtsProviderMode::CloudAi {
+            response.speech_text = reading_assist::build_cloud_speech_text_for_persona(
+                &response.reply_jp,
+                &response.ruby,
+                tokenizer.as_ref(),
+                &cfg.persona,
+            );
+        }
         if let Some(card) = &mut response.correction {
             card.ruby = reading_assist::sanitize_laugh_ruby(tokenizer.furigana(&card.corrected)?);
         }
