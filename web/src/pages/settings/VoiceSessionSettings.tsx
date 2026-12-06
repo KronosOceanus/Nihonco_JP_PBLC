@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AppConfig_Serialize } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
@@ -11,6 +11,7 @@ export function VoiceSessionSettings({ config, busy, onSave }: {
 }) {
   const [draft, setDraft] = useState<Settings>(config.voiceSession);
   const [status, setStatus] = useState("");
+  useEffect(() => { setDraft(config.voiceSession); }, [config.voiceSession]);
   return <form className="rounded-xl border border-slate-200 bg-white p-4 text-sm" onSubmit={event => {
     event.preventDefault();
     void onSave(draft, setStatus);

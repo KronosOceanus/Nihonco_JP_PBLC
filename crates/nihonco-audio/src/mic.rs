@@ -778,7 +778,7 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest:
                 let _ = reply.send(state.cancel_recording());
             }
             WorkerCmd::Status(reply) => {
-                if !state.recording {
+                if !state.recording && state.continuous.is_none() {
                     state.refresh_device_info();
                     state.reconcile_idle();
                 }

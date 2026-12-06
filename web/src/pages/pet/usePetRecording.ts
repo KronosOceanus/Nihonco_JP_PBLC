@@ -102,6 +102,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current || event.sessionGen !== capture.current.generation ||
       !runtime?.alive || runtime.clearing || runtime.turn || runtime.player.playing || state.touchBusyRef.current || studyMode || !event.text.trim()) return;
     const turn: Turn = { stage: "processing", mode, requestedEnd: null, continuous: true };
+    whisperWarmed.current = true;
     turns.beginTurn(runtime, turn, event.text);
     setAsrElapsedMs(event.asrElapsedMs);
     void turns.completeTurn(runtime, turn, () => respond(runtime, turn, event.text, event.durationMs));
@@ -279,18 +280,31 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       const studyModeOption: AsrStudyMode = turn.studyVoiceMode === "jpKana" ? "jpKana" : "none";
       const language = turn.studyVoiceMode ? "ja" : config.asr.language;
       const timeout = transcribeTimeout(config.asr.providerMode, whisperWarmed.current);
-      if (timeout === 90_000) state.setVoiceNotice("首次启用本地显卡识别正在编译加速组件，仅首次出现，后续约 0.2 秒…");
-      const recording = await withTimeout(
-        micCommands.run(() => commands.stopMicAndTranscribe({
-          language,
-          translate: false,
-          studyMode: studyModeOption,
-        })),
-        timeout,
-        "语音转写超时，请稍后重试或检查语音识别设置",
-      );
+      let noticeShown = false;
+      const noticeTimer = timeout === 90_000
+        ? window.setTimeout(() => {
+            if (isCurrent(runtime, turn)) {
+              noticeShown = true;
+              state.setVoiceNotice("首次启用本地显卡识别正在编译加速组件，仅首次出现，后续约 0.2 秒…");
+            }
+          }, 2_500)
+        : undefined;
+      let recording;
+      try {
+        recording = await withTimeout(
+          micCommands.run(() => commands.stopMicAndTranscribe({
+            language,
+            translate: false,
+            studyMode: studyModeOption,
+          })),
+          timeout,
+          "语音转写超时，请稍后重试或检查语音识别设置",
+        );
+      } finally {
+        if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+        if (noticeShown) state.setVoiceNotice("");
+      }
       if (!isCurrent(runtime, turn)) return;
-      state.setVoiceNotice("");
       const { asr } = recording;
       if (asr.backend.kind === "mock") await reportUnavailableVoice("whisperModel");
       whisperWarmed.current = true;
