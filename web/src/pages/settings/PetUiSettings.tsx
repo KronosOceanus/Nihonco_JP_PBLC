@@ -232,7 +232,11 @@ export function PetUiSettings({ config, active, busy, hideRevision, save }: {
       </fieldset>
       <fieldset disabled={disabled} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">对话框外观与交互</legend>
-        <p className="text-slate-600 sm:col-span-2">在对话框上按住右键可上下移动，滚轮可缩放。</p>
+        <ul className="space-y-1 text-slate-600 sm:col-span-2">
+          <li><strong>移动气泡</strong>：在气泡内避开按钮和链接，按住鼠标右键拖动。</li>
+          <li><strong>调整大小</strong>：用鼠标左键拖动气泡边缘，或在气泡上滚动滚轮缩放。</li>
+          <li><strong>桌宠本体</strong>：左键拖动位置，中键收起或展开底部菜单。</li>
+        </ul>
         <label className="grid gap-1">
           配色预设
           <select className={fieldStyle} value={bubble.themePreset ?? "warmPaper"}

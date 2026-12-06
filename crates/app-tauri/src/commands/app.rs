@@ -66,7 +66,7 @@ pub async fn update_config(
             app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
                 .map_err(window_error)?;
         }
-        if matches!(scope.as_deref(), None | Some("voice" | "llm")) {
+        if matches!(scope.as_deref(), None | Some("voice" | "onboardingVoice" | "llm")) {
             let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
             let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
         }

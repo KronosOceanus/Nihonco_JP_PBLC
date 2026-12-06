@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
-use crate::dto::{AppConfig, AvatarMode, TtsProviderMode};
+use crate::dto::{AppConfig, AsrProviderMode, AvatarMode, OnboardingStatus, TtsProviderMode};
 use crate::error::{CoreError, CoreResult};
 
 /// File name used inside the app data directory.
@@ -219,6 +219,7 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
         .get("schemaVersion")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
+    let has_onboarding = value.get("onboarding").is_some();
     let mut completed = value;
     let defaults = serde_json::to_value(AppConfig::default())?;
     fill_missing(&mut completed, &defaults);
@@ -226,6 +227,19 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
 
     let mut cfg: AppConfig = serde_json::from_value(completed)
         .map_err(|err| CoreError::Config(format!("invalid config values: {err}")))?;
+    if !has_onboarding
+        && (!cfg.llm.api_key.trim().is_empty()
+            || cfg
+                .tts
+                .aivis
+                .engine_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.trim().is_empty())
+            || cfg.tts.mode != TtsProviderMode::VoicevoxBuiltin
+            || cfg.asr.provider_mode != AsrProviderMode::ReazonSpeechLocal)
+    {
+        cfg.onboarding.status = OnboardingStatus::Completed;
+    }
     if matches!(raw_schema_version, Some(1)) {
         // One-time v1 -> v2 migration:
         // 1. Remove legacy default "Nihonco" from screen-peek privacy blacklist so our own
@@ -1585,6 +1599,66 @@ mod tests {
         assert!(from_json_str(r#"{"petUi":{"bubble":{"autoHideSecs":601}}}"#).is_err());
         assert!(from_json_str(r#"{"petUi":{"bubble":{"touchAutoHideSecs":601}}}"#).is_err());
         assert!(from_json_str(r#"{"petUi":{"touchCooldownSecs":31}}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+    use crate::dto::{OnboardingConfig, OnboardingProfile};
+    use serde_json::json;
+
+    #[test]
+    fn onboarding_defaults_to_pending_for_fresh_configs() {
+        assert_eq!(default_config().onboarding, OnboardingConfig::default());
+        for input in [
+            json!({}),
+            json!({"llm": {"apiKey": " "}, "tts": {"aivis": {"engineDir": " "}}}),
+        ] {
+            let onboarding = from_json_value(input).unwrap().onboarding;
+            assert_eq!(onboarding.status, OnboardingStatus::Pending);
+            assert_eq!(onboarding.selected_profile, None);
+        }
+    }
+
+    #[test]
+    fn onboarding_quietly_completes_for_configured_legacy_users() {
+        for input in [
+            json!({"llm": {"apiKey": " configured "}}),
+            json!({"tts": {"aivis": {"engineDir": " C:/AivisSpeech "}}}),
+            json!({"tts": {"mode": "cloudAi"}}),
+            json!({"asr": {"providerMode": "localWhisper"}}),
+        ] {
+            assert_eq!(
+                from_json_value(input.clone()).unwrap().onboarding.status,
+                OnboardingStatus::Completed,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_respects_explicit_status_and_round_trips_profile() {
+        for (status, expected) in [
+            ("pending", OnboardingStatus::Pending),
+            ("completed", OnboardingStatus::Completed),
+            ("skipped", OnboardingStatus::Skipped),
+        ] {
+            let onboarding = json!({"status": status, "selectedProfile": "lightweight"});
+            let cfg = from_json_value(json!({
+                "llm": {"apiKey": "configured"},
+                "onboarding": onboarding,
+            }))
+            .unwrap();
+            assert_eq!(cfg.onboarding.status, expected);
+            assert_eq!(
+                cfg.onboarding.selected_profile,
+                Some(OnboardingProfile::Lightweight)
+            );
+            let saved = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(saved["onboarding"], onboarding);
+            assert_eq!(from_json_value(saved).unwrap().onboarding, cfg.onboarding);
+        }
     }
 }
 

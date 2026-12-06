@@ -12,6 +12,7 @@ import {
   type LlmConfig,
   type MicKeepAliveMode,
   type MicStatusDto,
+  type OnboardingProfile,
   type TtsConfig_Serialize,
 } from "../../bindings";
 import { errorMessage } from "../../errors";
@@ -22,6 +23,8 @@ import { DataTools, RecentLogs } from "./DataTools";
 import { LlmSettingsPanel, type LlmDraft } from "./LlmSettingsPanel";
 import { MemorySettings } from "./MemorySettings";
 import { NetworkSettingsCard } from "./NetworkSettingsCard";
+import { buildOnboardingVoicePatch, shouldAutoOpenOnboarding, type OnboardingAsrChoice } from "./onboardingModel";
+import { OnboardingWizard } from "./OnboardingWizard";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { useProviderModels } from "./ProviderModels";
 import { PersonaSettingsPanel } from "./PersonaSettingsPanel";
@@ -73,6 +76,8 @@ export function SettingsPage() {
   const [health, setHealth] = useState<AppHealth_Serialize>();
   const [healthError, setHealthError] = useState("");
   const [preparationNeeded, setPreparationNeeded] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean | null>(null);
+  const [onboardingStatus, setOnboardingStatus] = useState("");
   const [llmVerified, setLlmVerified] = useState(false);
   const healthRevision = useRef(0);
   const apiKeyInput = useRef<HTMLInputElement>(null);
@@ -133,6 +138,12 @@ export function SettingsPage() {
   }, []);
 
   const resources = useVoiceAssets(refreshHealth);
+  const { assets, assetsScanned } = resources;
+  useEffect(() => {
+    if (config && assetsScanned) {
+      setOnboardingOpen((open) => open ?? shouldAutoOpenOnboarding({ config, assets, assetsScanned }));
+    }
+  }, [config, assets, assetsScanned]);
   const refreshResources = useRef(resources.refresh);
   useEffect(() => { refreshResources.current = resources.refresh; }, [resources.refresh]);
 
@@ -170,6 +181,14 @@ export function SettingsPage() {
     setPendingTarget(undefined);
     if (next !== page) scrollContainer.current?.scrollTo({ top: 0 });
     setPage(next);
+  }
+
+  function openOnboarding() {
+    if (!config) return;
+    setOnboardingStatus("");
+    setOnboardingOpen(true);
+    setPage("llm");
+    setPendingTarget({ id: "onboarding" });
   }
 
   function selectSubtab<Group extends SubtabGroup>(group: Group, tab: Subtabs[Group]) {
@@ -330,7 +349,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "voice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
+    scope: "tts" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -343,10 +362,35 @@ export function SettingsPage() {
     } catch (failure) {
       report(errorMessage(failure));
     } finally {
-      if (scope === "voice") void refreshMicStatus();
-      if (scope === "voice" || scope === "tts") void refreshHealth();
+      const voiceChanged = scope === "voice" || scope === "onboardingVoice";
+      if (voiceChanged) void refreshMicStatus();
+      if (voiceChanged || scope === "tts") void refreshHealth();
       setSaving(false);
     }
+  }
+
+  function syncVoiceDrafts(saved: AppConfig_Serialize) {
+    setTtsDraft(saved.tts);
+    setAsrDraft(saved.asr);
+    setReuseAsrLlm(usesLlmForAsr(saved.asr));
+  }
+
+  async function applyOnboarding(profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice) {
+    if (!config || saving) return;
+    const saved = await saveConfig({
+      ...config,
+      ...buildOnboardingVoicePatch(config, profile, asrChoice),
+      onboarding: { status: "pending", selectedProfile: profile },
+    }, "onboardingVoice", setOnboardingStatus);
+    if (saved) syncVoiceDrafts(saved);
+  }
+
+  async function finishOnboarding(status: "completed" | "skipped") {
+    if (!config || saving) return;
+    const saved = await saveConfig({
+      ...config, onboarding: { ...config.onboarding, status },
+    }, "onboarding", setOnboardingStatus);
+    if (saved) setOnboardingOpen(false);
   }
 
   async function saveFrameRates(event: FormEvent<HTMLFormElement>) {
@@ -420,9 +464,7 @@ export function SettingsPage() {
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
     if (saved) {
-      setTtsDraft(saved.tts);
-      setAsrDraft(saved.asr);
-      setReuseAsrLlm(usesLlmForAsr(saved.asr));
+      syncVoiceDrafts(saved);
       setMicMode(saved.mic.mode);
       setReleaseSeconds(String(saved.mic.releaseAfterSecs));
       setAutoDowngrade(saved.mic.autoDowngradeBluetooth);
@@ -574,7 +616,7 @@ export function SettingsPage() {
     { done: llmReady, href: "#llm", label: "填写对话模型密钥并测试连接" },
     { done: avatarReady, href: "#avatar", label: "选配 Live2D 形象，默认立绘可直接开聊" },
   ];
-  const showPreparation = preparationNeeded && !(voiceReady && llmReady && avatarReady);
+  const showPreparation = !onboardingOpen && preparationNeeded && !(voiceReady && llmReady && avatarReady);
   const preparationDone = preparationItems.filter(({ done }) => done).length;
 
   function hideSettings() {
@@ -627,6 +669,15 @@ export function SettingsPage() {
             {healthError && <p role="status" className="mb-4 text-sm text-red-800">读取引擎状态失败 · {healthError}</p>}
 
             <SettingsSection id="llm" page={page}>
+              {config && (onboardingOpen
+                ? <OnboardingWizard config={config} resources={resources} saving={saving} status={onboardingStatus}
+                  onApply={(profile, choice) => void applyOnboarding(profile, choice)}
+                  onFinish={(status) => void finishOnboarding(status)} onCollapse={() => setOnboardingOpen(false)}
+                  onFillApiKey={() => navigate("llm", { focus: apiKeyInput.current })} />
+                : <div className="rounded-xl border border-slate-200 bg-white px-4 py-2">
+                  <button type="button" className="text-sm font-medium text-teal-900 underline underline-offset-2"
+                    onClick={openOnboarding}>重新打开新手引导</button>
+                </div>)}
               {showPreparation && (
                 <section id="preparation" tabIndex={-1} aria-labelledby="preparation-heading"
                   className="scroll-mt-6 rounded-xl border border-teal-200 bg-teal-50 p-4 outline-none">
@@ -790,7 +841,7 @@ export function SettingsPage() {
               <SubTabs label="数据与日志分类" tabs={subtabOptions.data} value={subtabs.data}
                 onChange={(tab) => selectSubtab("data", tab)} />
               <div data-subtab={subtabKey("data", "tools")} hidden={subtabs.data !== "tools"}>
-                <DataTools onImport={() => setImportRevision((value) => value + 1)} />
+                <DataTools onImport={() => setImportRevision((value) => value + 1)} onOpenOnboarding={openOnboarding} />
               </div>
               <div data-subtab={subtabKey("data", "logs")} hidden={subtabs.data !== "logs"}>
                 <RecentLogs active={page === "data" && subtabs.data === "logs"} />

@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_core::config;
-use nihonco_core::dto::{AppConfig, AppHealth, MicKeepAliveMode, TtsSynthesisResponse};
+use nihonco_core::dto::{
+    AppConfig, AppHealth, MicKeepAliveMode, OnboardingProfile, TtsSynthesisResponse,
+};
 use nihonco_core::service::{MockTokenizer, MockTtsEngine};
 use nihonco_core::storage::SqliteStudyStore;
 use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
@@ -174,7 +176,10 @@ impl AppState {
     }
 
     pub fn update_config(&self, next: AppConfig, scope: Option<&str>) -> CoreResult<AppConfig> {
-        let config = self.write_config(|current| match scope {
+        let applying_onboarding = scope == Some("onboardingVoice");
+        let preparing_aivis = applying_onboarding
+            && next.onboarding.selected_profile == Some(OnboardingProfile::Heavy);
+        let config = self.write_config_with_voice_preparation(preparing_aivis, |current| match scope {
             None => {
                 *current = next;
                 Ok(())
@@ -197,7 +202,7 @@ impl AppState {
                 current.tts.aivis.engine_dir = next.tts.aivis.engine_dir;
                 Ok(())
             }
-            Some("voice") => {
+            Some("voice" | "onboardingVoice") => {
                 current.tts.mode = next.tts.mode;
                 current.tts.external_url = next.tts.external_url;
                 current.tts.aivis = next.tts.aivis;
@@ -226,6 +231,14 @@ impl AppState {
                 current.asr.cloud_api_key = next.asr.cloud_api_key;
                 current.asr.cloud_model = next.asr.cloud_model;
                 current.mic = next.mic;
+                if applying_onboarding {
+                    // Persist the selection together with its voice settings for interrupted setup.
+                    current.onboarding = next.onboarding;
+                }
+                Ok(())
+            }
+            Some("onboarding") => {
+                current.onboarding = next.onboarding;
                 Ok(())
             }
             Some("llm") => {
@@ -274,6 +287,14 @@ impl AppState {
         &self,
         edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
     ) -> CoreResult<AppConfig> {
+        self.write_config_with_voice_preparation(false, edit)
+    }
+
+    fn write_config_with_voice_preparation(
+        &self,
+        preparing_aivis: bool,
+        edit: impl FnOnce(&mut AppConfig) -> CoreResult<()>,
+    ) -> CoreResult<AppConfig> {
         // Keep concurrent IPC updates ordered across disk and the live config.
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let current = self.core.get_config()?;
@@ -290,7 +311,7 @@ impl AppState {
         if !(5..=120).contains(&next.screen_peek.auto_interval_mins) {
             return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
         }
-        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm)?;
+        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm, preparing_aivis)?;
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm)?;
         let invalidate_tts =
             tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;

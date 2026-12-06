@@ -7,7 +7,7 @@ const panel = "space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm
 const button = "rounded border border-slate-300 bg-white px-2 py-1 disabled:opacity-40";
 const primary = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40";
 
-export function DataTools({ onImport }: { onImport: () => void }) {
+export function DataTools({ onImport, onOpenOnboarding }: { onImport: () => void; onOpenOnboarding: () => void }) {
   const [source, setSource] = useState("");
   const [report, setReport] = useState<{ dryRun: boolean; result: V1ImportSummary }>();
   const [importing, setImporting] = useState(false);
@@ -87,6 +87,7 @@ export function DataTools({ onImport }: { onImport: () => void }) {
             const result = await commands.clearAppCache();
             return `已清理 ${result.enrichEntries ?? 0} 条例句缓存和 ${result.partialFiles ?? 0} 个临时文件，释放 ${(result.freedBytes ?? 0).toLocaleString()} 字节。`;
           })}>清理例句与下载缓存</button>
+          <button type="button" className={button} onClick={onOpenOnboarding}>重新打开新手引导</button>
         </div>
         <form className="space-y-2 border-t border-slate-200 pt-3" onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault();

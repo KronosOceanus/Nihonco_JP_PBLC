@@ -196,6 +196,7 @@ export type AppConfig_Deserialize = {
 	network: NetworkConfig_Deserialize,
 	screenPeek?: ScreenPeekConfig_Deserialize,
 	persona?: PersonaConfig_Deserialize,
+	onboarding?: OnboardingConfig_Deserialize,
 };
 
 export type AppConfig_Serialize = {
@@ -215,6 +216,7 @@ export type AppConfig_Serialize = {
 	network: NetworkConfig_Serialize,
 	screenPeek: ScreenPeekConfig_Serialize,
 	persona: PersonaConfig_Serialize,
+	onboarding: OnboardingConfig_Serialize,
 };
 
 export type AppHealth = AppHealth_Serialize | AppHealth_Deserialize;
@@ -932,6 +934,22 @@ export type NetworkConfig_Serialize = {
 	githubProxyPrefix: string | null,
 	httpProxy: string | null,
 };
+
+export type OnboardingConfig = OnboardingConfig_Serialize | OnboardingConfig_Deserialize;
+
+export type OnboardingConfig_Deserialize = {
+	status?: OnboardingStatus,
+	selectedProfile?: OnboardingProfile | null,
+};
+
+export type OnboardingConfig_Serialize = {
+	status: OnboardingStatus,
+	selectedProfile: OnboardingProfile | null,
+};
+
+export type OnboardingProfile = "cloud" | "lightweight" | "heavy";
+
+export type OnboardingStatus = "pending" | "completed" | "skipped";
 
 export type PatternAnswerRequest = {
 	patternId: string,

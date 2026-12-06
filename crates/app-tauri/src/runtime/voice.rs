@@ -181,6 +181,7 @@ impl AppState {
         previous: &AppConfig,
         next: &mut TtsConfig,
         llm: &LlmConfig,
+        preparing_aivis: bool,
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
         let current = &previous.tts;
         let switching_mode = current.mode != next.mode;
@@ -227,8 +228,13 @@ impl AppState {
         next.speaker_id = match (next.mode, engine.engine_id()) {
             (TtsProviderMode::VoicevoxBuiltin, "mock-tts") => TtsConfig::default().speaker_id,
             (TtsProviderMode::CloudAi, _) => 0,
-            (TtsProviderMode::ExternalHttp, _) if aivis_runtime::auto_start(next) => {
-                // The supervised engine may still be starting when its configuration is saved.
+            (TtsProviderMode::ExternalHttp, _)
+                if aivis_runtime::auto_start(next)
+                    || (preparing_aivis
+                        && next.external_url.as_deref().and_then(aivis_runtime::local_endpoint_port)
+                            == Some(next.aivis.port)) =>
+            {
+                // Aivis may still be starting, or onboarding may be preparing its installation.
                 next.speaker_id
             }
             _ => available_speaker(&engine.list_speakers()?, next.speaker_id)?,

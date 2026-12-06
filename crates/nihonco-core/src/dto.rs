@@ -45,6 +45,33 @@ pub struct AppHealth {
 // Configuration (config.json)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum OnboardingStatus {
+    #[default]
+    Pending,
+    Completed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum OnboardingProfile {
+    Cloud,
+    Lightweight,
+    Heavy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct OnboardingConfig {
+    pub status: OnboardingStatus,
+    pub selected_profile: Option<OnboardingProfile>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +98,8 @@ pub struct AppConfig {
     pub screen_peek: ScreenPeekConfig,
     #[serde(default)]
     pub persona: PersonaConfig,
+    #[serde(default)]
+    pub onboarding: OnboardingConfig,
 }
 
 impl Default for AppConfig {
@@ -91,6 +120,7 @@ impl Default for AppConfig {
             network: NetworkConfig::default(),
             screen_peek: ScreenPeekConfig::default(),
             persona: PersonaConfig::default(),
+            onboarding: OnboardingConfig::default(),
         }
     }
 }

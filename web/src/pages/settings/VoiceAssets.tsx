@@ -11,6 +11,7 @@ export function useVoiceAssets(refreshHealth: () => Promise<void>) {
   const [assets, setAssets] = useState<AssetManifestItem[]>([]);
   const [personas, setPersonas] = useState<VoicePersonaInfo[]>([]);
   const [scanStatus, setScanStatus] = useState("正在扫描本地资源…");
+  const [assetsScanned, setAssetsScanned] = useState(false);
   const [listenerReady, setListenerReady] = useState(false);
   const [downloads, setDownloads] = useState<Record<string, Download | undefined>>({});
   const running = useRef(new Set<string>());
@@ -22,6 +23,7 @@ export function useVoiceAssets(refreshHealth: () => Promise<void>) {
       const result = await commands.listAssetManifest();
       if (scanRevision.current !== revision) return;
       setAssets(result);
+      setAssetsScanned(true);
       setScanStatus("");
     } catch (failure) {
       if (scanRevision.current === revision) setScanStatus(errorMessage(failure));
@@ -72,7 +74,7 @@ export function useVoiceAssets(refreshHealth: () => Promise<void>) {
     setDownloads((current) => ({ ...current, [item.id]: outcome }));
   }
 
-  return { assets, personas, scanStatus, listenerReady, downloads, scan, refresh, download };
+  return { assets, assetsScanned, personas, scanStatus, listenerReady, downloads, scan, refresh, download };
 }
 
 export type VoiceAssets = ReturnType<typeof useVoiceAssets>;

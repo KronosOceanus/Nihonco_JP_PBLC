@@ -674,6 +674,37 @@ fn asset_download_blocks_terms_then_cancels_and_resumes() {
 }
 
 #[test]
+fn onboarding_saves_heavy_voice_and_selection_together_before_aivis_is_installed() {
+    use nihonco_core::dto::OnboardingStatus;
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut next = state.core.get_config().unwrap();
+    next.tts.mode = TtsProviderMode::ExternalHttp;
+    next.tts.external_url = Some(format!("http://127.0.0.1:{}", next.tts.aivis.port));
+    next.onboarding.selected_profile = Some(OnboardingProfile::Heavy);
+    next.asr.provider_mode = AsrProviderMode::CloudAi;
+    assert!(state.update_config(next.clone(), Some("onboardingVoice")).is_err());
+    assert_eq!(state.core.get_config().unwrap().onboarding.selected_profile, None);
+    assert!(!state.config_path.exists());
+
+    next.asr.provider_mode = AsrProviderMode::ReazonSpeechLocal;
+    next.asr.reazon_variant = ReazonModelVariant::Fp32;
+    let mut saved = state.update_config(next, Some("onboardingVoice")).unwrap();
+    let from_disk = config::load(&state.config_path).unwrap();
+    assert_eq!(from_disk.onboarding.selected_profile, Some(OnboardingProfile::Heavy));
+    assert_eq!(from_disk.onboarding.status, OnboardingStatus::Pending);
+    assert_eq!(from_disk.tts.mode, TtsProviderMode::ExternalHttp);
+    assert_eq!(from_disk.asr.reazon_variant, ReazonModelVariant::Fp32);
+
+    saved.onboarding.status = OnboardingStatus::Completed;
+    saved.tts.mode = TtsProviderMode::VoicevoxBuiltin;
+    let completed = state.update_config(saved, Some("onboarding")).unwrap();
+    assert_eq!(completed.tts.mode, TtsProviderMode::ExternalHttp);
+    assert_eq!(config::load(&state.config_path).unwrap().onboarding, completed.onboarding);
+}
+
+#[test]
 fn http_tts_switch_probes_and_keeps_last_engine_on_failure() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);
