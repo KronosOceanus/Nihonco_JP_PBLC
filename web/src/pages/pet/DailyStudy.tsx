@@ -324,6 +324,7 @@ type StudyCardProps = {
   furigana?: boolean;
   themeStyle?: CSSProperties;
   studyVoiceState: StudyVoiceState;
+  hardMuted?: boolean;
   onStartStudyVoice: (mode: StudyVoiceMode) => Promise<string | null>;
   onStopStudyVoice: () => void;
   onCancelStudyVoice: () => void;
@@ -381,7 +382,7 @@ function StudyVoiceControls({ props, mode, label, disabled, actions }: {
   const recording = studyVoiceState === "recording" || studyVoiceState === "starting";
   const processing = studyVoiceState === "processing";
   async function start() {
-    if (pending.current || disabled) return;
+    if (pending.current || disabled || props.hardMuted) return;
     pending.current = true;
     cancelled.current = false;
     setStatus("");
@@ -423,7 +424,8 @@ function StudyVoiceControls({ props, mode, label, disabled, actions }: {
   return <>
     <div className="pet-study-actions">
       <button type="button" className={recording ? "pet-study-stop" : "pet-study-primary"}
-        disabled={processing || (!recording && disabled)}
+        title={props.hardMuted ? "已彻底闭麦（麦克风已断开）" : undefined}
+        disabled={props.hardMuted || processing || (!recording && disabled)}
         onPointerDown={pointerDown} onPointerUp={pointerEnd} onPointerCancel={pointerEnd} onLostPointerCapture={pointerEnd}
         onClick={(event) => {
           if (event.detail !== 0) return;

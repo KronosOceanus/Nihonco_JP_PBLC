@@ -300,7 +300,13 @@ impl AppState {
                     || current.backend_preference != next.backend_preference
                     || current.model_id != next.model_id =>
             {
-                match open_asr(&self.runtime_root, &self.user_data, next, llm) {
+                match open_asr(
+                    self.app.as_ref(),
+                    &self.runtime_root,
+                    &self.user_data,
+                    next,
+                    llm,
+                ) {
                     Ok(engine) => engine,
                     Err(error @ CoreError::NotFound(_)) => {
                         Arc::new(UnavailableAsr::new(next.provider_mode, error))
@@ -313,7 +319,13 @@ impl AppState {
                     || current.reazon_variant != next.reazon_variant
                     || current.reazon_vad_enabled != next.reazon_vad_enabled =>
             {
-                match open_asr(&self.runtime_root, &self.user_data, next, llm) {
+                match open_asr(
+                    self.app.as_ref(),
+                    &self.runtime_root,
+                    &self.user_data,
+                    next,
+                    llm,
+                ) {
                     Ok(engine) => engine,
                     Err(error)
                         if !reazon_assets_installed(&self.user_data, next.reazon_variant) =>
@@ -330,11 +342,12 @@ impl AppState {
 }
 
 pub(super) fn open_whisper(
+    app: Option<&AppHandle>,
     root: &Path,
     data_dir: &Path,
     model_id: &str,
     preference: AsrBackendPreference,
-) -> CoreResult<WhisperDynamicEngine> {
+) -> CoreResult<Arc<WhisperDynamicEngine>> {
     let filename = assets::whisper_model_filename(model_id)?;
     let model_path = data_dir.join("models").join(&filename);
     let model_path = if model_path.is_file() {
@@ -379,6 +392,22 @@ pub(super) fn open_whisper(
             "Whisper {:?} / {}: {reason}",
             active.kind, active.device_name
         );
+    }
+    let engine = Arc::new(engine);
+    if matches!(active.kind, nihonco_core::dto::AsrBackendKind::Vulkan) {
+        let worker = engine.clone();
+        let app = app.cloned();
+        std::thread::Builder::new()
+            .name("whisper-vulkan-warmup".into())
+            .spawn(move || match worker.warmup() {
+                Ok(ms) => {
+                    if let Some(app) = app {
+                        let _ = app.emit_to("pet", "whisper-warmup-ready", ms);
+                    }
+                }
+                Err(error) => tracing::warn!(%error,"Whisper warmup failed"),
+            })
+            .map_err(|e| CoreError::Asr(e.to_string()))?;
     }
     Ok(engine)
 }
@@ -438,6 +467,7 @@ pub fn open_cloud_asr(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<CloudAiAsr
 }
 
 pub(super) fn open_asr(
+    app: Option<&AppHandle>,
     root: &Path,
     data_dir: &Path,
     asr: &AsrConfig,
@@ -471,12 +501,13 @@ pub(super) fn open_asr(
             )?))
         }
         AsrProviderMode::CloudAi => Ok(Arc::new(super::open_cloud_asr(asr, llm)?)),
-        AsrProviderMode::LocalWhisper => Ok(Arc::new(open_whisper(
+        AsrProviderMode::LocalWhisper => Ok(open_whisper(
+            app,
             root,
             data_dir,
             &asr.model_id,
             asr.backend_preference,
-        )?)),
+        )?),
     }
 }
 

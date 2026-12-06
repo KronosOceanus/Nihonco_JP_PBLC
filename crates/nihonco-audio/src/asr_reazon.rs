@@ -19,7 +19,7 @@ use nihonco_core::dto::{
     AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions, AsrResult, AsrSegment,
     AsrStudyMode, AssetKind, ReazonModelVariant,
 };
-use nihonco_core::traits::AsrEngine;
+use nihonco_core::traits::{AsrEngine, AsrInputEvidence};
 use nihonco_core::{CoreError, CoreResult};
 
 const SAMPLE_RATE: i32 = 16_000;
@@ -365,6 +365,10 @@ unsafe impl Send for SileroVad {}
 
 impl SileroVad {
     fn new(library: &Library, path: &Path) -> CoreResult<Self> {
+        Self::with_timing(library, path, 0.36, 0.10)
+    }
+
+    fn with_timing(library: &Library, path: &Path, silence: f32, speech: f32) -> CoreResult<Self> {
         let path = CString::new(
             path.to_str()
                 .ok_or_else(|| CoreError::Asr("Silero VAD 模型路径须使用 UTF-8".into()))?,
@@ -383,8 +387,8 @@ impl SileroVad {
             config.silero_vad = VadDetectorModelConfig {
                 model: path.as_ptr(),
                 threshold: 0.30,
-                min_silence_duration: 0.36,
-                min_speech_duration: 0.10,
+                min_silence_duration: silence,
+                min_speech_duration: speech,
                 window_size: VAD_WINDOW as i32,
                 max_speech_duration: 15.0,
             };
@@ -484,6 +488,83 @@ impl SileroVad {
     }
 }
 
+struct LiveDetector {
+    vad: SileroVad,
+    detected: unsafe extern "C" fn(*const VoiceActivityDetector) -> i32,
+    _api: SherpaApi,
+}
+
+/// Streaming detector used independently of the selected ASR engine.
+pub struct StreamingSileroVad {
+    native: Option<LiveDetector>,
+    previous: Option<f32>,
+}
+impl StreamingSileroVad {
+    pub fn new(runtime: &Path, model: &Path) -> Self {
+        let load = || -> CoreResult<LiveDetector> {
+            if !model.is_file() {
+                return Err(CoreError::NotFound("Silero VAD".into()));
+            }
+            let api = SherpaApi::load(runtime)?;
+            let vad = SileroVad::with_timing(&api.library, model, 0.032, 0.032)?;
+            // SAFETY: the version-checked C API stays loaded until after vad drops.
+            let detected = unsafe {
+                load_symbol(
+                    &api.library,
+                    b"SherpaOnnxVoiceActivityDetectorIsSpeechDetected\0",
+                )
+                .or_else(|_| {
+                    load_symbol(&api.library, b"SherpaOnnxVoiceActivityDetectorDetected\0")
+                })?
+            };
+            Ok(LiveDetector {
+                vad,
+                detected,
+                _api: api,
+            })
+        };
+        Self {
+            native: load().ok(),
+            previous: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(native) = &self.native {
+            unsafe {
+                (native.vad.reset)(native.vad.detector.ptr.as_ptr());
+            }
+        }
+        self.previous = None;
+    }
+
+    pub fn is_speech(&mut self, frame: &[f32; 512]) -> bool {
+        if let Some(native) = &self.native {
+            let ptr = native.vad.detector.ptr.as_ptr();
+            unsafe {
+                (native.vad.accept)(ptr, frame.as_ptr(), 512);
+                while (native.vad.empty)(ptr) == 0 {
+                    (native.vad.pop)(ptr);
+                }
+                return (native.detected)(ptr) != 0;
+            }
+        }
+        // Lag-eight correlation distinguishes voiced tones from broadband noise.
+        let power = frame.iter().map(|x| x * x).sum::<f32>();
+        let corr = frame
+            .iter()
+            .zip(&frame[8..])
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
+            / power.max(1e-12);
+        let change = self
+            .previous
+            .replace(corr)
+            .is_some_and(|last| (last - corr).abs() > 0.16);
+        power / 512.0 > 0.003f32.powi(2) && (corr.abs() > 0.30 || change)
+    }
+}
+
 struct ReazonSession {
     recognizer: Handle<OfflineRecognizer>,
     vad: Option<SileroVad>,
@@ -572,6 +653,29 @@ impl AsrEngine for ReazonSpeechEngine {
     }
 
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult> {
+        self.recognize(pcm_16k, opts, false)
+    }
+
+    fn transcribe_segment(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+    ) -> CoreResult<AsrResult> {
+        match evidence {
+            AsrInputEvidence::RawPtt => self.transcribe(pcm_16k, opts),
+            AsrInputEvidence::Endpointed { .. } => self.recognize(pcm_16k, opts, true),
+        }
+    }
+}
+
+impl ReazonSpeechEngine {
+    fn recognize(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        endpointed: bool,
+    ) -> CoreResult<AsrResult> {
         let language = opts.language.trim();
         if opts.translate || (!language.is_empty() && !language.eq_ignore_ascii_case("ja")) {
             return Err(CoreError::InvalidInput(
@@ -601,9 +705,13 @@ impl AsrEngine for ReazonSpeechEngine {
             .session
             .lock()
             .map_err(|e| CoreError::Asr(e.to_string()))?;
-        let mut ranges = match &session.vad {
-            Some(vad) => vad.speech_ranges(pcm_16k),
-            None => energy_ranges(pcm_16k),
+        let mut ranges = if endpointed {
+            std::iter::once(0..pcm_16k.len()).collect()
+        } else {
+            match &session.vad {
+                Some(vad) => vad.speech_ranges(pcm_16k),
+                None => energy_ranges(pcm_16k),
+            }
         };
         if ranges.is_empty() {
             if let Some(range) = trim_silence(pcm_16k) {

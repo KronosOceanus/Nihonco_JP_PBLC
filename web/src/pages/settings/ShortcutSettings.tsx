@@ -7,6 +7,8 @@ const fields = {
   pushToTalk: "按住说话",
   togglePet: "显示／隐藏桌宠",
   openSettings: "打开设置",
+  toggleContinuousChat: "切换连续对话",
+  toggleHardMute: "彻底闭麦／解除闭麦",
 } as const;
 
 export function ShortcutSettings({ config, busy, onBusy, onConfig }: {

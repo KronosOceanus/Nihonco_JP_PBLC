@@ -21,6 +21,7 @@ export interface Turn {
   studyReject?: (error: unknown) => void;
   touchReplay?: boolean;
   chatPending?: boolean;
+  continuous?: boolean;
   expressionRevision?: number;
 }
 

@@ -18,7 +18,7 @@ use nihonco_core::dto::{
     AsrBackendInfo, AsrBackendKind, AsrBackendPreference, AsrOptions, AsrResult, AsrSegment,
     AsrStudyMode,
 };
-use nihonco_core::traits::AsrEngine;
+use nihonco_core::traits::{AsrEngine, AsrInputEvidence};
 use nihonco_core::{CoreError, CoreResult};
 
 const WHISPER_SAMPLING_GREEDY: c_int = 0;
@@ -445,6 +445,39 @@ impl AsrEngine for WhisperDynamicEngine {
     }
 
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult> {
+        self.recognize(pcm_16k, opts, None)
+    }
+
+    fn transcribe_segment(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+    ) -> CoreResult<AsrResult> {
+        match evidence {
+            AsrInputEvidence::RawPtt => self.transcribe(pcm_16k, opts),
+            AsrInputEvidence::Endpointed { speech_ms } => {
+                self.recognize(pcm_16k, opts, Some(speech_ms))
+            }
+        }
+    }
+}
+impl WhisperDynamicEngine {
+    pub fn warmup(&self) -> CoreResult<u32> {
+        let tone: Vec<_> = (0..4000)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 220.0 / 16000.0).sin() * 0.00001)
+            .collect();
+        Ok(self
+            .recognize(&tone, &AsrOptions::default(), Some(250))?
+            .elapsed_ms)
+    }
+
+    fn recognize(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        speech_ms: Option<u32>,
+    ) -> CoreResult<AsrResult> {
         if pcm_16k.is_empty() {
             return Err(CoreError::InvalidInput(
                 "ASR PCM buffer cannot be empty".into(),
@@ -452,14 +485,17 @@ impl AsrEngine for WhisperDynamicEngine {
         }
 
         let study_word = opts.study_mode == AsrStudyMode::JpKana;
-        let pcm_16k = if study_word {
+        let pcm_16k = if study_word && speech_ms.is_none() {
             trim_study_silence(pcm_16k)
         } else {
             pcm_16k
         };
 
         // Fast silence / ultra-short guard to avoid Whisper hallucinations on silent clips.
-        if is_silence_or_too_short(pcm_16k) {
+        if speech_ms.map_or_else(
+            || is_silence_or_too_short(pcm_16k),
+            |ms| ms < 100 || pcm_16k.len() < 1600,
+        ) {
             return Ok(AsrResult {
                 text: String::new(),
                 segments: Vec::new(),

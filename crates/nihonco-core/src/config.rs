@@ -320,6 +320,8 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut cfg.shortcuts.push_to_talk);
     trim_in_place(&mut cfg.shortcuts.toggle_pet);
     trim_in_place(&mut cfg.shortcuts.open_settings);
+    trim_in_place(&mut cfg.shortcuts.toggle_continuous_chat);
+    trim_in_place(&mut cfg.shortcuts.toggle_hard_mute);
     trim_in_place(&mut cfg.shortcuts.hover_push_to_talk_key);
 
     normalize_optional_string(&mut cfg.network.github_proxy_prefix);
@@ -572,6 +574,21 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         cfg.pet_ui.bubble.custom_zh_color.as_deref(),
     )?;
 
+    validate_range_u32(
+        "voiceSession.idleExitSecs",
+        cfg.voice_session.idle_exit_secs,
+        (15, 600),
+    )?;
+    validate_range_u32(
+        "voiceSession.echoCooldownMs",
+        cfg.voice_session.echo_cooldown_ms,
+        (320, 600),
+    )?;
+    validate_shortcut(
+        "shortcuts.toggleContinuousChat",
+        &cfg.shortcuts.toggle_continuous_chat,
+    )?;
+    validate_shortcut("shortcuts.toggleHardMute", &cfg.shortcuts.toggle_hard_mute)?;
     validate_shortcut("shortcuts.pushToTalk", &cfg.shortcuts.push_to_talk)?;
     validate_shortcut("shortcuts.togglePet", &cfg.shortcuts.toggle_pet)?;
     validate_shortcut("shortcuts.openSettings", &cfg.shortcuts.open_settings)?;
@@ -1238,6 +1255,34 @@ mod tests {
                 .contains("avatar.offsetY"));
         }
         assert!(from_json_str(r#"{"avatar":{"offsetY":9000}}"#).is_err());
+    }
+
+    #[test]
+    fn voice_session_legacy_defaults_and_bounds() {
+        let mut cfg = AppConfig::default();
+        let mut json = serde_json::to_value(&cfg).unwrap();
+        json.as_object_mut().unwrap().remove("voiceSession");
+        assert_eq!(
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .voice_session,
+            cfg.voice_session
+        );
+        cfg.shortcuts.toggle_hard_mute = " F8 ".into();
+        normalize(&mut cfg);
+        assert_eq!(cfg.shortcuts.toggle_hard_mute, "F8");
+        for (idle, cool, valid) in [
+            (15, 320, true),
+            (600, 600, true),
+            (14, 450, false),
+            (601, 450, false),
+            (90, 319, false),
+            (90, 601, false),
+        ] {
+            cfg.voice_session.idle_exit_secs = idle;
+            cfg.voice_session.echo_cooldown_ms = cool;
+            assert_eq!(validate(&cfg).is_ok(), valid);
+        }
     }
 
     #[test]

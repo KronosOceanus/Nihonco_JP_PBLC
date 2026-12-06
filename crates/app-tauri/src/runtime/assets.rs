@@ -528,7 +528,13 @@ impl AppState {
                 next.reazon_variant = other;
             }
         }
-        let opened = open_asr(&self.runtime_root, &self.user_data, &next, &cfg.llm);
+        let opened = open_asr(
+            self.app.as_ref(),
+            &self.runtime_root,
+            &self.user_data,
+            &next,
+            &cfg.llm,
+        );
         let config_changed = next.model_id != cfg.asr.model_id
             || (opened.is_ok() && next.reazon_variant != cfg.asr.reazon_variant);
         let engine: Arc<dyn AsrEngine> = match opened {
@@ -649,7 +655,13 @@ impl AppState {
             | AssetKind::SileroVadModel
                 if cfg.asr.provider_mode == AsrProviderMode::ReazonSpeechLocal =>
             {
-                match open_asr(&self.runtime_root, &self.user_data, &cfg.asr, &cfg.llm) {
+                match open_asr(
+                    self.app.as_ref(),
+                    &self.runtime_root,
+                    &self.user_data,
+                    &cfg.asr,
+                    &cfg.llm,
+                ) {
                     Ok(engine) => self.core.set_asr_engine(engine),
                     Err(error)
                         if !reazon_assets_installed(&self.user_data, cfg.asr.reazon_variant) =>
@@ -664,12 +676,13 @@ impl AppState {
             }
             AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
                 match open_whisper(
+                    self.app.as_ref(),
                     &self.runtime_root,
                     &self.user_data,
                     &cfg.asr.model_id,
                     cfg.asr.backend_preference,
                 ) {
-                    Ok(engine) => self.core.set_asr_engine(Arc::new(engine)),
+                    Ok(engine) => self.core.set_asr_engine(engine),
                     Err(error @ CoreError::NotFound(_)) => {
                         self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
                             cfg.asr.provider_mode,

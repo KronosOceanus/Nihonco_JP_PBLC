@@ -23,6 +23,10 @@ export function usePetState() {
   const recordGesture = useRef<RecordGesture | null>(null);
   const avatarGesture = useRef<AvatarGesture | null>(null);
   const modeSelected = useRef(false);
+  const [hardMuted, setHardMuted] = useState(false);
+  const [continuous, setContinuous] = useState(false);
+  const [phase, setPhase] = useState("listening");
+  const capture = useRef({ muted: false, continuous: false, generation: 0 });
   const whisperWarmed = useRef(false);
   const touchBusyRef = useRef(false);
   const touchVoiceRevision = useRef(0);
@@ -83,6 +87,7 @@ export function usePetState() {
   const canStartTurn = ready && !modeLocked;
   const canRecordStudy = !!(study.word || study.pattern) && !study.feedback && !study.submitting;
   return {
+    hardMuted, setHardMuted, continuous, setContinuous, phase, setPhase, capture,
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, latestBubblePayload,
     generation, setGeneration, shortcutTurn, recordGesture, avatarGesture, modeSelected,
     whisperWarmed, touchBusyRef, touchVoiceRevision, lastBubbleAudioRef, speakLockRef,

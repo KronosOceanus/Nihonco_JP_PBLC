@@ -1,10 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nihonco_audio::mic::{CapturedAudio, NativeMicStatus, ASR_SAMPLE_RATE};
-use nihonco_audio::wav::encode_wav_pcm16;
+use nihonco_audio::mic::{CapturedAudio, NativeMicStatus};
 use nihonco_core::dto::{
-    AsrOptions, AsrTranscribeRequest, MicStatusDto, MicTranscribeResult, RubySpan, SpeakerInfo,
-    Token, TtsConfig, TtsProviderMode, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
-    VoicePersonaInfo,
+    AsrOptions, MicStatusDto, MicTranscribeResult, RubySpan, SpeakerInfo, Token, TtsConfig,
+    TtsProviderMode, TtsRequest, TtsResolveRequest, TtsSynthesisResponse, VoicePersonaInfo,
 };
 use nihonco_core::traits::TtsEngine;
 use nihonco_core::{ApiError, CoreError, CoreResult};
@@ -230,13 +228,11 @@ impl MicSegment {
         let ((captured, status), version) = self.end(stop)?;
         let version =
             version.ok_or_else(|| CoreError::InvalidInput("录音已取消，请重新录音。".into()))?;
-        let wav = encode_wav_pcm16(&captured.pcm_16k, ASR_SAMPLE_RATE);
-        let asr = core.transcribe_recording(
-            &AsrTranscribeRequest {
-                wav_base64: encode_base64(&wav),
-                options,
-            },
-            version,
+        let asr = core.transcribe_pcm_on_route(
+            &captured.pcm_16k,
+            &options,
+            nihonco_core::traits::AsrInputEvidence::RawPtt,
+            Some(version),
         )?;
         Ok(MicTranscribeResult {
             asr,
@@ -276,7 +272,13 @@ pub async fn stop_mic_and_transcribe(
     let mic = state.mic.clone();
     let core = state.core.clone();
     let recording = state.recording.clone();
-    audio_worker(move || recording.submit(&core, options, || mic.stop_recording())).await
+    let permit = state.conversation_lock()?.permit()?;
+    audio_worker(move || {
+        nihonco_audio::asr_cloud::with_capture_permit(permit, || {
+            recording.submit(&core, options, || mic.stop_recording())
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -294,18 +296,19 @@ pub async fn cancel_mic_recording(state: State<'_, AppState>) -> Result<MicStatu
     .await
 }
 
-fn mic_status_dto(status: NativeMicStatus, warming_up: bool) -> MicStatusDto {
+pub(crate) fn mic_status_dto(status: NativeMicStatus, warming_up: bool) -> MicStatusDto {
     MicStatusDto {
         device_name: status.device_name,
         is_bluetooth: status.is_bluetooth,
         effective_mode: status.effective_mode,
         stream_open: status.stream_open,
         recording: status.recording,
+        continuous_active: status.continuous_active,
+        hard_muted: status.hard_muted,
         warming_up,
     }
 }
 
-// The existing core request takes standard padded Base64. Keep the WAV in-process.
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
@@ -317,6 +320,44 @@ async fn audio_worker<T: Send + 'static>(
         .await
         .map_err(|error| CoreError::Audio(format!("native audio worker failed: {error}")))?
         .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_continuous_conversation(
+    app: AppHandle,
+    options: AsrOptions,
+) -> Result<MicStatusDto, ApiError> {
+    audio_worker(move || app.state::<AppState>().start_conversation(&app, options)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_continuous_conversation(app: AppHandle) -> Result<MicStatusDto, ApiError> {
+    audio_worker(move || app.state::<AppState>().stop_conversation(&app, "stopped")).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_hard_mute(app: AppHandle, muted: bool) -> Result<MicStatusDto, ApiError> {
+    audio_worker(move || app.state::<AppState>().change_mute(&app, Some(muted))).await
+}
+
+// WebView sends a monotonically increasing JS safe integer.
+#[derive(serde::Deserialize, specta::Type)]
+#[serde(transparent)]
+pub struct PlaybackId(#[specta(type = u32)] u64);
+
+#[tauri::command]
+#[specta::specta]
+pub fn notify_tts_playback_state(
+    state: State<'_, AppState>,
+    playback_id: PlaybackId,
+    playing: bool,
+) -> Result<(), ApiError> {
+    state
+        .playback_state(playback_id.0, playing)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

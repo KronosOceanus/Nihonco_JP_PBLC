@@ -7,7 +7,13 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::{window, AppState};
 
-const LABELS: [&str; 3] = ["按住说话", "显示／隐藏桌宠", "打开设置"];
+const LABELS: [&str; 5] = [
+    "按住说话",
+    "显示／隐藏桌宠",
+    "打开设置",
+    "切换连续对话",
+    "彻底闭麦／解除闭麦",
+];
 const HOVER_LABEL: &str = "悬停桌宠按住说话";
 pub const PET_PUSH_TO_TALK: &str = "pet-push-to-talk";
 
@@ -276,6 +282,8 @@ fn values(config: &ShortcutConfig) -> [&str; LABELS.len()] {
         &config.push_to_talk,
         &config.toggle_pet,
         &config.open_settings,
+        &config.toggle_continuous_chat,
+        &config.toggle_hard_mute,
     ]
 }
 
@@ -382,6 +390,11 @@ pub fn handle(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
     let Some(index) = index else { return };
     let result = match (index, pressed) {
         (1, true) => window::toggle_pet(app),
+        (3, true) => app.emit_to("pet", "pet-toggle-continuous", ()),
+        (4, true) => {
+            crate::runtime::conversation::toggle_mute(app);
+            Ok(())
+        }
         (2, true) => window::show_settings(app),
         _ => Ok(()),
     };
@@ -417,6 +430,11 @@ mod tests {
     #[test]
     fn validates_defaults_aliases_duplicates_and_invalid_keys() {
         let mut config = ShortcutConfig::default();
+        let defaults = parse(&config).unwrap();
+        assert!(defaults[..3].iter().all(Option::is_some));
+        assert_eq!(defaults[3..], [None, None]);
+        config.toggle_continuous_chat = "F9".into();
+        config.toggle_hard_mute = "F10".into();
         assert!(parse(&config).unwrap().iter().all(Option::is_some));
         config.toggle_pet = "alt + Comma".into();
         assert!(parse(&config).unwrap_err().to_string().contains("重复"));

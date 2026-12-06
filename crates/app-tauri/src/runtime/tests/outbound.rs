@@ -186,6 +186,8 @@ fn recording_route_requests() {
                             duration_ms: 20,
                         },
                         NativeMicStatus {
+                            hard_muted: false,
+                            continuous_active: false,
                             device_name: None,
                             is_bluetooth: false,
                             effective_mode: MicKeepAliveMode::AlwaysOn,

@@ -23,6 +23,17 @@ pub trait TtsEngine: Send + Sync {
     fn unload_idle(&self) -> CoreResult<()>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AsrInputEvidence {
+    /// Run the engine's normal offline segmentation for a push-to-talk clip.
+    #[default]
+    RawPtt,
+    /// Upstream VAD supplied the boundaries and measured speech duration.
+    Endpointed {
+        speech_ms: u32,
+    },
+}
+
 /// Automatic Speech Recognition engine contract.
 ///
 /// Implemented by Track B (`whisper.cpp` dynamic backend FFI: Vulkan / CUDA / CPU)
@@ -30,6 +41,15 @@ pub trait TtsEngine: Send + Sync {
 pub trait AsrEngine: Send + Sync {
     /// Reports the exact active backend & physical device name (never silently fall back to CPU).
     fn active_backend(&self) -> AsrBackendInfo;
+
+    fn transcribe_segment(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        _evidence: AsrInputEvidence,
+    ) -> CoreResult<AsrResult> {
+        self.transcribe(pcm_16k, opts)
+    }
     /// Transcribe 16kHz mono float32 PCM samples in `[-1.0, 1.0]`.
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult>;
 }

@@ -59,6 +59,14 @@ export function PetPage() {
     sceneBusy, studyMode, study, modeLocked, canStartTurn,
   } = state;
 
+  useEffect(() => {
+    const stopPlayback = (event: KeyboardEvent) => {
+      if (event.key === "Escape") session.current?.player.stop();
+    };
+    window.addEventListener("keydown", stopPlayback);
+    return () => window.removeEventListener("keydown", stopPlayback);
+  }, [session]);
+
   const { observeGeneration, admitOperation, clearHistory } = turns;
   const { replayCurrentBubble, speakWord, attachStartupVoice } = voice;
   const { changeScene, submitText, peekScreen, chooseMode } = chat;
@@ -92,7 +100,7 @@ export function PetPage() {
     const runtime: Session = {
       alive: true,
       avatar: fallback,
-      player: new AvatarAudioPlayer(),
+      player: new AvatarAudioPlayer(voice.notifyPlayback),
       startupGreeting: {},
       config: null,
       offsetY: 0,
@@ -359,6 +367,10 @@ export function PetPage() {
         : asrElapsedMs === undefined
           ? (isLocalWhisper && !whisperWarmed.current ? "加载识别模型…" : "转写中…")
           : `${(asrElapsedMs / 1000).toFixed(2)}s · 思考中…`;
+  const { continuous, hardMuted, phase } = state;
+  const activePhase = stage === "playing" || audioPlaying || phase === "playing" ? "播报中" :
+    stage === "processing" || phase === "thinking" ? "思考中" : phase === "speaking" ? "说话中" : "聆听中";
+  const lockHint = continuous ? "连续对话中，请先结束对话" : undefined;
   const scene = scenes.find(({ id }) => id === activeScene);
   const canSubmit = canStartTurn && !!input.trim();
   const grammarActive = mode === "explain" || config?.companionMode === "studyOnly";
@@ -406,7 +418,7 @@ export function PetPage() {
         fallbackWidth: 50,
         learning: true,
         node: <button key="vocab" ref={bindRef("vocab")} type="button" className="pet-learning" data-pet-control
-          disabled={modeLocked} aria-pressed={mode === "vocab"}
+          title={lockHint} disabled={continuous || modeLocked} aria-pressed={mode === "vocab"}
           onClick={() => chooseMode(mode === "vocab" ? "chat" : "vocab")}>单词</button>,
       });
     }
@@ -416,7 +428,7 @@ export function PetPage() {
         fallbackWidth: 50,
         learning: true,
         node: <button key="pattern" ref={bindRef("pattern")} type="button" className="pet-learning" data-pet-control
-          disabled={modeLocked} aria-pressed={mode === "pattern"}
+          title={lockHint} disabled={continuous || modeLocked} aria-pressed={mode === "pattern"}
           onClick={() => chooseMode(mode === "pattern" ? "chat" : "pattern")}>句型</button>,
       });
     }
@@ -424,8 +436,8 @@ export function PetPage() {
       auxItems.push({
         id: "screenPeek",
         fallbackWidth: 50,
-        node: <button key="screenPeek" ref={bindRef("screenPeek")} type="button" data-pet-control title="看一眼屏幕"
-          disabled={!canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>,
+        node: <button key="screenPeek" ref={bindRef("screenPeek")} type="button" data-pet-control title={lockHint ?? "看一眼屏幕"}
+          disabled={continuous || !canStartTurn || stage !== "idle"} onClick={() => void peekScreen(false)}>看屏</button>,
       });
     }
     if (menu.showTextInputButton) {
@@ -453,12 +465,19 @@ export function PetPage() {
 
   const recordControls = (
     <div key="record" className="pet-toolbar-main">
+      <button type="button" data-pet-control className="pet-mute" aria-pressed={hardMuted}
+        title={hardMuted ? "已彻底闭麦（麦克风已断开）" : "彻底闭麦"} onClick={() => void recording.toggleMute()}>
+        {hardMuted ? "⊘ 闭麦" : "闭麦"}
+      </button>
+      {audioPlaying && <button type="button" data-pet-control onClick={() => session.current?.player.stop()}>停播</button>}
+      {continuous ? <button type="button" data-pet-control className="pet-record" data-recording="true"
+        onClick={() => void recording.toggleContinuous()}>结束对话 · {activePhase}</button> : <>
           <button
             type="button"
             className="pet-record"
             data-pet-control
             data-recording={!studyMode && (stage === "starting" || stage === "recording")}
-            disabled={!!studyMode || !ready || micWarmingUp || clearing || sceneBusy || stage === "processing"}
+          disabled={hardMuted || !!studyMode || !ready || micWarmingUp || clearing || sceneBusy || stage === "processing"}
             aria-label={studyMode ? "语音输入" : recordLabel}
             title={studyMode
               ? "练习模式下请使用上方卡片内的语音按钮"
@@ -477,6 +496,8 @@ export function PetPage() {
           >
             {studyMode ? "语音输入" : recordLabel}
           </button>
+        <button type="button" data-pet-control disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
+          onClick={() => void recording.toggleContinuous()}>连续对话</button></>}
           {!studyMode && (stage === "starting" || stage === "recording") && (
             <button type="button" data-pet-control aria-label="取消语音输入"
               onClick={() => void finishRecording("cancel")}>取消</button>
@@ -571,6 +592,7 @@ export function PetPage() {
             <>
               <DailyStudyCard
                 study={study}
+                hardMuted={hardMuted}
                 blocked={!canStartTurn}
                 speaking={stage === "playing" || audioPlaying || touchTtsBusy}
                 furigana={furigana}

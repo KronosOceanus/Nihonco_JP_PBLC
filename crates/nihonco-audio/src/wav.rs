@@ -164,47 +164,96 @@ pub fn peak_normalize(samples: &mut [f32], target_peak: f32) {
 
 /// High-quality windowed-sinc (Lanczos-3) resampler for converting TTS/mic audio to 16kHz ASR input.
 pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if samples.is_empty() || from_rate == 0 || to_rate == 0 {
-        return Vec::new();
-    }
-    if from_rate == to_rate {
-        return samples.to_vec();
-    }
+    let mut converter = StreamingResampler::new(from_rate, to_rate);
+    let mut output = Vec::new();
+    converter.process(samples, &mut output);
+    converter.finish(&mut output);
+    output
+}
 
-    let ratio = to_rate as f64 / from_rate as f64;
-    let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
+/// Lanczos-3 interpolation anchored to the absolute output index. Delay each
+/// output until its right-hand taps arrive, extending the edge only at EOF.
+pub struct StreamingResampler {
+    from: u32,
+    to: u32,
+    base: u64,
+    next: u64,
+    history: Vec<f32>,
+}
 
-    // Anti-aliasing low-pass cutoff when downsampling
-    let filter_scale = ratio.min(1.0);
-    let a = 3.0_f64; // Lanczos-3 lobe radius
-    let support = a / filter_scale;
-
-    for i in 0..out_len {
-        let src_pos = (i as f64 + 0.5) / ratio - 0.5;
-        let left = (src_pos - support).floor() as isize;
-        let right = (src_pos + support).ceil() as isize;
-
-        let mut acc = 0.0_f64;
-        let mut weight_sum = 0.0_f64;
-
-        for j in left..=right {
-            let idx = j.clamp(0, samples.len() as isize - 1) as usize;
-            let dx = (src_pos - j as f64) * filter_scale;
-            let w = lanczos_kernel(dx, a);
-            acc += samples[idx] as f64 * w;
-            weight_sum += w;
+impl StreamingResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        Self {
+            from: from_rate,
+            to: to_rate,
+            base: 0,
+            next: 0,
+            history: Vec::new(),
         }
-
-        let val = if weight_sum.abs() > 1e-12 {
-            (acc / weight_sum) as f32
-        } else {
-            0.0
-        };
-        out.push(val.clamp(-1.0, 1.0));
     }
 
-    out
+    pub fn reset(&mut self) {
+        self.base = 0;
+        self.next = 0;
+        self.history.clear();
+    }
+
+    pub fn process(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        if self.from == 0 || self.to == 0 {
+            return;
+        }
+        if self.from == self.to {
+            output.extend_from_slice(input);
+            return;
+        }
+        self.history.extend_from_slice(input);
+        self.emit(output, false);
+    }
+
+    pub fn finish(&mut self, output: &mut Vec<f32>) {
+        if !self.history.is_empty() {
+            self.emit(output, true);
+        }
+        self.reset();
+    }
+
+    fn emit(&mut self, output: &mut Vec<f32>, finish: bool) {
+        let end = self.base + self.history.len() as u64;
+        if end == 0 {
+            return;
+        }
+        let ratio = self.to as f64 / self.from as f64;
+        let scale = ratio.min(1.0);
+        let support = 3.0 / scale;
+        let count = (end as f64 * ratio).round().max(1.0) as u64;
+        while self.next < count {
+            let pos = (self.next as f64 + 0.5) / ratio - 0.5;
+            let right = (pos + support).ceil() as i64;
+            if !finish && right >= end as i64 {
+                break;
+            }
+            let mut acc = 0.0;
+            let mut weights = 0.0;
+            for j in (pos - support).floor() as i64..=right {
+                let idx = j.clamp(0, end as i64 - 1) as u64 - self.base;
+                let w = lanczos_kernel((pos - j as f64) * scale, 3.0);
+                acc += self.history[idx as usize] as f64 * w;
+                weights += w;
+            }
+            output.push(if weights.abs() > 1e-12 {
+                ((acc / weights) as f32).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            });
+            self.next += 1;
+        }
+        let keep = (((self.next as f64 + 0.5) / ratio - 0.5 - support)
+            .floor()
+            .max(0.0) as u64)
+            .min(end);
+        self.history.drain(..(keep - self.base) as usize);
+        self.base = keep;
+    }
 }
 
 #[inline]
@@ -292,6 +341,24 @@ pub fn postprocess_tts_wav(wav_bytes: &[u8]) -> CoreResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_resampling_matches_whole_sine() {
+        for rate in [16_000, 44_100, 48_000] {
+            let input: Vec<_> = (0..rate)
+                .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin())
+                .collect();
+            let reference = resample_mono(&input, rate, 16_000);
+            let mut converter = StreamingResampler::new(rate, 16_000);
+            let mut out = Vec::new();
+            for chunk in input.chunks(127) {
+                converter.process(chunk, &mut out);
+            }
+            converter.finish(&mut out);
+            assert_eq!(out.len(), 16_000);
+            assert_eq!(out, reference);
+        }
+    }
 
     #[test]
     fn roundtrip_encode_decode_normalize_fade() {

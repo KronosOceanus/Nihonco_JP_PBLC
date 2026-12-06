@@ -10,7 +10,8 @@ import { reportUnavailableVoice } from "./usePetVoice";
 
 const HOLD_MS = 240;
 const MIC_START_TIMEOUT_MS = 12_000;
-const TRANSCRIBE_TIMEOUT_MS = 45_000;
+export const transcribeTimeout = (provider: string, warmed: boolean) =>
+  provider === "localWhisper" && !warmed ? 90_000 : 45_000;
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const id = window.setTimeout(() => reject(new Error(message)), ms);
@@ -29,10 +30,100 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     canRecordStudy,
   } = state;
 
+  const { capture, setHardMuted, setContinuous, setPhase } = state;
+  const transitions = useRef(false);
+  const minimumGeneration = useRef(0);
+  const handlers = useRef({ toggleContinuous, acceptUtterance, applyMute, endContinuous });
+  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, applyMute, endContinuous }; });
+  type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
+
+  function endContinuous() {
+    capture.current.continuous = false;
+    setContinuous(false);
+    const runtime = session.current;
+    if (runtime?.turn?.continuous) {
+      runtime.player.stop();
+      turns.endTurn(runtime);
+    }
+  }
+
+  function applyMute(muted: boolean) {
+    capture.current.muted = muted;
+    setHardMuted(muted);
+    if (!muted) return;
+    endContinuous();
+    const runtime = session.current;
+    if (runtime?.pendingRecord) runtime.pendingRecord.end = "cancel";
+    if (runtime?.turn?.micStart) {
+      runtime.turn.requestedEnd = "cancel";
+      runtime.turn.studyResolve?.(null);
+      turns.endTurn(runtime);
+    }
+    shortcutTurn.current = null;
+    recordGesture.current = null;
+  }
+
+  async function toggleMute() {
+    const next = !capture.current.muted;
+    if (next) applyMute(true);
+    try { applyMute((await commands.setHardMute(next)).hardMuted); }
+    catch (e) {
+      setError(errorMessage(e));
+      await commands.getMicStatus().then(status => applyMute(status.hardMuted)).catch(console.error);
+    }
+  }
+
+  async function toggleContinuous() {
+    if (transitions.current) return;
+    const runtime = session.current;
+    transitions.current = true;
+    try {
+      if (capture.current.continuous) {
+        endContinuous();
+        await commands.stopContinuousConversation();
+        return;
+      }
+      if (!ready || micWarmingUp || capture.current.muted || studyMode || sceneBusy || state.peeking ||
+        state.autoPeekInFlightRef.current || !runtime?.config || runtime.turn || runtime.pendingRecord || runtime.clearing) return;
+      if (!runtime.config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
+      minimumGeneration.current = capture.current.generation + 1;
+      capture.current.continuous = true;
+      setContinuous(true);
+      setPhase("listening");
+      await runtime.player.unlock();
+      if (!capture.current.continuous || capture.current.muted || !runtime.alive) return;
+      await commands.startContinuousConversation({ language: runtime.config.asr.language, translate: false, studyMode: "none" });
+    } catch (e) { endContinuous(); setError(errorMessage(e)); }
+    finally { transitions.current = false; }
+  }
+
+  function acceptUtterance(event: Utterance) {
+    const runtime = session.current;
+    if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current || event.sessionGen !== capture.current.generation ||
+      !runtime?.alive || runtime.clearing || runtime.turn || runtime.player.playing || state.touchBusyRef.current || studyMode || !event.text.trim()) return;
+    const turn: Turn = { stage: "processing", mode, requestedEnd: null, continuous: true };
+    turns.beginTurn(runtime, turn, event.text);
+    setAsrElapsedMs(event.asrElapsedMs);
+    void turns.completeTurn(runtime, turn, () => respond(runtime, turn, event.text, event.durationMs));
+  }
+
   const { setTurnStage, beginTurn, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
   useEffect(() => {
     let active = true;
     const unlisteners = [
+      listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
+      listen<boolean>("mic-hard-mute-changed", ({ payload }) => { if (active) handlers.current.applyMute(payload); }),
+      listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),
+      listen<Utterance>("continuous-utterance-ready", ({ payload }) => { if (active) handlers.current.acceptUtterance(payload); }),
+      listen<{ active: boolean; phase: string; sessionGen: number; reason: string }>("continuous-conversation-state", ({ payload }) => {
+        if (!active || payload.sessionGen < minimumGeneration.current || payload.sessionGen < capture.current.generation) return;
+        capture.current.generation = payload.sessionGen;
+        if (!payload.active) {
+          handlers.current.endContinuous();
+          if (payload.reason === "idleTimeout") state.setVoiceNotice("已因闲置结束连续对话");
+          else if (payload.reason && !["hardMute", "stopped"].includes(payload.reason)) setError(payload.reason);
+        } else if (capture.current.continuous) setPhase(payload.phase);
+      }),
       listen("mic-warmup-ready", () => {
         if (active) setMicWarmingUp(false);
       }),
@@ -47,7 +138,9 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       }),
     ];
     // Query current warmup status so mounting after startup never misses mic-warmup-ready.
-    void commands.getMicStatus().then((status) => {
+    void Promise.all(unlisteners).then(() => commands.getMicStatus()).then((status) => {
+      if (active) handlers.current.applyMute(status.hardMuted);
+      if (active && status.continuousActive && !capture.current.continuous) void commands.stopContinuousConversation().catch(console.error);
       if (active) setMicWarmingUp(!!status.warmingUp);
     }).catch(() => {
       if (active) setMicWarmingUp(false);
@@ -57,6 +150,10 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     }, 8000);
     return () => {
       active = false;
+      if (capture.current.continuous) {
+        capture.current.continuous = false;
+        void commands.stopContinuousConversation().catch(console.error);
+      }
       window.clearTimeout(fallbackTimer);
       for (const listener of unlisteners) void listener.then((stop) => stop(), () => undefined);
     };
@@ -68,7 +165,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     reject: (error: unknown) => void;
   }): Promise<void> {
     const runtime = session.current;
-    if (!runtime?.config || micWarmingUp || runtime.clearing || runtime.pendingRecord || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
+    if (capture.current.muted || capture.current.continuous || !runtime?.config || micWarmingUp || runtime.clearing || runtime.pendingRecord || sceneBusy || (runtime.turn && runtime.turn.stage !== "playing")) {
       studyCapture?.resolve(null);
       return;
     }
@@ -181,16 +278,19 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       }
       const studyModeOption: AsrStudyMode = turn.studyVoiceMode === "jpKana" ? "jpKana" : "none";
       const language = turn.studyVoiceMode ? "ja" : config.asr.language;
+      const timeout = transcribeTimeout(config.asr.providerMode, whisperWarmed.current);
+      if (timeout === 90_000) state.setVoiceNotice("首次启用本地显卡识别正在编译加速组件，仅首次出现，后续约 0.2 秒…");
       const recording = await withTimeout(
         micCommands.run(() => commands.stopMicAndTranscribe({
           language,
           translate: false,
           studyMode: studyModeOption,
         })),
-        TRANSCRIBE_TIMEOUT_MS,
+        timeout,
         "语音转写超时，请稍后重试或检查语音识别设置",
       );
       if (!isCurrent(runtime, turn)) return;
+      state.setVoiceNotice("");
       const { asr } = recording;
       if (asr.backend.kind === "mock") await reportUnavailableVoice("whisperModel");
       whisperWarmed.current = true;
@@ -256,5 +356,5 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       void listener.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
-  return { startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
+  return { toggleMute, toggleContinuous, applyMute, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
 }

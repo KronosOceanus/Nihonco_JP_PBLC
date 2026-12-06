@@ -624,6 +624,12 @@ input, textarea, [contenteditable="true"] {
   font-weight: 400;
 }
 
+.pet button.pet-mute[aria-pressed="true"] {
+  color: white;
+  border-color: #8c223a;
+  background: #ac3049;
+}
+
 .pet button.pet-record {
   border-color: #244b4c;
   color: #fff9ef;

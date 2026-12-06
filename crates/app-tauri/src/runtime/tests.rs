@@ -51,6 +51,8 @@ pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppSt
     let cfg = AppConfig::default();
     let store = Arc::new(SqliteStudyStore::open(dir.join("nihonco.db")).unwrap());
     AppState {
+        app: None,
+        conversation: Default::default(),
         core: Arc::new(CoreService::new(
             cfg.clone(),
             Arc::new(MockTtsEngine),

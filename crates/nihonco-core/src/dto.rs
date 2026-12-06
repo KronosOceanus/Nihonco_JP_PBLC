@@ -88,6 +88,8 @@ pub struct AppConfig {
     pub asr: AsrConfig,
     #[serde(default)]
     pub mic: MicConfig,
+    #[serde(default)]
+    pub voice_session: VoiceSessionConfig,
     pub avatar: AvatarConfig,
     pub window: WindowConfig,
     #[serde(default)]
@@ -113,6 +115,7 @@ impl Default for AppConfig {
             tts: TtsConfig::default(),
             asr: AsrConfig::default(),
             mic: MicConfig::default(),
+            voice_session: VoiceSessionConfig::default(),
             avatar: AvatarConfig::default(),
             window: WindowConfig::default(),
             pet_ui: PetUiConfig::default(),
@@ -430,11 +433,43 @@ impl Default for MicConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum EndpointProfile {
+    #[default]
+    Steady,
+    Responsive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct VoiceSessionConfig {
+    pub endpoint_profile: EndpointProfile,
+    pub idle_exit_secs: u32,
+    pub echo_cooldown_ms: u32,
+}
+
+impl Default for VoiceSessionConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_profile: EndpointProfile::Steady,
+            idle_exit_secs: 90,
+            echo_cooldown_ms: 450,
+        }
+    }
+}
+
 /// Live status of the native OS microphone capture engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct MicStatusDto {
+    #[serde(default)]
+    pub hard_muted: bool,
+    #[serde(default)]
+    pub continuous_active: bool,
     pub device_name: Option<String>,
     pub is_bluetooth: bool,
     pub effective_mode: MicKeepAliveMode,
@@ -766,6 +801,10 @@ impl Default for PetUiConfig {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutConfig {
+    #[serde(default)]
+    pub toggle_continuous_chat: String,
+    #[serde(default)]
+    pub toggle_hard_mute: String,
     pub push_to_talk: String,
     pub toggle_pet: String,
     pub open_settings: String,
@@ -778,6 +817,8 @@ pub struct ShortcutConfig {
 impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
+            toggle_continuous_chat: String::new(),
+            toggle_hard_mute: String::new(),
             push_to_talk: "Alt+Space".to_string(),
             toggle_pet: "Alt+Shift+P".to_string(),
             open_settings: "Alt+,".to_string(),

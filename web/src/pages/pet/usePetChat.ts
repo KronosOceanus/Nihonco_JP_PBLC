@@ -37,10 +37,10 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   const { beginTurn, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
   const { playSpeech } = voice;
   useEffect(() => {
-    if (autoPeekInterval === undefined) return;
+    if (state.continuous || autoPeekInterval === undefined) return;
     const timer = window.setInterval(() => autoPeek.current(), autoPeekInterval * 60_000);
     return () => window.clearInterval(timer);
-  }, [autoPeekInterval]);
+  }, [autoPeekInterval, state.continuous]);
 
   useEffect(() => {
     let active = true;
@@ -304,6 +304,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   }
 
   async function peekScreen(auto: boolean) {
+    if (state.capture.current.continuous) return;
     const runtime = session.current;
     if (
       !runtime?.config ||
@@ -325,7 +326,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
 
     const admittedRevision = auto ? autoPeekGenerationRef.current : manualPeekRevision.current;
     const startedIn = await admitOperation(runtime);
-    if (admittedRevision !== (auto ? autoPeekGenerationRef.current : manualPeekRevision.current) ||
+    if (state.capture.current.continuous || admittedRevision !== (auto ? autoPeekGenerationRef.current : manualPeekRevision.current) ||
         startedIn !== runtime.generation.current || !runtime.alive || runtime.turn || runtime.clearing ||
         (auto && autoPeekInFlightRef.current)) return;
     // Automatic screen peek runs silently in the background without locking controls,
@@ -421,6 +422,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   }
 
   function chooseMode(next: AppMode) {
+    if (state.capture.current.continuous && (next === "vocab" || next === "pattern")) return;
     modeSelected.current = true;
     setError("");
     setScreenReply(undefined);

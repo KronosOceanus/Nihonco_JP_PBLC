@@ -2,6 +2,7 @@ mod assets;
 mod backup;
 mod live2d;
 mod voice;
+pub(crate) mod conversation;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ use nihonco_core::dto::{TtsConfig, TtsProviderMode, TtsRequest};
 use voice::tts_cache_key;
 
 pub struct AppState {
+    app: Option<tauri::AppHandle>,
+    pub(crate) conversation: Mutex<conversation::Conversation>,
     pub core: Arc<CoreService>,
     pub store: Arc<SqliteStudyStore>,
     pub mic: Arc<NativeMicRecorder>,
@@ -107,7 +110,7 @@ impl AppState {
                 Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
             }
         };
-        let asr: Arc<dyn AsrEngine> = match open_asr(&root, &user_data, &cfg.asr, &cfg.llm) {
+        let asr: Arc<dyn AsrEngine> = match open_asr(Some(app.handle()), &root, &user_data, &cfg.asr, &cfg.llm) {
             Ok(engine) => engine,
             Err(error) => {
                 warn_mock("ASR", &error);
@@ -145,6 +148,8 @@ impl AppState {
         core.set_lookup_cache(store.clone())?;
 
         Ok(Self {
+            app: Some(app.handle().clone()),
+            conversation: Default::default(),
             mic,
             recording: Arc::default(),
             mic_warming_up,
@@ -237,6 +242,10 @@ impl AppState {
                     // Persist the selection together with its voice settings for interrupted setup.
                     current.onboarding = next.onboarding;
                 }
+                Ok(())
+            }
+            Some("voiceSession") => {
+                current.voice_session = next.voice_session;
                 Ok(())
             }
             Some("onboarding") => {

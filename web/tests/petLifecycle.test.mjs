@@ -311,3 +311,112 @@ for (const study of [false, true]) {
     assert.deepEqual(chats, []);
   });
 }
+
+test('continuous capture excludes study, manual PTT and both screen peek paths', async t => {
+  const { recording, chat, state, mock, runtime } = fixture(t, { setMode: () => assert.fail('study mode entered') });
+  let opened = 0;
+  mock('startContinuousConversation', async () => { opened++; });
+  mock('stopContinuousConversation', async () => ({}));
+  mock('startMicRecording', () => assert.fail('PTT during continuous conversation'));
+  mock('captureAndPeekScreen', () => assert.fail('screen peek during continuous conversation'));
+  runtime.pendingRecord = {};
+  await recording.toggleContinuous();
+  assert.equal(opened, 0);
+  runtime.pendingRecord = undefined;
+  state.autoPeekInFlightRef.current = true;
+  await recording.toggleContinuous();
+  assert.equal(opened, 0);
+  state.autoPeekInFlightRef.current = false;
+  await recording.toggleContinuous();
+  assert.equal(opened, 1);
+  await recording.startRecording();
+  await chat.peekScreen(true);
+  await chat.peekScreen(false);
+  chat.chooseMode('vocab');
+  assert.equal(runtime.turn, null);
+  await recording.toggleContinuous();
+  assert.equal(state.capture.current.continuous, false);
+});
+
+test('learning mode blocks continuous entry and hard mute discards pending turns', async t => {
+  const { recording, runtime, state, mock } = fixture(t, { studyMode: 'vocab' });
+  mock('startContinuousConversation', () => assert.fail('continuous capture opened'));
+  await recording.toggleContinuous();
+  runtime.turn = { stage: 'recording', micStart: Promise.resolve() };
+  runtime.pendingRecord = {};
+  state.capture.current.continuous = true;
+  recording.applyMute(true);
+  assert.equal(runtime.pendingRecord.end, 'cancel');
+  assert.equal(runtime.turn, null);
+  assert.equal(state.capture.current.continuous, false);
+  await recording.startRecording();
+  recording.acceptUtterance({ sessionGen: 0, text: 'late', durationMs: 200, asrElapsedMs: 30 });
+  assert.equal(runtime.turn, null);
+});
+
+test('hard mute blocks fresh PTT and continuous sessions outside study mode', async t => {
+  const { recording, mock, state, runtime } = fixture(t);
+  mock('startMicRecording', () => assert.fail('mic opened'));
+  mock('startContinuousConversation', () => assert.fail('continuous opened'));
+  recording.applyMute(true);
+  assert.equal(state.capture.current.muted, true);
+  await recording.startRecording();
+  await recording.toggleContinuous();
+  assert.equal(runtime.turn, null);
+  assert.equal(state.capture.current.continuous, false);
+});
+
+test('Whisper cold first transcription gets 90 seconds', async () => {
+  const { transcribeTimeout } = await vite.ssrLoadModule('/src/pages/pet/usePetRecording.ts');
+  assert.equal(transcribeTimeout('localWhisper', false), 90000);
+  assert.equal(transcribeTimeout('localWhisper', true), 45000);
+  assert.equal(transcribeTimeout('cloudAi', false), 45000);
+});
+
+test('real playback pairs notifications on completion, interruption and source error', async () => {
+  const { AvatarAudioPlayer } = await vite.ssrLoadModule('/src/avatar/audio_player.ts');
+  const previous = new Map(['AudioContext', 'requestAnimationFrame', 'cancelAnimationFrame'].map(k => [k, globalThis[k]]));
+  try {
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => { };
+    for (const outcome of ['finish', 'stop', 'error']) {
+      const started = Promise.withResolvers(), notices = [];
+      let source;
+      globalThis.AudioContext = class {
+        state = 'running'; currentTime = 0;
+        createAnalyser() { return { connect() { }, getFloatTimeDomainData() { } }; }
+        async decodeAudioData() { return { numberOfChannels: 0, sampleRate: 16000, duration: .25, length: 4000 }; }
+        createBufferSource() { return source = { connect() { }, disconnect() { }, stop() { }, start() { started.resolve(); if (outcome === 'error') throw Error('source failed'); } }; }
+      };
+      const player = new AvatarAudioPlayer(async (id, on) => { notices.push([id, on]); });
+      const done = player.playWavBase64('AA==');
+      await started.promise;
+      if (outcome === 'stop') player.stop();
+      if (outcome === 'finish') source.onended();
+      if (outcome === 'error') await assert.rejects(done, /source failed/); else await done;
+      assert.equal(notices.length, 2);
+      assert.deepEqual(notices, [[notices[0][0], true], [notices[0][0], false]]);
+    }
+  } finally { for (const [key, value] of previous) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value; } }
+});
+
+test('only the active continuous generation starts one reply while listening', async t => {
+  const { recording, state, mock, runtime } = fixture(t);
+  state.capture.current.continuous = true;
+  state.capture.current.generation = 7;
+  const calls = [];
+  const reply = Promise.withResolvers();
+  mock('runChatTurn', async request => { calls.push(request); return reply.promise; });
+  const event = {sessionGen:7,text:'こんにちは',durationMs:830,asrElapsedMs:12};
+  recording.acceptUtterance({...event,sessionGen:6});
+  recording.acceptUtterance({...event,text:' '});
+  assert.equal(calls.length,0);
+  recording.acceptUtterance(event);
+  recording.acceptUtterance(event);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].audioDurationMs,830);
+  recording.applyMute(true);
+  reply.resolve({ speechText:'stale' });
+  await flush();
+  assert.equal(runtime.turn,null);
+});

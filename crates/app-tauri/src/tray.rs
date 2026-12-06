@@ -75,10 +75,15 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let settings = MenuItem::with_id(app, OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&toggle, &settings, &separator, &quit])?;
+    let mute = MenuItem::with_id(app, "hard-mute", "彻底闭麦／解除闭麦", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&toggle, &mute, &settings, &separator, &quit])?;
 
     app.on_menu_event(|app, event| {
         let result = match event.id().as_ref() {
+            "hard-mute" => {
+                crate::runtime::conversation::toggle_mute(app);
+                Ok(())
+            }
             TOGGLE_PET => window::toggle_pet(app),
             HIDE_PET => window::hide_pet(app),
             OPEN_SETTINGS => window::show_settings(app),

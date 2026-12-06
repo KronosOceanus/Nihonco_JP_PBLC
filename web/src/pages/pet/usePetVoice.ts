@@ -100,6 +100,10 @@ function playGreetingIfReady(runtime: Session) {
   return runtime.player.playWavBase64(wav);
 }
 
+const notifyPlayback = async (id: number, playing: boolean) => {
+  await commands.notifyTtsPlaybackState(id, playing);
+};
+
 export function usePetVoice(state: PetState, turns: PetTurns) {
   const {
     session, touchBusyRef, touchVoiceRevision, lastBubbleAudioRef, speakLockRef,
@@ -430,7 +434,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     }
   }
 
-  return { applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, attachStartupVoice };
+  return { notifyPlayback, applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, attachStartupVoice };
 }
 
 export type PetVoice = ReturnType<typeof usePetVoice>;

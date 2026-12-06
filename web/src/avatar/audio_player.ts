@@ -1,6 +1,10 @@
 import type { RubySpan } from "../bindings";
 
+let nextPlaybackId = Date.now() * 1000;
+
 interface Playback {
+  id?: number;
+  announced?: Promise<void>;
   sources: Set<AudioBufferSourceNode>;
   nextStart: number;
   stopped: Promise<void>;
@@ -68,6 +72,7 @@ function startOffset(buffer: AudioBuffer): number {
 }
 
 export class AvatarAudioPlayer {
+  constructor(private readonly notifyPlayback?: (id: number, playing: boolean) => Promise<void>) { }
   private context: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private playback: Playback | null = null;
@@ -139,6 +144,9 @@ export class AvatarAudioPlayer {
       return await Promise.race([this.schedule(playback, sentences, synthesize), stopped.then(() => false)]);
     } finally {
       if (this.playback === playback) this.stop();
+      if (playback.id !== undefined) {
+        try { await playback.announced; } finally { await this.notifyPlayback?.(playback.id, false); }
+      }
     }
   }
 
@@ -161,6 +169,12 @@ export class AvatarAudioPlayer {
       const buffer = await context.decodeAudioData(bytes.buffer);
       if (this.playback !== playback) return false;
 
+      if (index === 0 && this.notifyPlayback) {
+        playback.id = ++nextPlaybackId;
+        playback.announced = this.notifyPlayback(playback.id, true);
+        await playback.announced;
+        if (this.playback !== playback) return false;
+      }
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(analyser);

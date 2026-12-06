@@ -5,12 +5,12 @@ use base64::Engine as _;
 
 use super::CoreService;
 use crate::dto::{
-    AsrIntonationHint, AsrResult, AsrStudyMode, AsrTranscribeRequest, RubySpan, SpeakerInfo, Token,
-    TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
+    AsrIntonationHint, AsrOptions, AsrResult, AsrStudyMode, AsrTranscribeRequest, RubySpan,
+    SpeakerInfo, Token, TtsRequest, TtsResolveRequest, TtsSynthesisResponse,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{lang_guard::looks_chinese, reading_assist};
-use crate::traits::{AsrEngine, Tokenizer, TtsEngine};
+use crate::traits::{AsrEngine, AsrInputEvidence, Tokenizer, TtsEngine};
 use crate::voice_director;
 
 pub(super) struct AsrRoute {
@@ -144,7 +144,22 @@ impl CoreService {
             .decode(req.wav_base64.trim())
             .map_err(|e| CoreError::InvalidInput(format!("invalid base64 audio: {e}")))?;
         let pcm_16k = decode_wav_or_pcm16_to_f32(&raw)?;
-        let mut effective_opts = req.options.clone();
+        self.transcribe_pcm_on_route(
+            &pcm_16k,
+            &req.options,
+            AsrInputEvidence::RawPtt,
+            recorded_version,
+        )
+    }
+
+    pub fn transcribe_pcm_on_route(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+        recorded_version: Option<u64>,
+    ) -> CoreResult<AsrResult> {
+        let mut effective_opts = opts.clone();
         match effective_opts.study_mode {
             AsrStudyMode::JpKana => {
                 effective_opts.language = "ja".to_string();
@@ -163,7 +178,9 @@ impl CoreService {
                     "识别服务已更改，本段录音已丢弃，请重新录音。".into(),
                 ));
             }
-            route.engine.transcribe(&pcm_16k, &effective_opts)?
+            route
+                .engine
+                .transcribe_segment(pcm_16k, &effective_opts, evidence)?
         };
 
         if effective_opts.study_mode == AsrStudyMode::JpKana {

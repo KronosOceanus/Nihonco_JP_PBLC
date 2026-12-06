@@ -7,7 +7,13 @@
 //!   multimodal REST endpoint `POST /api/v1/services/aigc/multimodal-generation/generation` with
 //!   Base64 WAV (`type: "input_audio"`, `X-DashScope-SSE: disable`) for `qwen-audio-3.0-asr-flash` etc.
 
-use std::io::Read;
+use std::cell::RefCell;
+use std::io::{Cursor, Read};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use std::time::{Duration, Instant};
 
 use nihonco_core::dto::{AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult, AsrSegment};
@@ -21,6 +27,61 @@ use url::Url;
 
 use crate::tts_cloud::extract_safe_error_detail;
 use crate::wav::encode_wav_pcm16;
+
+thread_local! {
+    static CAPTURE_PERMIT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub fn with_capture_permit<T>(
+    permit: Arc<AtomicBool>,
+    work: impl FnOnce() -> CoreResult<T>,
+) -> CoreResult<T> {
+    ensure_permitted(&permit)?;
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE_PERMIT.replace(self.0.take());
+        }
+    }
+    let _scope = Restore(CAPTURE_PERMIT.replace(Some(permit.clone())));
+    let result = work();
+    ensure_permitted(&permit)?;
+    result
+}
+
+fn ensure_permitted(permit: &AtomicBool) -> CoreResult<()> {
+    if permit.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidInput("录音已取消".into()))
+    }
+}
+
+struct CaptureBody {
+    permit: Arc<AtomicBool>,
+    bytes: Cursor<Vec<u8>>,
+}
+impl Read for CaptureBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        ensure_permitted(&self.permit).map_err(std::io::Error::other)?;
+        self.bytes.read(buf)
+    }
+}
+
+fn upload_body(bytes: Vec<u8>) -> CoreResult<reqwest::blocking::Body> {
+    let Some(permit) = CAPTURE_PERMIT.with_borrow(Clone::clone) else {
+        return Ok(bytes.into());
+    };
+    ensure_permitted(&permit)?;
+    let len = bytes.len() as u64;
+    Ok(reqwest::blocking::Body::sized(
+        CaptureBody {
+            permit,
+            bytes: Cursor::new(bytes),
+        },
+        len,
+    ))
+}
 
 const DEFAULT_CLOUD_ASR_MODEL: &str = "gpt-4o-mini-transcribe";
 const DEFAULT_DASHSCOPE_ASR_MODEL: &str = "qwen-audio-3.0-asr-flash";
@@ -187,7 +248,7 @@ impl CloudAiAsrEngine {
             .bearer_auth(&self.api_key)
             .header("Content-Type", "application/json")
             .header("X-DashScope-SSE", "disable")
-            .body(body)
+            .body(upload_body(body)?)
             .send()
             .map_err(|e| CoreError::Asr(sanitize_network_error(&e)))?;
 
@@ -274,7 +335,7 @@ impl AsrEngine for CloudAiAsrEngine {
                 .post(self.transcriptions_url())
                 .bearer_auth(&self.api_key)
                 .header("Content-Type", content_type)
-                .body(body)
+                .body(upload_body(body)?)
                 .send()
                 .map_err(|e| CoreError::Asr(sanitize_network_error(&e)))?;
 
@@ -414,6 +475,27 @@ fn format_http_status_error(status: StatusCode, detail: Option<&str>, is_aliyun:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hard_mute_revokes_queued_uploads_body_reads_and_late_results() {
+        let permit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut body = super::CaptureBody {
+            permit: permit.clone(),
+            bytes: std::io::Cursor::new(vec![1; 128]),
+        };
+        let late = super::with_capture_permit(permit.clone(), || {
+            permit.store(false, std::sync::atomic::Ordering::Release);
+            assert!(super::upload_body(vec![1; 32]).is_err());
+            assert!(std::io::Read::read(&mut body, &mut [0; 8]).is_err());
+            Ok("late")
+        });
+        assert!(late.is_err());
+        assert!(
+            super::with_capture_permit(permit, || -> nihonco_core::CoreResult<()> {
+                panic!("queued ASR ran")
+            })
+            .is_err()
+        );
+    }
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};

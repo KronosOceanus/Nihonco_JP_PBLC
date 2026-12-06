@@ -57,6 +57,10 @@ export const commands = {
 	resolveTtsRequest: (req: TtsResolveRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsRequest_Serialize>("resolve_tts_request", { req }, options),
 	preloadTts: (speakerId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("preload_tts", { speakerId }, options),
 	synthesizeTts: (req: TtsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<TtsSynthesisResponse>("synthesize_tts", { req }, options),
+	startContinuousConversation: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_continuous_conversation", { options }, _options),
+	stopContinuousConversation: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("stop_continuous_conversation", undefined, options),
+	setHardMute: (muted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("set_hard_mute", { muted }, options),
+	notifyTtsPlaybackState: (playbackId: PlaybackId, playing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("notify_tts_playback_state", { playbackId, playing }, options),
 	getMicStatus: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("get_mic_status", undefined, options),
 	startMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_mic_recording", undefined, options),
 	stopMicAndTranscribe: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options }, _options),
@@ -189,6 +193,7 @@ export type AppConfig_Deserialize = {
 	tts: TtsConfig_Deserialize,
 	asr: AsrConfig_Deserialize,
 	mic?: MicConfig,
+	voiceSession?: VoiceSessionConfig_Deserialize,
 	avatar: AvatarConfig_Deserialize,
 	window: WindowConfig_Deserialize,
 	petUi?: PetUiConfig_Deserialize,
@@ -209,6 +214,7 @@ export type AppConfig_Serialize = {
 	tts: TtsConfig_Serialize,
 	asr: AsrConfig_Serialize,
 	mic: MicConfig,
+	voiceSession: VoiceSessionConfig_Serialize,
 	avatar: AvatarConfig_Serialize,
 	window: WindowConfig_Serialize,
 	petUi: PetUiConfig_Serialize,
@@ -691,6 +697,8 @@ export type DroppedImportReport_Serialize = {
 
 export type DroppedResourceKind = "live2dCore" | "live2dModel" | "whisperModel" | "voicevoxVvm" | "authoringFile" | "unknown";
 
+export type EndpointProfile = "steady" | "responsive";
+
 /**  Optional AI-assisted furigana and TTS reading/pausing accuracy mode. */
 export type JpReadingAssistMode = 
 /**  Local Lindera IPADIC dictionary only (zero extra LLM tokens/latency). */
@@ -886,6 +894,8 @@ export type MicStatusDto = MicStatusDto_Serialize | MicStatusDto_Deserialize;
 
 /**  Live status of the native OS microphone capture engine. */
 export type MicStatusDto_Deserialize = {
+	hardMuted?: boolean,
+	continuousActive?: boolean,
 	deviceName?: string | null,
 	isBluetooth: boolean,
 	effectiveMode: MicKeepAliveMode,
@@ -896,6 +906,8 @@ export type MicStatusDto_Deserialize = {
 
 /**  Live status of the native OS microphone capture engine. */
 export type MicStatusDto_Serialize = {
+	hardMuted: boolean,
+	continuousActive: boolean,
 	deviceName: string | null,
 	isBluetooth: boolean,
 	effectiveMode: MicKeepAliveMode,
@@ -1096,6 +1108,8 @@ export type PetUiConfig_Serialize = {
 	studyCardHeight: number | null,
 };
 
+export type PlaybackId = number;
+
 export type ProviderModelItem = ProviderModelItem_Serialize | ProviderModelItem_Deserialize;
 
 export type ProviderModelItem_Deserialize = {
@@ -1222,6 +1236,8 @@ export type ScreenVocabPick_Serialize = {
 export type ShortcutConfig = ShortcutConfig_Serialize | ShortcutConfig_Deserialize;
 
 export type ShortcutConfig_Deserialize = {
+	toggleContinuousChat?: string,
+	toggleHardMute?: string,
 	pushToTalk: string,
 	togglePet: string,
 	openSettings: string,
@@ -1230,6 +1246,8 @@ export type ShortcutConfig_Deserialize = {
 };
 
 export type ShortcutConfig_Serialize = {
+	toggleContinuousChat: string,
+	toggleHardMute: string,
 	pushToTalk: string,
 	togglePet: string,
 	openSettings: string,
@@ -1641,6 +1659,20 @@ export type VoiceSampleResponse = {
 };
 
 export type VoiceSampleStage = "connecting" | "downloading" | "ready" | "error";
+
+export type VoiceSessionConfig = VoiceSessionConfig_Serialize | VoiceSessionConfig_Deserialize;
+
+export type VoiceSessionConfig_Deserialize = {
+	endpointProfile?: EndpointProfile,
+	idleExitSecs?: number,
+	echoCooldownMs?: number,
+};
+
+export type VoiceSessionConfig_Serialize = {
+	endpointProfile: EndpointProfile,
+	idleExitSecs: number,
+	echoCooldownMs: number,
+};
 
 /**  Chinese label mapping for a VOICEVOX speaker style name. */
 export type VoiceStyleLabel = {

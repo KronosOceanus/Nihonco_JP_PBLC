@@ -9,7 +9,7 @@
 //! - Keeps 16 kHz mono PCM entirely in-process (zero Base64 WAV IPC round-trips) and exposes
 //!   real OS device names immediately without browser permission redaction.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -40,6 +40,8 @@ pub struct NativeMicStatus {
     pub effective_mode: MicKeepAliveMode,
     pub stream_open: bool,
     pub recording: bool,
+    pub continuous_active: bool,
+    pub hard_muted: bool,
 }
 
 /// Captured utterance ready to feed directly into `AsrEngine::transcribe`.
@@ -88,7 +90,99 @@ pub fn effective_keep_alive_mode(config: &MicConfig, device_name: Option<&str>) 
     }
 }
 
+/// Single producer (audio callback), single consumer (mic worker).
+struct SampleQueue {
+    slots: Box<[AtomicU32]>,
+    write: AtomicUsize,
+    read: AtomicUsize,
+    dropped_samples: AtomicU64,
+}
+
+impl SampleQueue {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two());
+        Self {
+            slots: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
+            write: 0.into(),
+            read: 0.into(),
+            dropped_samples: 0.into(),
+        }
+    }
+
+    fn push(&self, value: f32) {
+        let write = self.write.load(Ordering::Relaxed);
+        if write.wrapping_sub(self.read.load(Ordering::Acquire)) == self.slots.len() {
+            self.dropped_samples.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.slots[write & (self.slots.len() - 1)].store(value.to_bits(), Ordering::Relaxed);
+        self.write.store(write.wrapping_add(1), Ordering::Release);
+    }
+
+    fn drain(&self, out: &mut Vec<f32>) {
+        let read = self.read.load(Ordering::Relaxed);
+        let end = self.write.load(Ordering::Acquire);
+        out.clear();
+        for offset in 0..end.wrapping_sub(read) {
+            let bits = self.slots[read.wrapping_add(offset) & (self.slots.len() - 1)]
+                .load(Ordering::Relaxed);
+            out.push(f32::from_bits(bits));
+        }
+        self.read.store(end, Ordering::Release);
+    }
+}
+
+const HISTORY_LEN: usize = 32_000;
+
+pub struct SampleHistory {
+    samples: Vec<f32>,
+    latest: u64,
+    valid: usize,
+}
+
+impl Default for SampleHistory {
+    fn default() -> Self {
+        Self {
+            samples: vec![0.0; HISTORY_LEN],
+            latest: 0,
+            valid: 0,
+        }
+    }
+}
+
+impl SampleHistory {
+    fn append(&mut self, input: &[f32]) {
+        for &s in input {
+            self.samples[(self.latest % HISTORY_LEN as u64) as usize] = s;
+            self.latest += 1;
+        }
+        self.valid = (self.valid + input.len()).min(HISTORY_LEN);
+    }
+
+    pub fn read_range(&self, start_sample: u64, end_sample: u64) -> Vec<f32> {
+        (start_sample.max(self.latest - self.valid as u64)..end_sample.min(self.latest))
+            .map(|n| self.samples[(n % HISTORY_LEN as u64) as usize])
+            .collect()
+    }
+}
+
+pub struct ContinuousChunk {
+    pub frame_start_sample: u64,
+    pub samples: Vec<f32>,
+}
+
+pub struct ContinuousInput {
+    pub rx: mpsc::Receiver<ContinuousChunk>,
+    pub latest_captured_sample: Arc<AtomicU64>,
+}
+
 enum WorkerCmd {
+    Continuous(
+        mpsc::SyncSender<ContinuousChunk>,
+        Sender<CoreResult<NativeMicStatus>>,
+    ),
+    StopContinuous(Sender<NativeMicStatus>),
+    Mute(bool, Sender<NativeMicStatus>),
     Configure(MicConfig, Sender<NativeMicStatus>),
     Start(Sender<CoreResult<NativeMicStatus>>),
     Stop(Sender<CoreResult<(CapturedAudio, NativeMicStatus)>>),
@@ -103,6 +197,7 @@ enum WorkerCmd {
 /// creation and destruction happens strictly on a dedicated background worker thread.
 pub struct NativeMicRecorder {
     tx: Mutex<Option<Sender<WorkerCmd>>>,
+    latest: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -111,12 +206,15 @@ impl NativeMicRecorder {
     pub fn new(initial_config: MicConfig) -> Self {
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         let cfg = initial_config;
+        let latest = Arc::new(AtomicU64::new(0));
+        let clock = latest.clone();
         let handle = thread::Builder::new()
             .name("nihonco-native-mic".into())
-            .spawn(move || worker_loop(cfg, rx))
+            .spawn(move || worker_loop(cfg, rx, clock))
             .expect("spawn nihonco-native-mic worker thread");
         Self {
             tx: Mutex::new(Some(tx)),
+            latest,
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -167,6 +265,34 @@ impl NativeMicRecorder {
             .map_err(|_| CoreError::Audio("native mic worker exited unexpectedly".into()))
     }
 
+    pub fn start_continuous(&self) -> CoreResult<(NativeMicStatus, ContinuousInput)> {
+        let (frames, rx) = mpsc::sync_channel(160);
+        let (tx, reply) = mpsc::channel();
+        self.send(WorkerCmd::Continuous(frames, tx))?;
+        let status = reply
+            .recv()
+            .map_err(|e| CoreError::Audio(e.to_string()))??;
+        Ok((
+            status,
+            ContinuousInput {
+                rx,
+                latest_captured_sample: self.latest.clone(),
+            },
+        ))
+    }
+
+    pub fn stop_continuous(&self) -> CoreResult<NativeMicStatus> {
+        let (tx, reply) = mpsc::channel();
+        self.send(WorkerCmd::StopContinuous(tx))?;
+        reply.recv().map_err(|e| CoreError::Audio(e.to_string()))
+    }
+
+    pub fn set_hard_muted(&self, muted: bool) -> CoreResult<NativeMicStatus> {
+        let (tx, reply) = mpsc::channel();
+        self.send(WorkerCmd::Mute(muted, tx))?;
+        reply.recv().map_err(|e| CoreError::Audio(e.to_string()))
+    }
+
     fn send(&self, cmd: WorkerCmd) -> CoreResult<()> {
         let guard = self
             .tx
@@ -199,13 +325,20 @@ struct ActiveStream {
     _stream: cpal::Stream,
     device_name: String,
     sample_rate: u32,
-    channels: u16,
+    converter: wav::StreamingResampler,
     gate: Arc<AtomicBool>,
     broken: Arc<AtomicBool>,
-    buffer: Arc<Mutex<Vec<f32>>>,
+    buffer: Arc<SampleQueue>,
 }
 
 struct WorkerState {
+    hard_muted: bool,
+    continuous: Option<mpsc::SyncSender<ContinuousChunk>>,
+    recorded: Vec<f32>,
+    input_count: usize,
+    scratch: Vec<f32>,
+    history: SampleHistory,
+    latest: Arc<AtomicU64>,
     config: MicConfig,
     device_name: Option<String>,
     stream: Option<ActiveStream>,
@@ -214,8 +347,15 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn new(config: MicConfig) -> Self {
+    fn new(config: MicConfig, latest: Arc<AtomicU64>) -> Self {
         let mut state = Self {
+            hard_muted: false,
+            continuous: None,
+            recorded: Vec::new(),
+            input_count: 0,
+            scratch: Vec::new(),
+            history: SampleHistory::default(),
+            latest,
             config,
             device_name: None,
             stream: None,
@@ -241,6 +381,8 @@ impl WorkerState {
             effective_mode,
             stream_open: self.stream.is_some(),
             recording: self.recording,
+            continuous_active: self.continuous.is_some(),
+            hard_muted: self.hard_muted,
         }
     }
 
@@ -263,7 +405,7 @@ impl WorkerState {
 
         self.device_name = next_name;
 
-        if (broken || switched) && !self.recording {
+        if (broken || switched) && !self.recording && self.continuous.is_none() {
             self.close_stream();
         }
     }
@@ -299,19 +441,17 @@ impl WorkerState {
 
         let sample_rate = supported.sample_rate().0;
         let channels = supported.channels().max(1);
-        let max_mono_samples = sample_rate as usize * MAX_RECORDING_SECS;
 
         let gate = Arc::new(AtomicBool::new(false));
         let broken = Arc::new(AtomicBool::new(false));
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let buffer = Arc::new(SampleQueue::new(65_536));
 
         let gate_cb = Arc::clone(&gate);
         let buf_cb = Arc::clone(&buffer);
         let broken_cb = Arc::clone(&broken);
         let ch = channels as usize;
 
-        let err_fn = move |err: cpal::StreamError| {
-            tracing::warn!("native mic stream error: {err}");
+        let err_fn = move |_: cpal::StreamError| {
             broken_cb.store(true, Ordering::Release);
         };
 
@@ -323,7 +463,7 @@ impl WorkerState {
                     if !gate_cb.load(Ordering::Acquire) {
                         return;
                     }
-                    push_downmixed_f32(&buf_cb, data, ch, max_mono_samples);
+                    push_downmixed(&buf_cb, data, ch, |s| s);
                 },
                 err_fn,
                 None,
@@ -334,7 +474,7 @@ impl WorkerState {
                     if !gate_cb.load(Ordering::Acquire) {
                         return;
                     }
-                    push_downmixed_i16(&buf_cb, data, ch, max_mono_samples);
+                    push_downmixed(&buf_cb, data, ch, |s| s as f32 / 32768.0);
                 },
                 err_fn,
                 None,
@@ -345,7 +485,7 @@ impl WorkerState {
                     if !gate_cb.load(Ordering::Acquire) {
                         return;
                     }
-                    push_downmixed_u16(&buf_cb, data, ch, max_mono_samples);
+                    push_downmixed(&buf_cb, data, ch, |s| s as f32 / 32768.0 - 1.0);
                 },
                 err_fn,
                 None,
@@ -367,7 +507,7 @@ impl WorkerState {
             _stream: stream,
             device_name,
             sample_rate,
-            channels,
+            converter: wav::StreamingResampler::new(sample_rate, ASR_SAMPLE_RATE),
             gate,
             broken,
             buffer,
@@ -376,7 +516,7 @@ impl WorkerState {
     }
 
     fn reconcile_idle(&mut self) {
-        if self.recording {
+        if self.hard_muted || self.continuous.is_some() || self.recording {
             return;
         }
         let effective = effective_keep_alive_mode(&self.config, self.device_name.as_deref());
@@ -407,71 +547,117 @@ impl WorkerState {
         }
     }
 
-    fn start_recording(&mut self) -> CoreResult<NativeMicStatus> {
-        if self.recording {
+    fn begin(&mut self) -> CoreResult<()> {
+        if self.hard_muted {
+            return Err(CoreError::InvalidInput(
+                "当前处于彻底闭麦状态，请先解除闭麦".into(),
+            ));
+        }
+        if self.recording || self.continuous.is_some() {
             return Err(CoreError::InvalidInput("录音已在进行中".into()));
         }
-        self.idle_deadline = None;
         self.refresh_device_info();
         self.ensure_stream()?;
-
-        let stream = self
-            .stream
-            .as_ref()
-            .ok_or_else(|| CoreError::Audio("麦克风尚未就绪".into()))?;
-        if let Ok(mut buf) = stream.buffer.lock() {
-            buf.clear();
-        }
+        let stream = self.stream.as_mut().unwrap();
+        stream.buffer.drain(&mut self.scratch);
+        stream.converter.reset();
+        self.recorded.clear();
+        self.input_count = 0;
+        self.history.valid = 0;
+        self.idle_deadline = None;
         stream.gate.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn start_recording(&mut self) -> CoreResult<NativeMicStatus> {
+        self.begin()?;
         self.recording = true;
         Ok(self.status())
+    }
+
+    fn drain(&mut self) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        stream.buffer.drain(&mut self.scratch);
+        if self.recording {
+            let capacity = stream.sample_rate as usize * MAX_RECORDING_SECS;
+            self.scratch.truncate(capacity - self.input_count);
+            self.input_count += self.scratch.len();
+        }
+        let mut samples = Vec::new();
+        stream.converter.process(&self.scratch, &mut samples);
+        if self.recording { self.recorded.extend_from_slice(&samples); }
+        if samples.is_empty() {
+            return;
+        }
+        let frame_start_sample = self.history.latest;
+        self.history.append(&samples);
+        self.latest.store(self.history.latest, Ordering::Release);
+        if let Some(tx) = &self.continuous {
+            // Absolute indices let the consumer discard incomplete utterances after a gap.
+            let _ = tx.try_send(ContinuousChunk {
+                frame_start_sample,
+                samples,
+            });
+        }
     }
 
     fn stop_recording(&mut self) -> CoreResult<(CapturedAudio, NativeMicStatus)> {
         if !self.recording {
             return Err(CoreError::InvalidInput("当前未在录音".into()));
         }
-        self.recording = false;
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or_else(|| CoreError::Audio("麦克风流已断开".into()))?;
+        let rate = stream.sample_rate;
+        stream.gate.store(false, Ordering::Release);
+        self.drain();
+        let before_tail = self.recorded.len();
+        self.stream.as_mut().unwrap().converter.finish(&mut self.recorded);
+        self.history.append(&self.recorded[before_tail..]);
+        self.latest.store(self.history.latest,Ordering::Release);
+        let input_count = self.input_count;
+        let pcm = std::mem::take(&mut self.recorded);
+        let status = self.cancel_recording();
+        Ok((finalize_capture(pcm, input_count, rate)?, status))
+    }
 
-        let (mono, sample_rate, broken) = if let Some(stream) = &self.stream {
+    fn release(&mut self) {
+        if let Some(stream) = &self.stream {
             stream.gate.store(false, Ordering::Release);
-            let samples = stream
-                .buffer
-                .lock()
-                .map(|mut guard| std::mem::take(&mut *guard))
-                .unwrap_or_default();
-            let broken = stream.broken.load(Ordering::Acquire);
-            let _ = stream.channels;
-            (samples, stream.sample_rate, broken)
-        } else {
-            return Err(CoreError::Audio("麦克风流已断开".into()));
-        };
-
-        if broken {
-            self.close_stream();
-        } else {
-            self.after_capture_release();
+            if stream.broken.load(Ordering::Acquire) {
+                self.close_stream();
+                return;
+            }
         }
-
-        let status = self.status();
-        let captured = finalize_captured_mono(&mono, sample_rate)?;
-        Ok((captured, status))
+        self.after_capture_release();
     }
 
     fn cancel_recording(&mut self) -> NativeMicStatus {
         self.recording = false;
-        if let Some(stream) = &self.stream {
-            stream.gate.store(false, Ordering::Release);
-            if let Ok(mut buf) = stream.buffer.lock() {
-                buf.clear();
-            }
-            if stream.broken.load(Ordering::Acquire) {
-                self.close_stream();
-            } else {
-                self.after_capture_release();
-            }
+        self.recorded.clear();
+        self.input_count = 0;
+        if self.continuous.is_none() {
+            self.release();
         }
         self.status()
+    }
+
+    fn mute(&mut self, muted: bool) {
+        self.hard_muted = muted;
+        if muted {
+            self.close_stream();
+            self.continuous = None;
+            self.recording = false;
+            self.recorded.clear();
+            self.input_count = 0;
+            self.scratch.clear();
+            self.history.valid = 0;
+        } else {
+            self.reconcile_idle();
+        }
     }
 
     fn after_capture_release(&mut self) {
@@ -492,8 +678,8 @@ impl WorkerState {
     }
 
     fn next_wait_timeout(&self) -> Option<Duration> {
-        if self.recording {
-            return None;
+        if self.recording || self.continuous.is_some() {
+            return Some(Duration::from_millis(12));
         }
         match (self.idle_deadline, self.stream.is_some()) {
             (Some(deadline), true) => {
@@ -506,7 +692,7 @@ impl WorkerState {
     }
 
     fn on_idle_tick(&mut self) {
-        if self.recording {
+        if self.recording || self.continuous.is_some() {
             return;
         }
         if let Some(deadline) = self.idle_deadline {
@@ -523,9 +709,21 @@ impl WorkerState {
     }
 }
 
-fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>) {
-    let mut state = WorkerState::new(initial_config);
+fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest: Arc<AtomicU64>) {
+    let mut state = WorkerState::new(initial_config, latest);
     loop {
+        if state.recording || state.continuous.is_some() {
+            state.drain();
+            if state.continuous.is_some()
+                && state
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.broken.load(Ordering::Acquire))
+            {
+                state.continuous = None;
+                state.close_stream();
+            }
+        }
         let cmd = match state.next_wait_timeout() {
             Some(timeout) => match rx.recv_timeout(timeout) {
                 Ok(cmd) => cmd,
@@ -542,6 +740,23 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>) {
         };
 
         match cmd {
+            WorkerCmd::Continuous(tx, reply) => {
+                let status = state.begin().map(|()| {
+                    state.continuous = Some(tx);
+                    state.status()
+                });
+                let _ = reply.send(status);
+            }
+            WorkerCmd::StopContinuous(reply) => {
+                if state.continuous.take().is_some() {
+                    state.release();
+                }
+                let _ = reply.send(state.status());
+            }
+            WorkerCmd::Mute(muted, reply) => {
+                state.mute(muted);
+                let _ = reply.send(state.status());
+            }
             WorkerCmd::Configure(config, reply) => {
                 let mode_changed = state.config.mode != config.mode
                     || state.config.release_after_secs != config.release_after_secs;
@@ -577,66 +792,34 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>) {
     }
 }
 
-fn push_downmixed_f32(buf: &Arc<Mutex<Vec<f32>>>, data: &[f32], channels: usize, max_samples: usize) {
-    let Ok(mut guard) = buf.lock() else {
-        return;
-    };
-    if guard.len() >= max_samples {
-        return;
-    }
-    let ch = channels.max(1);
-    let remaining = max_samples - guard.len();
-    for frame in data.chunks_exact(ch).take(remaining) {
-        let sum: f32 = frame.iter().copied().sum();
-        guard.push((sum / ch as f32).clamp(-1.0, 1.0));
+fn push_downmixed<T: Copy>(
+    queue: &SampleQueue,
+    data: &[T],
+    channels: usize,
+    convert: impl Fn(T) -> f32,
+) {
+    for frame in data.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().map(&convert).sum();
+        queue.push((sum / channels as f32).clamp(-1.0, 1.0));
     }
 }
 
-fn push_downmixed_i16(buf: &Arc<Mutex<Vec<f32>>>, data: &[i16], channels: usize, max_samples: usize) {
-    let Ok(mut guard) = buf.lock() else {
-        return;
-    };
-    if guard.len() >= max_samples {
-        return;
-    }
-    let ch = channels.max(1);
-    let remaining = max_samples - guard.len();
-    for frame in data.chunks_exact(ch).take(remaining) {
-        let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-        guard.push((sum / ch as f32).clamp(-1.0, 1.0));
-    }
-}
-
-fn push_downmixed_u16(buf: &Arc<Mutex<Vec<f32>>>, data: &[u16], channels: usize, max_samples: usize) {
-    let Ok(mut guard) = buf.lock() else {
-        return;
-    };
-    if guard.len() >= max_samples {
-        return;
-    }
-    let ch = channels.max(1);
-    let remaining = max_samples - guard.len();
-    for frame in data.chunks_exact(ch).take(remaining) {
-        let sum: f32 = frame
-            .iter()
-            .map(|&s| (s as f32 / 32768.0) - 1.0)
-            .sum();
-        guard.push((sum / ch as f32).clamp(-1.0, 1.0));
-    }
-}
-
+#[cfg(test)]
 fn finalize_captured_mono(mono: &[f32], sample_rate: u32) -> CoreResult<CapturedAudio> {
-    if sample_rate == 0 || mono.is_empty() {
+    finalize_capture(wav::resample_mono(mono,sample_rate,ASR_SAMPLE_RATE),mono.len(),sample_rate)
+}
+
+fn finalize_capture(pcm_16k: Vec<f32>, input_count: usize, sample_rate: u32) -> CoreResult<CapturedAudio> {
+    if sample_rate == 0 || input_count == 0 {
         return Err(CoreError::InvalidInput("未采集到麦克风音频，请再试一次".into()));
     }
-    let raw_duration_ms = (mono.len() as u64 * 1000) / u64::from(sample_rate);
+    let raw_duration_ms = (input_count as u64 * 1000) / u64::from(sample_rate);
     if raw_duration_ms < u64::from(MIN_RECORDING_MS) {
         return Err(CoreError::InvalidInput(format!(
             "录音至少需要 {:.1} 秒，请再试一次",
             MIN_RECORDING_MS as f64 / 1000.0
         )));
     }
-    let pcm_16k = wav::resample_mono(mono, sample_rate, ASR_SAMPLE_RATE);
     let duration_ms = ((pcm_16k.len() as u64 * 1000) / u64::from(ASR_SAMPLE_RATE)).max(1) as u32;
     Ok(CapturedAudio {
         pcm_16k,
@@ -647,6 +830,86 @@ fn finalize_captured_mono(mono: &[f32], sample_rate: u32) -> CoreResult<Captured
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spsc_wrap_and_overflow_preserve_fifo() {
+        let q = SampleQueue::new(4);
+        let mut out = Vec::new();
+        for n in 0..6 {
+            q.push(n as f32);
+        }
+        q.drain(&mut out);
+        assert_eq!(out, [0., 1., 2., 3.]);
+        assert_eq!(q.dropped_samples.load(Ordering::Relaxed), 2);
+        q.push(9.0);
+        q.drain(&mut out);
+        assert_eq!(out, [9.0]);
+    }
+    #[test]
+    fn spsc_producer_and_consumer_wrap_without_reordering() {
+        let queue = Arc::new(SampleQueue::new(32));
+        let writer = queue.clone();
+        let producer = thread::spawn(move || {
+            for value in 0..10_000 {
+                // Wait for room in this test so every sample must be observed.
+                while writer.write.load(Ordering::Relaxed).wrapping_sub(writer.read.load(Ordering::Acquire)) == 32 {
+                    thread::yield_now();
+                }
+                writer.push(value as f32);
+            }
+        });
+        let mut expected = 0;
+        let mut batch = Vec::new();
+        while expected < 10_000 {
+            queue.drain(&mut batch);
+            for &sample in &batch {
+                assert_eq!(sample, expected as f32);
+                expected += 1;
+            }
+            thread::yield_now();
+        }
+        producer.join().unwrap();
+        assert_eq!(queue.dropped_samples.load(Ordering::Relaxed),0);
+    }
+
+    #[test]
+    fn two_second_history_clips_absolute_range() {
+        let mut h = SampleHistory::default();
+        h.append(&(0..33000).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(h.read_range(0, 33001).len(), 32000);
+        assert_eq!(h.read_range(999, 1002), [1000., 1001.]);
+        assert_eq!(h.read_range(31999, 32002), [31999., 32000., 32001.]);
+    }
+    #[test]
+    fn hard_mute_blocks_both_capture_paths_without_config_changes() {
+        let recorder = NativeMicRecorder::new(MicConfig {
+            mode: MicKeepAliveMode::OnDemand,
+            ..Default::default()
+        });
+        assert!(recorder.set_hard_muted(true).unwrap().hard_muted);
+        assert!(recorder.start_recording().is_err());
+        assert!(recorder.start_continuous().is_err());
+        assert!(!recorder.status().unwrap().stream_open);
+        assert!(!recorder.set_hard_muted(false).unwrap().hard_muted);
+    }
+    #[test]
+    fn hard_mute_releases_an_active_stream_and_freezes_the_watermark() {
+        if cpal::default_host().default_input_device().is_none() { return; }
+        let recorder = NativeMicRecorder::new(MicConfig { mode: MicKeepAliveMode::OnDemand, ..Default::default() });
+        recorder.start_recording().unwrap();
+        let status = recorder.set_hard_muted(true).unwrap();
+        assert!(!status.stream_open && !status.recording);
+        assert!(recorder.stop_recording().is_err());
+        recorder.set_hard_muted(false).unwrap();
+        let (_, input) = recorder.start_continuous().unwrap();
+        input.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let status = recorder.set_hard_muted(true).unwrap();
+        assert!(!status.stream_open && !status.continuous_active);
+        let end = input.latest_captured_sample.load(Ordering::Acquire);
+        while input.rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        assert_eq!(input.latest_captured_sample.load(Ordering::Acquire),end);
+        assert!(!recorder.set_hard_muted(false).unwrap().stream_open);
+    }
 
     #[test]
     fn bluetooth_mic_detection_and_auto_downgrade() {

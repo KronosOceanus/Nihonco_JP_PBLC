@@ -43,8 +43,10 @@ import {
 
 const live2dFpsOptions = [30, 60, 90, 120, 144, 165, 240, 0];
 
+import { VoiceSessionSettings } from "./VoiceSessionSettings";
+
 const subtabOptions = {
-  voice: [{ id: "tts", label: "配音合成（TTS）" }, { id: "asr", label: "语音识别与麦克风" }],
+  voice: [{ id: "tts", label: "配音合成（TTS）" }, { id: "asr", label: "语音识别与麦克风" }, { id: "handsfree", label: "自由对话与口令" }],
   learning: [{ id: "progress", label: "学习进度" }, { id: "memory", label: "长期记忆" }],
   data: [{ id: "tools", label: "导入与维护" }, { id: "logs", label: "最近日志" }],
 } as const;
@@ -349,7 +351,7 @@ export function SettingsPage() {
 
   async function saveConfig(
     next: AppConfig_Serialize,
-    scope: "tts" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
+    scope: "tts" | "voiceSession" | "voice" | "onboarding" | "onboardingVoice" | "network" | "screenPeek" | "petUi" | "companionMode" | "memory" | "persona",
     report: (status: string) => void,
   ) {
     setSaving(true);
@@ -699,13 +701,18 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="voice" page={page}>
-              <form id="voice-settings" className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}
+              <SubTabs label="语音设置分类" tabs={subtabOptions.voice} value={subtabs.voice}
+                onChange={(tab) => selectSubtab("voice", tab)} />
+              <div data-subtab={subtabKey("voice", "handsfree")} hidden={subtabs.voice !== "handsfree"}>
+                {config && <VoiceSessionSettings config={config} busy={saving} onSave={async (voiceSession, report) => {
+                  await saveConfig({ ...config, voiceSession }, "voiceSession", report);
+                }} />}
+              </div>
+              <form hidden={subtabs.voice === "handsfree"} id="voice-settings" className="space-y-4 text-sm" onSubmit={(event) => void saveVoice(event)}
                 onInvalidCapture={revealInvalidField}>
                 <p className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-950">
                   配音与识别的修改会一并保存：编辑后请点击下方「应用语音设置」。启动 AivisSpeech 或点击已安装的 ReazonSpeech 版本会立即应用相应设置。
                 </p>
-                <SubTabs label="语音设置分类" tabs={subtabOptions.voice} value={subtabs.voice}
-                  onChange={(tab) => selectSubtab("voice", tab)} />
                 <div id="voice-tts" data-subtab={subtabKey("voice", "tts")} hidden={subtabs.voice !== "tts"}>
                   <div className="space-y-4">
                     <section aria-labelledby="tts-heading" className="rounded-xl border border-slate-200 bg-white p-4">
