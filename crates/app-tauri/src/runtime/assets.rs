@@ -87,7 +87,9 @@ impl AppState {
             if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 candidates.push(local.join("Nihonco").join("models").join(WHISPER_MODEL));
             }
-            candidates.push(PathBuf::from(r"C:\nihonco\.whisper\models").join(WHISPER_MODEL));
+            if let Some(dev_dir) = whisper_dev_model_dir() {
+                candidates.push(dev_dir.join(WHISPER_MODEL));
+            }
         }
         candidates.into_iter().find(|path| {
             fs::metadata(path)
