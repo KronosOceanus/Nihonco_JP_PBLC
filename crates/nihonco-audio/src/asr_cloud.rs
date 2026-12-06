@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 use std::io::{Cursor, Read};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use std::time::{Duration, Instant};
@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 use nihonco_core::dto::{AsrBackendInfo, AsrBackendKind, AsrOptions, AsrResult, AsrSegment};
 use nihonco_core::error::{CoreError, CoreResult};
 use nihonco_core::traits::AsrEngine;
-use reqwest::blocking::Client;
 use reqwest::StatusCode;
+use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::tts_cloud::extract_safe_error_detail;
+use crate::tts_cloud::extract_safe_error_detail_with_key;
 use crate::wav::encode_wav_pcm16;
 
 thread_local! {
@@ -157,15 +157,15 @@ impl CloudAiAsrEngine {
             h.eq_ignore_ascii_case("aliyuncs.com")
                 || h.to_ascii_lowercase().ends_with(".aliyuncs.com")
         });
-        let dashscope_mode = parsed
-            .path()
-            .ends_with("/multimodal-generation/generation")
+        let dashscope_mode = parsed.path().ends_with("/multimodal-generation/generation")
             || (is_aliyun && !parsed.path().ends_with("/audio/transcriptions"));
         if dashscope_mode && model.eq_ignore_ascii_case(DEFAULT_CLOUD_ASR_MODEL) {
             model = DEFAULT_DASHSCOPE_ASR_MODEL.to_string();
         }
 
-        let mut builder = Client::builder().timeout(config.timeout).redirect(crate::credential_redirects());
+        let mut builder = Client::builder()
+            .timeout(config.timeout)
+            .redirect(crate::credential_redirects());
         if crate::cloud_audio_bypasses_proxy(&parsed) {
             builder = builder.no_proxy();
         }
@@ -189,11 +189,8 @@ impl CloudAiAsrEngine {
                 return self.base_url.clone();
             }
             if let Ok(parsed) = Url::parse(&self.base_url) {
-                let mut origin = format!(
-                    "{}://{}",
-                    parsed.scheme(),
-                    parsed.host_str().unwrap_or("")
-                );
+                let mut origin =
+                    format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
                 if let Some(port) = parsed.port() {
                     origin.push_str(&format!(":{port}"));
                 }
@@ -219,7 +216,11 @@ impl CloudAiAsrEngine {
         });
         let lang = opts.language.trim();
         if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
-            let short_lang = lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase();
+            let short_lang = lang
+                .split(['-', '_'])
+                .next()
+                .unwrap_or(lang)
+                .to_ascii_lowercase();
             params["asr_options"] = serde_json::json!({
                 "language": short_lang
             });
@@ -256,7 +257,7 @@ impl CloudAiAsrEngine {
         if !status.is_success() {
             let mut err_buf = Vec::new();
             let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut err_buf);
-            let detail = extract_safe_error_detail(&err_buf);
+            let detail = extract_safe_error_detail_with_key(&err_buf, Some(&self.api_key));
             return Err(CoreError::Asr(format_http_status_error(
                 status,
                 detail.as_deref(),
@@ -343,7 +344,7 @@ impl AsrEngine for CloudAiAsrEngine {
             if !status.is_success() {
                 let mut err_buf = Vec::new();
                 let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut err_buf);
-                let detail = extract_safe_error_detail(&err_buf);
+                let detail = extract_safe_error_detail_with_key(&err_buf, Some(&self.api_key));
                 return Err(CoreError::Asr(format_http_status_error(
                     status,
                     detail.as_deref(),
@@ -390,9 +391,7 @@ impl AsrEngine for CloudAiAsrEngine {
 
 fn extract_dashscope_asr_text(val: &Value) -> String {
     // 1. output.choices[0].message.content (string or [{text: "..."}])
-    if let Some(content) = val
-        .pointer("/output/choices/0/message/content")
-    {
+    if let Some(content) = val.pointer("/output/choices/0/message/content") {
         if let Some(s) = content.as_str() {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -503,8 +502,9 @@ mod tests {
 
     #[test]
     fn multipart_omits_language_and_prompt_for_auto() {
-        let engine = CloudAiAsrEngine::new(CloudAiAsrConfig::new("http://localhost", "fixture", None))
-            .unwrap();
+        let engine =
+            CloudAiAsrEngine::new(CloudAiAsrConfig::new("http://localhost", "fixture", None))
+                .unwrap();
         for language in ["auto", "  AUTO  ", "ja"] {
             let options = AsrOptions {
                 language: language.into(),
@@ -578,10 +578,12 @@ mod tests {
             .expect("cloud transcribe");
         server.join().unwrap();
 
-        assert!(captured_path
-            .lock()
-            .unwrap()
-            .starts_with("POST /v1/audio/transcriptions"));
+        assert!(
+            captured_path
+                .lock()
+                .unwrap()
+                .starts_with("POST /v1/audio/transcriptions")
+        );
         let body = String::from_utf8_lossy(&captured_body.lock().unwrap()).into_owned();
         assert!(body.contains("whisper-large-v3-turbo"));
         assert!(body.contains("name=\"language\"\r\n\r\nja"));
@@ -595,11 +597,8 @@ mod tests {
 
     #[test]
     fn cloud_ai_asr_sanitizes_401_and_hints_aliyun_404() {
-        let msg401 = format_http_status_error(
-            StatusCode::UNAUTHORIZED,
-            Some("sk-secret-leak"),
-            false,
-        );
+        let msg401 =
+            format_http_status_error(StatusCode::UNAUTHORIZED, Some("sk-secret-leak"), false);
         assert!(msg401.contains("401"));
         assert!(!msg401.contains("sk-secret-leak"));
 
@@ -680,9 +679,12 @@ mod tests {
         let data_uri = sent["input"]["messages"][0]["content"][0]["input_audio"]["data"]
             .as_str()
             .unwrap();
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let payload = data_uri.strip_prefix("data:audio/wav;base64,").unwrap();
-        assert_eq!(STANDARD.decode(payload).unwrap(), encode_wav_pcm16(&pcm, ASR_SAMPLE_RATE));
+        assert_eq!(
+            STANDARD.decode(payload).unwrap(),
+            encode_wav_pcm16(&pcm, ASR_SAMPLE_RATE)
+        );
         assert_eq!(result.text, "こんにちは。今日もいい天気ですね。");
     }
 }

@@ -3,7 +3,7 @@ use std::io;
 #[cfg(any(windows, test))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use nihonco_core::dto::AivisConfig;
 use nihonco_core::{CoreError, CoreResult};
@@ -23,36 +23,72 @@ use std::ptr::{null, null_mut};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-pub(super) type EngineLogs = Arc<Mutex<EngineLogState>>;
+#[derive(Clone)]
+pub(super) struct EngineLogs(Arc<(Mutex<EngineLogState>, Condvar)>);
 
-#[derive(Default)]
+impl Default for EngineLogs {
+    fn default() -> Self {
+        Self(Arc::new((
+            Mutex::new(EngineLogState::default()),
+            Condvar::new(),
+        )))
+    }
+}
+
+impl EngineLogs {
+    pub(super) fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, EngineLogState>> {
+        self.0.0.lock()
+    }
+
+    fn notify_all(&self) {
+        self.0.1.notify_all();
+    }
+
+    pub(super) fn wait_for_backend(&self, timeout: std::time::Duration) -> EngineLogState {
+        let (lock, changed) = &*self.0;
+        let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if state.backend.is_some() || state.cuda_error.is_some() || state.eof {
+            return state.clone();
+        }
+        changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.backend.is_none() && state.cuda_error.is_none() && !state.eof
+            })
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+            .clone()
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct EngineLogState {
     pub(super) recent: VecDeque<String>,
     pub(super) backend: Option<Backend>,
     pub(super) cuda_error: Option<String>,
+    pub(super) eof: bool,
 }
 
 impl EngineLogState {
@@ -68,9 +104,20 @@ impl EngineLogState {
         }
 
         let cuda_library = ["cuda", "cudnn", "cublas", "cufft", "nvrtc"]
-            .iter().any(|name| lower.contains(name));
-        let error = ["failed", "error:", "could not", "cannot", "not found", "missing", "unavailable", "[e:onnxruntime"]
-            .iter().any(|word| lower.contains(word));
+            .iter()
+            .any(|name| lower.contains(name));
+        let error = [
+            "failed",
+            "error:",
+            "could not",
+            "cannot",
+            "not found",
+            "missing",
+            "unavailable",
+            "[e:onnxruntime",
+        ]
+        .iter()
+        .any(|word| lower.contains(word));
         if (cuda_library && error)
             || (lower.contains("falling back to") && lower.contains("cpuexecutionprovider"))
         {
@@ -101,7 +148,9 @@ pub(super) fn capture_logs(mut reader: impl Read, logs: &EngineLogs) {
         let decoded = String::from_utf8_lossy(line);
         let text = decoded.trim();
         if !text.is_empty() {
-            logs.lock().unwrap().push(text);
+            let mut state = logs.lock().unwrap();
+            state.push(text);
+            logs.notify_all();
         }
         line.clear();
     };
@@ -122,6 +171,9 @@ pub(super) fn capture_logs(mut reader: impl Read, logs: &EngineLogs) {
         }
     }
     push_line(&mut line);
+    let mut state = logs.lock().unwrap();
+    state.eof = true;
+    logs.notify_all();
 }
 
 impl Launch {
@@ -154,7 +206,9 @@ impl Launch {
             return Err(CoreError::InvalidInput("AivisSpeech 端口须大于 0".into()));
         }
         let directory = cuda::engine_directory(user_data, config)?;
-        let source = !directory.join("run.exe").metadata()
+        let source = !directory
+            .join("run.exe")
+            .metadata()
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
         Ok(Self {
             directory,
@@ -168,7 +222,11 @@ impl Launch {
 
     #[cfg(windows)]
     pub(super) fn executable(&self) -> PathBuf {
-        self.directory.join(if self.source { ".venv/Scripts/python.exe" } else { "run.exe" })
+        self.directory.join(if self.source {
+            ".venv/Scripts/python.exe"
+        } else {
+            "run.exe"
+        })
     }
 
     fn args(&self) -> Vec<String> {
@@ -348,7 +406,12 @@ fn environment(http_proxy: Option<&str>, cuda_root: Option<&Path>) -> io::Result
         let inherited = std::env::var_os("PATH");
         let paths = [root.join(CUDA_BIN_DIR), root.join(CUDA_ORT_DIR)]
             .into_iter()
-            .chain(inherited.as_ref().into_iter().flat_map(std::env::split_paths));
+            .chain(
+                inherited
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(std::env::split_paths),
+            );
         let path = std::env::join_paths(paths).map_err(io::Error::other)?;
         set("PATH", &path);
         set("NIHONCO_AIVIS_CUDA_ROOT", root.as_os_str());
@@ -782,7 +845,10 @@ mod tests {
         let root = Path::new(r"C:\Test CUDA");
         let cuda_env = String::from_utf16_lossy(&environment(None, Some(root)).unwrap());
         let directml_env = String::from_utf16_lossy(&environment(None, None).unwrap());
-        let entry = cuda_env.split('\0').find(|entry| entry.starts_with("PATH=")).unwrap();
+        let entry = cuda_env
+            .split('\0')
+            .find(|entry| entry.starts_with("PATH="))
+            .unwrap();
         let paths = std::env::split_paths(&entry[5..]).collect::<Vec<_>>();
         assert_eq!(paths[0], root.join("bin"));
         assert_eq!(paths[1], root.join("onnxruntime/capi"));
@@ -793,11 +859,22 @@ mod tests {
     #[test]
     fn cuda_failure_survives_rotation_of_recent_logs() {
         let logs = EngineLogs::default();
-        capture_logs("Using GPU (NVIDIA CUDA) for inference.\nCould not locate nvrtc64_120_0.dll.\n"
-            .bytes().chain("log\n".repeat(50).bytes()).collect::<Vec<_>>().as_slice(), &logs);
+        capture_logs(
+            "Using GPU (NVIDIA CUDA) for inference.\nCould not locate nvrtc64_120_0.dll.\n"
+                .bytes()
+                .chain("log\n".repeat(50).bytes())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &logs,
+        );
         let logs = logs.lock().unwrap();
         assert_eq!(logs.backend, Some(Backend::Cuda));
-        assert!(logs.cuda_error.as_deref().unwrap().contains("nvrtc64_120_0.dll"));
+        assert!(
+            logs.cuda_error
+                .as_deref()
+                .unwrap()
+                .contains("nvrtc64_120_0.dll")
+        );
         assert!(logs.recent.iter().all(|line| line == "log"));
     }
 
@@ -830,6 +907,40 @@ mod launch_tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn waits_for_asynchronous_cuda_backend_and_exits_early_on_cpu_or_error() {
+        let logs = EngineLogs::default();
+        let writer = logs.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let mut state = writer.lock().unwrap();
+            state.push("Using GPU (NVIDIA CUDA) for inference");
+            writer.notify_all();
+        });
+        assert_eq!(
+            logs.wait_for_backend(std::time::Duration::from_secs(1))
+                .backend,
+            Some(Backend::Cuda)
+        );
+        thread.join().unwrap();
+
+        for line in ["Using CPU for inference", "Could not load cuDNN"] {
+            let logs = EngineLogs::default();
+            let writer = logs.clone();
+            let line = line.to_owned();
+            let thread = std::thread::spawn(move || {
+                let mut state = writer.lock().unwrap();
+                state.push(&line);
+                writer.notify_all();
+            });
+            let started = std::time::Instant::now();
+            let state = logs.wait_for_backend(std::time::Duration::from_secs(1));
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+            assert!(state.backend.is_some() || state.cuda_error.is_some());
+            thread.join().unwrap();
+        }
+    }
 
     #[test]
     fn constructs_loopback_launch_arguments_with_optional_gpu() {

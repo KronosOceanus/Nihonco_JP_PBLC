@@ -126,7 +126,12 @@ pub(crate) fn build_chat_turn_for_input(
     tokenizer: Option<&dyn Tokenizer>,
     persona: &PersonaConfig,
 ) -> CoreResult<(ChatTurnResponse, TurnReadingAssist)> {
-    let ChatTurnInput { mode, companion_mode, is_japanese_input, user_text } = input;
+    let ChatTurnInput {
+        mode,
+        companion_mode,
+        is_japanese_input,
+        user_text,
+    } = input;
     if !matches!(mode, AppMode::Chat | AppMode::Explain) {
         return Err(CoreError::InvalidInput(format!(
             "not a conversation mode: {mode:?}"
@@ -160,7 +165,9 @@ pub(crate) fn build_chat_turn_for_input(
     }
     let correction =
         if companion_mode != CompanionMode::ChatOnly && card_allowed(mode, is_japanese_input) {
-            turn.correction.take()
+            turn.correction.take().filter(|card| {
+                user_text.trim().is_empty() || correction_matches_user(&card.original, user_text)
+            })
         } else {
             None
         };
@@ -224,7 +231,10 @@ pub(crate) fn build_chat_turn_for_input(
         echo_ruby: Vec::new(),
         expression: nonempty(turn.expression),
         motion_hint: nonempty(turn.motion_hint.trim().to_ascii_lowercase()).filter(|hint| {
-            hint.len() <= 32 && hint.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            hint.len() <= 32
+                && hint
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         }),
         created_at_ms,
     };
@@ -234,13 +244,37 @@ pub(crate) fn build_chat_turn_for_input(
 fn promises_explanation_card(reply: &str, user: &str) -> bool {
     // Ordinary conversations can refer to a real card, e.g. while playing a game.
     let asks_for_explanation = [
-        "意思", "用法", "语法", "語法", "区别", "區別", "差别", "差別", "不同",
-        "解释", "解釋", "讲解", "講解", "讲讲", "講講", "说明", "說明", "为什么",
-        "為什麼", "怎么用", "怎麼用", "如何用", "含义", "含義", "举例", "舉例",
+        "意思",
+        "用法",
+        "语法",
+        "語法",
+        "区别",
+        "區別",
+        "差别",
+        "差別",
+        "不同",
+        "解释",
+        "解釋",
+        "讲解",
+        "講解",
+        "讲讲",
+        "講講",
+        "说明",
+        "說明",
+        "为什么",
+        "為什麼",
+        "怎么用",
+        "怎麼用",
+        "如何用",
+        "含义",
+        "含義",
+        "举例",
+        "舉例",
     ]
     .iter()
     .any(|cue| user.contains(cue))
-        || (crate::jp::lang_guard::kana_ratio(user) > 0.0 && user.contains(['?', '？', '吗', '嗎']));
+        || (crate::jp::lang_guard::kana_ratio(user) > 0.0
+            && user.contains(['?', '？', '吗', '嗎']));
     if !asks_for_explanation {
         return false;
     }
@@ -254,12 +288,22 @@ fn promises_explanation_card(reply: &str, user: &str) -> bool {
     .any(|phrase| reply.contains(phrase))
 }
 
-fn nonempty(value: String) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
+fn correction_matches_user(original: &str, user_text: &str) -> bool {
+    let original = normalized(original);
+    let user = normalized(user_text);
+    if original.is_empty() || user.is_empty() {
+        return false;
     }
+    if user.contains(&original) {
+        return true;
+    }
+    let chars: Vec<char> = user.chars().collect();
+    let matched = original.chars().filter(|ch| chars.contains(ch)).count();
+    matched >= 4 && matched * 100 / original.chars().count() >= 75
+}
+
+fn nonempty(value: String) -> Option<String> {
+    if value.is_empty() { None } else { Some(value) }
 }
 
 fn card_allowed(mode: AppMode, is_japanese_input: bool) -> bool {
@@ -333,7 +377,9 @@ fn parse_reading_hints(value: &Value, keys: &[&str]) -> Vec<ReadingHint> {
     let mut candidates: Vec<(ReadingHint, bool)> = Vec::new();
     for (index, item) in arr.iter().enumerate() {
         let surface = str_field(item, &["surface", "word", "kanji", "text"]);
-        let existing = candidates.iter_mut().find(|(hint, _)| hint.surface == surface);
+        let existing = candidates
+            .iter_mut()
+            .find(|(hint, _)| hint.surface == surface);
         if index >= 16 && existing.is_none() {
             continue;
         }
@@ -346,7 +392,10 @@ fn parse_reading_hints(value: &Value, keys: &[&str]) -> Vec<ReadingHint> {
             }
         }
     }
-    candidates.into_iter().filter_map(|(hint, ambiguous)| (!ambiguous).then_some(hint)).collect()
+    candidates
+        .into_iter()
+        .filter_map(|(hint, ambiguous)| (!ambiguous).then_some(hint))
+        .collect()
 }
 
 fn from_object(value: &Value) -> ModelTurn {
@@ -488,7 +537,9 @@ fn space(c: char) -> bool {
 fn normalized(text: &str) -> String {
     let folded: String = text
         .nfkc()
-        .filter(|c| !c.is_whitespace() && !space(*c) && !"。、,.!?「」『』()・…:;“”‘’【】《》".contains(*c))
+        .filter(|c| {
+            !c.is_whitespace() && !space(*c) && !"。、,.!?「」『』()・…:;“”‘’【】《》".contains(*c)
+        })
         .collect();
     reading_assist::katakana_to_hiragana(&folded)
 }
@@ -510,8 +561,7 @@ fn normalize_follow_up(turn: &mut ModelTurn, tokenizer: Option<&dyn Tokenizer>) 
     if normalized_contains(&turn.reply_jp, &turn.next_jp)
         || normalized_contains(&turn.reply_zh, &turn.next_zh)
         || tokenizer.is_some_and(|tokenizer| {
-            !turn.next_jp.is_empty()
-                && reading_contains(tokenizer, &turn.reply_jp, &turn.next_jp)
+            !turn.next_jp.is_empty() && reading_contains(tokenizer, &turn.reply_jp, &turn.next_jp)
         })
     {
         clear_follow_up(turn);
@@ -586,43 +636,73 @@ mod tests {
     fn light_conflicting_surfaces_keep_local_ruby_and_contextual_hints() {
         let text = "人気の店も夜は人気がない。";
         let baseline = reading_assist::parse_inline_ruby(
-            "人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", text,
-        ).unwrap();
+            "人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。",
+            text,
+        )
+        .unwrap();
         let bare = json!([
             {"surface":"人気", "reading":"にんき"},
             {"surface":"人気", "reading":"ひとけ"},
             {"surface":"人気", "reading":"ニンキ"}
         ]);
         let mut contextual = bare.clone();
-        contextual.as_array_mut().unwrap().push(json!({"surface":"人気がない", "reading":"ひとけがない"}));
+        contextual
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"surface":"人気がない", "reading":"ひとけがない"}));
         for (body, card) in [(&bare, &contextual), (&contextual, &bare)] {
             let raw = json!({
                 "reply_ja": text, "echo_jp": text, "reading_hints": body, "echo_reading_hints": card
             });
-            let (_, assist) = build_chat_turn_with_assist(
-                &raw.to_string(), AppMode::Chat, false, "1".into(), 0,
-            ).unwrap();
-            for (input, hints) in [(body, &assist.reading_hints), (card, &assist.echo_reading_hints)] {
+            let (_, assist) =
+                build_chat_turn_with_assist(&raw.to_string(), AppMode::Chat, false, "1".into(), 0)
+                    .unwrap();
+            for (input, hints) in [
+                (body, &assist.reading_hints),
+                (card, &assist.echo_reading_hints),
+            ] {
                 assert_eq!(hints.len(), usize::from(input == &contextual));
                 let ruby = reading_assist::apply_reading_hints_to_ruby(baseline.clone(), hints);
-                let readings: Vec<_> = ruby.iter().filter(|s| s.text == "人気")
-                    .map(|s| s.reading.as_deref()).collect();
+                let readings: Vec<_> = ruby
+                    .iter()
+                    .filter(|s| s.text == "人気")
+                    .map(|s| s.reading.as_deref())
+                    .collect();
                 assert_eq!(readings, [Some("にんき"), Some("ひとけ")]);
             }
-            let speech = reading_assist::build_assisted_speech_text(text, &assist.reading_hints, None);
-            assert_eq!(speech, if body == &bare { text } else { "人気の店も夜はひとけがない。" });
+            let speech =
+                reading_assist::build_assisted_speech_text(text, &assist.reading_hints, None);
+            assert_eq!(
+                speech,
+                if body == &bare {
+                    text
+                } else {
+                    "人気の店も夜はひとけがない。"
+                }
+            );
         }
     }
 
     #[test]
     fn light_hint_limit_rejects_new_surfaces_but_not_evidence_of_ambiguity() {
         let hint = |surface: &str, reading: &str| json!({"surface":surface, "reading":reading});
-        let mut items = vec![hint("今日", "きょう"), hint("今日", "キョウ"), hint("今日", "invalid")];
+        let mut items = vec![
+            hint("今日", "きょう"),
+            hint("今日", "キョウ"),
+            hint("今日", "invalid"),
+        ];
         items.resize(15, Value::Null);
-        items.extend([hint("人気", "にんき"), hint("店", "みせ"), hint("人気", "ひとけ")]);
+        items.extend([
+            hint("人気", "にんき"),
+            hint("店", "みせ"),
+            hint("人気", "ひとけ"),
+        ]);
         for key in ["readingHints", "echoReadingHints"] {
             let value = json!({(key): items});
-            assert_eq!(parse_reading_hints(&value, &[key]), [ReadingHint::new("今日", "きょう").unwrap()]);
+            assert_eq!(
+                parse_reading_hints(&value, &[key]),
+                [ReadingHint::new("今日", "きょう").unwrap()]
+            );
         }
     }
 
@@ -720,7 +800,12 @@ mod tests {
 
     #[test]
     fn unique_follow_ups_are_joined() {
-        let turn = bilingual_reply("またか。", "又来了。", "今日は間に合った？", "今天赶上了吗？");
+        let turn = bilingual_reply(
+            "またか。",
+            "又来了。",
+            "今日は間に合った？",
+            "今天赶上了吗？",
+        );
         assert_eq!(turn.reply_jp, "またか。 今日は間に合った？");
         assert_eq!(turn.reply_zh, "又来了。 今天赶上了吗？");
         assert_eq!(turn.speech_text, "またか。 今日は間に合った？");
@@ -753,9 +838,24 @@ mod tests {
         }
 
         for (reply, translation, next_translation, tokenizer) in [
-            ("どうしたの？なんかあるの？", "怎么了？有什么事吗？", "有什么事吗？", None),
-            ("どうしたの？なにかあるの？", "怎么了？有事吗？", "发生什么事了吗？", Some(&QuestionTokenizer as &dyn Tokenizer)),
-            ("どうしたの？なんかあるの？", "怎么了？有事吗？", "发生什么事了吗？", Some(&QuestionTokenizer as &dyn Tokenizer)),
+            (
+                "どうしたの？なんかあるの？",
+                "怎么了？有什么事吗？",
+                "有什么事吗？",
+                None,
+            ),
+            (
+                "どうしたの？なにかあるの？",
+                "怎么了？有事吗？",
+                "发生什么事了吗？",
+                Some(&QuestionTokenizer as &dyn Tokenizer),
+            ),
+            (
+                "どうしたの？なんかあるの？",
+                "怎么了？有事吗？",
+                "发生什么事了吗？",
+                Some(&QuestionTokenizer as &dyn Tokenizer),
+            ),
         ] {
             let raw = json!({
                 "reply_ja": reply, "reply_zh": translation,
@@ -775,7 +875,8 @@ mod tests {
                 0,
                 tokenizer,
                 &PersonaConfig::default(),
-            ).unwrap();
+            )
+            .unwrap();
             assert_eq!(turn.reply_jp, reply);
             assert_eq!(turn.reply_zh, translation);
             assert_eq!(turn.speech_text, reply);
@@ -798,7 +899,10 @@ mod tests {
         }
         let turn = bilingual_reply("はいはいｗ", "", "で、何するｗ", "");
         assert_eq!(turn.reply_jp, "はいはい（笑） で、何する（笑）");
-        assert_eq!(turn.speech_text, crate::jp::speech_text::normalize_speech_text(&turn.reply_jp));
+        assert_eq!(
+            turn.speech_text,
+            crate::jp::speech_text::normalize_speech_text(&turn.reply_jp)
+        );
         assert_eq!(turn.speech_text.matches("あはは").count(), 2);
         let turn = bilingual_reply("で、何する（笑）", "", "で、何するｗ", "然后做什么？");
         assert_eq!(turn.reply_jp, "で、何する（笑）");
@@ -863,13 +967,60 @@ mod tests {
     fn validates_motion_hint() {
         for key in ["motion_hint", "motionHint"] {
             for (value, expected) in [
-                (" WaVe ", Some("wave")), ("", None), ("a.b", None),
+                (" WaVe ", Some("wave")),
+                ("", None),
+                ("a.b", None),
                 ("abcdefghijklmnopqrstuvwxyz1234567", None),
             ] {
                 let raw = serde_json::json!({"reply_ja":"はい",key:value});
-                assert_eq!(build(&raw.to_string(), AppMode::Chat, true).motion_hint.as_deref(), expected);
+                assert_eq!(
+                    build(&raw.to_string(), AppMode::Chat, true)
+                        .motion_hint
+                        .as_deref(),
+                    expected
+                );
             }
         }
+    }
+
+    #[test]
+    fn correction_cards_must_match_this_turn_but_chat_reply_survives() {
+        let input = ChatTurnInput {
+            mode: AppMode::Explain,
+            companion_mode: CompanionMode::Balanced,
+            is_japanese_input: true,
+            user_text: "昨日は学校へ行きました。",
+        };
+        let hallucinated = json!({"reply_ja":"そうなんだ。", "correction":{"wrong":"今日は映画を見ます","right":"今日は映画を見ました"}});
+        let (turn, _) = build_chat_turn_for_input(
+            &hallucinated.to_string(),
+            input,
+            "1".into(),
+            0,
+            None,
+            &PersonaConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(turn.reply_jp, "そうなんだ。");
+        assert!(turn.correction.is_none());
+
+        let input = ChatTurnInput {
+            mode: AppMode::Explain,
+            companion_mode: CompanionMode::Balanced,
+            is_japanese_input: true,
+            user_text: "昨日は、学校へ行きました！",
+        };
+        let valid = json!({"reply_ja":"いいね。", "correction":{"wrong":"昨日は学校へ行きました","right":"昨日学校へ行きました"}});
+        let (turn, _) = build_chat_turn_for_input(
+            &valid.to_string(),
+            input,
+            "2".into(),
+            0,
+            None,
+            &PersonaConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(turn.correction.unwrap().original, "昨日は学校へ行きました");
     }
 
     #[test]

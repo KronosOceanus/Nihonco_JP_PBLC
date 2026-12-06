@@ -50,6 +50,13 @@ export function shouldAutoOpenOnboarding({ config, assets, assetsScanned }: {
     (kind === "reazonSpeechModel" || kind === "whisperModel" || kind === "voicevoxVvm" || kind === "openJtalkDict"));
 }
 
+export function onboardingSelectionMatchesApplied(
+  profile: OnboardingProfile, asrChoice: OnboardingAsrChoice | undefined,
+  applied: { profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null,
+): boolean {
+  return applied !== null && applied.profile === profile && applied.asrChoice === asrChoice;
+}
+
 export function buildOnboardingVoicePatch(
   currentConfig: AppConfig_Serialize, profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice,
 ): Pick<AppConfig_Serialize, "tts" | "asr"> {
@@ -72,7 +79,7 @@ export function buildOnboardingVoicePatch(
         tts: {
           ...tts,
           mode: "externalHttp",
-          externalUrl: tts.externalUrl?.trim() ? tts.externalUrl : `http://127.0.0.1:${tts.aivis.port}`,
+          externalUrl: `http://127.0.0.1:${tts.aivis.port}`,
         },
         asr: asrChoice === "whisperLargeTurbo"
           ? { ...asr, providerMode: "localWhisper", modelId: "ggml-large-v3-turbo-q5_0", language: "auto" }

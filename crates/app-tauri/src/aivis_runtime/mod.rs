@@ -760,7 +760,13 @@ impl AivisRuntime {
             }
             if let Ok(engine) = &engine {
                 if let Ok(version) = engine.probe_version() {
-                    return self.finish_start(generation, version, engine, warmup_speaker_id);
+                    return self.finish_start(
+                        generation,
+                        version,
+                        engine,
+                        warmup_speaker_id,
+                        deadline,
+                    );
                 }
             }
             std::thread::sleep(PROBE_INTERVAL.saturating_sub(attempt.elapsed()));
@@ -773,6 +779,7 @@ impl AivisRuntime {
         version: String,
         engine: &ExternalHttpTtsEngine,
         warmup_speaker_id: Option<u32>,
+        deadline: Instant,
     ) -> AivisStatus {
         let cuda = self.process().cuda_pending;
         if let Some(speaker) = warmup_speaker_id.or(cuda.then_some(0)) {
@@ -832,6 +839,25 @@ impl AivisRuntime {
                         }
                         state.snapshot()
                     });
+                }
+            }
+        }
+        if cuda && self.process().logs.lock().unwrap().backend.is_none() {
+            let wait_deadline = Instant::now()
+                + Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()));
+            loop {
+                if !self.update_process(|state| state.is_current_start(generation)) {
+                    return self.status();
+                }
+                let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let logs = self.process().logs.clone();
+                let _ = logs.wait_for_backend(remaining.min(Duration::from_millis(100)));
+                let observed = logs.lock().unwrap().clone();
+                if observed.backend.is_some() || observed.cuda_error.is_some() || observed.eof {
+                    break;
                 }
             }
         }
@@ -1197,7 +1223,13 @@ mod tests {
             let mut config = ExternalHttpTtsConfig::new(endpoint(port));
             config.timeout_secs = 3;
             let engine = ExternalHttpTtsEngine::new(config).unwrap();
-            let status = runtime.finish_start(0, "1.3.0".into(), &engine, Some(configured));
+            let status = runtime.finish_start(
+                0,
+                "1.3.0".into(),
+                &engine,
+                Some(configured),
+                Instant::now() + Duration::from_secs(10),
+            );
             server.join().unwrap();
             assert_eq!(status.phase, AivisPhase::Running);
             assert_eq!(status.version.as_deref(), Some("1.3.0"));

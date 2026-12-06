@@ -3,7 +3,7 @@ import type { AppConfig_Serialize, OnboardingProfile } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { AssetDownloadControls, type VoiceAssets } from "./VoiceAssets";
 import {
-  getOnboardingAssets, type HeavyAsrChoice, type LightAsrChoice, type OnboardingAsrChoice,
+  getOnboardingAssets, onboardingSelectionMatchesApplied, type HeavyAsrChoice, type LightAsrChoice, type OnboardingAsrChoice,
 } from "./onboardingModel";
 import { useSettingsNav } from "./settingsNav";
 
@@ -14,7 +14,7 @@ export function OnboardingWizard({ config, resources, saving, status, onApply, o
   resources: VoiceAssets;
   saving: boolean;
   status: string;
-  onApply: (profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice) => void;
+  onApply: (profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice) => Promise<boolean>;
   onFinish: (status: "completed" | "skipped") => void;
   onCollapse: () => void;
   onFillApiKey: () => void;
@@ -28,7 +28,13 @@ export function OnboardingWizard({ config, resources, saving, status, onApply, o
     config.asr.providerMode === "localWhisper" && config.asr.modelId === "ggml-large-v3-turbo-q5_0" ? "whisperLargeTurbo" : "reazonFp32",
   );
   const asrChoice = profile === "lightweight" ? lightAsr : profile === "heavy" ? heavyAsr : undefined;
+  const [applied, setApplied] = useState<{ profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null>(null);
+  const appliedMatches = onboardingSelectionMatchesApplied(profile, asrChoice, applied);
   const { missing, installed } = getOnboardingAssets(profile, asrChoice, resources.assets);
+
+  async function applySelection() {
+    if (await onApply(profile, asrChoice)) setApplied({ profile, asrChoice });
+  }
 
   function cardClass(value: OnboardingProfile) {
     const selection = profile === value ? "border-teal-700 ring-1 ring-teal-700" : "border-slate-200";
@@ -99,7 +105,7 @@ export function OnboardingWizard({ config, resources, saving, status, onApply, o
         </fieldset>
       </div>
     </fieldset>
-    <button type="button" className={primaryButton} disabled={saving} onClick={() => onApply(profile, asrChoice)}>应用此方案</button>
+    <button type="button" className={primaryButton} disabled={saving} onClick={() => void applySelection()}>应用此方案</button>
 
     <div className="space-y-2 border-t border-teal-200 pt-3">
       <h4 className="font-semibold text-teal-950">准备清单</h4>
@@ -134,8 +140,9 @@ export function OnboardingWizard({ config, resources, saving, status, onApply, o
     </div>
 
     <footer className="flex flex-wrap items-center gap-2 border-t border-teal-200 pt-3">
-      <button type="button" className={primaryButton} disabled={saving}
+      <button type="button" className={primaryButton} disabled={saving || !appliedMatches}
         onClick={() => onFinish("completed")}>完成并收起引导</button>
+      {!appliedMatches && <p className="text-amber-900">请先应用当前所选方案；切换方案或识别选项后需要重新应用。</p>}
       <button type="button" className={button} disabled={saving} onClick={() => onFinish("skipped")}>暂不需要，跳过</button>
       <p role="status" className="text-slate-700">{status}</p>
     </footer>

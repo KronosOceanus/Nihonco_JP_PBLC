@@ -14,24 +14,23 @@ pub(super) fn read_events(
     let mut used = 0;
     let mut output = String::new();
     let mut data = String::new();
-    let mut line = String::new();
-    let mut finished = false;
+    let mut first_line = true;
     loop {
-        line.clear();
-        let size = reader
-            .read_line(&mut line)
+        let (size, mut field) = read_event_line(&mut reader)
             .map_err(|_| CoreError::Llm("无法读取 LLM 事件流".into()))?;
         used += size as u64;
         if used > limit {
             return Err(CoreError::Llm("LLM 响应过大".into()));
         }
-        let field = line.trim_end_matches(['\r', '\n']);
+        if first_line {
+            field = field.strip_prefix('\u{feff}').unwrap_or(&field).to_owned();
+            first_line = false;
+        }
         if let Some(value) = field.strip_prefix("data:") {
             data.push_str(value.strip_prefix(' ').unwrap_or(value));
             data.push('\n');
         } else if field.is_empty() && !data.is_empty() {
             if data.trim() == "[DONE]" {
-                finished = true;
                 break;
             }
             let event: Value = serde_json::from_str(&data)
@@ -47,7 +46,6 @@ pub(super) fn read_events(
                     output.push_str(text);
                     on_delta(text);
                 }
-                finished |= choice["finish_reason"].is_string();
             }
             data.clear();
         }
@@ -55,10 +53,43 @@ pub(super) fn read_events(
             break;
         }
     }
-    if !finished || output.trim().is_empty() {
+    if output.trim().is_empty() {
         return Err(CoreError::Llm("LLM 事件流中断或没有回复正文".into()));
     }
     Ok(output)
+}
+
+fn read_event_line<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<(usize, String)> {
+    let mut bytes = Vec::new();
+    let mut consumed = 0;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((
+                consumed,
+                String::from_utf8(bytes).map_err(std::io::Error::other)?,
+            ));
+        }
+        let end = available
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'));
+        let take = end.map_or(available.len(), |index| index + 1);
+        let ended = end.is_some();
+        let cr = end.is_some_and(|index| available[index] == b'\r');
+        bytes.extend_from_slice(&available[..take - usize::from(ended)]);
+        reader.consume(take);
+        consumed += take;
+        if ended {
+            if cr && reader.fill_buf()?.first() == Some(&b'\n') {
+                reader.consume(1);
+                consumed += 1;
+            }
+            return Ok((
+                consumed,
+                String::from_utf8(bytes).map_err(std::io::Error::other)?,
+            ));
+        }
+    }
 }
 
 // Inspect only top-level members. Let serde handle escapes, nested values and UTF-16
@@ -182,6 +213,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_bom_carriage_return_lines_and_missing_done_with_complete_json() {
+        let content = r#"{"reply_ja":"はい"}"#;
+        let event =
+            serde_json::json!({"choices":[{"delta":{"content":content},"finish_reason":null}]})
+                .to_string();
+        let wire = format!("\u{feff}data: {event}\r\r");
+        assert_eq!(
+            read_events(wire.as_bytes(), 1024, |_| {}).unwrap(),
+            r#"{"reply_ja":"はい"}"#
+        );
+    }
+
+    #[test]
+    fn truncated_missing_done_body_is_preserved_for_normal_turn_fallback() {
+        let content = r#"{"reply_ja":"はい"#;
+        let event =
+            serde_json::json!({"choices":[{"delta":{"content":content},"finish_reason":null}]})
+                .to_string();
+        let wire = format!("data: {event}\n\n");
+        let output = read_events(wire.as_bytes(), 1024, |_| {}).unwrap();
+        let recovered = crate::llm::turn::build_chat_turn(
+            &output,
+            crate::dto::AppMode::Chat,
+            true,
+            "x".into(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.reply_jp,
+            "ごめん、うまく言えなかった。もう一回いい？"
+        );
+    }
+
+    #[test]
     fn chunked_multiline_event_emits_one_prefix_before_translation() {
         let chunks = [
             r#"{"nested":{"expression":"wrong","reply_ja":"違う。"},"expression":"ha\"ppy","reply_ja":"うん、"#,
@@ -220,9 +286,11 @@ mod tests {
     #[test]
     fn full_uses_speech_even_when_expression_arrives_last() {
         let mut scanner = FirstSentence::new(true);
-        assert!(scanner
-            .push(r#"{"reply_ja":"表示。","speech_ja":"いま、"#)
-            .is_none());
+        assert!(
+            scanner
+                .push(r#"{"reply_ja":"表示。","speech_ja":"いま、"#)
+                .is_none()
+        );
         assert!(scanner.push(r#"いいよ！？","expression":"#).is_none());
         assert_eq!(
             scanner.push(r#""happy","#),

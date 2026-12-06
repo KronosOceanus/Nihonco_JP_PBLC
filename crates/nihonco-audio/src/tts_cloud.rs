@@ -12,8 +12,8 @@ use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
 use nihonco_core::error::{CoreError, CoreResult};
 use nihonco_core::jp::reading_assist::ruby_for_excerpt;
 use nihonco_core::traits::TtsEngine;
-use reqwest::blocking::Client;
 use reqwest::StatusCode;
+use reqwest::blocking::Client;
 use serde::Serialize;
 use url::Url;
 
@@ -202,15 +202,23 @@ impl CloudAiTtsEngine {
         let dashscope_mode = is_dashscope_tts(&parsed, &model);
 
         let build = |redirects| {
-            let mut builder = Client::builder().timeout(config.timeout).redirect(redirects);
+            let mut builder = Client::builder()
+                .timeout(config.timeout)
+                .redirect(redirects);
             if crate::cloud_audio_bypasses_proxy(&parsed) {
                 builder = builder.no_proxy();
             }
-            builder.build().map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))
+            builder
+                .build()
+                .map_err(|e| CoreError::Tts(format!("初始化云端语音客户端失败：{e}")))
         };
         let client = build(crate::credential_redirects())?;
         // The provider's audio download carries no authorization and may redirect to a CDN.
-        let audio_download = if dashscope_mode { build(reqwest::redirect::Policy::default())? } else { client.clone() };
+        let audio_download = if dashscope_mode {
+            build(reqwest::redirect::Policy::default())?
+        } else {
+            client.clone()
+        };
 
         Ok(Self {
             base_url,
@@ -338,7 +346,7 @@ impl CloudAiTtsEngine {
 
         let status = resp.status();
         if !status.is_success() {
-            let detail = read_error_detail(resp);
+            let detail = read_error_detail(resp, &self.api_key);
             return Err(CoreError::Tts(format_http_status_error(
                 status,
                 detail.as_deref(),
@@ -369,7 +377,7 @@ impl CloudAiTtsEngine {
                 .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
             let audio_status = audio_resp.status();
             if !audio_status.is_success() {
-                let detail = read_error_detail(audio_resp);
+                let detail = read_error_detail(audio_resp, &self.api_key);
                 return Err(CoreError::Tts(format_http_status_error(
                     audio_status,
                     detail.as_deref(),
@@ -471,7 +479,7 @@ impl TtsEngine for CloudAiTtsEngine {
 
             let status = resp.status();
             if !status.is_success() {
-                let detail = read_error_detail(resp);
+                let detail = read_error_detail(resp, &self.api_key);
                 return Err(CoreError::Tts(format_http_status_error(
                     status,
                     detail.as_deref(),
@@ -611,13 +619,20 @@ fn map_openai_voice_for_dashscope(voice: &str) -> &str {
     }
 }
 
-fn read_error_detail(resp: reqwest::blocking::Response) -> Option<String> {
+fn read_error_detail(resp: reqwest::blocking::Response, api_key: &str) -> Option<String> {
     let mut buf = Vec::new();
     let _ = resp.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut buf);
-    extract_safe_error_detail(&buf)
+    extract_safe_error_detail_with_key(&buf, Some(api_key))
 }
 
 pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
+    extract_safe_error_detail_with_key(body, None)
+}
+
+pub(crate) fn extract_safe_error_detail_with_key(
+    body: &[u8],
+    api_key: Option<&str>,
+) -> Option<String> {
     let raw = std::str::from_utf8(body).ok()?.trim();
     if raw.is_empty() || raw.starts_with("<!") || raw.starts_with("<html") {
         return None;
@@ -652,9 +667,12 @@ pub(crate) fn extract_safe_error_detail(body: &[u8]) -> Option<String> {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = collapsed.to_ascii_lowercase();
     if collapsed.is_empty()
-        || collapsed.contains("sk-")
-        || collapsed.to_ascii_lowercase().contains("bearer ")
+        || ["sk-", "bearer ", "gsk_", "aiza"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        || api_key.is_some_and(|key| key.len() >= 8 && collapsed.contains(key))
     {
         return None;
     }
@@ -743,20 +761,24 @@ mod tests {
 
     #[test]
     fn validates_config_fields() {
-        assert!(CloudAiTtsEngine::new(CloudAiTtsConfig::new(
-            "ftp://bad.example/v1",
-            "sk-test",
-            None,
-            None,
-        ))
-        .is_err());
-        assert!(CloudAiTtsEngine::new(CloudAiTtsConfig::new(
-            "https://api.openai.com/v1",
-            "   ",
-            None,
-            None,
-        ))
-        .is_err());
+        assert!(
+            CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                "ftp://bad.example/v1",
+                "sk-test",
+                None,
+                None,
+            ))
+            .is_err()
+        );
+        assert!(
+            CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                "https://api.openai.com/v1",
+                "   ",
+                None,
+                None,
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1009,7 +1031,9 @@ mod tests {
             loop {
                 line.clear();
                 assert!(headers.read_line(&mut line).unwrap() > 0);
-                if line.trim().is_empty() { break; }
+                if line.trim().is_empty() {
+                    break;
+                }
                 assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
             }
             write!(redirect, "HTTP/1.1 302 Found\r\nLocation: http://{}/audio.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", cdn.local_addr().unwrap()).unwrap();
@@ -1102,9 +1126,11 @@ mod tests {
             None,
         ))
         .unwrap();
-        assert!(engine
-            .speech_url()
-            .ends_with("/aigc/multimodal-generation/generation"));
+        assert!(
+            engine
+                .speech_url()
+                .ends_with("/aigc/multimodal-generation/generation")
+        );
         let payload = dashscope_speech_request(
             &engine.model,
             "ごがつ",
@@ -1268,6 +1294,31 @@ mod tests {
             assert!(!engine.cloned_voice);
             assert_eq!(engine.speech_url(), format!("{origin}{path}"));
         }
+    }
+
+    #[test]
+    fn filters_secret_markers_and_current_custom_key() {
+        for secret in [
+            "SK-abcdef123456",
+            "gsk_abcdef123456",
+            "AIzaabcdef123456",
+            "Bearer token-123",
+        ] {
+            assert!(
+                extract_safe_error_detail_with_key(secret.as_bytes(), None).is_none(),
+                "{secret}"
+            );
+        }
+        assert!(
+            extract_safe_error_detail_with_key(b"upstream rejected the request", None).is_some()
+        );
+        assert!(
+            extract_safe_error_detail_with_key(
+                b"key is my-custom-secret-123",
+                Some("my-custom-secret-123")
+            )
+            .is_none()
+        );
     }
 
     #[test]

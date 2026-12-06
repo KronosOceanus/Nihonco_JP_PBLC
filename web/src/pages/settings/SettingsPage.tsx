@@ -379,14 +379,15 @@ export function SettingsPage() {
     setReuseAsrLlm(usesLlmForAsr(saved.asr));
   }
 
-  async function applyOnboarding(profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice) {
-    if (!config || saving) return;
+  async function applyOnboarding(profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice): Promise<boolean> {
+    if (!config || saving) return false;
     const saved = await saveConfig({
       ...config,
       ...buildOnboardingVoicePatch(config, profile, asrChoice),
       onboarding: { status: "pending", selectedProfile: profile },
     }, "onboardingVoice", setOnboardingStatus);
     if (saved) syncVoiceDrafts(saved);
+    return Boolean(saved);
   }
 
   async function finishOnboarding(status: "completed" | "skipped") {
@@ -675,7 +676,7 @@ export function SettingsPage() {
             <SettingsSection id="llm" page={page}>
               {config && (onboardingOpen
                 ? <OnboardingWizard config={config} resources={resources} saving={saving} status={onboardingStatus}
-                  onApply={(profile, choice) => void applyOnboarding(profile, choice)}
+                  onApply={(profile, choice) => applyOnboarding(profile, choice)}
                   onFinish={(status) => void finishOnboarding(status)} onCollapse={() => setOnboardingOpen(false)}
                   onFillApiKey={() => navigate("llm", { focus: apiKeyInput.current })} />
                 : <div className="rounded-xl border border-slate-200 bg-white px-4 py-2">
