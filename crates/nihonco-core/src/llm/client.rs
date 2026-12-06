@@ -142,12 +142,35 @@ impl<'a> LlmClient<'a> {
     }
 
     pub fn complete(&self, messages: &[Message<'_>]) -> CoreResult<String> {
-        let max_tokens = match self.config.reasoning_effort {
-            ReasoningEffort::Medium | ReasoningEffort::High => 2048,
-            _ => 1400,
-        };
+        let max_tokens = self.chat_tokens();
         let response = self.request(messages, Some(self.config.temperature), max_tokens)?;
         content(response)
+    }
+
+    fn chat_tokens(&self) -> u32 {
+        match self.config.reasoning_effort {
+            ReasoningEffort::Medium | ReasoningEffort::High => 2048,
+            _ => 1400,
+        }
+    }
+
+    pub(crate) fn complete_streaming(
+        &self, messages: &[Message<'_>], on_delta: impl FnMut(&str),
+    ) -> CoreResult<String> {
+        let started = Instant::now();
+        let temperature = Some(self.config.temperature);
+        let tokens = self.chat_tokens();
+        let response = match self.send(messages, temperature, tokens, true, started)? {
+            Some(response) => response,
+            None => self.send(messages, temperature, tokens, false, started)?
+                .expect("only streaming requests negotiate fallback"),
+        };
+        if response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream")) {
+            super::stream::read_events(response, MAX_RESPONSE_BYTES, on_delta)
+        } else {
+            content(Self::decode(response)?)
+        }
     }
 
     pub fn complete_multimodal(&self, messages: &[Value]) -> CoreResult<String> {
@@ -164,6 +187,26 @@ impl<'a> LlmClient<'a> {
         temperature: Option<f32>,
         max_tokens: u32,
     ) -> CoreResult<CompletionResponse> {
+        let response = self.send(messages, temperature, max_tokens, false, Instant::now())?
+            .expect("only streaming requests negotiate fallback");
+        Self::decode(response)
+    }
+
+    fn decode(response: reqwest::blocking::Response) -> CoreResult<CompletionResponse> {
+        let mut bytes = Vec::new();
+        response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes)
+            .map_err(|_| CoreError::Llm("无法读取 LLM 响应".into()))?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CoreError::Llm("LLM 响应过大".into()));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| CoreError::Llm("LLM 响应不是有效的 chat/completions JSON".into()))
+    }
+
+    fn send<M: Serialize>(
+        &self, messages: &[M], temperature: Option<f32>, max_tokens: u32,
+        stream: bool, started: Instant,
+    ) -> CoreResult<Option<reqwest::blocking::Response>> {
         // JSON is requested in the turn prompt rather than via response_format, which several
         // OpenAI-compatible backends reject. This also works for the plain-text probe.
         let body = serde_json::to_string(&CompletionRequest {
@@ -171,11 +214,10 @@ impl<'a> LlmClient<'a> {
             messages,
             temperature,
             max_tokens,
-            stream: false,
+            stream,
             reasoning_effort: self.config.reasoning_effort.as_api_value(),
         })?;
         let timeout = Duration::from_secs(u64::from(self.config.timeout_secs));
-        let started = Instant::now();
         let max_attempts = match self.attempts {
             Attempts::Foreground | Attempts::Guarded(_) => MAX_ATTEMPTS,
             Attempts::Memory(_) => 1,
@@ -210,23 +252,10 @@ impl<'a> LlmClient<'a> {
                 })?;
             let status = response.status();
             if status.is_success() {
-                let mut bytes = Vec::new();
-                response
-                    .take(MAX_RESPONSE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| {
-                        if started.elapsed() >= timeout {
-                            timeout_error()
-                        } else {
-                            CoreError::Llm("无法读取 LLM 响应".into())
-                        }
-                    })?;
-                if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-                    return Err(CoreError::Llm("LLM 响应过大".into()));
-                }
-                return serde_json::from_slice(&bytes).map_err(|_| {
-                    CoreError::Llm("LLM 响应不是有效的 chat/completions JSON".into())
-                });
+                return Ok(Some(response));
+            }
+            if stream && matches!(status.as_u16(), 400 | 406 | 415 | 422 | 501) {
+                return Ok(None);
             }
             if attempt >= max_attempts
                 || !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())

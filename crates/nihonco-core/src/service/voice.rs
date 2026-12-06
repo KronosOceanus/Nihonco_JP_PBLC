@@ -106,12 +106,11 @@ impl CoreService {
     }
 
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
+        Self::synthesize_on(self.tts_engine()?.as_ref(), req)
+    }
+
+    pub fn synthesize_on(tts: &dyn TtsEngine, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
         let started = Instant::now();
-        let tts = self
-            .tts
-            .read()
-            .map_err(|e| CoreError::Tts(e.to_string()))?
-            .clone();
         let wav = tts.synthesize(req)?;
         let elapsed_ms = started.elapsed().as_millis() as u32;
         let (sample_rate, duration_ms) = inspect_wav_header(&wav);

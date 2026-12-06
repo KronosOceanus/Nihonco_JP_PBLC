@@ -2,6 +2,7 @@ mod assets;
 mod backup;
 mod live2d;
 mod voice;
+mod preview;
 pub(crate) mod conversation;
 pub(crate) mod wake;
 
@@ -68,6 +69,8 @@ pub struct AppState {
     avatar_frame_rates_path: PathBuf,
     avatar_frame_rates: Mutex<[u32; 2]>,
     tts_idle_secs: Arc<AtomicU32>,
+    previews: preview::Previews,
+    tts_generation: std::sync::atomic::AtomicU64,
     tts_cache: Mutex<HashMap<String, TtsSynthesisResponse>>,
     voice_sample_cache: Mutex<()>,
     tokenizer_ready: AtomicBool,
@@ -177,6 +180,8 @@ impl AppState {
             avatar_frame_rates_path,
             avatar_frame_rates: Mutex::new(avatar_frame_rates),
             tts_idle_secs,
+            tts_generation: Default::default(),
+            previews: Default::default(),
             tts_cache: Mutex::new(HashMap::new()),
             voice_sample_cache: Mutex::new(()),
             tokenizer_ready: AtomicBool::new(tokenizer_ready),
@@ -342,7 +347,7 @@ impl AppState {
         let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm, onboarding_profile)?;
         let invalidate_tts =
-            tts.is_some() || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
+            tts.is_some() || current.persona != next.persona || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
         let config = self.core.update_config_with_asr(next, asr)?;
         if current.auto_extract_memory != config.auto_extract_memory || current.llm.base_url != config.llm.base_url {

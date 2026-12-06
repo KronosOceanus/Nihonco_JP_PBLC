@@ -20,11 +20,15 @@ pub async fn run_chat_turn(
     let state = app.state::<AppState>();
     let active = state.memory_scheduler.foreground_chat();
     let core = state.core.clone();
+    let epoch = state.voice_epoch();
+    let preview_app = app.clone();
     let admission = core.admit_chat_turn();
     check_generation(expected_generation.as_deref(), admission.generation())?;
     let (response, log) = chat_worker(move || {
         let _active = active;
-        core.run_admitted_chat_turn(&req, admission)
+        core.run_chat_with_preview(&req, admission, |request| {
+            preview_app.state::<AppState>().preview_first_sentence(&preview_app, epoch, request);
+        })
     })
     .await?;
     // Diagnostics are best-effort and must stay off the chat response path.
@@ -130,7 +134,7 @@ pub async fn list_provider_models(
 #[specta::specta]
 pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
     let generation = database_worker(app.clone(), |state| {
-        let generation = state.core.clear_chat_history()?;
+        let generation = state.clear_chat_and_previews()?;
         state.memory_scheduler.notify();
         Ok(generation.to_string())
     }).await?;

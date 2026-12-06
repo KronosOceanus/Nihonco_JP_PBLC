@@ -115,12 +115,7 @@ impl CoreService {
             .read()
             .map_err(|e| CoreError::Asr(e.to_string()))?
             .engine.active_backend();
-        let tts_engine_id = self
-            .tts
-            .read()
-            .map_err(|e| CoreError::Tts(e.to_string()))?
-            .engine_id()
-            .to_string();
+        let tts_engine_id = self.tts_engine()?.engine_id().to_owned();
 
         Ok(AppHealth {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -130,6 +125,13 @@ impl CoreService {
             db_ready: true,
             llm_configured: !cfg.llm.api_key.trim().is_empty(),
         })
+    }
+
+    pub fn tts_engine(&self) -> CoreResult<Arc<dyn TtsEngine>> {
+        Ok(self.tts
+            .read()
+            .map_err(|e| CoreError::Tts(e.to_string()))?
+            .clone())
     }
 
     pub fn get_config(&self) -> CoreResult<AppConfig> {

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { speechRuby, splitSpeech } from "../../avatar/audio_player";
+import { speechRuby, splitChatSpeech, splitSpeech } from "../../avatar/audio_player";
 import { commands, type AivisStatus_Serialize, type AppConfig_Serialize, type RubySpan } from "../../bindings";
 import { errorMessage } from "../../errors";
 import type { StudySpeechOptions } from "./DailyStudy";
@@ -15,6 +15,8 @@ function voiceSignature(config: AppConfig_Serialize | null) {
   if (!config) return "";
   const { tts, llm } = config;
   return JSON.stringify([
+    config.persona?.name,
+    config.persona?.readingKana,
     tts.mode,
     tts.speakerId,
     tts.vvmFile,
@@ -123,6 +125,21 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     }).catch(console.error);
     return () => { active = false; };
   }, [resourceHint, config]);
+  async function restartAivis() {
+    const runtime = session.current;
+    const tts = runtime?.config?.tts;
+    if (!tts || !isManagedAivisTts(tts)) return;
+    state.setAivisFailure("");
+    try {
+      const status = await commands.startAivisEngine(tts.aivis, tts.speakerId);
+      if (runtime?.alive && runtime.config?.tts === tts && status.phase === "failed") {
+        state.setAivisFailure(status.message || "配音引擎启动失败");
+      }
+    } catch (failure) {
+      if (runtime?.alive && runtime.config?.tts === tts) state.setAivisFailure(errorMessage(failure));
+    }
+  }
+
   async function replayCurrentBubble() {
     const runtime = session.current;
     if (!runtime?.config || !ready || studyMode) return;
@@ -230,7 +247,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
       bubbleKey?: string;
     },
   ) {
-    const sentences = splitSpeech(text);
+    const sentences = turn.mode === "chat" || turn.mode === "explain" ? splitChatSpeech(text) : splitSpeech(text);
     if (!sentences.length) return;
     const sceneId = options?.sceneIdOverride !== undefined ? options.sceneIdOverride : activeScene;
 
@@ -339,6 +356,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
       const tts = runtime.config?.tts;
       if (!runtime.alive || !tts || !isManagedAivisTts(tts)) return;
       if (status.endpoint && Number(new URL(status.endpoint).port) !== tts.aivis.port) return;
+      state.setAivisFailure(status.phase === "failed" ? (status.message || "配音引擎启动失败") : "");
       if (status.phase === "starting") {
         sawAivisStarting = true;
         clearAivisNoticeTimer();
@@ -386,6 +404,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
       const managedEndpointChanged = !previous || !isManagedAivisTts(previous.tts)
         || previous.tts.aivis.port !== config.tts.aivis.port;
       if (!managedTts || managedEndpointChanged) {
+        state.setAivisFailure("");
         sawAivisStarting = false;
         deferredStartupGreeting = false;
         clearAivisStartingNotice();
@@ -437,7 +456,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     }
   }
 
-  return { notifyPlayback, applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, attachStartupVoice };
+  return { restartAivis, notifyPlayback, applyVoiceConfig, replayCurrentBubble, speakWord, playSpeech, attachStartupVoice };
 }
 
 export type PetVoice = ReturnType<typeof usePetVoice>;

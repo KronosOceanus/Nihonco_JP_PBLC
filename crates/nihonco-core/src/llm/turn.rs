@@ -547,7 +547,7 @@ fn laugh_right(c: char) -> bool {
     "。、！？!?…」』（ (".contains(c) || space(c)
 }
 
-fn normalize_laugh(text: &str) -> String {
+pub(crate) fn normalize_laugh(text: &str) -> String {
     // Test the original characters on both sides of each run. This reproduces the V1
     // lookarounds without consuming a shared separator between two laughs.
     let mut output = String::with_capacity(text.len());

@@ -9,6 +9,7 @@ pub(crate) mod memory_privacy;
 pub(crate) mod persona_reading;
 pub mod prompt;
 pub mod scenes;
+pub(crate) mod stream;
 pub(crate) mod screen_peek;
 pub(crate) mod session_summary;
 pub mod turn;

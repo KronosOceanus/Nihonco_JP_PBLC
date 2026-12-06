@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use super::{CoreService, TURN_SEQUENCE, now_ms};
 use crate::dto::{
     AppMode, ChatTurnRequest, ChatTurnResponse, CompanionMode, JpReadingAssistMode, LogEntry,
-    MemoryEpisode, MemoryProfile,
+    MemoryEpisode, MemoryProfile, TtsResolveRequest,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{
@@ -125,6 +125,13 @@ impl CoreService {
         req: &ChatTurnRequest,
         admission: ChatAdmission,
     ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
+        self.run_chat_with_preview(req, admission, |_| {})
+    }
+
+    pub fn run_chat_with_preview(
+        &self, req: &ChatTurnRequest, admission: ChatAdmission,
+        mut preview: impl FnMut(TtsResolveRequest),
+    ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
         if !matches!(req.mode, AppMode::Chat | AppMode::Explain) {
             return Err(CoreError::InvalidInput("请选择会話或解説模式".into()));
         }
@@ -232,7 +239,23 @@ impl CoreService {
             role: "user",
             content: &req.user_text,
         });
-        let raw = client.complete(&messages)?;
+        let mut scanner = crate::llm::stream::FirstSentence::new(reading_assist_mode == JpReadingAssistMode::Full);
+        let raw = client.complete_streaming(&messages, |delta| {
+            let Some((sentence, expression)) = scanner.push(delta) else { return };
+            let (plain, _) = reading_assist::strip_leaked_inline_ruby(&sentence);
+            let plain = turn::normalize_laugh(&plain);
+            if !allows_japanese_for_persona(&plain, &cfg.persona) || check().is_err() { return; }
+            let text = normalize_speech_text_for_persona(&plain, &cfg.persona);
+            let Some(text) = crate::llm::stream::first_sentence(&text, true) else { return };
+            let expected_ruby = (text == plain).then(|| self.furigana(&plain).ok())
+                .flatten().map(reading_assist::sanitize_laugh_ruby);
+            preview(TtsResolveRequest {
+                text: text.into(), expression: (!expression.is_empty()).then_some(expression),
+                mode: Some(if effective_mode == AppMode::Explain { "explain" } else { "chat" }.into()),
+                scene_id: scene.map(|s| s.id.to_owned()), instruction_override: None,
+                expected_ruby, use_cache: false,
+            });
+        })?;
         let created_at_ms = now_ms();
         let seq = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let tokenizer = self

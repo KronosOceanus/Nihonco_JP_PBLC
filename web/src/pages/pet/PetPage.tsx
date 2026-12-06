@@ -86,7 +86,7 @@ export function PetPage() {
     observer.observe(menu);
     return () => observer.disconnect();
   }, []);
-  useLayoutEffect(scheduleDialog, [config, resourceHint, showLlmSetup, mode, study.word, study.pattern, study.feedback, scheduleDialog]);
+  useLayoutEffect(scheduleDialog, [config, resourceHint, state.aivisFailure, showLlmSetup, mode, study.word, study.pattern, study.feedback, scheduleDialog]);
 
   // One mount owns the native session. Long-lived listeners capture this session;
   // render-dependent user actions are refreshed in the layout effect below.
@@ -574,6 +574,10 @@ export function PetPage() {
             } : {}),
             transform: `translate(-50%, ${dialogOffsetY}px)`,
           } as CSSProperties}>
+          {state.aivisFailure && <div role="status">
+            <p>{state.aivisFailure}</p>
+            <button type="button" onClick={() => void voice.restartAivis()}>重启配音引擎</button>
+          </div>}
           {resourceHint && <div role="status">
             <p>{resourceHint.message}</p>
             <button type="button" onClick={() => void commands.openSettingsWindow("resources")

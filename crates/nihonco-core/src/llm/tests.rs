@@ -140,6 +140,60 @@ fn config(base_url: String) -> LlmConfig {
 }
 
 #[test]
+fn chat_preview_precedes_final_sse_fields_and_uses_the_formal_persona_voice() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let core = CoreService::with_mocks();
+    let mut cfg = core.get_config().unwrap();
+    cfg.llm = config(format!("http://{}/v1", listener.local_addr().unwrap()));
+    cfg.persona.name = "ミオ".into();
+    cfg.persona.reading_kana = "みおちゃん".into();
+    cfg.pet_ui.jp_reading_assist_mode = crate::dto::JpReadingAssistMode::Off;
+    core.update_config(cfg).unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (_, body) = read_request(&mut stream);
+        assert_eq!(body["stream"], true);
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n").unwrap();
+        let event = |text: &str| format!("data: {}\n\n", json!({"choices":[{"delta":{"content":text}}]}));
+        write!(stream, "{}", event(r#"{"expression":"happy","reply_ja":"ミオだよ。続"#)).unwrap();
+        stream.flush().unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        write!(stream, "{}data: [DONE]\n\n", event(r#"けよう。","reply_zh":"继续吧。","motion_hint":"nod"}"#)).unwrap();
+    });
+    let mut preview = None;
+    let (reply, _) = core.run_chat_with_preview(&ChatTurnRequest {
+        mode: AppMode::Chat, user_text: "こんにちは。".into(), audio_duration_ms: None,
+    }, core.admit_chat_turn(), |req| {
+        preview = Some(core.resolve_tts_request(&req).unwrap());
+        release.send(()).unwrap();
+    }).unwrap();
+    server.join().unwrap();
+    let preview = preview.unwrap();
+    assert_eq!(preview.text, "みおちゃんだよ。");
+    assert!(reply.speech_text.starts_with(&preview.text));
+    assert_eq!(reply.expression.as_deref(), Some("happy"));
+    assert_eq!(reply.motion_hint.as_deref(), Some("nod"));
+    assert_eq!(reply.reply_zh, "继续吧。");
+}
+
+#[test]
+fn streaming_negotiation_accepts_json_and_retries_rejected_flag_once() {
+    for code in [None, Some(400), Some(422), Some(501)] {
+        let mut replies: Vec<_> = code.map(|s| Reply::new(s, "")).into_iter().collect();
+        replies.push(Reply::completion("返事。"));
+        let (base, server) = mock_http(replies);
+        let cfg = config(base);
+        let client = LlmClient::new(&cfg).unwrap();
+        assert_eq!(client.complete_streaming(&[], |_| panic!("JSON is not a delta")).unwrap(), "返事。");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1 + usize::from(code.is_some()));
+        assert_eq!(requests[0].1["stream"], true);
+        if code.is_some() { assert_eq!(requests[1].1["stream"], false); }
+    }
+}
+
+#[test]
 fn probe_posts_to_custom_base_and_reports_model() {
     let (base, server) = mock_http(vec![Reply::completion("Hi")]);
     let result = test_connection(&config(base));

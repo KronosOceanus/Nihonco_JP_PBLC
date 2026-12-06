@@ -28,6 +28,13 @@ export function splitSpeech(text: string): string[] {
   return chunks;
 }
 
+// Chat previews use the first complete sentence, including short acknowledgements.
+export function splitChatSpeech(text: string): string[] {
+  const first = text.match(/^[^。！？!?]*[。！？!?]+[」』）】”’]*/u)?.[0];
+  if (!first || !/[\p{L}\p{N}]/u.test(first)) return splitSpeech(text);
+  return [first.trim(), ...splitSpeech(text.slice(first.length))];
+}
+
 export function speechRuby(text: string, sentences: readonly string[], ruby?: RubySpan[]): (RubySpan[] | null)[] {
   if (!ruby?.length) return sentences.map(() => null);
   const surface = ruby.map((span) => span.text).join("");

@@ -28,6 +28,23 @@ use crate::commands::dto::CacheClearSummaryDto;
 pub(super) const WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
 const WHISPER_MODEL_EXPECTED_BYTES: u64 = 190_085_487;
 
+#[cfg(windows)]
+fn roaming_whisper_candidates(roaming: &Path) -> [PathBuf; 3] {
+    let root = roaming.join("Nihonco");
+    [root.join(".whisper"), root.clone(), root.join("data")]
+        .map(|dir| dir.join("models").join(WHISPER_MODEL))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn probes_real_v1_roaming_whisper_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model = tmp.path().join(r"Nihonco\.whisper\models\ggml-small-q5_1.bin");
+    fs::create_dir_all(model.parent().unwrap()).unwrap();
+    fs::File::create(&model).unwrap().set_len(WHISPER_MODEL_EXPECTED_BYTES).unwrap();
+    assert_eq!(roaming_whisper_candidates(tmp.path()).into_iter().find(|p| p.is_file()), Some(model));
+}
+
 pub(super) type AssetOperations = HashMap<String, Option<Arc<AtomicBool>>>;
 
 pub struct AssetDownload {
@@ -75,14 +92,7 @@ impl AppState {
         #[cfg(windows)]
         {
             if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
-                candidates.push(roaming.join("Nihonco").join("models").join(WHISPER_MODEL));
-                candidates.push(
-                    roaming
-                        .join("Nihonco")
-                        .join("data")
-                        .join("models")
-                        .join(WHISPER_MODEL),
-                );
+                candidates.extend(roaming_whisper_candidates(&roaming));
             }
             if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 candidates.push(local.join("Nihonco").join("models").join(WHISPER_MODEL));

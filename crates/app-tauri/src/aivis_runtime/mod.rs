@@ -145,6 +145,9 @@ struct ProcessState {
     closed: bool,
     pet_visible: bool,
     started_automatically: bool,
+    restarts: u8,
+    running_since: Option<Instant>,
+    retry_at: Option<Instant>,
     status: AivisStatus,
     pending_status: Option<VecDeque<AivisStatus>>,
     logs: EngineLogs,
@@ -163,22 +166,49 @@ impl ProcessState {
         self.generation = self.generation.wrapping_add(1);
         self.child = None;
         self.started_automatically = false;
+        self.restarts = 0;
+        self.running_since = None;
+        self.retry_at = None;
         self.status = AivisStatus::default();
         self.logs = EngineLogs::default();
     }
 
     fn fail(&mut self, message: String) {
+        self.retry_at = None;
+        self.running_since = None;
         self.child = None;
         self.status.phase = AivisPhase::Failed;
         self.status.message = Some(message);
         self.status.version = None;
     }
 
+    fn child_exited(&mut self, code: u32, now: Instant) {
+        let running = self.running_since.take();
+        self.fail(format!("AivisSpeech 已退出（退出码 {code:#x}）"));
+        let Some(since) = running else { return };
+        if now.duration_since(since) >= Duration::from_secs(60) {
+            self.restarts = 0;
+        }
+        if self.restarts < 2 && !self.closed {
+            self.restarts += 1;
+            self.retry_at = Some(now + Duration::from_secs(u64::from(self.restarts)));
+            self.status.phase = AivisPhase::Starting;
+            self.status.message = Some(format!("配音引擎意外退出，正在自动重启（{}/2）…", self.restarts));
+        }
+    }
+
+    fn managed_port(&self) -> Option<u16> {
+        self.child.as_ref().map(|(launch, _)| launch.port).or_else(|| {
+            self.retry_at?;
+            local_endpoint_port(self.status.endpoint.as_deref()?)
+        })
+    }
+
     fn check_child(&mut self) {
         if let Some((_, child)) = self.child.as_ref() {
             match child.exit_code() {
                 Ok(None) => {}
-                Ok(Some(code)) => self.fail(format!("AivisSpeech 已退出（退出码 {code:#x}）")),
+                Ok(Some(code)) => self.child_exited(code, Instant::now()),
                 Err(error) => self.fail(format!("无法读取 AivisSpeech 进程状态：{error}")),
             }
         }
@@ -190,6 +220,7 @@ impl ProcessState {
     }
 
     fn ready(&mut self, version: String) {
+        self.running_since = Some(Instant::now());
         self.status.phase = AivisPhase::Running;
         self.status.version = Some(version);
         self.status.message = None;
@@ -298,10 +329,7 @@ impl AivisRuntime {
         }
         self.update_process(|state| {
             state.check_child();
-            let port = state
-                .child
-                .as_ref()
-                .map_or(tts.aivis.port, |(launch, _)| launch.port);
+            let port = state.managed_port().unwrap_or(tts.aivis.port);
             state.status.phase == AivisPhase::Starting && endpoint_matches(tts, port)
         })
     }
@@ -329,10 +357,7 @@ impl AivisRuntime {
             state.pet_visible = visible;
             if !visible
                 && auto_start(tts)
-                && state
-                    .child
-                    .as_ref()
-                    .is_some_and(|(launch, _)| endpoint_matches(tts, launch.port))
+                && state.managed_port().is_some_and(|port| endpoint_matches(tts, port))
             {
                 state.stop();
             }
@@ -349,18 +374,18 @@ impl AivisRuntime {
             if changed {
                 let runtime = self.clone();
                 if let Some((generation, port, speaker)) =
-                    runtime.begin_start(&next.aivis, Some(next.speaker_id), true)
+                    runtime.begin_start(&next.aivis, Some(next.speaker_id), true, None)
                 {
                     spawn_blocking(move || runtime.wait_ready(generation, port, speaker));
                 }
             }
         } else if let Some(previous) = previous {
             self.update_process(|state| {
-                if let Some((launch, _)) = state.child.as_ref() {
+                if let Some(port) = state.managed_port() {
                     let left_endpoint = previous.mode == TtsProviderMode::ExternalHttp
                         && (next.mode != TtsProviderMode::ExternalHttp
-                            || (endpoint_matches(previous, launch.port)
-                                && !endpoint_matches(next, launch.port)));
+                            || (endpoint_matches(previous, port)
+                                && !endpoint_matches(next, port)));
                     if left_endpoint || (auto_start(previous) && state.started_automatically) {
                         state.stop();
                     }
@@ -375,7 +400,7 @@ impl AivisRuntime {
         warmup_speaker_id: Option<u32>,
     ) -> AivisStatus {
         if let Some((generation, port, speaker)) =
-            self.begin_start(config, warmup_speaker_id, false)
+            self.begin_start(config, warmup_speaker_id, false, None)
         {
             self.wait_ready(generation, port, speaker)
         } else {
@@ -388,8 +413,13 @@ impl AivisRuntime {
         config: &AivisConfig,
         warmup_speaker_id: Option<u32>,
         automatic: bool,
+        retry_generation: Option<u64>,
     ) -> Option<(u64, u16, Option<u32>)> {
         let started = self.update_process(|state| {
+            if retry_generation.is_some_and(|g| g != state.generation || state.retry_at.is_none()) {
+                return None;
+            }
+            let restarts = if retry_generation.is_some() { state.restarts } else { 0 };
             if state.closed || (automatic && !state.pet_visible) {
                 return None;
             }
@@ -445,6 +475,7 @@ impl AivisRuntime {
                 Ok(child) => {
                     let port = launch.port;
                     state.stop();
+                    state.restarts = restarts;
                     state.status.endpoint = Some(endpoint(port));
                     state.logs = logs;
                     state.child = Some((launch, child));
@@ -466,12 +497,12 @@ impl AivisRuntime {
             }
         });
         if let Some((generation, _, _)) = started {
-            self.watch_child(generation);
+            self.watch_child(generation, config.clone(), warmup_speaker_id);
         }
         started
     }
 
-    fn watch_child(self: &Arc<Self>, generation: u64) {
+    fn watch_child(self: &Arc<Self>, generation: u64, config: AivisConfig, speaker: Option<u32>) {
         let runtime = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
             loop {
@@ -479,16 +510,23 @@ impl AivisRuntime {
                 let Some(runtime) = runtime.upgrade() else {
                     break;
                 };
-                let alive = runtime.update_process(|state| {
-                    if state.generation != generation {
-                        return false;
-                    }
+                let (alive, retry) = runtime.update_process(|state| {
+                    if state.generation != generation { return (false, None); }
                     state.check_child();
-                    state.child.is_some()
+                    (state.child.is_some(), state.retry_at.map(|at| (at, state.started_automatically)))
                 });
-                if !alive {
-                    break;
+                if alive { continue; }
+                if let Some((at, automatic)) = retry {
+                    tokio::time::sleep_until(at.into()).await;
+                    spawn_blocking(move || {
+                        if let Some((next, port, speaker)) =
+                            runtime.begin_start(&config, speaker, automatic, Some(generation))
+                        {
+                            runtime.wait_ready(next, port, speaker);
+                        }
+                    });
                 }
+                break;
             }
         });
     }
@@ -644,6 +682,35 @@ mod tests {
 
     use super::process::capture_logs;
     use super::*;
+
+    #[test]
+    fn only_running_exits_retry_twice_and_stability_resets_budget() {
+        let mut state = ProcessState::default();
+        let now = Instant::now();
+        state.child_exited(1, now);
+        assert_eq!(state.status.phase, AivisPhase::Failed);
+        assert!(state.retry_at.is_none());
+        for attempt in 1..=3 {
+            state.retry_at = None;
+            state.ready("1".into());
+            state.child_exited(1, Instant::now());
+            if attempt <= 2 {
+                assert_eq!(state.status.phase, AivisPhase::Starting);
+                assert!(state.retry_at.unwrap() >= now + Duration::from_secs(attempt));
+            } else {
+                assert_eq!(state.status.phase, AivisPhase::Failed);
+                assert!(state.retry_at.is_none());
+            }
+        }
+        state.ready("1".into());
+        state.child_exited(1, Instant::now() + Duration::from_secs(61));
+        assert_eq!(state.restarts, 1);
+        let generation = state.generation;
+        state.stop();
+        assert_ne!(state.generation, generation);
+        assert!(state.retry_at.is_none());
+        assert_eq!(state.restarts, 0);
+    }
 
     #[test]
     fn recent_logs_keep_the_latest_forty_lines_in_failure_status() {

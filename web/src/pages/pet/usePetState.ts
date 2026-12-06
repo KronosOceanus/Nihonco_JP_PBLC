@@ -53,6 +53,7 @@ export function usePetState() {
     errorRef.current = message;
     setErrorState(message);
   }, []);
+  const [aivisFailure, setAivisFailure] = useState("");
   const [voiceNotice, setVoiceNotice] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const [transcript, setTranscript] = useState("");
@@ -96,7 +97,7 @@ export function usePetState() {
     touchTtsBusy, setTouchTtsBusy, bubbleInteracting, setBubbleInteracting, dialogOffsetY,
     setDialogOffsetY, studyCardSize, setStudyCardSize, menuMaxWidth, setMenuMaxWidth, chatMaxWidth,
     setChatMaxWidth, auxWidths, setAuxWidths, error, errorRef, setError, voiceNotice,
-    setVoiceNotice, avatarError, setAvatarError, transcript, setTranscript, setMode, input,
+    aivisFailure, setAivisFailure, setVoiceNotice, avatarError, setAvatarError, transcript, setTranscript, setMode, input,
     setInput, furigana, setFurigana, clearing, setClearing, reply, setReply, screenReply,
     setScreenReply, touchReaction, setTouchReaction, peeking, setPeeking, autoPeekInterval,
     setAutoPeekInterval, config, setConfig, asrElapsedMs, setAsrElapsedMs, resourceHint,

@@ -79,6 +79,8 @@ pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppSt
         avatar_frame_rates_path: dir.join("avatar-frame-rates.state"),
         avatar_frame_rates: Mutex::new(DEFAULT_AVATAR_FRAME_RATES),
         tts_idle_secs: Arc::new(AtomicU32::new(cfg.tts.idle_unload_secs)),
+        tts_generation: Default::default(),
+        previews: Default::default(),
         tts_cache: Mutex::new(HashMap::new()),
         voice_sample_cache: Mutex::new(()),
         screen_peek: Default::default(),

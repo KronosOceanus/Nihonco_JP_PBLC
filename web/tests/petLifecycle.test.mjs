@@ -552,3 +552,31 @@ test('study and screen capture release their independent wake holds', async t =>
   endStudy(); endScreen();
   assert.deepEqual(calls, [['study', true], ['screenPeek', true], ['study', false], ['screenPeek', false]]);
 });
+
+test('managed engine failure exposes a retry and running clears the recovery prompt', async t => {
+  const notices = [];
+  const { voice, mock, runtime, config } = fixture(t, {setAivisFailure: value => notices.push(value)});
+  const monitor = voice.attachStartupVoice(runtime, async () => {}, assert.fail);
+  const failed = {phase:'failed', endpoint:'http://localhost:10101', message:'端口占用'};
+  monitor.receiveStatus(failed);
+  assert.equal(notices.at(-1), '端口占用');
+  const start = mock('startAivisEngine', async (settings, speaker) => {
+    assert.equal(settings, config.tts.aivis);
+    assert.equal(speaker, config.tts.speakerId);
+    return {phase:'running'};
+  });
+  await voice.restartAivis();
+  assert.equal(start.mock.callCount(), 1);
+  monitor.receiveStatus({phase:'running', endpoint:failed.endpoint});
+  assert.equal(notices.at(-1), '');
+  monitor.clearAivisNoticeTimer();
+});
+
+test('chat playback keeps a short first sentence and preserves internal commas', async t => {
+  const { mock, chat, turns, runtime, audio } = fixture(t);
+  mock('runChatTurn', async () => ({ speechText:'うん。今日は、いい天気だね。', expression:'happy', ruby:[] }));
+  const turn = {stage:'processing', mode:'chat', requestedEnd:null};
+  turns.beginTurn(runtime, turn);
+  await chat.respond(runtime, turn, 'こんにちは');
+  assert.deepEqual(audio, ['うん。', '今日は、いい天気だね。']);
+});

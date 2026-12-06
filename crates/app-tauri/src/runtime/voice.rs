@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,7 @@ use crate::aivis_runtime;
 
 pub const MIC_WARMUP_READY: &str = "mic-warmup-ready";
 pub const ASR_ENGINE_UPDATED: &str = "asr-engine-updated";
-// The desktop process owns one live AppState.
-static TTS_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+use super::preview::{Preview, VoiceEpoch};
 
 impl AppState {
     pub fn is_mic_warming_up(&self) -> bool {
@@ -67,21 +66,39 @@ impl AppState {
 
     /// Synthesizes TTS audio, transparently serving fixed phrases (such as the 13 touch reactions)
     /// from an in-memory + on-disk cache keyed by TTS engine configuration signature + text + parameters.
-    pub(crate) fn synthesize_tts_cached(
-        &self,
-        req: &TtsRequest,
+    pub(super) fn synthesize_shared(
+        &self, req: &TtsRequest, preview: Option<&Preview>, admitted: VoiceEpoch,
     ) -> CoreResult<TtsSynthesisResponse> {
         // Config and engine are published together under config_write.
         let config_guard = self.config_write.lock().map_err(config_lock_error)?;
         let cfg = self.core.get_config()?;
         self.check_tts_ready(&cfg.tts)?;
-        if !req.use_cache {
-            drop(config_guard);
-            return self.core.synthesize_tts(req);
+        let epoch = self.voice_epoch();
+        if epoch != admitted {
+            return Err(CoreError::Tts("朗读请求已失效".into()));
         }
-        let engine_id = self.core.health()?.tts_engine_id;
-        let generation = TTS_CACHE_GENERATION.load(Ordering::Relaxed);
-        let cache_key = tts_cache_key(&cfg.tts, &cfg.llm.base_url, &engine_id, req);
+        if let Some(preview) = preview {
+            preview.check(epoch)?;
+        }
+        let engine = self.core.tts_engine()?;
+        let engine_id = engine.engine_id();
+        let persist = req.use_cache || frequent_reply(req.text.trim());
+        if !persist && preview.is_none() {
+            drop(config_guard);
+            return nihonco_core::CoreService::synthesize_on(engine.as_ref(), req);
+        }
+        let cache_key = voice_key(&cfg, engine_id, req, epoch);
+        if let Some(preview) = preview {
+            preview.publish_key(cache_key.clone());
+        }
+        if !persist {
+            drop(config_guard);
+            let result = nihonco_core::CoreService::synthesize_on(engine.as_ref(), req)?;
+            if let Some(preview) = preview {
+                preview.check(self.voice_epoch())?;
+            }
+            return Ok(result);
+        }
 
         if let Ok(cache) = self.tts_cache.lock() {
             if let Some(hit) = cache.get(&cache_key) {
@@ -108,9 +125,12 @@ impl AppState {
         }
 
         drop(config_guard);
-        let synthesized = self.core.synthesize_tts(req)?;
+        let synthesized = nihonco_core::CoreService::synthesize_on(engine.as_ref(), req)?;
         let _config_guard = self.config_write.lock().map_err(config_lock_error)?;
-        if generation != TTS_CACHE_GENERATION.load(Ordering::Relaxed)
+        if let Some(preview) = preview {
+            preview.check(self.voice_epoch())?;
+        }
+        if epoch.voice != self.voice_epoch().voice
             || synthesized.engine_id != engine_id
         {
             return Err(CoreError::Tts("声线已切换，请重试语音合成".into()));
@@ -170,7 +190,8 @@ impl AppState {
     }
 
     pub(super) fn invalidate_tts_cache(&self) {
-        TTS_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.tts_generation.fetch_add(1, Ordering::Release);
+        self.previews.clear();
         if let Ok(mut cache) = self.tts_cache.lock() {
             cache.clear();
         }
@@ -685,6 +706,23 @@ impl TtsEngine for IdleVoicevox {
         *last_use = None;
         Ok(())
     }
+}
+
+fn frequent_reply(text: &str) -> bool {
+    matches!(text, "うん。" | "そっか。" | "なるほど。" | "わかった。" | "いいよ。" | "そうなんだ。")
+}
+
+pub(super) fn voice_key(cfg: &AppConfig, engine: &str, req: &TtsRequest, epoch: VoiceEpoch) -> String {
+    use sha2::{Digest, Sha256};
+    let base = tts_cache_key(&cfg.tts, &cfg.llm.base_url, engine, req);
+    if req.use_cache { return base; } // Preserve existing touch cache files.
+    let mut hash = Sha256::new();
+    hash.update(base);
+    hash.update(epoch.voice.to_le_bytes());
+    let ruby = req.expected_ruby.as_ref().filter(|spans|
+        cfg.tts.mode != TtsProviderMode::ExternalHttp && spans.iter().any(|s| s.reading.is_some()));
+    hash.update(serde_json::to_vec(&(&cfg.persona.name, &cfg.persona.reading_kana, ruby)).expect("serializable voice identity"));
+    hex::encode(hash.finalize())
 }
 
 pub(super) fn tts_cache_key(

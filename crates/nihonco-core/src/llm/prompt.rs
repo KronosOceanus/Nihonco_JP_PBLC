@@ -95,6 +95,7 @@ const EXPLAIN_RULES: &str = concat!(r#"【讲解模式】
 // These are model-facing names; the turn adapter maps them to the locked V2 DTO.
 const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON 对象。不要添加说明文字、Markdown 标记或代码块围栏。
 {
+  "expression": "贴合本轮回复语气的表情名（不需要时留空字符串）",
   "reply_ja": "自然的纯日语口语回复（必填，用于显示与朗读）",
   "reply_zh": "只翻译 reply_ja，用自然中文",
   "corrections": [{ "wrong": "用户的原表达", "right": "更自然的日语说法", "why_zh": "本句需要修改的具体原因（中文，40 字以内）" }],
@@ -102,7 +103,6 @@ const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON �
   "next_question_ja": "独立的纯日语追问，最多 20 字",
   "next_question_zh": "next_question_ja 的简短中文翻译（15 字以内）",
   "echo_jp": "仅按本轮「中文输入」规则填写日语回显，其余情况留空字符串",
-  "expression": "贴合本轮回复语气的表情名（不需要时留空字符串）",
   "motion_hint": "可选轻动作提示（greet/nod/happy/shy/angry/surprised，无需动作时留空字符串）。用户要求笑一个、挥挥手或生气给我看时，可自然配合回复填写。"
 }
 若 reply_ja 已含追问，或本轮无需追问，next_question_ja 和 next_question_zh 都留空。
@@ -257,7 +257,7 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
 - "reply_ruby_ja": 逐字复制 reply_ja，在每一段连续的汉字后紧接半角方括号，括号内只写这段汉字的平假名读音。原文中的送假名留在括号外。例如「今日は本当に楽しかったよ。」写成「今日[きょう]は本当[ほんとう]に楽[たの]しかったよ。」。去掉新增的注音括号及其内容后，必须与 reply_ja 完全一致。
 - "next_question_ruby_ja": next_question_ja 非空时，按相同格式注音；为空时，填空字符串。
 - "echo_ruby_ja": 仅当 echo_jp 非空时，按与 reply_ruby_ja 相同的格式给 echo_jp 单独注音。去掉注音后必须与 echo_jp 逐字一致；读音按卡片自身语境判断。echo_jp 为空时省略。
-- "speech_ja": 仅在需要补充自然停顿（、）时填写。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只补充停顿，不增删内容。不需要时留空字符串或省略。
+- 请先输出 expression，然后输出 speech_ja 和 reply_ja，再输出注音与其余字段。若无需额外停顿，speech_ja 直接使用同一朗读原文。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只补充停顿，不增删内容。
 - 方括号注音只写入 reply_ruby_ja、next_question_ruby_ja 和 echo_ruby_ja。reply_ja、next_question_ja 和 echo_jp 保持纯文本。"#,
         ),
     }
