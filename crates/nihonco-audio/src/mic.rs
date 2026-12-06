@@ -873,15 +873,14 @@ fn worker_loop(initial_config: MicConfig, rx: mpsc::Receiver<WorkerCmd>, latest:
             }
             WorkerCmd::Promote(start, tx, reply) => {
                 state.refresh_device_info();
-                let result = if start
-                    >= state
-                        .history
-                        .latest
-                        .saturating_sub(state.history.valid as u64)
-                    && state.standby.take().is_some()
-                {
+                let oldest = state
+                    .history
+                    .latest
+                    .saturating_sub(state.history.valid as u64);
+                let result = if state.standby.take().is_some() {
                     let end = state.history.latest;
-                    let samples = state.history.read_range(start, end);
+                    let clamped_start = start.max(oldest);
+                    let samples = state.history.read_range(clamped_start, end);
                     let _ = tx.try_send(ContinuousChunk {
                         frame_start_sample: end - samples.len() as u64,
                         samples,

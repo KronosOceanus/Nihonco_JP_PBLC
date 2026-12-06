@@ -46,8 +46,8 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   const transitions = useRef(false);
   const minimumGeneration = useRef(0);
   const executeVoiceCommand = usePetCommands(state, controls, endContinuous, applyMute);
-  const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous });
-  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, applyMute, endContinuous }; });
+  const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous });
+  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous }; });
   type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
 
   function acceptWake(hit: WakeHit) {
@@ -58,7 +58,18 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     capture.current.continuous = true;
     setContinuous(true); setPhase("listening");
     state.setVoiceNotice("听到了，请说。");
-    if (hit.chimeEnabled && !hit.hasContinuation) session.current.player.chime();
+    if (hit.chimeEnabled && !hit.hasContinuation) {
+      const player = session.current.player;
+      if (player.unlocked || !player.tryStartupUnlock) {
+        player.chime();
+      } else {
+        void player.tryStartupUnlock().then((ready) => {
+          if (ready && session.current?.alive && capture.current.continuous && capture.current.generation === hit.sessionGen) {
+            player.chime();
+          }
+        }, () => {});
+      }
+    }
   }
   function acceptBarge(event: { sessionGen: number; playbackId: number }) {
     const player = session.current?.player;
@@ -152,8 +163,8 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     let active = true;
     const unlisteners = [
       listen<WakeStatus>("wake-status-changed", ({ payload }) => { if (active) setWakeStatus(payload); }),
-      listen<WakeHit>("wake-word-triggered", ({ payload }) => { if (active) acceptWake(payload); }),
-      listen<{ sessionGen: number; playbackId: number }>("tts-barge-in-requested", ({ payload }) => { if (active) acceptBarge(payload); }),
+      listen<WakeHit>("wake-word-triggered", ({ payload }) => { if (active) handlers.current.acceptWake(payload); }),
+      listen<{ sessionGen: number; playbackId: number }>("tts-barge-in-requested", ({ payload }) => { if (active) handlers.current.acceptBarge(payload); }),
       listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
       listen<boolean>("mic-hard-mute-changed", ({ payload }) => { if (active) handlers.current.applyMute(payload); }),
       listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),

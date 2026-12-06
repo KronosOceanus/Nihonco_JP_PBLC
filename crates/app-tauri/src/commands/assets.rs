@@ -176,9 +176,10 @@ fn import_selected_asset(
         return Ok(finish());
     }
     if kind == AssetKind::ReazonSpeechModel || definition.manifest.id == assets::KWS_JA {
-        return Err(CoreError::Asset(
-            "请从资源中心下载 ReazonSpeech 模型".into(),
-        ));
+        return Err(CoreError::Asset(format!(
+            "请从资源中心下载 {}",
+            definition.manifest.name
+        )));
     }
     let destination = state.asset_destination(kind);
     let archive = assets::import_local_asset(source_path, &definition, destination)?;
