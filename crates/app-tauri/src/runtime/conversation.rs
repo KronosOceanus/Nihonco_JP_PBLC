@@ -21,6 +21,7 @@ use nihonco_core::{
 use tauri::{AppHandle, Emitter, Manager};
 
 struct Active {
+    route: u64,
     barge: Option<nihonco_audio::barge_in::BargeInDetector>,
     barge_pcm: Vec<f32>,
     wake_prefixes: Option<Vec<String>>,
@@ -41,6 +42,7 @@ pub(crate) struct Conversation {
     active: Option<Active>,
     capture: Arc<AtomicBool>,
     hard_muted: bool,
+    pub(crate) mute_seq: u64,
 }
 impl Default for Conversation {
     fn default() -> Self {
@@ -52,6 +54,7 @@ impl Default for Conversation {
             active: None,
             capture: Arc::new(true.into()),
             hard_muted: false,
+            mute_seq: 0,
         }
     }
 }
@@ -115,9 +118,11 @@ impl AppState {
         let config = cfg.voice_session;
         let mut state = self.conversation_lock()?;
         state.permit()?;
+        let route = self.core.asr_route_version()?;
         let (status, input) = if let Some(w) = &wake {
             let guard = self.wake_lock()?;
-            if guard.revision != w.revision
+            if route != w.route
+                || guard.revision != w.revision
                 || !guard.holds.is_empty()
                 || state.playback.is_some()
                 || state.active.is_some()
@@ -140,6 +145,7 @@ impl AppState {
             d.on_playback_started(id);
         }
         state.active = Some(Active {
+            route,
             barge,
             barge_pcm: Vec::new(),
             wake_prefixes: wake.as_ref().map(|w| w.prefixes.clone()),
@@ -183,7 +189,7 @@ impl AppState {
                 }
             };
         });
-        Ok(mic_status_dto(status, false))
+        Ok(mic_status_dto(status, false, state.mute_seq))
     }
 
     pub(crate) fn stop_conversation(
@@ -195,7 +201,7 @@ impl AppState {
         state.invalidate();
         let status = self.mic.stop_continuous()?;
         state.phase(app, "idle", reason);
-        Ok(mic_status_dto(status, false))
+        Ok(mic_status_dto(status, false, state.mute_seq))
     }
 
     pub(crate) fn change_mute(
@@ -222,15 +228,25 @@ impl AppState {
         if muted {
             state.phase(app, "idle", "hardMute");
         }
+        state.mute_seq += 1;
+        let seq = state.mute_seq;
         drop(state);
+        let _ = app.emit_to(
+            "pet",
+            "mic-hard-mute-changed",
+            serde_json::json!({ "muted": muted, "seq": seq }),
+        );
         self.reconcile_wake_standby()?;
-        let _ = app.emit_to("pet", "mic-hard-mute-changed", muted);
-        Ok(mic_status_dto(status, false))
+        Ok(mic_status_dto(status, false, seq))
     }
 
     pub(super) fn configure_barge_in(&self, enabled: bool, delta: u8) -> CoreResult<()> {
         let mut state = self.conversation_lock()?;
         if let Some(active) = state.active.as_mut() {
+            if let (true, Some(detector)) = (enabled, &mut active.barge) {
+                detector.set_delta(delta);
+                return Ok(());
+            }
             active.barge_pcm.clear();
             // A newly enabled detector starts at the next playback announcement.
             active.barge = enabled.then(|| nihonco_audio::barge_in::BargeInDetector::new(delta));
@@ -304,6 +320,7 @@ impl AppState {
         let mut pending = Vec::new();
         let mut next = 0;
         let mut revision = 0;
+        let mut skip_opening = replay.is_none();
         let mut discard_before = 0;
         for chunk in replay.into_iter().chain(input.rx) {
             let mut state = self.conversation_lock()?;
@@ -314,7 +331,23 @@ impl AppState {
             revision = state.playback_revision;
             let playback = state.playback;
             let active = state.active.as_mut().unwrap();
-            if gap {
+            if skip_opening {
+                discard_before = chunk.frame_start_sample + 240 * 16;
+                skip_opening = false;
+            }
+            let route = self.core.asr_route_version()?;
+            let switched = active.route != route;
+            if switched {
+                active.route = route;
+                discard_before = self.mic.flush_continuous()?;
+                let _ = app.emit_to("pet", "continuous-conversation-state", serde_json::json!({
+                    "active": true, "sessionGen": generation, "phase": if playback.is_some() {"playing"} else {"listening"}, "reason": ""
+                }));
+                active.wake_backup.clear();
+                active.wake_prefixes = None;
+                active.quiet_until = 0;
+            }
+            if gap || switched {
                 pending.clear();
                 active.barge_pcm.clear();
                 if chunk.frame_start_sample != next {
@@ -329,7 +362,7 @@ impl AppState {
             pending.extend(chunk.samples);
             let mut end = next - pending.len() as u64;
             let mut utterance = None;
-            let mut fast_route = None;
+            let mut fast = false;
             let start = end;
             for frame in pending.as_chunks::<FRAME>().0 {
                 end += FRAME as u64;
@@ -349,7 +382,8 @@ impl AppState {
                     }
                     active.barge_pcm.drain(..consumed);
                 }
-                if end <= discard_before || active.endpoint.suppressed(end - FRAME as u64) {
+                let frame_start = end - FRAME as u64;
+                if frame_start < discard_before || active.endpoint.suppressed(frame_start) {
                     continue;
                 }
                 if active.quiet_until > 0 {
@@ -390,16 +424,14 @@ impl AppState {
                         let latest = active.clock.load(Ordering::Acquire);
                         if active.endpoint.fast_probe_due(end, latest)
                             && self.core.fast_voice_commands_enabled()?
+                            && self.core.local_asr_route_version()? == Some(route)
                         {
-                            if let Some(version) = self.core.local_asr_route_version()? {
-                                utterance = active.endpoint.fast_probe_candidate(
-                                    end,
-                                    active.clock.load(Ordering::Acquire),
-                                );
-                                if utterance.is_some() {
-                                    fast_route = Some(version);
-                                    break;
-                                }
+                            utterance = active
+                                .endpoint
+                                .fast_probe_candidate(end, active.clock.load(Ordering::Acquire));
+                            if utterance.is_some() {
+                                fast = true;
+                                break;
                             }
                         }
                     }
@@ -420,29 +452,32 @@ impl AppState {
                 } else {
                     pcm
                 };
+                if !fast
+                    && self.core.get_config()?.asr.provider_mode
+                        == nihonco_core::dto::AsrProviderMode::CloudAi
+                    && !usable_cloud_speech(&pcm, speech_ms)
+                {
+                    state.phase(app, "listening", "");
+                    continue;
+                }
                 let permit = active.permit.clone();
                 state.phase(app, "thinking", "");
                 drop(state);
-                let version = match fast_route {
-                    Some(version) => version,
-                    None => self.core.asr_route_version()?,
-                };
                 let result = with_capture_permit(permit, || {
                     self.core.transcribe_pcm_on_route(
                         &pcm,
                         &options,
                         AsrInputEvidence::Endpointed { speech_ms },
-                        Some(version),
+                        Some(route),
                     )
                 });
                 let mut state = self.conversation_lock()?;
                 if state.generation != generation || state.active.is_none() || state.hard_muted {
                     break;
                 }
-                if state.playback_revision != revision {
+                if self.core.asr_route_version()? != route || state.playback_revision != revision {
                     continue;
                 }
-                let fast = fast_route.is_some();
                 let mut result = match result {
                     Ok(result) => result,
                     Err(_) if fast => {
@@ -505,6 +540,22 @@ impl AppState {
         }
         Ok("麦克风已断开".into())
     }
+}
+
+// Count voiced windows so a single opening click followed by silence cannot pass.
+fn usable_cloud_speech(pcm: &[f32], speech_ms: u32) -> bool {
+    speech_ms >= 180
+        && pcm
+            .as_chunks::<160>()
+            .0
+            .iter()
+            .filter(|window| {
+                let mean = window.iter().sum::<f32>() / 160.0;
+                window.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / 160.0 > 1e-8
+            })
+            .take(8)
+            .count()
+            == 8
 }
 
 pub(crate) fn toggle_mute(app: &AppHandle) {

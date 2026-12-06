@@ -374,9 +374,17 @@ function StudyVoiceControls({ props, mode, label, disabled, actions }: {
   const pending = useRef(false);
   const cancelled = useRef(false);
   const gesture = useRef<{ pointerId: number; started: boolean; time: number } | null>(null);
+  const cancelVoice = useRef(onCancelStudyVoice);
+  useLayoutEffect(() => { cancelVoice.current = onCancelStudyVoice; });
   useLayoutEffect(() => {
     active.current = true;
-    return () => { active.current = false; };
+    return () => {
+      active.current = false;
+      if (pending.current) {
+        cancelled.current = true;
+        cancelVoice.current();
+      }
+    };
   }, []);
 
   const recording = studyVoiceState === "recording" || studyVoiceState === "starting";

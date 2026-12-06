@@ -1,10 +1,10 @@
 mod assets;
 mod backup;
+pub(crate) mod conversation;
 mod cuda_pack;
 mod live2d;
-mod voice;
 mod preview;
-pub(crate) mod conversation;
+mod voice;
 pub(crate) mod wake;
 
 use std::collections::HashMap;
@@ -119,13 +119,14 @@ impl AppState {
                 Arc::new(MockTtsEngine) as Arc<dyn TtsEngine>
             }
         };
-        let asr: Arc<dyn AsrEngine> = match open_asr(Some(app.handle()), &root, &user_data, &cfg.asr, &cfg.llm) {
-            Ok(engine) => engine,
-            Err(error) => {
-                warn_mock("ASR", &error);
-                Arc::new(UnavailableAsr::new(cfg.asr.provider_mode, error))
-            }
-        };
+        let asr: Arc<dyn AsrEngine> =
+            match open_asr(Some(app.handle()), &root, &user_data, &cfg.asr, &cfg.llm) {
+                Ok(engine) => engine,
+                Err(error) => {
+                    warn_mock("ASR", &error);
+                    Arc::new(UnavailableAsr::new(cfg.asr.provider_mode, error))
+                }
+            };
         let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) =
             match open_lindera(&user_data.join("assets"), &root) {
                 Ok(engine) => (Arc::new(engine), true),
@@ -138,13 +139,21 @@ impl AppState {
         let mic_warming_up = Arc::new(AtomicBool::new(cfg.mic.mode == MicKeepAliveMode::AlwaysOn));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
         let aivis_handle = app.handle().clone();
-        let aivis = Arc::new(AivisRuntime::new(
-            config_dir.join("aivis-release-proofs"),
-            cfg.network.http_proxy.clone(),
-            Some(Box::new(move |status| {
-                let _ = aivis_handle.emit("aivis-status-changed", &status);
-            })),
-        ).with_cuda_assets(user_data.clone()));
+        let aivis = Arc::new(
+            AivisRuntime::new(
+                config_dir.join("aivis-release-proofs"),
+                cfg.network.http_proxy.clone(),
+                Some(Box::new(move |status| {
+                    if status.is_starting() {
+                        if let Some(state) = aivis_handle.try_state::<AppState>() {
+                            state.invalidate_tts_cache();
+                        }
+                    }
+                    let _ = aivis_handle.emit("aivis-status-changed", &status);
+                })),
+            )
+            .with_cuda_assets(user_data.clone()),
+        );
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
         #[cfg(debug_assertions)]
@@ -202,115 +211,115 @@ impl AppState {
             .flatten();
         let config =
             self.write_config_with_voice_preparation(onboarding_profile, |current| match scope {
-            None => {
-                *current = next;
-                Ok(())
-            }
-            Some("avatar") => {
-                let offset_y = current.avatar.offset_y;
-                current.avatar = next.avatar;
-                current.avatar.offset_y = offset_y;
-                Ok(())
-            }
-            Some("avatarOffset") => {
-                current.avatar.offset_y = next.avatar.offset_y;
-                Ok(())
-            }
-            Some("tts") => {
-                current.tts = next.tts;
-                Ok(())
-            }
-            Some("aivisDirectory") => {
-                current.tts.aivis.engine_dir = next.tts.aivis.engine_dir;
-                Ok(())
-            }
-            Some("voice" | "onboardingVoice") => {
-                current.tts.mode = next.tts.mode;
-                current.tts.external_url = next.tts.external_url;
-                current.tts.aivis = next.tts.aivis;
-                current.tts.speaker_id = next.tts.speaker_id;
-                current.tts.vvm_file = next.tts.vvm_file;
-                current.tts.preload_on_startup = next.tts.preload_on_startup;
-                current.tts.startup_greeting = next.tts.startup_greeting;
-                current.tts.speed_scale = next.tts.speed_scale;
-                current.tts.pitch_scale = next.tts.pitch_scale;
-                current.tts.cloud_pitch_scale = next.tts.cloud_pitch_scale;
-                current.tts.intonation_scale = next.tts.intonation_scale;
-                current.tts.volume_scale = next.tts.volume_scale;
-                current.tts.auto_emotion_style = next.tts.auto_emotion_style;
-                current.tts.voice_rules = next.tts.voice_rules;
-                current.tts.cloud_base_url = next.tts.cloud_base_url;
-                current.tts.cloud_api_key = next.tts.cloud_api_key;
-                current.tts.cloud_model = next.tts.cloud_model;
-                current.tts.cloud_voice = next.tts.cloud_voice;
-                current.asr.provider_mode = next.asr.provider_mode;
-                current.asr.reazon_variant = next.asr.reazon_variant;
-                current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
-                current.asr.backend_preference = next.asr.backend_preference;
-                current.asr.model_id = next.asr.model_id;
-                current.asr.language = next.asr.language;
-                current.asr.cloud_base_url = next.asr.cloud_base_url;
-                current.asr.cloud_api_key = next.asr.cloud_api_key;
-                current.asr.cloud_model = next.asr.cloud_model;
-                current.mic = next.mic;
-                if applying_onboarding {
-                    // Persist the selection together with its voice settings for interrupted setup.
-                    current.onboarding = next.onboarding;
+                None => {
+                    *current = next;
+                    Ok(())
                 }
-                Ok(())
-            }
-            Some("wakeWord") => {
-                current.wake_word = next.wake_word;
-                Ok(())
-            }
-            Some("voiceCommands") => {
-                current.voice_commands = next.voice_commands;
-                Ok(())
-            }
-            Some("voiceSession") => {
-                current.voice_session = next.voice_session;
-                Ok(())
-            }
-            Some("onboarding") => {
-                current.onboarding = next.onboarding;
-                Ok(())
-            }
-            Some("llm") => {
-                current.llm = next.llm;
-                Ok(())
-            }
-            Some("persona") => {
-                current.persona = next.persona;
-                Ok(())
-            }
-            Some("screenPeek") => {
-                current.screen_peek = next.screen_peek;
-                Ok(())
-            }
-            Some("network") => {
-                current.network = next.network;
-                Ok(())
-            }
-            Some("shortcuts") => {
-                current.shortcuts = next.shortcuts;
-                Ok(())
-            }
-            Some("companionMode") => {
-                current.companion_mode = next.companion_mode;
-                Ok(())
-            }
-            Some("memory") => {
-                current.auto_extract_memory = next.auto_extract_memory;
-                Ok(())
-            }
-            Some("petUi") => {
-                current.pet_ui = next.pet_ui;
-                Ok(())
-            }
-            Some(scope) => Err(CoreError::InvalidInput(format!(
-                "unknown config scope: {scope}"
-            ))),
-        })?;
+                Some("avatar") => {
+                    let offset_y = current.avatar.offset_y;
+                    current.avatar = next.avatar;
+                    current.avatar.offset_y = offset_y;
+                    Ok(())
+                }
+                Some("avatarOffset") => {
+                    current.avatar.offset_y = next.avatar.offset_y;
+                    Ok(())
+                }
+                Some("tts") => {
+                    current.tts = next.tts;
+                    Ok(())
+                }
+                Some("aivisDirectory") => {
+                    current.tts.aivis.engine_dir = next.tts.aivis.engine_dir;
+                    Ok(())
+                }
+                Some("voice" | "onboardingVoice") => {
+                    current.tts.mode = next.tts.mode;
+                    current.tts.external_url = next.tts.external_url;
+                    current.tts.aivis = next.tts.aivis;
+                    current.tts.speaker_id = next.tts.speaker_id;
+                    current.tts.vvm_file = next.tts.vvm_file;
+                    current.tts.preload_on_startup = next.tts.preload_on_startup;
+                    current.tts.startup_greeting = next.tts.startup_greeting;
+                    current.tts.speed_scale = next.tts.speed_scale;
+                    current.tts.pitch_scale = next.tts.pitch_scale;
+                    current.tts.cloud_pitch_scale = next.tts.cloud_pitch_scale;
+                    current.tts.intonation_scale = next.tts.intonation_scale;
+                    current.tts.volume_scale = next.tts.volume_scale;
+                    current.tts.auto_emotion_style = next.tts.auto_emotion_style;
+                    current.tts.voice_rules = next.tts.voice_rules;
+                    current.tts.cloud_base_url = next.tts.cloud_base_url;
+                    current.tts.cloud_api_key = next.tts.cloud_api_key;
+                    current.tts.cloud_model = next.tts.cloud_model;
+                    current.tts.cloud_voice = next.tts.cloud_voice;
+                    current.asr.provider_mode = next.asr.provider_mode;
+                    current.asr.reazon_variant = next.asr.reazon_variant;
+                    current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
+                    current.asr.backend_preference = next.asr.backend_preference;
+                    current.asr.model_id = next.asr.model_id;
+                    current.asr.language = next.asr.language;
+                    current.asr.cloud_base_url = next.asr.cloud_base_url;
+                    current.asr.cloud_api_key = next.asr.cloud_api_key;
+                    current.asr.cloud_model = next.asr.cloud_model;
+                    current.mic = next.mic;
+                    if applying_onboarding {
+                        // Persist the selection together with its voice settings for interrupted setup.
+                        current.onboarding = next.onboarding;
+                    }
+                    Ok(())
+                }
+                Some("wakeWord") => {
+                    current.wake_word = next.wake_word;
+                    Ok(())
+                }
+                Some("voiceCommands") => {
+                    current.voice_commands = next.voice_commands;
+                    Ok(())
+                }
+                Some("voiceSession") => {
+                    current.voice_session = next.voice_session;
+                    Ok(())
+                }
+                Some("onboarding") => {
+                    current.onboarding = next.onboarding;
+                    Ok(())
+                }
+                Some("llm") => {
+                    current.llm = next.llm;
+                    Ok(())
+                }
+                Some("persona") => {
+                    current.persona = next.persona;
+                    Ok(())
+                }
+                Some("screenPeek") => {
+                    current.screen_peek = next.screen_peek;
+                    Ok(())
+                }
+                Some("network") => {
+                    current.network = next.network;
+                    Ok(())
+                }
+                Some("shortcuts") => {
+                    current.shortcuts = next.shortcuts;
+                    Ok(())
+                }
+                Some("companionMode") => {
+                    current.companion_mode = next.companion_mode;
+                    Ok(())
+                }
+                Some("memory") => {
+                    current.auto_extract_memory = next.auto_extract_memory;
+                    Ok(())
+                }
+                Some("petUi") => {
+                    current.pet_ui = next.pet_ui;
+                    Ok(())
+                }
+                Some(scope) => Err(CoreError::InvalidInput(format!(
+                    "unknown config scope: {scope}"
+                ))),
+            })?;
         if scope == Some("tts") {
             self.preload_builtin_voice(&config.tts);
         }
@@ -345,13 +354,18 @@ impl AppState {
         if !(5..=120).contains(&next.screen_peek.auto_interval_mins) {
             return Err(CoreError::Config("定时窥屏间隔须为 5–120 分钟".into()));
         }
-        let tts = self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
+        let tts =
+            self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm, onboarding_profile)?;
-        let invalidate_tts =
-            tts.is_some() || current.persona != next.persona || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
+        let invalidate_tts = tts.is_some()
+            || current.persona != next.persona
+            || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
         config::save(&self.config_path, &next)?;
+        let asr_changed = asr.is_some();
         let config = self.core.update_config_with_asr(next, asr)?;
-        if current.auto_extract_memory != config.auto_extract_memory || current.llm.base_url != config.llm.base_url {
+        if current.auto_extract_memory != config.auto_extract_memory
+            || current.llm.base_url != config.llm.base_url
+        {
             self.memory_scheduler.notify();
         }
         if let Some(engine) = tts {
@@ -389,7 +403,8 @@ impl AppState {
                 config.wake_word.barge_in_delta_db,
             )?;
         }
-        if current.wake_word != config.wake_word
+        if asr_changed
+            || current.wake_word != config.wake_word
             || current.persona.reading_kana != config.persona.reading_kana
             || current.mic.mode != config.mic.mode
             || current.mic.auto_downgrade_bluetooth != config.mic.auto_downgrade_bluetooth

@@ -580,3 +580,51 @@ test('chat playback keeps a short first sentence and preserves internal commas',
   await chat.respond(runtime, turn, 'こんにちは');
   assert.deepEqual(audio, ['うん。', '今日は、いい天気だね。']);
 });
+
+test('out-of-order hard mute notifications ignore stale sequence numbers', t => {
+  const states = [];
+  const { recording, state } = fixture(t, { setHardMuted: value => states.push(value) });
+  recording.applyMute(true, 2);
+  recording.applyMute(false, 3);
+  recording.applyMute(true, 1);
+  assert.equal(state.capture.current.muted, false);
+  assert.deepEqual(states, [true, false]);
+});
+
+test('global PTT starts and submits without waiting on AudioContext unlock', async t => {
+  const { mock, recording, runtime } = fixture(t);
+  const unlock = Promise.withResolvers();
+  runtime.player.unlock = () => unlock.promise;
+  mock('startMicRecording', async () => ({ recording: true, muteSeq: 0 }));
+  const stop = mock('stopMicAndTranscribe', async () => ({
+    asr: { text: 'こんにちは', elapsedMs: 12 }, durationMs: 500, micStatus: { recording: false, muteSeq: 0 },
+  }));
+  mock('matchVoiceCommand', async () => null);
+  mock('runChatTurn', async () => ({ speechText: '', replyJp: 'やあ', ruby: [] }));
+  await recording.startRecording();
+  assert.equal(runtime.turn?.stage, 'recording');
+  await recording.finishRecording('submit');
+  assert.equal(stop.mock.callCount(), 1);
+});
+
+test('exiting study mode cancels an active study recording and rejects wake during processing', async t => {
+  const { mock, recording, turns, runtime } = fixture(t);
+  const stopContinuous = mock('stopContinuousConversation', async () => ({ continuousActive: false, muteSeq: 0 }));
+  turns.beginTurn(runtime, { stage: 'processing', mode: 'chat', requestedEnd: null });
+  recording.acceptWake({ sessionGen: 10, label: 'にほんこちゃん', chimeEnabled: true, hasContinuation: false });
+  assert.equal(stopContinuous.mock.callCount(), 1);
+
+  const study = fixture(t, { mode: 'vocab', studyMode: 'vocab' });
+  const cancel = study.mock('cancelMicRecording', async () => ({ recording: false, muteSeq: 0 }));
+  let resolved = 'unset';
+  const studyTurn = {
+    stage: 'recording', mode: 'vocab', requestedEnd: null,
+    micStart: Promise.resolve(), studyResolve: value => { resolved = value; },
+  };
+  study.turns.beginTurn(study.runtime, studyTurn);
+  study.chat.chooseMode('chat');
+  assert.equal(resolved, null);
+  assert.equal(study.runtime.turn, null);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(cancel.mock.callCount(), 1);
+});

@@ -173,9 +173,15 @@ pub fn from_json_str(raw: &str) -> CoreResult<AppConfig> {
 fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
     use crate::dto::{AsrProviderMode, ReazonModelVariant};
 
-    assert_eq!(default_config().asr.provider_mode, AsrProviderMode::ReazonSpeechLocal);
     assert_eq!(
-        from_json_str(r#"{"asr":{"language":"ja"}}"#).unwrap().asr.provider_mode,
+        default_config().asr.provider_mode,
+        AsrProviderMode::ReazonSpeechLocal
+    );
+    assert_eq!(
+        from_json_str(r#"{"asr":{"language":"ja"}}"#)
+            .unwrap()
+            .asr
+            .provider_mode,
         AsrProviderMode::ReazonSpeechLocal
     );
     let legacy_config = from_json_str(r#"{"asr":{"backendPreference":"cuda"}}"#).unwrap();
@@ -183,18 +189,28 @@ fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
     assert!(legacy_config.asr.reazon_vad_enabled);
     let vad_disabled = from_json_str(r#"{"asr":{"reazonVadEnabled":false}}"#).unwrap();
     assert!(!vad_disabled.asr.reazon_vad_enabled);
-    assert_eq!(serde_json::to_value(legacy_config).unwrap()["asr"]["backendPreference"], "cuda");
+    assert_eq!(
+        serde_json::to_value(legacy_config).unwrap()["asr"]["backendPreference"],
+        "cuda"
+    );
     let fp32 = from_json_str(r#"{"asr":{"reazonVariant":"fp32"}}"#).unwrap();
     assert_eq!(fp32.asr.reazon_variant, ReazonModelVariant::Fp32);
-    assert_eq!(serde_json::to_value(fp32).unwrap()["asr"]["reazonVariant"], "fp32");
+    assert_eq!(
+        serde_json::to_value(fp32).unwrap()["asr"]["reazonVariant"],
+        "fp32"
+    );
     for (serialized, mode) in [
         ("reazonSpeechLocal", AsrProviderMode::ReazonSpeechLocal),
         ("localWhisper", AsrProviderMode::LocalWhisper),
         ("cloudAi", AsrProviderMode::CloudAi),
     ] {
-        let config = from_json_value(serde_json::json!({"asr": {"providerMode": serialized}})).unwrap();
+        let config =
+            from_json_value(serde_json::json!({"asr": {"providerMode": serialized}})).unwrap();
         assert_eq!(config.asr.provider_mode, mode);
-        assert_eq!(serde_json::to_value(config).unwrap()["asr"]["providerMode"], serialized);
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["asr"]["providerMode"],
+            serialized
+        );
     }
 }
 
@@ -202,10 +218,17 @@ fn asr_provider_defaults_to_reazon_and_preserves_saved_choices() {
 #[test]
 fn auto_memory_extraction_defaults_off_and_round_trips() {
     assert!(!default_config().auto_extract_memory);
-    assert!(!from_json_str(r#"{"schemaVersion": 2}"#).unwrap().auto_extract_memory);
+    assert!(
+        !from_json_str(r#"{"schemaVersion": 2}"#)
+            .unwrap()
+            .auto_extract_memory
+    );
     let explicit = from_json_str(r#"{"autoExtractMemory": true}"#).unwrap();
     assert!(explicit.auto_extract_memory);
-    assert_eq!(serde_json::to_value(explicit).unwrap()["autoExtractMemory"], true);
+    assert_eq!(
+        serde_json::to_value(explicit).unwrap()["autoExtractMemory"],
+        true
+    );
 }
 
 /// Parses an already-decoded JSON value into a complete, normalized and validated [`AppConfig`].
@@ -241,13 +264,6 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
         cfg.onboarding.status = OnboardingStatus::Completed;
     }
     if matches!(raw_schema_version, Some(1)) {
-        // One-time v1 -> v2 migration:
-        // 1. Remove legacy default "Nihonco" from screen-peek privacy blacklist so our own
-        //    settings window or browser tabs mentioning Nihonco no longer block screen peek.
-        // 2. Default the bottom-menu scene selector to hidden (users can re-enable in Settings).
-        cfg.screen_peek
-            .blocked_window_keywords
-            .retain(|keyword| !keyword.trim().eq_ignore_ascii_case("nihonco"));
         cfg.pet_ui.menu.show_scene_button = false;
     }
     if raw_schema_version.unwrap_or(0) < 3 {
@@ -291,7 +307,9 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut persona.name);
     trim_in_place(&mut persona.reading_kana);
     trim_in_place(&mut persona.first_person_ja);
-    persona.style_prompt.retain(|ch| ch == '\n' || !ch.is_control());
+    persona
+        .style_prompt
+        .retain(|ch| ch == '\n' || !ch.is_control());
     trim_in_place(&mut persona.style_prompt);
     if persona.reading_kana.is_empty() && is_pure_kana(&persona.name) {
         persona.reading_kana.clone_from(&persona.name);
@@ -990,9 +1008,13 @@ mod tests {
         assert!(configured.tts.aivis.cuda_engine_dir.is_none());
         let cuda = from_json_str(
             r#"{"tts":{"aivis":{"preferCuda":true,"cudaEngineDir":" C:/Independent/CUDA "}}}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(cuda.tts.aivis.prefer_cuda);
-        assert_eq!(cuda.tts.aivis.cuda_engine_dir.as_deref(), Some("C:/Independent/CUDA"));
+        assert_eq!(
+            cuda.tts.aivis.cuda_engine_dir.as_deref(),
+            Some("C:/Independent/CUDA")
+        );
         assert_eq!(
             from_json_str(&serde_json::to_string(&configured).unwrap())
                 .unwrap()
@@ -1182,7 +1204,10 @@ mod tests {
         let cfg = from_json_str(raw).unwrap();
         assert_eq!(cfg.llm.api_key, "sk-trim");
         assert_eq!(cfg.llm.model, "gpt-4o-mini");
-        assert_eq!(cfg.screen_peek.blocked_window_keywords, vec!["private", "notes"]);
+        assert_eq!(
+            cfg.screen_peek.blocked_window_keywords,
+            vec!["private", "notes"]
+        );
         assert_eq!(cfg.shortcuts.push_to_talk, "Alt+Space");
         assert_eq!(cfg.network.github_proxy_prefix, None);
         assert_eq!(cfg.network.http_proxy, None);
@@ -1494,13 +1519,33 @@ mod tests {
     #[test]
     fn load_or_recover_ignores_retired_hotwords_and_edge_peek() {
         let cases = [
-            ("hotword-count", "asr", "hotwords", serde_json::json!(
-                (0..129).map(|index| format!("word-{index}")).collect::<Vec<_>>()
-            )),
-            ("hotword-length", "asr", "hotwords", serde_json::json!(["語".repeat(65)])),
+            (
+                "hotword-count",
+                "asr",
+                "hotwords",
+                serde_json::json!((0..129)
+                    .map(|index| format!("word-{index}"))
+                    .collect::<Vec<_>>()),
+            ),
+            (
+                "hotword-length",
+                "asr",
+                "hotwords",
+                serde_json::json!(["語".repeat(65)]),
+            ),
             ("hotword-type", "asr", "hotwords", serde_json::json!(42)),
-            ("edge-peek-bool", "petUi", "edgePeekEnabled", serde_json::json!(true)),
-            ("edge-peek-type", "petUi", "edgePeekEnabled", serde_json::json!("bad")),
+            (
+                "edge-peek-bool",
+                "petUi",
+                "edgePeekEnabled",
+                serde_json::json!(true),
+            ),
+            (
+                "edge-peek-type",
+                "petUi",
+                "edgePeekEnabled",
+                serde_json::json!("bad"),
+            ),
         ];
         for (case, section, field, value) in cases {
             let dir = TempDir::new(case);
@@ -1618,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_v1_migrates_legacy_nihonco_keyword_and_hides_scene_button_once() {
+    fn schema_v1_preserves_explicit_window_keywords_and_hides_scene_button_once() {
         let v1 = from_json_str(
             r#"{
                 "schemaVersion": 1,
@@ -1631,7 +1676,7 @@ mod tests {
         assert!(!v1.pet_ui.menu.show_scene_button);
         assert_eq!(
             v1.screen_peek.blocked_window_keywords,
-            vec!["Password", "微信"]
+            vec!["Password", "Nihonco", "NIHONCO", "微信"]
         );
         assert_eq!(v1.pet_ui.bubble.auto_hide_secs, 30);
         assert_eq!(v1.pet_ui.bubble.touch_auto_hide_secs, 10);
@@ -1746,7 +1791,10 @@ mod persona_tests {
         legacy.as_object_mut().unwrap().remove("persona");
         let deserialized: AppConfig = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(deserialized.persona, PersonaConfig::default());
-        assert_eq!(from_json_value(legacy).unwrap().persona, PersonaConfig::default());
+        assert_eq!(
+            from_json_value(legacy).unwrap().persona,
+            PersonaConfig::default()
+        );
     }
 
     #[test]
@@ -1754,7 +1802,8 @@ mod persona_tests {
         let cfg = from_json_value(json!({"persona": {
             "name": "　るな  ", "readingKana": " ", "firstPersonJa": "",
             "stylePrompt": " \rやさしい\r\n穏やか\t\u{007f}  "
-        }})).unwrap();
+        }}))
+        .unwrap();
         assert_eq!(cfg.persona.name, "るな");
         assert_eq!(cfg.persona.reading_kana, "るな");
         assert_eq!(cfg.persona.first_person_ja, "私");
@@ -1766,7 +1815,17 @@ mod persona_tests {
         for reading in [" ルナ・さくら　さん ", "ゝヾ", "エー アイ"] {
             assert!(is_pure_kana(reading), "{reading:?}");
         }
-        for reading in ["", "・　", "さくらA", "桜", "あ1", "ハ!", "あ😊", "さ\tく", "ｻｸﾗ"] {
+        for reading in [
+            "",
+            "・　",
+            "さくらA",
+            "桜",
+            "あ1",
+            "ハ!",
+            "あ😊",
+            "さ\tく",
+            "ｻｸﾗ",
+        ] {
             assert!(!is_pure_kana(reading), "{reading:?}");
         }
     }

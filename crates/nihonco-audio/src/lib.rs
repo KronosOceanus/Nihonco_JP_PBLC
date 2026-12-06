@@ -20,6 +20,7 @@ pub mod mic;
 pub mod tokenizer;
 pub mod tts_cloud;
 pub mod tts_http;
+mod tts_ruby;
 pub mod tts_voicevox;
 pub mod voice_clone;
 pub mod wav;

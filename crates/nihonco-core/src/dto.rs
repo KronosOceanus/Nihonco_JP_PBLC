@@ -479,6 +479,9 @@ impl Default for VoiceSessionConfig {
 #[serde(rename_all = "camelCase")]
 pub struct MicStatusDto {
     #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(type = u32))]
+    pub mute_seq: u64,
+    #[serde(default)]
     pub hard_muted: bool,
     #[serde(default)]
     pub continuous_active: bool,

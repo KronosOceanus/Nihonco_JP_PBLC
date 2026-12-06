@@ -10,7 +10,7 @@ export type CommandControls = Pick<ReturnType<typeof useLive2dBridge>, "zoomBy" 
   & Pick<ReturnType<typeof usePetChat>, "chooseMode" | "peekScreen">;
 
 export function usePetCommands(state: PetState, controls: CommandControls, endContinuous: () => void,
-  applyMute: (muted: boolean) => void) {
+  applyMute: (muted: boolean, seq?: number | null) => void) {
   async function stopContinuous() {
     if (!state.capture.current.continuous) return;
     await commands.stopContinuousConversation();
@@ -65,9 +65,10 @@ export function usePetCommands(state: PetState, controls: CommandControls, endCo
         case "hardMute":
           applyMute(true);
           try {
-            applyMute((await commands.setHardMute(true)).hardMuted);
+            const status = await commands.setHardMute(true);
+            applyMute(status.hardMuted, status.muteSeq);
           } catch (failure) {
-            await commands.getMicStatus().then(s => applyMute(s.hardMuted)).catch(console.error);
+            await commands.getMicStatus().then(s => applyMute(s.hardMuted, s.muteSeq)).catch(console.error);
             throw failure;
           }
           return;

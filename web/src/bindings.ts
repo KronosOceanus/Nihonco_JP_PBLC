@@ -954,6 +954,7 @@ export type MicStatusDto = MicStatusDto_Serialize | MicStatusDto_Deserialize;
 
 /**  Live status of the native OS microphone capture engine. */
 export type MicStatusDto_Deserialize = {
+	muteSeq?: number,
 	hardMuted?: boolean,
 	continuousActive?: boolean,
 	deviceName?: string | null,
@@ -966,6 +967,7 @@ export type MicStatusDto_Deserialize = {
 
 /**  Live status of the native OS microphone capture engine. */
 export type MicStatusDto_Serialize = {
+	muteSeq: number,
 	hardMuted: boolean,
 	continuousActive: boolean,
 	deviceName: string | null,

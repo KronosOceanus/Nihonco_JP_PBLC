@@ -202,16 +202,20 @@ fn recording_route_requests() {
                             pcm_16k: vec![0.125; 320],
                             duration_ms: 20,
                         },
-                        NativeMicStatus {
-                            standby_active: false,
-                            hard_muted: false,
-                            continuous_active: false,
-                            device_name: None,
-                            is_bluetooth: false,
-                            effective_mode: MicKeepAliveMode::AlwaysOn,
-                            stream_open: false,
-                            recording: false,
-                        },
+                        crate::commands::audio::mic_status_dto(
+                            NativeMicStatus {
+                                standby_active: false,
+                                hard_muted: false,
+                                continuous_active: false,
+                                device_name: None,
+                                is_bluetooth: false,
+                                effective_mode: MicKeepAliveMode::AlwaysOn,
+                                stream_open: false,
+                                recording: false,
+                            },
+                            false,
+                            0,
+                        ),
                     ))
                 })
         };

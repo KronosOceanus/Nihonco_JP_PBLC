@@ -104,8 +104,11 @@ pub fn replay_slice_bounds(start: u64, end: u64, latest: u64, history: u64) -> (
     )
 }
 pub fn verified_kana(actual: &str, expected: &str) -> bool {
-    normalized_kana(actual.trim_matches(|c: char| c.is_whitespace() || "。！？、.!?".contains(c)))
-        == normalized_kana(expected)
+    let actual = normalized_kana(
+        actual.trim_matches(|c: char| c.is_whitespace() || "。！？、.!?".contains(c)),
+    );
+    let expected = normalized_kana(expected).replace("にっぽん", "にほん");
+    !expected.is_empty() && actual.replace("にっぽん", "にほん").starts_with(&expected)
 }
 fn keyword_lines(lang: &str, entries: &[WakeKeywordEntry]) -> CoreResult<String> {
     let mut lines = String::new();
@@ -314,7 +317,12 @@ mod tests {
             "n i h o N k o ch a N :1.5 #0.45 @kw0\n"
         );
         assert!(verified_kana("ニホンコ。", "にほんこ"));
-        for word in ["日本語", "にほんご"] {
+        assert!(verified_kana(
+            "ニッポンコチャン、単語モード",
+            "にほんこちゃん"
+        ));
+        assert!(verified_kana("にほんこちゃん", "にほんこちゃん"));
+        for word in ["日本語", "にほんご", "日本", "にほん", "こんにちは"] {
             assert!(!verified_kana(word, "にほんこ"));
         }
     }

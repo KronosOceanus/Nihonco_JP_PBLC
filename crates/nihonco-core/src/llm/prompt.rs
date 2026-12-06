@@ -84,13 +84,17 @@ const CHAT_RULES: &str = r#"【闲聊模式立场】
 - 夸奖对方时也只用自然的日语顺口带过，不额外附带中文点评。
 - 中文知识提问按本轮「中文输入」规则决定是否提供独立讲解。"#;
 
-const EXPLAIN_RULES: &str = concat!(r#"【讲解模式】
+const EXPLAIN_RULES: &str = concat!(
+    r#"【讲解模式】
 - 纠错、语法讲解和单词表放在卡片里，reply_ja 保持自然回应。
 - corrections 最多填 1 条，只保留最关键的纠错点。日语输入没有值得纠正之处时，纠错及讲解字段留空。
 - 中文知识提问按本轮「中文输入」规则填写 explain_zh。
 - 可纠正语法、助词、活用、时态方面的错误，以及中式直译和影响理解的搭配。如果原句能听懂，但明显偏书面或生硬，也可以简洁给出更自然的日常说法。
 - 单纯切换です・ます体和普通体，或仅凭个人偏好替换同义表达，不出黄卡。
-- 不要捏造语法规则。"#, "\n\n", teaching_isolation!());
+- 不要捏造语法规则。"#,
+    "\n\n",
+    teaching_isolation!()
+);
 
 // These are model-facing names; the turn adapter maps them to the locked V2 DTO.
 const JSON_CONTRACT: &str = r#"只输出一个符合以下结构的合法 JSON 对象。不要添加说明文字、Markdown 标记或代码块围栏。
@@ -249,7 +253,7 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
 - "reading_hints": [{"surface":"原文中含汉字的词或短语","reading":"完整的平假名读音"}]。只标注 reply_ja 或 next_question_ja 中容易误读的多音词、熟字训或依赖语境的词，例如「人気」「開く」「空く」「方」「辛い」「市場」「行く」「今日」「大人」「上手」。
 - "echo_reading_hints": 仅在有 echo_jp 且其中有易误读词时填写，使用同样的格式，从 echo_jp 逐字截取词面并按卡片语境给出读音。与正文的 reading_hints 分开填写，echo_jp 保持纯文本。
 - surface 必须从原文逐字截取，且至少含一个汉字。reading 写整个 surface 的平假名读音，包括送假名和所带上下文。同一回复中，同一写法有不同读音时，两处都要截取足够的上下文。例如「人気がない」对应「ひとけがない」，「店の人気」对应「みせのにんき」。没有需要提示的词时，填 [] 或省略。
-- "speech_ja": 仅在需要补充自然停顿（、）或用假名标明正确读音时填写。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只调整停顿或读音写法，不增删内容。不需要时留空字符串或省略。"#,
+- "speech_ja": 仅在需要补充自然停顿（、）或用假名标明正确读音时填写。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只调整停顿或读音写法，不增删内容。仅在多音字或难读词时改写读音，勿将普通汉字改写成以平假名 は／へ 开头的词，确需标读音时用片假名（如 ハナシ）。不需要时留空字符串或省略。"#,
         ),
         JpReadingAssistMode::Full => Some(
             r#"【全句假名注音校对（追加字段）】
@@ -257,7 +261,7 @@ pub fn reading_assist_patch(mode: JpReadingAssistMode) -> Option<&'static str> {
 - "reply_ruby_ja": 逐字复制 reply_ja，在每一段连续的汉字后紧接半角方括号，括号内只写这段汉字的平假名读音。原文中的送假名留在括号外。例如「今日は本当に楽しかったよ。」写成「今日[きょう]は本当[ほんとう]に楽[たの]しかったよ。」。去掉新增的注音括号及其内容后，必须与 reply_ja 完全一致。
 - "next_question_ruby_ja": next_question_ja 非空时，按相同格式注音；为空时，填空字符串。
 - "echo_ruby_ja": 仅当 echo_jp 非空时，按与 reply_ruby_ja 相同的格式给 echo_jp 单独注音。去掉注音后必须与 echo_jp 逐字一致；读音按卡片自身语境判断。echo_jp 为空时省略。
-- 请先输出 expression，然后输出 speech_ja 和 reply_ja，再输出注音与其余字段。若无需额外停顿，speech_ja 直接使用同一朗读原文。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只补充停顿，不增删内容。
+- 请先输出 expression，然后输出 speech_ja 和 reply_ja，再输出注音与其余字段。若无需额外停顿，speech_ja 直接使用同一朗读原文。按顺序包含完整的 reply_ja 和非空的 next_question_ja，只补充停顿或难读词的读音，不增删内容。普通汉字勿改写成以平假名 は／へ 开头的词，确需标读音时用片假名（如 ハナシ）。
 - 方括号注音只写入 reply_ruby_ja、next_question_ruby_ja 和 echo_ruby_ja。reply_ja、next_question_ja 和 echo_jp 保持纯文本。"#,
         ),
     }
@@ -425,7 +429,9 @@ mod tests {
         }
         let explain = system_prompt(AppMode::Explain, None, "").unwrap();
         assert!(explain.contains(teaching_isolation!()));
-        assert!(companion_mode_patch(CompanionMode::StudyOnly).unwrap().contains(teaching_isolation!()));
+        assert!(companion_mode_patch(CompanionMode::StudyOnly)
+            .unwrap()
+            .contains(teaching_isolation!()));
     }
 
     #[test]

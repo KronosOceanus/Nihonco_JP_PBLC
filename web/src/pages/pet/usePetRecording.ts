@@ -41,6 +41,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   const { capture, setHardMuted, setContinuous, setPhase } = state;
   const [wakeStatus, setWakeStatus] = useState<WakeStatus>();
   const lastWake = useRef(-1);
+  const lastMuteSeq = useRef(-1);
   useEffect(() => wakeHold("study", !!studyMode), [studyMode]);
   useEffect(() => wakeHold("screenPeek", state.peeking), [state.peeking]);
   const transitions = useRef(false);
@@ -51,9 +52,14 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
 
   function acceptWake(hit: WakeHit) {
+    const runtime = session.current;
     if (!session.current?.alive || capture.current.muted || hit.sessionGen <= lastWake.current ||
         hit.sessionGen < minimumGeneration.current || hit.sessionGen < capture.current.generation) return;
     lastWake.current = hit.sessionGen;
+    if ((runtime?.turn && !runtime.turn.continuous) || runtime?.pendingRecord || studyMode) {
+      void commands.stopContinuousConversation().catch(console.error);
+      return;
+    }
     capture.current.generation = hit.sessionGen;
     capture.current.continuous = true;
     setContinuous(true); setPhase("listening");
@@ -87,7 +93,10 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     }
   }
 
-  function applyMute(muted: boolean) {
+  function applyMute(muted: boolean, seq: number | null = lastMuteSeq.current) {
+    const nextSeq = seq ?? lastMuteSeq.current;
+    if (nextSeq < lastMuteSeq.current) return;
+    lastMuteSeq.current = nextSeq;
     capture.current.muted = muted;
     setHardMuted(muted);
     if (!muted) return;
@@ -106,10 +115,13 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   async function toggleMute() {
     const next = !capture.current.muted;
     if (next) applyMute(true);
-    try { applyMute((await commands.setHardMute(next)).hardMuted); }
+    try {
+      const status = await commands.setHardMute(next);
+      applyMute(status.hardMuted, status.muteSeq);
+    }
     catch (e) {
       setError(errorMessage(e));
-      await commands.getMicStatus().then(status => applyMute(status.hardMuted)).catch(console.error);
+      await commands.getMicStatus().then(status => applyMute(status.hardMuted, status.muteSeq)).catch(console.error);
     }
   }
 
@@ -130,8 +142,6 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       capture.current.continuous = true;
       setContinuous(true);
       setPhase("listening");
-      await runtime.player.unlock();
-      if (!capture.current.continuous || capture.current.muted || !runtime.alive) return;
       await commands.startContinuousConversation({ language: runtime.config.asr.language, translate: false, studyMode: "none" });
     } catch (e) { endContinuous(); setError(errorMessage(e)); }
     finally { transitions.current = false; }
@@ -166,7 +176,9 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       listen<WakeHit>("wake-word-triggered", ({ payload }) => { if (active) handlers.current.acceptWake(payload); }),
       listen<{ sessionGen: number; playbackId: number }>("tts-barge-in-requested", ({ payload }) => { if (active) handlers.current.acceptBarge(payload); }),
       listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
-      listen<boolean>("mic-hard-mute-changed", ({ payload }) => { if (active) handlers.current.applyMute(payload); }),
+      listen<{ muted: boolean; seq: number }>("mic-hard-mute-changed", ({ payload }) => {
+        if (active) handlers.current.applyMute(payload.muted, payload.seq);
+      }),
       listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),
       listen<Utterance & { binding: Binding; fastPath: boolean }>("continuous-command-matched", ({ payload }) => { if (active) void handlers.current.acceptCommand(payload); }),
       listen<Utterance>("continuous-utterance-ready", ({ payload }) => { if (active) handlers.current.acceptUtterance(payload); }),
@@ -195,7 +207,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     void Promise.all(unlisteners).then(() => commands.getWakeStatus()).then(status => { if (active) setWakeStatus(status); }).catch(console.error);
     // Query current warmup status so mounting after startup never misses mic-warmup-ready.
     void Promise.all(unlisteners).then(() => commands.getMicStatus()).then((status) => {
-      if (active) handlers.current.applyMute(status.hardMuted);
+      if (active) handlers.current.applyMute(status.hardMuted, status.muteSeq);
       if (active && status.continuousActive && !capture.current.continuous) void commands.stopContinuousConversation().catch(console.error);
       if (active) setMicWarmingUp(!!status.warmingUp);
     }).catch(() => {
@@ -229,7 +241,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       studyCapture?.resolve(null);
       return;
     }
-    const pending: NonNullable<Session["pendingRecord"]> = { end: null, shortcut: false };
+    const pending: NonNullable<Session["pendingRecord"]> = { end: null, shortcut: false, studyResolve: studyCapture?.resolve };
     runtime.startupGreeting = undefined;
     runtime.pendingRecord = pending;
     const admitted = await admitOperation(runtime);
@@ -250,7 +262,6 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       studyCapture?.resolve(null);
       return;
     }
-    const unlock = runtime.player.unlock();
     const micStart = voiceReady.then(() => {
       if (!isCurrent(runtime, turn) || turn.requestedEnd === "cancel") {
         throw new Error("录音已取消");
@@ -273,7 +284,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     if (pending.shortcut) shortcutTurn.current = turn;
     setPetExpression(runtime, "listening");
     try {
-      await Promise.all([unlock, micStart]);
+      await micStart;
       if (turn.requestedEnd === "cancel") return;
       if (!isCurrent(runtime, turn)) return;
       setTurnStage(turn, "recording");

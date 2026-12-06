@@ -229,12 +229,16 @@ pub fn match_voice_command<'a>(
     if !config.enabled || is_blocked_by_safety_guard(raw_text) {
         return None;
     }
+    let question = raw_text
+        .trim_end_matches(|c: char| c.is_whitespace() || "。！!、,.…~〜".contains(c))
+        .ends_with(['?', '？']);
     let needle = normalize_command_phrase(raw_text);
     if needle.is_empty() {
         return None;
     }
     config.bindings.iter().find(|b| {
         b.enabled
+            && (!question || b.action == VoiceCommandAction::MediaNowPlaying)
             && (!fast_path_only || b.fast_path)
             && b.aliases
                 .iter()
@@ -312,10 +316,20 @@ mod tests {
         for b in &config.bindings {
             for alias in &b.aliases {
                 assert_eq!(
-                    match_voice_command(&config, &format!(" {alias}？！ "), false),
+                    match_voice_command(&config, &format!(" {alias}！ "), false),
                     Some(b)
                 );
+                assert_eq!(match_voice_command(&config, alias, false), Some(b));
                 assert!(match_voice_command(&config, alias, true).is_none());
+            }
+        }
+        for binding in &config.bindings {
+            for alias in &binding.aliases {
+                let query = matches!(binding.action, VoiceCommandAction::MediaNowPlaying);
+                assert_eq!(
+                    match_voice_command(&config, &format!("{alias}？"), false).is_some(),
+                    query
+                );
             }
         }
         assert_eq!(normalize_command_phrase(" ＦＯＯ　 Bar …！"), "foo bar");

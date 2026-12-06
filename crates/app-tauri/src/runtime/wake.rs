@@ -26,6 +26,7 @@ pub(super) struct WakeState {
     status: WakeStatusDto,
 }
 pub(super) struct WakeStart {
+    pub route: u64,
     pub revision: u64,
     pub hit: WakeDetection,
     pub replay_start: u64,
@@ -191,11 +192,6 @@ impl AppState {
         let root = self.user_data.join("models");
         let runtime = root.join(assets::SHERPA_RUNTIME_DIR);
         let (ja, zh) = entries(&cfg);
-        let prefixes = ja
-            .iter()
-            .chain(&zh)
-            .flat_map(|e| [e.label.clone(), e.reading.clone()])
-            .collect::<Vec<_>>();
         let mut spotter = DualKwsSpotter::default();
         if status.ja_ready && !ja.is_empty() {
             spotter.ja = Some(KeywordSpotterEngine::new(
@@ -213,6 +209,23 @@ impl AppState {
                 zh,
             )?);
         }
+        let verifier = if cfg.wake_word.ja_reazon_verify && spotter.ja.is_some() {
+            let variant = [
+                cfg.asr.reazon_variant,
+                ReazonModelVariant::Int8,
+                ReazonModelVariant::Fp32,
+            ]
+            .into_iter()
+            .find(|v| assets::reazon_model_files(&assets::reazon_model_dir(&root, *v), *v).is_ok());
+            variant
+                .map(|v| {
+                    ReazonSpeechEngine::new(&assets::reazon_model_dir(&root, v), &runtime, v, None)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let route = self.core.asr_route_version()?;
         let input = {
             let session = self.conversation_lock()?;
             let w = self.wake_lock()?;
@@ -223,7 +236,6 @@ impl AppState {
         };
         status.standby_active = true;
         self.publish_wake(revision, status)?;
-        let mut verifier = None;
         let mut continuation_vad = StreamingSileroVad::new(&runtime, &root.join("silero_vad.onnx"));
         loop {
             let chunk = match input.rx.recv_timeout(Duration::from_millis(300)) {
@@ -254,7 +266,7 @@ impl AppState {
                 hit.wake_start_sample,
                 hit.wake_end_sample,
                 latest,
-                latest.saturating_sub(32000),
+                latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64),
             );
             let captured = self.mic.read_history_range(full.min(trial), latest)?;
             let full = latest - captured.len() as u64;
@@ -279,43 +291,24 @@ impl AppState {
                     quiet = true;
                 }
             }
-            if cfg.wake_word.ja_reazon_verify && hit.lang == "ja" {
-                let variant = [
-                    cfg.asr.reazon_variant,
-                    ReazonModelVariant::Int8,
-                    ReazonModelVariant::Fp32,
-                ]
-                .into_iter()
-                .find(|v| {
-                    assets::reazon_model_files(&assets::reazon_model_dir(&root, *v), *v).is_ok()
-                });
-                if let Some(v) = variant {
-                    let slice = self.mic.read_history_range(
-                        hit.wake_start_sample.saturating_sub(2560),
-                        hit.wake_end_sample + 2560,
-                    )?;
-                    if slice.is_empty() {
-                        break;
-                    }
-                    if verifier.is_none() {
-                        verifier = Some(ReazonSpeechEngine::new(
-                            &assets::reazon_model_dir(&root, v),
-                            &runtime,
-                            v,
-                            None,
-                        )?);
-                    }
-                    let raw = verifier
-                        .as_ref()
-                        .unwrap()
-                        .transcribe(&slice, &AsrOptions::default())?
-                        .text;
-                    let kana = nihonco_core::jp::reading_assist::tokens_to_study_kana(
-                        &self.core.tokenize(&raw)?,
-                    );
-                    if !(verified_kana(&raw, &hit.reading) || verified_kana(&kana, &hit.reading)) {
-                        continue;
-                    }
+            if let Some(engine) = verifier.as_ref().filter(|_| hit.lang == "ja") {
+                let end = if continuation {
+                    hit.wake_end_sample
+                } else {
+                    hit.wake_end_sample + 2560
+                };
+                let start = hit.wake_start_sample.saturating_sub(2560).max(full);
+                let slice =
+                    &captured[(start - full) as usize..(end.clamp(start, latest) - full) as usize];
+                if slice.is_empty() {
+                    continue;
+                }
+                let raw = engine.transcribe(slice, &AsrOptions::default())?.text;
+                let kana = nihonco_core::jp::reading_assist::tokens_to_study_kana(
+                    &self.core.tokenize(&raw)?,
+                );
+                if !(verified_kana(&raw, &hit.reading) || verified_kana(&kana, &hit.reading)) {
+                    continue;
                 }
             }
             let split = (trial - full) as usize;
@@ -327,13 +320,14 @@ impl AppState {
             self.start_conversation_from_wake(
                 app,
                 WakeStart {
+                    route,
                     revision,
+                    prefixes: vec![hit.label.clone(), hit.reading.clone()],
                     hit,
                     replay_start: latest,
                     replay,
                     backup_start: full,
                     backup,
-                    prefixes,
                     continuation,
                 },
             )?;

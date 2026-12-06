@@ -23,8 +23,14 @@ pub(super) struct Preview {
     routed: Condvar,
     epoch: VoiceEpoch,
     expires: Instant,
-    result: Mutex<Option<Result<TtsSynthesisResponse, String>>>,
+    result: Mutex<Option<Result<TtsSynthesisResponse, PreviewError>>>,
     ready: Condvar,
+}
+
+#[derive(Clone)]
+enum PreviewError {
+    Starting,
+    Failed(String),
 }
 
 fn expired() -> CoreError {
@@ -67,7 +73,11 @@ impl Preview {
         }
         let mut slot = self.result.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(result.map_err(|error| error.to_string()));
+            *slot = Some(result.map_err(|error| match error {
+                CoreError::TtsStarting => PreviewError::Starting,
+                CoreError::Tts(message) => PreviewError::Failed(message),
+                other => PreviewError::Failed(other.to_string()),
+            }));
             self.ready.notify_all();
         }
     }
@@ -82,7 +92,12 @@ impl Preview {
                 |s| s.is_none(),
             )
             .unwrap();
-        slot.clone().ok_or_else(expired)?.map_err(CoreError::Tts)
+        slot.clone()
+            .ok_or_else(expired)?
+            .map_err(|error| match error {
+                PreviewError::Starting => CoreError::TtsStarting,
+                PreviewError::Failed(message) => CoreError::Tts(message),
+            })
     }
 }
 
@@ -156,32 +171,44 @@ impl AppState {
         &self,
         req: &TtsRequest,
     ) -> CoreResult<TtsSynthesisResponse> {
-        let admitted = self.voice_epoch();
-        if let Some(flight) = self
-            .previews
-            .get(&req.text)
-            .filter(|f| f.check(admitted).is_ok())
-        {
-            let key = {
-                let _guard = self.config_write.lock().map_err(config_lock_error)?;
-                let epoch = self.voice_epoch();
-                flight.check(epoch)?;
-                voice_key(
-                    &self.core.get_config()?,
-                    self.core.tts_engine()?.engine_id(),
-                    req,
-                    epoch,
-                )
+        let (admitted, candidate) = {
+            let _guard = self.config_write.lock().map_err(config_lock_error)?;
+            let epoch = self.voice_epoch();
+            let candidate = match self.previews.get(&req.text) {
+                Some(flight) if flight.check(epoch).is_ok() => {
+                    let key = voice_key(
+                        &self.core.get_config()?,
+                        self.core.tts_engine()?.engine_id(),
+                        req,
+                        epoch,
+                    );
+                    Some((flight, key))
+                }
+                Some(stale) => {
+                    self.previews.remove(&stale);
+                    None
+                }
+                None => None,
             };
-            if flight.matches(&key) {
-                let result = flight.wait();
-                let _guard = self.config_write.lock().map_err(config_lock_error)?;
-                flight.check(self.voice_epoch())?;
+            (epoch, candidate)
+        };
+        let mut epoch = admitted;
+        if let Some((flight, key)) = candidate {
+            let result = flight.matches(&key).then(|| flight.wait());
+            let _guard = self.config_write.lock().map_err(config_lock_error)?;
+            epoch = self.voice_epoch();
+            if epoch.chat != admitted.chat {
+                return Err(expired());
+            }
+            if epoch.voice != admitted.voice {
+                self.previews.remove(&flight);
+            } else if let Some(result) = result {
+                flight.check(epoch)?;
                 self.previews.remove(&flight);
                 return result;
             }
         }
-        self.synthesize_shared(req, None, admitted)
+        self.synthesize_shared(req, None, epoch)
     }
 
     fn render_preview(

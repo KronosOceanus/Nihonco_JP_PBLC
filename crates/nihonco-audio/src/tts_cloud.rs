@@ -319,11 +319,11 @@ impl CloudAiTtsEngine {
         &self,
         text: &str,
         voice: &str,
-        instructions: &str,
+        instruction: Option<&str>,
         rate: Option<f32>,
         pitch: Option<f32>,
     ) -> CoreResult<Vec<u8>> {
-        let payload = dashscope_speech_request(&self.model, text, voice, instructions, rate, pitch);
+        let payload = dashscope_speech_request(&self.model, text, voice, instruction, rate, pitch);
         let body = serde_json::to_vec(&payload)
             .map_err(|e| CoreError::Tts(format!("序列化百炼语音请求失败：{e}")))?;
 
@@ -430,19 +430,19 @@ impl TtsEngine for CloudAiTtsEngine {
         let voice = self.resolve_voice(req);
         let speed = cloud_scale(req.speed_scale);
         let pitch = cloud_scale(req.cloud_pitch_scale);
-        let mut instructions = JAPANESE_INSTRUCTION.to_owned();
-        if let Some(hint) = req
+        let emotion_hint = req
             .emotion_hint
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            instructions.push(' ');
-            instructions.push_str(hint);
-        }
+            .filter(|s| !s.is_empty());
         let wav = if self.dashscope_mode {
-            self.synthesize_dashscope(&text, voice, &instructions, speed, pitch)?
+            self.synthesize_dashscope(&text, voice, emotion_hint, speed, pitch)?
         } else {
+            let mut instructions = JAPANESE_INSTRUCTION.to_owned();
+            if let Some(hint) = emotion_hint {
+                instructions.push(' ');
+                instructions.push_str(hint);
+            }
             if let Some(pitch) = pitch.filter(|pitch| *pitch != 1.0) {
                 instructions.push_str(&format!(
                     " Use a pitch ratio of {pitch:.2} relative to your natural pitch."
@@ -534,7 +534,7 @@ fn dashscope_speech_request<'a>(
     model: &'a str,
     text: &'a str,
     voice: &'a str,
-    instructions: &'a str,
+    instruction: Option<&'a str>,
     rate: Option<f32>,
     pitch: Option<f32>,
 ) -> DashScopeSpeechRequest<'a> {
@@ -548,7 +548,10 @@ fn dashscope_speech_request<'a>(
             sample_rate: (!qwen_tts).then_some(24_000),
             language_type: qwen_tts.then_some("Japanese"),
             language_hints: (!qwen_tts).then_some(["ja"]),
-            instruction: (!qwen_tts).then_some(instructions),
+            instruction: (!qwen_tts)
+                .then_some(instruction)
+                .flatten()
+                .filter(|s| !s.is_empty()),
             rate: rate.filter(|value| !qwen_tts || *value != 1.0),
             pitch: pitch.filter(|value| !qwen_tts || *value != 1.0),
         },
@@ -1068,11 +1071,23 @@ mod tests {
         assert_eq!(sent["input"]["text"], "ごがつ");
         assert_eq!(sent["input"]["rate"], 2.0);
         assert_eq!(sent["input"]["pitch"], 0.75);
-        assert_eq!(
-            sent["input"]["instruction"],
-            format!("{JAPANESE_INSTRUCTION} 明るく優しく")
-        );
+        assert_eq!(sent["input"]["instruction"], "明るく優しく");
         assert_eq!(sent["input"]["language_hints"], serde_json::json!(["ja"]));
+
+        let no_emotion = dashscope_speech_request(
+            "qwen-audio-3.1-tts-flash",
+            "なんでもない話",
+            "longanlingxin",
+            None,
+            Some(1.0),
+            Some(1.0),
+        );
+        let no_emotion_json = serde_json::to_value(no_emotion).unwrap();
+        assert!(no_emotion_json["input"].get("instruction").is_none());
+        assert_eq!(
+            no_emotion_json["input"]["language_hints"],
+            serde_json::json!(["ja"])
+        );
 
         let decoded = decode_wav(&wav).expect("valid decoded wav");
         assert_eq!(decoded.sample_rate, 24_000);
@@ -1094,7 +1109,7 @@ mod tests {
             &engine.model,
             "ごがつ",
             "Cherry",
-            JAPANESE_INSTRUCTION,
+            None,
             Some(1.0),
             Some(1.0),
         );
@@ -1139,7 +1154,7 @@ mod tests {
                 &engine.model,
                 "こんにちは",
                 &engine.default_voice,
-                JAPANESE_INSTRUCTION,
+                None,
                 Some(1.0),
                 Some(1.0),
             );

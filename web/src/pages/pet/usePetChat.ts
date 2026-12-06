@@ -7,7 +7,7 @@ import {
   BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT, type BubbleContentPayload, type BubbleInteractionPayload,
 } from "../bubble/bubbleProtocol";
 import {
-  holdPetExpression, isCurrent, setPetExpression, wakeAvatar, type ChatMode, type Session, type
+  holdPetExpression, isCurrent, micCommands, setPetExpression, wakeAvatar, type ChatMode, type Session, type
   Turn,
 } from "./petSession";
 import type { PetState } from "./usePetState";
@@ -42,10 +42,10 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   const { beginTurn, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
   const { playSpeech } = voice;
   useEffect(() => {
-    if (state.continuous || autoPeekInterval === undefined) return;
+    if (state.continuous || studyMode || autoPeekInterval === undefined) return;
     const timer = window.setInterval(() => autoPeek.current(), autoPeekInterval * 60_000);
     return () => window.clearInterval(timer);
-  }, [autoPeekInterval, state.continuous]);
+  }, [autoPeekInterval, state.continuous, studyMode]);
 
   useEffect(() => {
     let active = true;
@@ -278,8 +278,9 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     if (!text || !runtime?.config || runtime.clearing || sceneBusy ||
         (runtime.turn && runtime.turn.stage !== "playing")) return;
     runtime.startupGreeting = undefined;
+    const revision = manualPeekRevision.current;
     const admitted = await admitOperation(runtime);
-    if (admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    if (revision !== manualPeekRevision.current || admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "processing", mode, requestedEnd: null };
     beginTurn(runtime, turn, text);
@@ -440,7 +441,25 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     setTouchReaction(undefined);
     const runtime = session.current;
     if (runtime) setPetExpression(runtime, "neutral");
-    if (runtime?.turn?.stage === "playing") {
+    const changingStudy = next !== mode && (!!studyMode || next === "vocab" || next === "pattern");
+    if (changingStudy) {
+      autoPeekGenerationRef.current++;
+      manualPeekRevision.current++;
+      setPeeking(false);
+      if (runtime) runtime.startupGreeting = undefined;
+      if (runtime?.pendingRecord) {
+        runtime.pendingRecord.end = "cancel";
+        runtime.pendingRecord.studyResolve?.(null);
+        runtime.pendingRecord = undefined;
+      }
+    }
+    if (runtime?.turn && (changingStudy || runtime.turn.stage === "playing")) {
+      const turn = runtime.turn;
+      if (turn.micStart && (turn.stage === "starting" || turn.stage === "recording")) {
+        turn.requestedEnd = "cancel";
+        void micCommands.run(() => commands.cancelMicRecording()).catch(console.error);
+      }
+      turn.studyResolve?.(null);
       runtime.player.stop();
       endTurn(runtime);
     }

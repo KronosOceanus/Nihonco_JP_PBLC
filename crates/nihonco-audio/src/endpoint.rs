@@ -3,7 +3,7 @@ use std::{cell::Cell, collections::VecDeque};
 use nihonco_core::dto::{EndpointProfile, VoiceSessionConfig};
 
 const PRE_ROLL: usize = 3_200;
-const MAX_SAMPLES: usize = 320_000;
+const MAX_SAMPLES: usize = 480_000;
 pub const FRAME: usize = 512;
 
 pub struct SpeechFrame<'a> {
@@ -41,7 +41,7 @@ impl Endpoint {
             probed_end: Cell::new(None),
             activity: start,
             playback: None,
-            cooldown_end: start,
+            cooldown_end: 0,
         }
     }
 
@@ -281,7 +281,7 @@ mod tests {
         c.feed(&mut ep, 6, true, 0);
         assert!(c.feed(&mut ep, 26, false, 0).is_empty());
         assert_eq!(c.feed(&mut ep, 1, false, 0).len(), 1);
-        let events = c.feed(&mut ep, 625, true, 0);
+        let events = c.feed(&mut ep, MAX_SAMPLES.div_ceil(FRAME), true, 0);
         assert!(
             matches!(events.as_slice(),[EndpointEvent::Utterance{pcm_16k,..}] if pcm_16k.len()==MAX_SAMPLES)
         );

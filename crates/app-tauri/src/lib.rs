@@ -7,9 +7,9 @@ mod memory_scheduler;
 mod runtime;
 mod screen_peek;
 mod shortcuts;
-mod smtc;
 #[cfg(windows)]
 mod single_instance;
+mod smtc;
 pub mod tray;
 pub mod window;
 
@@ -182,8 +182,8 @@ pub fn run() {
             app.manage(shortcuts::Shortcuts::default());
             shortcuts::Shortcuts::init(app.handle())?;
             builder.mount_events(app);
-            app.state::<AppState>().set_pet_visible(true)?;
             window::init_windows(app)?;
+            app.state::<AppState>().set_pet_visible(true)?;
             runtime::wake::start(app.handle().clone())?;
             app.state::<AppState>()
                 .start_mic_warmup(app.handle().clone());

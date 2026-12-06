@@ -461,7 +461,7 @@ pub fn validate_wake_word_config(cfg: &WakeWordConfig, persona_reading: &str) ->
             }
         }
     }
-    if cfg.follow_persona_reading {
+    if cfg.ja_enabled && cfg.follow_persona_reading {
         kana_to_ja_phonemes(persona_reading)?;
     }
     Ok(())

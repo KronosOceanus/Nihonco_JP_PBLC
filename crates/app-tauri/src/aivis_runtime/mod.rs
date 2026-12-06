@@ -26,10 +26,10 @@ use tokio::sync::watch;
 
 use crate::runtime::{checked_managed_removal, remove_resource_path};
 
+use cuda::Backend;
+pub(crate) use cuda::CudaStatus;
 pub(crate) use models::{managed_engine_version, preinstall_aivmx};
 pub(crate) use process::engine_directory;
-pub(crate) use cuda::CudaStatus;
-use cuda::Backend;
 use process::{EngineLogs, Launch};
 
 pub(crate) const WEBSITE: &str = "https://aivis-project.com/";
@@ -58,6 +58,12 @@ pub(crate) struct AivisStatus {
     fallback_notice: Option<String>,
     active_backend: Option<Backend>,
     recent_logs: Vec<String>,
+}
+
+impl AivisStatus {
+    pub(crate) fn is_starting(&self) -> bool {
+        self.phase == AivisPhase::Starting
+    }
 }
 
 #[derive(Clone, Copy, Serialize, specta::Type)]
@@ -225,15 +231,23 @@ impl ProcessState {
             self.restarts += 1;
             self.retry_at = Some(now + Duration::from_secs(u64::from(self.restarts)));
             self.status.phase = AivisPhase::Starting;
-            self.status.message = Some(format!("配音引擎意外退出，正在自动重启（{}/2）…", self.restarts));
+            self.status.message = Some(format!(
+                "配音引擎意外退出，正在自动重启（{}/2）…",
+                self.restarts
+            ));
         }
     }
 
     fn managed_port(&self) -> Option<u16> {
-        self.child.as_ref().map(|(launch, _)| launch.port).or_else(|| {
-            if self.status.phase != AivisPhase::Starting { return None; }
-            local_endpoint_port(self.status.endpoint.as_deref()?)
-        })
+        self.child
+            .as_ref()
+            .map(|(launch, _)| launch.port)
+            .or_else(|| {
+                if self.status.phase != AivisPhase::Starting {
+                    return None;
+                }
+                local_endpoint_port(self.status.endpoint.as_deref()?)
+            })
     }
 
     fn check_child(&mut self) {
@@ -254,7 +268,8 @@ impl ProcessState {
 
     fn is_current_start(&mut self, generation: u64) -> bool {
         self.check_child();
-        self.generation == generation && self.status.phase == AivisPhase::Starting
+        self.generation == generation
+            && self.status.phase == AivisPhase::Starting
             && self.cuda_failure.is_none()
     }
 
@@ -265,7 +280,9 @@ impl ProcessState {
         self.status.version = Some(version);
         self.status.active_backend = self.logs.lock().unwrap().backend;
         self.status.message = None;
-        self.status.fallback_notice = self.fallback_reason.as_ref()
+        self.status.fallback_notice = self
+            .fallback_reason
+            .as_ref()
             .map(|reason| format!("CUDA 加速失败，已回退官方 DirectML（{reason}）"));
     }
 }
@@ -293,7 +310,11 @@ impl AivisRuntime {
     }
 
     pub(crate) fn inspect_cuda(&self, config: &AivisConfig) -> CudaStatus {
-        CudaStatus::inspect(self.cuda_assets.as_deref(), config, self.status().active_backend)
+        CudaStatus::inspect(
+            self.cuda_assets.as_deref(),
+            config,
+            self.status().active_backend,
+        )
     }
 
     pub(crate) fn select_cuda_directory(&self, config: &AivisConfig) -> CoreResult<PathBuf> {
@@ -310,15 +331,24 @@ impl AivisRuntime {
             let mut resume = false;
             if let Some((launch, child)) = &state.child {
                 if launch.cuda_root.is_some() {
-                    resume = !state.closed && tts.mode == TtsProviderMode::ExternalHttp
-                        && tts.aivis.port == launch.port && endpoint_matches(tts, launch.port);
+                    resume = !state.closed
+                        && tts.mode == TtsProviderMode::ExternalHttp
+                        && tts.aivis.port == launch.port
+                        && endpoint_matches(tts, launch.port);
+                    state.generation = state.generation.wrapping_add(1);
+                    state.retry_at = None;
+                    state.running_since = None;
                     child.terminate_and_wait()?;
                     state.stop();
                 }
             }
             let removed = remove();
             let started = if resume {
-                let reason = if removed.is_ok() { "CUDA 加速包已卸载" } else { "无法卸载 CUDA 加速包" };
+                let reason = if removed.is_ok() {
+                    "CUDA 加速包已卸载"
+                } else {
+                    "无法卸载 CUDA 加速包"
+                };
                 self.start_directml(state, &tts.aivis, automatic, 0, Some(reason.into()))
             } else {
                 None
@@ -447,7 +477,9 @@ impl AivisRuntime {
             state.pet_visible = visible;
             if !visible
                 && auto_start(tts)
-                && state.managed_port().is_some_and(|port| endpoint_matches(tts, port))
+                && state
+                    .managed_port()
+                    .is_some_and(|port| endpoint_matches(tts, port))
             {
                 state.stop();
             }
@@ -465,8 +497,7 @@ impl AivisRuntime {
                 let runtime = self.clone();
                 let config = next.aivis.clone();
                 let speaker = Some(next.speaker_id);
-                if let Some((generation, port)) =
-                    runtime.begin_start(&config, speaker, true, None)
+                if let Some((generation, port)) = runtime.begin_start(&config, speaker, true, None)
                 {
                     spawn_blocking(move || runtime.wait_start(generation, port, speaker, &config));
                 }
@@ -476,8 +507,7 @@ impl AivisRuntime {
                 if let Some(port) = state.managed_port() {
                     let left_endpoint = previous.mode == TtsProviderMode::ExternalHttp
                         && (next.mode != TtsProviderMode::ExternalHttp
-                            || (endpoint_matches(previous, port)
-                                && !endpoint_matches(next, port)));
+                            || (endpoint_matches(previous, port) && !endpoint_matches(next, port)));
                     if left_endpoint || (auto_start(previous) && state.started_automatically) {
                         state.stop();
                     }
@@ -491,9 +521,7 @@ impl AivisRuntime {
         config: &AivisConfig,
         warmup_speaker_id: Option<u32>,
     ) -> AivisStatus {
-        if let Some((generation, port)) =
-            self.begin_start(config, warmup_speaker_id, false, None)
-        {
+        if let Some((generation, port)) = self.begin_start(config, warmup_speaker_id, false, None) {
             self.wait_start(generation, port, warmup_speaker_id, config)
         } else {
             self.status()
@@ -508,8 +536,10 @@ impl AivisRuntime {
         retry_generation: Option<u64>,
     ) -> Option<(u64, u16)> {
         let started = self.update_process(|state| {
-            if state.closed || (automatic && !state.pet_visible)
-                || retry_generation.is_some_and(|g| g != state.generation || state.retry_at.is_none())
+            if state.closed
+                || (automatic && !state.pet_visible)
+                || retry_generation
+                    .is_some_and(|g| g != state.generation || state.retry_at.is_none())
             {
                 return None;
             }
@@ -518,11 +548,12 @@ impl AivisRuntime {
             let mut fallback = retry_generation.and(state.fallback_reason.clone());
             if config.prefer_cuda && fallback.is_none() {
                 let user_data = self.cuda_assets.as_deref();
-                let candidate = CudaStatus::inspect(user_data, config, None).check()
+                let candidate = CudaStatus::inspect(user_data, config, None)
+                    .check()
                     .and_then(|()| Launch::for_cuda(config, state.http_proxy.clone(), user_data));
-                match candidate.and_then(|launch| {
-                    self.start_attempt(state, launch, automatic, restarts, None)
-                }) {
+                match candidate
+                    .and_then(|launch| self.start_attempt(state, launch, automatic, restarts, None))
+                {
                     Ok(started) => return started,
                     Err(error) => fallback = Some(error.to_string()),
                 }
@@ -547,8 +578,9 @@ impl AivisRuntime {
         if fallback.is_some() {
             config.use_gpu = true;
         }
-        let result = Launch::from_config(&config, state.http_proxy.clone())
-            .and_then(|launch| self.start_attempt(state, launch, automatic, restarts, fallback.clone()));
+        let result = Launch::from_config(&config, state.http_proxy.clone()).and_then(|launch| {
+            self.start_attempt(state, launch, automatic, restarts, fallback.clone())
+        });
         match result {
             Ok(started) => started,
             Err(error) => {
@@ -574,16 +606,21 @@ impl AivisRuntime {
         restarts: u8,
         fallback: Option<String>,
     ) -> CoreResult<Option<(u64, u16)>> {
-        if state.child.as_ref().is_some_and(|(current, _)| current == &launch) {
+        if state
+            .child
+            .as_ref()
+            .is_some_and(|(current, _)| current == &launch)
+        {
             if !automatic {
                 state.started_automatically = false;
             }
             state.fallback_reason = fallback;
             if state.status.phase == AivisPhase::Running {
                 state.status.message = None;
-                state.status.fallback_notice = state.fallback_reason.as_ref().map(|reason| {
-                    format!("CUDA 加速失败，已回退官方 DirectML（{reason}）")
-                });
+                state.status.fallback_notice = state
+                    .fallback_reason
+                    .as_ref()
+                    .map(|reason| format!("CUDA 加速失败，已回退官方 DirectML（{reason}）"));
             }
             return Ok(None);
         }
@@ -591,7 +628,11 @@ impl AivisRuntime {
             self.installation_at(&launch.directory)?;
         }
         // A different port can launch while the current engine is still live.
-        if state.child.as_ref().is_some_and(|(current, _)| current.port == launch.port) {
+        if state
+            .child
+            .as_ref()
+            .is_some_and(|(current, _)| current.port == launch.port)
+        {
             state.stop();
         }
         let logs = EngineLogs::default();
@@ -600,7 +641,8 @@ impl AivisRuntime {
             // Leave user-managed servers on this port alone.
             TcpListener::bind(("127.0.0.1", port))?;
             process::EngineProcess::spawn(&launch, logs.clone())
-        })().map_err(|error| CoreError::Tts(format!("无法启动 AivisSpeech，端口 {port}：{error}")))?;
+        })()
+        .map_err(|error| CoreError::Tts(format!("无法启动 AivisSpeech，端口 {port}：{error}")))?;
         state.stop();
         state.restarts = restarts;
         state.status.endpoint = Some(endpoint(port));
@@ -633,7 +675,13 @@ impl AivisRuntime {
             }
             let reason = state.cuda_failure.take()?;
             state.cuda_pending = false;
-            self.start_directml(state, config, state.started_automatically, state.restarts, Some(reason))
+            self.start_directml(
+                state,
+                config,
+                state.started_automatically,
+                state.restarts,
+                Some(reason),
+            )
         });
         if let Some((next, port)) = fallback {
             self.watch_child(next, config.clone(), speaker);
@@ -652,11 +700,18 @@ impl AivisRuntime {
                     break;
                 };
                 let (alive, retry) = runtime.update_process(|state| {
-                    if state.generation != generation { return (false, None); }
+                    if state.generation != generation {
+                        return (false, None);
+                    }
                     state.check_child();
-                    (state.child.is_some(), state.retry_at.map(|at| (at, state.started_automatically)))
+                    (
+                        state.child.is_some(),
+                        state.retry_at.map(|at| (at, state.started_automatically)),
+                    )
                 });
-                if alive { continue; }
+                if alive {
+                    continue;
+                }
                 if let Some((at, automatic)) = retry {
                     tokio::time::sleep_until(at.into()).await;
                     spawn_blocking(move || {
@@ -678,7 +733,11 @@ impl AivisRuntime {
         port: u16,
         warmup_speaker_id: Option<u32>,
     ) -> AivisStatus {
-        let timeout = if self.process().cuda_pending { CUDA_START_TIMEOUT } else { START_TIMEOUT };
+        let timeout = if self.process().cuda_pending {
+            CUDA_START_TIMEOUT
+        } else {
+            START_TIMEOUT
+        };
         let deadline = Instant::now() + timeout;
         let engine = ExternalHttpTtsEngine::new(ExternalHttpTtsConfig::new(endpoint(port)));
         loop {
@@ -721,7 +780,8 @@ impl AivisRuntime {
                 if !state.is_current_start(generation) {
                     return Some(state.snapshot());
                 }
-                state.status.message = Some(state.with_fallback("引擎已响应，正在预热当前声线…".into()));
+                state.status.message =
+                    Some(state.with_fallback("引擎已响应，正在预热当前声线…".into()));
                 None
             });
             if let Some(status) = finished {
@@ -742,7 +802,8 @@ impl AivisRuntime {
                 return status;
             }
             let warmed = selected.and_then(|style_id| {
-                let style_id = style_id.ok_or_else(|| CoreError::Tts("AivisSpeech 未返回可预热的声线风格".into()))?;
+                let style_id = style_id
+                    .ok_or_else(|| CoreError::Tts("AivisSpeech 未返回可预热的声线风格".into()))?;
                 engine.initialize_speaker(style_id)?;
                 if cuda {
                     // Some ORT/cuDNN failures surface only on the first inference.
@@ -1164,7 +1225,13 @@ mod tests {
     #[test]
     fn failed_cuda_preflight_reports_the_missing_dependencies_and_fallback_directory() {
         let runtime = Arc::new(AivisRuntime::default());
-        let status = runtime.start(&AivisConfig { prefer_cuda: true, ..Default::default() }, None);
+        let status = runtime.start(
+            &AivisConfig {
+                prefer_cuda: true,
+                ..Default::default()
+            },
+            None,
+        );
         assert!(status.phase == AivisPhase::Failed);
         assert!(status.active_backend.is_none());
         let message = status.message.unwrap();

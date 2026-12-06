@@ -53,7 +53,7 @@ export interface Session {
   avatarHit?: AvatarHit;
   clearing: boolean;
   generation: ChatGeneration;
-  pendingRecord?: { end: "submit" | "cancel" | null; shortcut: boolean };
+  pendingRecord?: { end: "submit" | "cancel" | null; shortcut: boolean; studyResolve?: (text: string | null) => void };
   turn: Turn | null;
   startupGreeting?: { wav?: string };
 }

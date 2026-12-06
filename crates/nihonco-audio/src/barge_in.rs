@@ -21,6 +21,10 @@ pub struct BargeInDetector {
     noise_floor: f32,
 }
 impl BargeInDetector {
+    pub fn set_delta(&mut self, delta: u8) {
+        self.delta = f32::from(delta);
+    }
+
     pub fn new(delta: u8) -> Self {
         Self {
             playback: None,

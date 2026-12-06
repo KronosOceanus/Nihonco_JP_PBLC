@@ -39,10 +39,20 @@ fn roaming_whisper_candidates(roaming: &Path) -> [PathBuf; 3] {
 #[test]
 fn probes_real_v1_roaming_whisper_model() {
     let tmp = tempfile::tempdir().unwrap();
-    let model = tmp.path().join(r"Nihonco\.whisper\models\ggml-small-q5_1.bin");
+    let model = tmp
+        .path()
+        .join(r"Nihonco\.whisper\models\ggml-small-q5_1.bin");
     fs::create_dir_all(model.parent().unwrap()).unwrap();
-    fs::File::create(&model).unwrap().set_len(WHISPER_MODEL_EXPECTED_BYTES).unwrap();
-    assert_eq!(roaming_whisper_candidates(tmp.path()).into_iter().find(|p| p.is_file()), Some(model));
+    fs::File::create(&model)
+        .unwrap()
+        .set_len(WHISPER_MODEL_EXPECTED_BYTES)
+        .unwrap();
+    assert_eq!(
+        roaming_whisper_candidates(tmp.path())
+            .into_iter()
+            .find(|p| p.is_file()),
+        Some(model)
+    );
 }
 
 pub(super) type AssetOperations = HashMap<String, Option<Arc<AtomicBool>>>;
@@ -154,6 +164,16 @@ impl AppState {
                 let staging = dir.join(assets::CUDA_PACK_DOWNLOAD_DIR).join("wheels");
                 for wheel in assets::CUDA_WHEELS {
                     remove(staging.join(format!("{}.part", wheel.filename)))?;
+                }
+            } else if asset.id == assets::KWS_JA {
+                let files = dir.join(format!("{}.download", asset.id)).join("files");
+                if checked_managed_removal(&self.user_data, &files)? {
+                    for entry in fs::read_dir(files)? {
+                        let path = entry?.path();
+                        if path.extension().is_some_and(|ext| ext == "part") {
+                            remove(path)?;
+                        }
+                    }
                 }
             } else if asset.kind == AssetKind::ReazonSpeechModel {
                 let variant = if asset.id == ReazonModelVariant::Int8.asset_id() {
@@ -282,7 +302,13 @@ impl AppState {
         prefer_mirrors: bool,
         progress: impl FnMut(&DownloadProgressEvent),
     ) -> CoreResult<()> {
-        super::cuda_pack::install(&self.user_data, options, cancelled, prefer_mirrors, progress)
+        super::cuda_pack::install(
+            &self.user_data,
+            options,
+            cancelled,
+            prefer_mirrors,
+            progress,
+        )
     }
 
     pub(crate) fn install_ipadic(&self, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
@@ -423,7 +449,10 @@ impl AppState {
         let managed_file = |path: &Path| checked_managed_removal(&self.user_data, path);
         match asset.kind {
             AssetKind::CudaPack => {
-                self.aivis.release_cuda_pack(&cfg.tts, || super::cuda_pack::remove(&self.user_data, &root))?;
+                self.invalidate_tts_cache();
+                self.aivis.release_cuda_pack(&cfg.tts, || {
+                    super::cuda_pack::remove(&self.user_data, &root)
+                })?;
             }
             AssetKind::KwsModel => {
                 let path = root.join(if asset.id == assets::KWS_JA {
@@ -600,7 +629,8 @@ impl AppState {
         if config_changed {
             cfg.asr = next;
             config::save(&self.config_path, cfg)?;
-            self.core.update_config_with_asr(cfg.clone(), Some(engine))?;
+            self.core
+                .update_config_with_asr(cfg.clone(), Some(engine))?;
             Ok(())
         } else {
             self.core.set_asr_engine(engine)

@@ -418,7 +418,7 @@ export function PetPage() {
         fallbackWidth: 50,
         learning: true,
         node: <button key="vocab" ref={bindRef("vocab")} type="button" className="pet-learning" data-pet-control
-          title={lockHint} disabled={continuous || modeLocked} aria-pressed={mode === "vocab"}
+          title={lockHint} disabled={continuous || clearing || sceneBusy || study.submitting} aria-pressed={mode === "vocab"}
           onClick={() => chooseMode(mode === "vocab" ? "chat" : "vocab")}>单词</button>,
       });
     }
@@ -428,7 +428,7 @@ export function PetPage() {
         fallbackWidth: 50,
         learning: true,
         node: <button key="pattern" ref={bindRef("pattern")} type="button" className="pet-learning" data-pet-control
-          title={lockHint} disabled={continuous || modeLocked} aria-pressed={mode === "pattern"}
+          title={lockHint} disabled={continuous || clearing || sceneBusy || study.submitting} aria-pressed={mode === "pattern"}
           onClick={() => chooseMode(mode === "pattern" ? "chat" : "pattern")}>句型</button>,
       });
     }

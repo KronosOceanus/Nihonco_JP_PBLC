@@ -578,7 +578,7 @@ fn chinese_inputs_use_the_companion_contract_in_the_complete_request_and_reply()
                     .map(|span| span.text.as_str())
                     .collect();
                 assert_eq!(displayed, reply_jp);
-                assert_eq!(response.speech_text, "いいしつもんだね。");
+                assert_eq!(response.speech_text, "いい質問だね。");
                 assert!(
                     response
                         .ruby

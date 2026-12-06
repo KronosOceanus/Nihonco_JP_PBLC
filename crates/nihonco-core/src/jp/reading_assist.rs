@@ -389,6 +389,9 @@ pub fn sanitize_laugh_ruby(mut spans: Vec<RubySpan>) -> Vec<RubySpan> {
 /// Extracts reading hints for spans where an LLM full-ruby result disagrees with local Lindera
 /// so TTS gets corrected without turning the entire sentence into flat hiragana.
 pub fn diff_ruby_hints(baseline: &[RubySpan], full_ruby: &[RubySpan]) -> Vec<ReadingHint> {
+    if !baseline.iter().any(|span| span.reading.is_some()) {
+        return Vec::new();
+    }
     let mut hints = Vec::new();
     let mut base_readings = std::collections::HashMap::<&str, Vec<&str>>::new();
     for span in baseline {
@@ -1162,4 +1165,18 @@ fn persona_reading_takes_priority_over_model_speech_hints() {
         build_full_speech_text_for_persona("桜だよ。", &hints, Some("桜だよ。"), &persona),
         "さくらだよ。"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn empty_baseline_never_rewrites_all_kanji_to_kana() {
+    let reply = "なんでもない話、けっこう好きだよ。";
+    let baseline = vec![RubySpan {
+        text: reply.into(),
+        reading: None,
+    }];
+    let full = parse_inline_ruby("なんでもない話[はなし]、けっこう好[す]きだよ。", reply).unwrap();
+    let hints = diff_ruby_hints(&baseline, &full);
+    assert!(hints.is_empty());
+    assert_eq!(build_full_speech_text(reply, &hints, None), reply);
 }

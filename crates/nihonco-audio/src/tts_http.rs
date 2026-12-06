@@ -104,6 +104,32 @@ impl ExternalHttpTtsEngine {
             .map_err(|e| CoreError::Tts(format!("failed to construct endpoint '{full}': {e}")))
     }
 
+    fn audio_query(&self, text: &str, speaker_id: u32) -> CoreResult<String> {
+        // 1. POST /audio_query?text=...&speaker=...
+        let mut query_url = self.endpoint("audio_query")?;
+        query_url
+            .query_pairs_mut()
+            .append_pair("text", text)
+            .append_pair("speaker", &speaker_id.to_string());
+
+        let q_resp = self
+            .client
+            .post(query_url)
+            .send()
+            .map_err(|error| synthesis_request_error("POST /audio_query", error))?;
+        let q_status = q_resp.status();
+        let q_body = q_resp
+            .text()
+            .map_err(|error| synthesis_request_error("读取 /audio_query 响应", error))?;
+        if !q_status.is_success() {
+            return Err(CoreError::Tts(format!(
+                "external TTS /audio_query returned HTTP {q_status}: {q_body}"
+            )));
+        }
+
+        Ok(q_body)
+    }
+
     pub fn probe_version(&self) -> CoreResult<String> {
         let response = self
             .client
@@ -237,27 +263,10 @@ impl TtsEngine for ExternalHttpTtsEngine {
             return Err(CoreError::InvalidInput("TTS text cannot be empty".into()));
         }
 
-        // 1. POST /audio_query?text=...&speaker=...
-        let mut query_url = self.endpoint("audio_query")?;
-        query_url
-            .query_pairs_mut()
-            .append_pair("text", text)
-            .append_pair("speaker", &req.speaker_id.to_string());
-
-        let q_resp = self
-            .client
-            .post(query_url)
-            .send()
-            .map_err(|error| synthesis_request_error("POST /audio_query", error))?;
-        let q_status = q_resp.status();
-        let q_body = q_resp
-            .text()
-            .map_err(|error| synthesis_request_error("读取 /audio_query 响应", error))?;
-        if !q_status.is_success() {
-            return Err(CoreError::Tts(format!(
-                "external TTS /audio_query returned HTTP {q_status}: {q_body}"
-            )));
-        }
+        let initial = self.audio_query(text, req.speaker_id)?;
+        let q_body = crate::tts_ruby::align_audio_query_with_ruby(req, initial, |text| {
+            self.audio_query(text, req.speaker_id)
+        });
 
         // 2. Patch optional prosody parameters into AudioQuery JSON.
         let patched_query = patch_audio_query(&q_body, req)?;
