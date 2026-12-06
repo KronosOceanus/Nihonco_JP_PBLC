@@ -297,9 +297,16 @@ fn correction_matches_user(original: &str, user_text: &str) -> bool {
     if user.contains(&original) {
         return true;
     }
-    let chars: Vec<char> = user.chars().collect();
-    let matched = original.chars().filter(|ch| chars.contains(ch)).count();
-    matched >= 4 && matched * 100 / original.chars().count() >= 75
+    let mut remaining: Vec<char> = user.chars().collect();
+    let mut matched = 0usize;
+    let total = original.chars().count();
+    for ch in original.chars() {
+        if let Some(pos) = remaining.iter().position(|&c| c == ch) {
+            remaining.swap_remove(pos);
+            matched += 1;
+        }
+    }
+    matched >= 4 && matched * 100 / total >= 75
 }
 
 fn nonempty(value: String) -> Option<String> {
@@ -446,6 +453,20 @@ fn parse_json(text: &str) -> Option<Value> {
             .map(|c| if c <= '\u{1f}' { ' ' } else { c })
             .collect();
         serde_json::from_str(&cleaned).ok()
+    })
+}
+
+pub(super) fn has_recoverable_json_reply(raw: &str) -> bool {
+    let text = strip_fence(raw);
+    let parsed = parse_json(text).or_else(|| {
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        (start < end)
+            .then(|| parse_json(&text[start..=end]))
+            .flatten()
+    });
+    parsed.is_some_and(|value| {
+        !str_field(&value, REPLY_JP).is_empty() || !str_field(&value, NEXT_JP).is_empty()
     })
 }
 

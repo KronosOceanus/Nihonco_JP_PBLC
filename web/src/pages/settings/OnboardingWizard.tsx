@@ -3,7 +3,7 @@ import type { AppConfig_Serialize, OnboardingProfile } from "../../bindings";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { AssetDownloadControls, type VoiceAssets } from "./VoiceAssets";
 import {
-  getOnboardingAssets, onboardingSelectionMatchesApplied, type HeavyAsrChoice, type LightAsrChoice, type OnboardingAsrChoice,
+  getOnboardingAssets, initialAppliedOnboarding, onboardingSelectionMatchesApplied, type HeavyAsrChoice, type LightAsrChoice, type OnboardingAsrChoice,
 } from "./onboardingModel";
 import { useSettingsNav } from "./settingsNav";
 
@@ -28,7 +28,9 @@ export function OnboardingWizard({ config, resources, saving, status, onApply, o
     config.asr.providerMode === "localWhisper" && config.asr.modelId === "ggml-large-v3-turbo-q5_0" ? "whisperLargeTurbo" : "reazonFp32",
   );
   const asrChoice = profile === "lightweight" ? lightAsr : profile === "heavy" ? heavyAsr : undefined;
-  const [applied, setApplied] = useState<{ profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null>(null);
+  const [applied, setApplied] = useState<{ profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null>(
+    () => initialAppliedOnboarding(config),
+  );
   const appliedMatches = onboardingSelectionMatchesApplied(profile, asrChoice, applied);
   const { missing, installed } = getOnboardingAssets(profile, asrChoice, resources.assets);
 

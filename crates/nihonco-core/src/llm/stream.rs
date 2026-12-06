@@ -15,6 +15,7 @@ pub(super) fn read_events(
     let mut output = String::new();
     let mut data = String::new();
     let mut first_line = true;
+    let mut finished = false;
     loop {
         let (size, mut field) = read_event_line(&mut reader)
             .map_err(|_| CoreError::Llm("无法读取 LLM 事件流".into()))?;
@@ -31,6 +32,7 @@ pub(super) fn read_events(
             data.push('\n');
         } else if field.is_empty() && !data.is_empty() {
             if data.trim() == "[DONE]" {
+                finished = true;
                 break;
             }
             let event: Value = serde_json::from_str(&data)
@@ -46,6 +48,7 @@ pub(super) fn read_events(
                     output.push_str(text);
                     on_delta(text);
                 }
+                finished |= choice["finish_reason"].is_string();
             }
             data.clear();
         }
@@ -53,7 +56,9 @@ pub(super) fn read_events(
             break;
         }
     }
-    if output.trim().is_empty() {
+    if output.trim().is_empty()
+        || (!finished && !crate::llm::turn::has_recoverable_json_reply(&output))
+    {
         return Err(CoreError::Llm("LLM 事件流中断或没有回复正文".into()));
     }
     Ok(output)
@@ -226,25 +231,14 @@ mod tests {
     }
 
     #[test]
-    fn truncated_missing_done_body_is_preserved_for_normal_turn_fallback() {
+    fn truncated_missing_done_body_errors_so_caller_can_retry_or_fallback() {
         let content = r#"{"reply_ja":"はい"#;
         let event =
             serde_json::json!({"choices":[{"delta":{"content":content},"finish_reason":null}]})
                 .to_string();
         let wire = format!("data: {event}\n\n");
-        let output = read_events(wire.as_bytes(), 1024, |_| {}).unwrap();
-        let recovered = crate::llm::turn::build_chat_turn(
-            &output,
-            crate::dto::AppMode::Chat,
-            true,
-            "x".into(),
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            recovered.reply_jp,
-            "ごめん、うまく言えなかった。もう一回いい？"
-        );
+        let err = read_events(wire.as_bytes(), 1024, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("中断"));
     }
 
     #[test]

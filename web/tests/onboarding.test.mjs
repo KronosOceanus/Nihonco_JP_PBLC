@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildOnboardingVoicePatch, getOnboardingAssetIds, getOnboardingAssets, onboardingSelectionMatchesApplied, shouldAutoOpenOnboarding,
+  buildOnboardingVoicePatch, getOnboardingAssetIds, getOnboardingAssets, initialAppliedOnboarding, onboardingSelectionMatchesApplied, shouldAutoOpenOnboarding,
 } from '../src/pages/settings/onboardingModel.ts';
 
 function freshConfig() {
@@ -125,4 +125,7 @@ test('heavy setup overrides stale external URL and completion requires applying 
   assert.equal(onboardingSelectionMatchesApplied('heavy', 'whisperLargeTurbo', applied), false);
   assert.equal(onboardingSelectionMatchesApplied('cloud', undefined, applied), false);
   assert.equal(onboardingSelectionMatchesApplied('heavy', 'reazonFp32', null), false);
+  const savedHeavy = { ...config, ...buildOnboardingVoicePatch(config, 'heavy', 'reazonFp32'), onboarding: { status: 'pending', selectedProfile: 'heavy' } };
+  assert.deepEqual(initialAppliedOnboarding(savedHeavy), { profile: 'heavy', asrChoice: 'reazonFp32' });
+  assert.equal(initialAppliedOnboarding({ ...config, onboarding: { status: 'pending', selectedProfile: 'heavy' } }), null);
 });

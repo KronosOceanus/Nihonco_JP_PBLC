@@ -81,14 +81,10 @@ pub(super) fn persona_name_match_has_boundary(
             return false;
         }
         if let Some(next) = next {
-            if is_kanji_name(next) || matches!(next, 'ァ'..='ヺ') {
-                return false;
-            }
-            if is_kana(next)
-                && !suffixes
-                    .iter()
-                    .any(|suffix| text[end..].starts_with(suffix))
-            {
+            let has_suffix = suffixes
+                .iter()
+                .any(|suffix| text[end..].starts_with(suffix));
+            if !has_suffix && (is_kanji_name(next) || is_kana(next)) {
                 return false;
             }
         }
@@ -534,6 +530,7 @@ mod persona_tests {
             ("星空がきれい", "星空がきれい"),
             ("星、おはよう", "せい、おはよう"),
             ("星ちゃん", "せいちゃん"),
+            ("星様", "せい様"),
             ("星は元気？", "せいは元気？"),
         ] {
             assert_eq!(normalize_speech_text_for_persona(input, &persona), expected);

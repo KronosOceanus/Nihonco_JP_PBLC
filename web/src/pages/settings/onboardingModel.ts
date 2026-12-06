@@ -50,6 +50,36 @@ export function shouldAutoOpenOnboarding({ config, assets, assetsScanned }: {
     (kind === "reazonSpeechModel" || kind === "whisperModel" || kind === "voicevoxVvm" || kind === "openJtalkDict"));
 }
 
+export function initialAppliedOnboarding(
+  config: AppConfig_Serialize,
+): { profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null {
+  const profile = config.onboarding.selectedProfile;
+  if (!profile) return null;
+  if (profile === "cloud") {
+    return config.tts.mode === "cloudAi" && config.asr.providerMode === "cloudAi" ? { profile } : null;
+  }
+  if (profile === "lightweight") {
+    if (config.tts.mode !== "voicevoxBuiltin") return null;
+    if (config.asr.providerMode === "localWhisper" && config.asr.modelId === "ggml-small-q5_1") {
+      return { profile, asrChoice: "whisperSmall" };
+    }
+    if (config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonVariant === "int8") {
+      return { profile, asrChoice: "reazonInt8" };
+    }
+    return null;
+  }
+  if (config.tts.mode !== "externalHttp" || config.tts.externalUrl !== `http://127.0.0.1:${config.tts.aivis.port}`) {
+    return null;
+  }
+  if (config.asr.providerMode === "localWhisper" && config.asr.modelId === "ggml-large-v3-turbo-q5_0") {
+    return { profile, asrChoice: "whisperLargeTurbo" };
+  }
+  if (config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonVariant === "fp32") {
+    return { profile, asrChoice: "reazonFp32" };
+  }
+  return null;
+}
+
 export function onboardingSelectionMatchesApplied(
   profile: OnboardingProfile, asrChoice: OnboardingAsrChoice | undefined,
   applied: { profile: OnboardingProfile; asrChoice?: OnboardingAsrChoice } | null,
