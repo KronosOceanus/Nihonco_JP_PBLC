@@ -601,18 +601,14 @@ impl AivisRuntime {
             }
             state.stop();
             if let Some(directory) = directory {
+                let installed = engine_directory(directory).ok();
                 #[cfg(windows)]
                 {
-                    let installed =
-                        engine_directory(directory).unwrap_or_else(|_| directory.to_path_buf());
-                    process::set_gpu_preference(&installed.join("run.exe"), false);
+                    let gpu_dir = installed.as_deref().unwrap_or(directory);
+                    process::set_gpu_preference(&gpu_dir.join("run.exe"), false);
                 }
                 if let Some(version) = managed_engine_version(root, directory)? {
-                    let installed = engine_directory(directory).ok();
                     remove_resource_path(&version)?;
-                    if let (Some(store), Some(installed)) = (&self.proof_directory, installed) {
-                        compatibility::forget(store, &installed);
-                    }
                     match fs::remove_dir(root) {
                         Ok(()) => {}
                         Err(error)
@@ -622,6 +618,9 @@ impl AivisRuntime {
                             ) => {}
                         Err(error) => return Err(error.into()),
                     }
+                }
+                if let Some(store) = &self.proof_directory {
+                    compatibility::forget(store, installed.as_deref().unwrap_or(directory));
                 }
             }
             if clear_user_cache {
@@ -737,6 +736,40 @@ mod tests {
             let installation = reopened.installation(directory).unwrap();
             assert_eq!(installation.mode, AivisDownloadMode::Compatible);
         }
+    }
+
+    #[test]
+    fn uninstalling_external_local_engine_forgets_compatibility_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("proofs");
+        let managed = root.path().join("managed");
+        let roaming = root.path().join("roaming");
+        let external = root.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("run.exe"), b"fixture").unwrap();
+
+        let runtime = AivisRuntime::new(store, None, None);
+        let selected = runtime.select_local_directory(&external).unwrap();
+        assert_eq!(
+            runtime.installation(&selected).unwrap().mode,
+            AivisDownloadMode::Compatible
+        );
+
+        runtime
+            .uninstall(&managed, &roaming, Some(&selected), false)
+            .unwrap();
+        assert!(external.join("run.exe").is_file());
+        assert!(runtime.installation(&selected).is_err());
+
+        // Re-selecting restores trust; unlinking after manual removal still forgets the record.
+        let selected_again = runtime.select_local_directory(&external).unwrap();
+        fs::remove_dir_all(&external).unwrap();
+        runtime
+            .uninstall(&managed, &roaming, Some(&selected_again), false)
+            .unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("run.exe"), b"replacement").unwrap();
+        assert!(runtime.installation(&external).is_err());
     }
 
     #[test]
