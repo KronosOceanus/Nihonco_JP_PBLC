@@ -16,7 +16,7 @@ import {
 } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { AivisSpeechResources, aivisModelDropId, isAivmxPath } from "./AivisSpeechPanel";
-import { AsrSettingsFields, MicKeepAliveFields, type ReazonVariant } from "./AsrSettingsFields";
+import { AsrSettingsFields, MicKeepAliveFields, type ReazonVariant, type WhisperVariant } from "./AsrSettingsFields";
 import { AvatarLibrary } from "./AvatarLibrary";
 import { DataTools, RecentLogs } from "./DataTools";
 import { LlmSettingsPanel, type LlmDraft } from "./LlmSettingsPanel";
@@ -377,6 +377,20 @@ export function SettingsPage() {
     if (saved) patchAsr({ reazonVariant: saved.asr.reazonVariant });
   }
 
+  async function chooseWhisper({ modelId, id }: WhisperVariant) {
+    if (!config || saving) return;
+    if (!resources.assets.some((asset) => asset.id === id && asset.status === "installed")) {
+      navigate(document.getElementById(id) ? id : "resources");
+      return;
+    }
+
+    const saved = await saveConfig({
+      ...config,
+      asr: { ...config.asr, providerMode: "localWhisper", modelId },
+    }, "voice", setVoiceStatus);
+    if (saved) patchAsr({ modelId: saved.asr.modelId });
+  }
+
   async function saveVoice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!config || !ttsDraft || !asrDraft || saving) return;
@@ -443,8 +457,15 @@ export function SettingsPage() {
 
   function applyResourceConfig(saved: AppConfig_Serialize) {
     setConfig(saved);
-    setAsrDraft((draft) => draft && config?.asr.reazonVariant !== saved.asr.reazonVariant
-      ? { ...draft, reazonVariant: saved.asr.reazonVariant } : draft);
+    const changedReazon = config?.asr.reazonVariant !== saved.asr.reazonVariant;
+    const changedWhisper = config?.asr.modelId !== saved.asr.modelId;
+    if (changedReazon || changedWhisper) {
+      setAsrDraft((draft) => draft && {
+        ...draft,
+        reazonVariant: changedReazon ? saved.asr.reazonVariant : draft.reazonVariant,
+        modelId: changedWhisper ? saved.asr.modelId : draft.modelId,
+      });
+    }
     setTtsDraft((draft) => {
       if (!draft) return draft;
       const changedVoice = config?.tts.speakerId !== saved.tts.speakerId || config?.tts.vvmFile !== saved.tts.vvmFile;
@@ -660,7 +681,8 @@ export function SettingsPage() {
                   <div className="space-y-4">
                     {asrDraft && <AsrSettingsFields asr={asrDraft} patch={patchAsr} config={config} health={health}
                       healthError={healthError} resources={resources} saving={saving} reuseLlm={reuseAsrLlm}
-                      setReuseLlm={setReuseAsrLlm} models={asrModels} onChooseReazon={(item) => void chooseReazon(item)} />}
+                      setReuseLlm={setReuseAsrLlm} models={asrModels} onChooseReazon={(item) => void chooseReazon(item)}
+                      onChooseWhisper={(item) => void chooseWhisper(item)} />}
                     <MicKeepAliveFields mode={micMode} setMode={setMicMode} releaseSeconds={releaseSeconds}
                       setReleaseSeconds={setReleaseSeconds} autoDowngrade={autoDowngrade} setAutoDowngrade={setAutoDowngrade}
                       status={micStatus} statusError={micStatusError} disabled={!config || saving} />

@@ -222,14 +222,15 @@ impl CloudAiAsrEngine {
         push_form_field(&mut body, "response_format", "json");
 
         let lang = opts.language.trim();
-        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        let is_auto = lang.eq_ignore_ascii_case("auto");
+        if !lang.is_empty() && !is_auto {
             push_form_field(&mut body, "language", lang);
         }
         if let Some(prompt) = opts
             .initial_prompt
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !is_auto && !s.is_empty())
         {
             push_form_field(&mut body, "prompt", prompt);
         }
@@ -419,6 +420,23 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn multipart_omits_language_and_prompt_for_auto() {
+        let engine = CloudAiAsrEngine::new(CloudAiAsrConfig::new("http://localhost", "fixture", None))
+            .unwrap();
+        for language in ["auto", "  AUTO  ", "ja"] {
+            let options = AsrOptions {
+                language: language.into(),
+                initial_prompt: Some("日本語会話".into()),
+                ..AsrOptions::default()
+            };
+            let body = String::from_utf8(engine.build_multipart_body(b"", &options)).unwrap();
+            assert_eq!(body.contains("name=\"language\""), language == "ja");
+            assert_eq!(body.contains("name=\"prompt\""), language == "ja");
+            assert_eq!(body.contains("日本語会話"), language == "ja");
+        }
+    }
+
+    #[test]
     fn cloud_ai_asr_multipart_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
@@ -556,7 +574,14 @@ mod tests {
 
         let pcm = vec![0.05_f32; 4_000];
         let result = engine
-            .transcribe(&pcm, &AsrOptions::default())
+            .transcribe(
+                &pcm,
+                &AsrOptions {
+                    language: "  AUTO  ".into(),
+                    initial_prompt: Some("日本語会話".into()),
+                    ..AsrOptions::default()
+                },
+            )
             .expect("dashscope transcribe");
         server.join().unwrap();
 
@@ -568,7 +593,8 @@ mod tests {
         assert_eq!(sent["model"], "qwen-audio-3.0-asr-flash");
         assert_eq!(sent["parameters"]["format"], "wav");
         assert_eq!(sent["parameters"]["sample_rate"], 16000);
-        assert_eq!(sent["parameters"]["asr_options"]["language"], "ja");
+        assert!(sent["parameters"].get("asr_options").is_none());
+        assert!(!captured_body.lock().unwrap().contains("日本語会話"));
         let data_uri = sent["input"]["messages"][0]["content"][0]["input_audio"]["data"]
             .as_str()
             .unwrap();

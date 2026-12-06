@@ -486,14 +486,11 @@ impl AsrEngine for WhisperDynamicEngine {
             (self.syms.free_full_params)(params_ptr);
         }
 
-        let lang_str = if opts.language.trim().is_empty() {
-            "ja"
-        } else {
-            opts.language.trim()
-        };
-        let lang_c = CString::new(lang_str)
-            .map_err(|_| CoreError::InvalidInput("language contains interior NUL".into()))?;
-        let prompt_c = initial_prompt(opts.initial_prompt.as_deref(), study_word)?;
+        let decode = resolve_whisper_decode_options(
+            &opts.language,
+            opts.initial_prompt.as_deref(),
+            study_word,
+        )?;
 
         params.n_threads = self.n_threads;
         params.translate = opts.translate;
@@ -505,11 +502,12 @@ impl AsrEngine for WhisperDynamicEngine {
         params.print_timestamps = false;
         params.suppress_blank = true;
         params.suppress_nst = true;
-        params.language = lang_c.as_ptr();
-        params.detect_language = lang_str.eq_ignore_ascii_case("auto");
-        if let Some(ref p) = prompt_c {
-            params.initial_prompt = p.as_ptr();
-        }
+        params.language = decode.language.as_ptr();
+        params.detect_language = decode.detect_language;
+        params.initial_prompt = decode
+            .initial_prompt
+            .as_ref()
+            .map_or(std::ptr::null(), |prompt| prompt.as_ptr());
 
         let n_samples = i32::try_from(pcm_16k.len()).map_err(|_| {
             CoreError::InvalidInput("audio buffer too large for whisper_full".into())
@@ -517,9 +515,8 @@ impl AsrEngine for WhisperDynamicEngine {
 
         let rc =
             unsafe { (self.syms.whisper_full)(guard.ctx, params, pcm_16k.as_ptr(), n_samples) };
-        // Keep `lang_c` and `prompt_c` alive across the `whisper_full` call.
-        drop(prompt_c);
-        drop(lang_c);
+        // The decode options own the C strings used by whisper_full.
+        drop(decode);
 
         if rc != 0 {
             return Err(CoreError::Asr(format!(
@@ -916,18 +913,44 @@ fn trim_study_silence(samples: &[f32]) -> &[f32] {
     &samples[(first * FRAME).saturating_sub(MARGIN)..(end + MARGIN).min(samples.len())]
 }
 
-fn initial_prompt(prompt: Option<&str>, study_word: bool) -> CoreResult<Option<CString>> {
-    if study_word {
-        return Ok(None);
-    }
-    prompt
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
-        .map(|prompt| {
-            CString::new(prompt)
-                .map_err(|_| CoreError::InvalidInput("initial_prompt contains NUL".into()))
-        })
-        .transpose()
+struct WhisperDecodeOptions {
+    language: CString,
+    detect_language: bool,
+    initial_prompt: Option<CString>,
+}
+
+fn resolve_whisper_decode_options(
+    language: &str,
+    prompt: Option<&str>,
+    study_word: bool,
+) -> CoreResult<WhisperDecodeOptions> {
+    let language = language.trim();
+    let is_auto_language = language.eq_ignore_ascii_case("auto");
+    let language = match language {
+        "" => "ja",
+        _ if is_auto_language => "auto",
+        _ => language,
+    };
+    let language = CString::new(language)
+        .map_err(|_| CoreError::InvalidInput("language contains interior NUL".into()))?;
+    let initial_prompt = if study_word || is_auto_language {
+        None
+    } else {
+        prompt
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .map(|prompt| {
+                CString::new(prompt)
+                    .map_err(|_| CoreError::InvalidInput("initial_prompt contains NUL".into()))
+            })
+            .transpose()?
+    };
+    Ok(WhisperDecodeOptions {
+        language,
+        // The flag returns after detection. The "auto" language detects and then decodes.
+        detect_language: false,
+        initial_prompt,
+    })
 }
 
 fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
@@ -1011,21 +1034,44 @@ mod tests {
     }
 
     #[test]
-    fn initial_prompt_trims_rejects_nul_and_is_disabled_for_study_words() {
-        assert_eq!(initial_prompt(None, false).unwrap(), None);
-        assert_eq!(initial_prompt(Some("  "), false).unwrap(), None);
-        assert_eq!(
-            initial_prompt(Some("  日本語会話  "), false)
-                .unwrap()
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "日本語会話"
-        );
+    fn whisper_decode_defaults_and_normalizes_language() {
+        for (language, expected) in [("", "ja"), ("  ", "ja"), ("  zh-TW  ", "zh-TW")] {
+            let decoded = resolve_whisper_decode_options(language, Some("  "), false).unwrap();
+            assert_eq!(decoded.language.to_str().unwrap(), expected);
+            assert!(!decoded.detect_language);
+            assert!(decoded.initial_prompt.is_none());
+        }
+        for language in ["auto", "AUTO", "  AuTo  "] {
+            let decoded =
+                resolve_whisper_decode_options(language, Some("日本語会話"), false).unwrap();
+            assert_eq!(decoded.language.to_str().unwrap(), "auto");
+            assert!(!decoded.detect_language);
+            assert!(decoded.initial_prompt.is_none());
+        }
         assert!(matches!(
-            initial_prompt(Some("a\0b"), false),
+            resolve_whisper_decode_options("j\0a", None, false),
             Err(CoreError::InvalidInput(_))
         ));
-        assert_eq!(initial_prompt(Some("a\0b"), true).unwrap(), None);
+    }
+
+    #[test]
+    fn whisper_decode_keeps_valid_prompts_only_for_explicit_language_without_study_mode() {
+        for language in ["ja", "zh"] {
+            let decoded =
+                resolve_whisper_decode_options(language, Some("  日本語会話  "), false).unwrap();
+            assert_eq!(decoded.language.to_str().unwrap(), language);
+            assert!(!decoded.detect_language);
+            assert_eq!(
+                decoded.initial_prompt.unwrap().to_str().unwrap(),
+                "日本語会話"
+            );
+            assert!(matches!(
+                resolve_whisper_decode_options(language, Some("a\0b"), false),
+                Err(CoreError::InvalidInput(_))
+            ));
+            let study =
+                resolve_whisper_decode_options(language, Some("日本語会話"), true).unwrap();
+            assert!(study.initial_prompt.is_none());
+        }
     }
 }

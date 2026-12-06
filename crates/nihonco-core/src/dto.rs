@@ -334,7 +334,7 @@ impl Default for AsrConfig {
             reazon_variant: ReazonModelVariant::default(),
             reazon_vad_enabled: true,
             backend_preference: AsrBackendPreference::Auto,
-            model_id: "ggml-small-q5_1".to_string(),
+            model_id: crate::assets::WHISPER_SMALL_MODEL_ID.into(),
             language: "ja".to_string(),
             cloud_base_url: None,
             cloud_api_key: None,

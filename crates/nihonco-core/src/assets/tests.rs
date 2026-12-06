@@ -1,6 +1,7 @@
 use super::{
     builtin_asset_definitions, download_asset, import_local_asset, scan_definitions,
-    AssetDefinition, DownloadOptions,
+    whisper_model_filename, AssetDefinition, DownloadOptions, WHISPER_LARGE_TURBO_MODEL_ID,
+    WHISPER_SMALL_MODEL_ID,
 };
 use crate::dto::{AssetKind, AssetManifestItem, AssetStatus};
 use crate::test_support::TempDir;
@@ -20,9 +21,27 @@ const PART_NAME: &str = "local-model.part";
 const MOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
+fn whisper_model_filenames_resolve_aliases_and_reject_unsafe_paths() {
+    for model_id in [WHISPER_SMALL_MODEL_ID, WHISPER_LARGE_TURBO_MODEL_ID] {
+        let filename = format!("{model_id}.bin");
+        for input in [model_id, &format!("whisper-{model_id}"), &filename] {
+            assert_eq!(whisper_model_filename(input).unwrap(), filename);
+        }
+    }
+    assert_eq!(whisper_model_filename(" ggml-custom ").unwrap(), "ggml-custom.bin");
+    assert_eq!(whisper_model_filename("custom.BIN").unwrap(), "custom.BIN");
+    for invalid in [
+        "", "  ", ".", "..", "a..b", "../model", r"foo\model", "a/b", "a\0b",
+        "C:model", "test:stream.bin", "NUL.bin", "COM1", "LPT².bin",
+    ] {
+        assert!(whisper_model_filename(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
 fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     let definitions = builtin_asset_definitions();
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 9);
     let mut ids = std::collections::HashSet::new();
     let mut filenames = std::collections::HashSet::new();
     for definition in &definitions {
@@ -32,6 +51,28 @@ fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     for id in ["whisper-ggml-small-q5_1", "lindera-ipadic", "open-jtalk-dict"] {
         assert!(ids.contains(&id.to_string()));
     }
+
+    let turbo = definitions
+        .iter()
+        .find(|def| def.manifest.id == "whisper-ggml-large-v3-turbo-q5_0")
+        .unwrap();
+    assert_eq!(turbo.manifest.kind, AssetKind::WhisperModel);
+    assert_eq!(turbo.manifest.size_bytes, 574_041_195);
+    assert_eq!(
+        turbo.manifest.sha256,
+        "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+    );
+    assert_eq!(
+        turbo.manifest.local_path.as_deref(),
+        Some("ggml-large-v3-turbo-q5_0.bin")
+    );
+    assert_eq!(
+        turbo.sources,
+        [
+            "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        ]
+    );
 
     assert!(!ids.iter().any(|id| id.as_str() == "cuda-plugin"));
     let dictionary = definitions

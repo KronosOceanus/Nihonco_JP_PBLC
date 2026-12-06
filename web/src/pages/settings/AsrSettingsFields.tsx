@@ -11,6 +11,31 @@ export const reazonVariants = [
 ] as const;
 export type ReazonVariant = typeof reazonVariants[number];
 
+export const whisperVariants = [
+  { modelId: "ggml-small-q5_1", id: "whisper-ggml-small-q5_1", label: "轻量版（small-q5_1 · 约 190 MB）" },
+  { modelId: "ggml-large-v3-turbo-q5_0", id: "whisper-ggml-large-v3-turbo-q5_0", label: "全量版（large-v3-turbo-q5_0 · 约 574 MB）" },
+] as const;
+export type WhisperVariant = typeof whisperVariants[number];
+
+function AsrModelCard({ label, active, installed, disabled, onChoose }: {
+  label: string;
+  active: boolean;
+  installed: boolean;
+  disabled: boolean;
+  onChoose: () => void;
+}) {
+  return <button type="button" aria-pressed={active} disabled={disabled}
+    className={`rounded-lg border px-3 py-2 text-left ${active
+      ? "border-teal-600 bg-teal-50 text-teal-950"
+      : "border-slate-300 bg-white text-slate-900 hover:border-teal-500"}`}
+    onClick={onChoose}>
+    <span className="block font-semibold">{label}</span>
+    <span className="block text-xs text-slate-600">
+      {active ? "当前版本" : installed ? "已安装 · 点击切换" : "未安装 · 前往下载"}
+    </span>
+  </button>;
+}
+
 export const micModes = {
   alwaysOn: {
     name: "常驻保活",
@@ -35,7 +60,7 @@ const asrEngines = {
   cloud: "云端 AI", mock: "未就绪",
 } satisfies Record<AppHealth_Serialize["asr"]["kind"], string>;
 
-export function AsrSettingsFields({ asr, patch, config, health, healthError, resources, saving, reuseLlm, setReuseLlm, models, onChooseReazon }: {
+export function AsrSettingsFields({ asr, patch, config, health, healthError, resources, saving, reuseLlm, setReuseLlm, models, onChooseReazon, onChooseWhisper }: {
   asr: AsrConfig_Serialize;
   patch: (patch: Partial<AsrConfig_Serialize>) => void;
   config: AppConfig_Serialize | null;
@@ -47,6 +72,7 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
   setReuseLlm: (reuse: boolean) => void;
   models: ReturnType<typeof useProviderModels>;
   onChooseReazon: (variant: ReazonVariant) => void;
+  onChooseWhisper: (variant: WhisperVariant) => void;
 }) {
   const navigate = useSettingsNav();
   const followLink = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -74,9 +100,11 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
     </div> : <label className="grid gap-1">
       识别语言
       <select className={fieldStyle} value={asr.language} onChange={(event) => patch({ language: event.target.value })}>
-        {asr.language !== "ja" && asr.language !== "zh" && <option value={asr.language}>{asr.language}</option>}
+        {asr.language !== "ja" && asr.language !== "zh" && asr.language !== "auto" &&
+          <option value={asr.language}>{asr.language}</option>}
         <option value="ja">日语</option>
         <option value="zh">中文</option>
+        <option value="auto">自动检测（中/日混合）</option>
       </select>
     </label>}
     <p role="status" className="text-slate-600 sm:col-span-2">
@@ -92,16 +120,8 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
           const installed = resources.assets.some((asset) => asset.id === item.id && asset.status === "installed");
           const active = installed && config?.asr.providerMode === "reazonSpeechLocal" &&
             config.asr.reazonVariant === item.variant;
-          return <button key={item.id} type="button" aria-pressed={active} disabled={!config}
-            className={`rounded-lg border px-3 py-2 text-left ${active
-              ? "border-teal-600 bg-teal-50 text-teal-950"
-              : "border-slate-300 bg-white text-slate-900 hover:border-teal-500"}`}
-            onClick={() => onChooseReazon(item)}>
-            <span className="block font-semibold">{item.label}</span>
-            <span className="block text-xs text-slate-600">
-              {active ? "当前版本" : installed ? "已安装 · 点击切换" : "未安装 · 前往下载"}
-            </span>
-          </button>;
+          return <AsrModelCard key={item.id} label={item.label} active={active} installed={installed}
+            disabled={!config} onChoose={() => onChooseReazon(item)} />;
         })}
       </div>
       <div className="space-y-1 sm:col-span-2">
@@ -125,6 +145,16 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
             onClick={followLink}>安装 sherpa-onnx 运行库</a>。
         </p>}
     </>}
+    {asr.providerMode === "localWhisper" &&
+      <div className="grid gap-2 sm:col-span-2 sm:grid-cols-2" role="group" aria-label="Whisper 模型版本">
+        {whisperVariants.map((item) => {
+          const installed = resources.assets.some((asset) => asset.id === item.id && asset.status === "installed");
+          const active = installed && config?.asr.providerMode === "localWhisper" &&
+            [item.modelId, item.id, `${item.modelId}.bin`].includes(config.asr.modelId.trim());
+          return <AsrModelCard key={item.id} label={item.label} active={active} installed={installed}
+            disabled={!config} onChoose={() => onChooseWhisper(item)} />;
+        })}
+      </div>}
     {asr.providerMode === "cloudAi" && <>
       <div className="sm:col-span-2">
         <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">

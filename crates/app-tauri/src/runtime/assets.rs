@@ -15,7 +15,7 @@ use nihonco_core::dto::{
     ReazonModelVariant, TtsConfig, TtsProviderMode,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
-use nihonco_core::traits::{Tokenizer, TtsEngine};
+use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
 use nihonco_core::{CoreError, CoreResult};
 
 use super::voice::{
@@ -470,9 +470,20 @@ impl AppState {
                 if !exists {
                     return Err(CoreError::NotFound("Nihonco 托管目录内没有此资源".into()));
                 }
+                let removing_whisper = asset.kind == AssetKind::WhisperModel;
+                if removing_whisper
+                    && (cfg.asr.provider_mode != AsrProviderMode::LocalWhisper
+                        || !assets::whisper_model_filename(&cfg.asr.model_id)
+                            .is_ok_and(|selected| selected.eq_ignore_ascii_case(name)))
+                {
+                    remove_resource_path(&paths[0])?;
+                    return Ok(cfg);
+                }
+
                 self.core.set_asr_engine(Arc::new(MockAsrEngine))?;
                 let removal = paths.iter().try_for_each(|path| remove_resource_path(path));
-                let reload = self.reload_asr_after_removal(&mut cfg);
+                let reload =
+                    self.reload_asr_after_removal(&mut cfg, removing_whisper && removal.is_ok());
                 removal?;
                 reload?;
             }
@@ -481,8 +492,29 @@ impl AppState {
         Ok(cfg)
     }
 
-    fn reload_asr_after_removal(&self, cfg: &mut AppConfig) -> CoreResult<()> {
+    fn reload_asr_after_removal(
+        &self,
+        cfg: &mut AppConfig,
+        removed_selected_whisper: bool,
+    ) -> CoreResult<()> {
         let mut next = cfg.asr.clone();
+        if removed_selected_whisper {
+            let filename = assets::whisper_model_filename(&next.model_id)?;
+            let small = assets::WHISPER_SMALL_MODEL_ID;
+            let large = assets::WHISPER_LARGE_TURBO_MODEL_ID;
+            for (removed, other) in [(small, large), (large, small)] {
+                if filename.eq_ignore_ascii_case(&assets::whisper_model_filename(removed)?)
+                    && self
+                        .user_data
+                        .join("models")
+                        .join(assets::whisper_model_filename(other)?)
+                        .is_file()
+                {
+                    next.model_id = other.into();
+                    break;
+                }
+            }
+        }
         if next.provider_mode == AsrProviderMode::ReazonSpeechLocal
             && !reazon_assets_installed(&self.user_data, next.reazon_variant)
         {
@@ -494,22 +526,24 @@ impl AppState {
                 next.reazon_variant = other;
             }
         }
-        match open_asr(&self.runtime_root, &self.user_data, &next, &cfg.llm) {
-            Ok(engine) => {
-                self.core.set_asr_engine(engine)?;
-                if next.reazon_variant != cfg.asr.reazon_variant {
-                    cfg.asr = next;
-                    config::save(&self.config_path, cfg)?;
-                    self.core.update_config(cfg.clone())?;
-                }
-            }
+        let opened = open_asr(&self.runtime_root, &self.user_data, &next, &cfg.llm);
+        let config_changed = next.model_id != cfg.asr.model_id
+            || (opened.is_ok() && next.reazon_variant != cfg.asr.reazon_variant);
+        let engine: Arc<dyn AsrEngine> = match opened {
+            Ok(engine) => engine,
             Err(error) => {
                 warn_mock("ASR", &error);
-                self.core
-                    .set_asr_engine(Arc::new(UnavailableAsr::new(next.provider_mode, error)))?;
+                Arc::new(UnavailableAsr::new(next.provider_mode, error))
             }
+        };
+        if config_changed {
+            cfg.asr = next;
+            config::save(&self.config_path, cfg)?;
+            self.core.update_config_with_asr(cfg.clone(), Some(engine))?;
+            Ok(())
+        } else {
+            self.core.set_asr_engine(engine)
         }
-        Ok(())
     }
 
     pub(crate) fn delete_voicevox_pack(
@@ -627,11 +661,22 @@ impl AppState {
                 }
             }
             AssetKind::WhisperModel if cfg.asr.provider_mode == AsrProviderMode::LocalWhisper => {
-                self.core.set_asr_engine(Arc::new(open_whisper(
+                match open_whisper(
                     &self.runtime_root,
                     &self.user_data,
+                    &cfg.asr.model_id,
                     cfg.asr.backend_preference,
-                )?))
+                ) {
+                    Ok(engine) => self.core.set_asr_engine(Arc::new(engine)),
+                    Err(error @ CoreError::NotFound(_)) => {
+                        self.core.set_asr_engine(Arc::new(UnavailableAsr::new(
+                            cfg.asr.provider_mode,
+                            error,
+                        )))?;
+                        return Ok(false);
+                    }
+                    Err(error) => Err(error),
+                }
             }
             AssetKind::VoicevoxVvm | AssetKind::OpenJtalkDict
                 if cfg.tts.mode == TtsProviderMode::VoicevoxBuiltin =>

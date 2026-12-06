@@ -185,7 +185,7 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
             manifest: AssetManifestItem {
                 id: "whisper-ggml-small-q5_1".into(),
                 kind: AssetKind::WhisperModel,
-                name: "Whisper ggml-small-q5_1".into(),
+                name: "Whisper 轻量版（small-q5_1）".into(),
                 version: "small-q5_1".into(),
                 size_bytes: 190_085_487,
                 sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb".into(),
@@ -198,6 +198,26 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
                 "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
                     .into(),
                 "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
+                    .into(),
+            ],
+        },
+        AssetDefinition {
+            manifest: AssetManifestItem {
+                id: "whisper-ggml-large-v3-turbo-q5_0".into(),
+                kind: AssetKind::WhisperModel,
+                name: "Whisper 全量版（large-v3-turbo-q5_0）".into(),
+                version: "large-v3-turbo-q5_0".into(),
+                size_bytes: 574_041_195,
+                sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".into(),
+                terms_url: None,
+                requires_terms_accept: false,
+                status: AssetStatus::NotInstalled,
+                local_path: Some("ggml-large-v3-turbo-q5_0.bin".into()),
+            },
+            sources: vec![
+                "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+                    .into(),
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
                     .into(),
             ],
         },

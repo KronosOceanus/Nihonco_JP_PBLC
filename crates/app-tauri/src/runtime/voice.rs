@@ -22,9 +22,7 @@ use nihonco_core::traits::{AsrEngine, TtsEngine};
 use nihonco_core::{CoreError, CoreResult};
 use tauri::{AppHandle, Emitter};
 
-use super::assets::{
-    open_jtalk_installed, scan_asset, user_vvm_dir, OPEN_JTALK_DIR, WHISPER_MODEL,
-};
+use super::assets::{open_jtalk_installed, scan_asset, user_vvm_dir, OPEN_JTALK_DIR};
 use super::{config_lock_error, AppState};
 use crate::aivis_runtime;
 
@@ -258,12 +256,13 @@ impl AppState {
                 Arc::new(super::open_cloud_asr(next, llm)?)
             }
             AsrProviderMode::LocalWhisper
-                if switching_mode || current.backend_preference != next.backend_preference =>
+                if switching_mode
+                    || current.backend_preference != next.backend_preference
+                    || current.model_id != next.model_id =>
             {
-                match open_whisper(&self.runtime_root, &self.user_data, next.backend_preference) {
-                    Ok(engine) => Arc::new(engine),
-                    Err(error) if switching_mode => {
-                        warn_mock("ASR", &error);
+                match open_asr(&self.runtime_root, &self.user_data, next, llm) {
+                    Ok(engine) => engine,
+                    Err(error @ CoreError::NotFound(_)) => {
                         Arc::new(UnavailableAsr::new(next.provider_mode, error))
                     }
                     Err(error) => return Err(error),
@@ -293,16 +292,18 @@ impl AppState {
 pub(super) fn open_whisper(
     root: &Path,
     data_dir: &Path,
+    model_id: &str,
     preference: AsrBackendPreference,
 ) -> CoreResult<WhisperDynamicEngine> {
-    let model_path = data_dir.join("models").join(WHISPER_MODEL);
+    let filename = assets::whisper_model_filename(model_id)?;
+    let model_path = data_dir.join("models").join(&filename);
     let model_path = if model_path.is_file() {
         model_path
     } else {
         whisper_dev_model_dir()
-            .map(|dir| dir.join(WHISPER_MODEL))
+            .map(|dir| dir.join(&filename))
             .filter(|path| path.is_file())
-            .unwrap_or(model_path)
+            .ok_or_else(|| CoreError::NotFound(format!("请在资源中心安装 Whisper 模型 {filename}")))?
     };
 
     let (backend, preference) = match preference {
@@ -433,6 +434,7 @@ pub(super) fn open_asr(
         AsrProviderMode::LocalWhisper => Ok(Arc::new(open_whisper(
             root,
             data_dir,
+            &asr.model_id,
             asr.backend_preference,
         )?)),
     }

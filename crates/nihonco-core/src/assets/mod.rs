@@ -103,6 +103,48 @@ pub fn scan_assets(root: impl AsRef<Path>) -> CoreResult<Vec<AssetManifestItem>>
     scan_definitions(root, &builtin_asset_definitions())
 }
 
+pub const WHISPER_SMALL_MODEL_ID: &str = "ggml-small-q5_1";
+pub const WHISPER_LARGE_TURBO_MODEL_ID: &str = "ggml-large-v3-turbo-q5_0";
+
+/// Resolves a built-in ID or a custom filename within the Whisper models directory.
+pub fn whisper_model_filename(model_id: &str) -> CoreResult<String> {
+    let name = model_id.trim();
+    let name = match name.strip_prefix("whisper-") {
+        Some(WHISPER_SMALL_MODEL_ID) => WHISPER_SMALL_MODEL_ID,
+        Some(WHISPER_LARGE_TURBO_MODEL_ID) => WHISPER_LARGE_TURBO_MODEL_ID,
+        _ => name,
+    };
+
+    // Reject Windows device names and alternate data streams even on other platforms.
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let device = stem.to_ascii_uppercase();
+    let is_device = matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        });
+    if name.is_empty()
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || is_device
+    {
+        return Err(CoreError::InvalidInput(
+            "Whisper model ID must be a valid single filename".into(),
+        ));
+    }
+    if name.to_ascii_lowercase().ends_with(".bin") {
+        Ok(name.into())
+    } else {
+        Ok(format!("{name}.bin"))
+    }
+}
+
 pub fn asr_archive_dir(kind: AssetKind) -> Option<&'static str> {
     match kind {
         AssetKind::SherpaOnnxRuntime => Some(SHERPA_RUNTIME_DIR),

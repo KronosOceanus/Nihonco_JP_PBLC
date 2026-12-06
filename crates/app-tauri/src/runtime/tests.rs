@@ -9,7 +9,8 @@ use std::time::Duration;
 use nihonco_audio::tts_voicevox::VoicevoxConfig;
 use nihonco_core::assets::{self, DownloadOptions};
 use nihonco_core::dto::{
-    AsrBackendKind, AssetKind, AssetStatus, ReazonModelVariant, WordProgress, WordStage,
+    AsrBackendKind, AsrProviderMode, AssetKind, AssetStatus, ReazonModelVariant, WordProgress,
+    WordStage,
 };
 use nihonco_core::service::MockAsrEngine;
 use nihonco_core::traits::StudyStore;
@@ -384,6 +385,87 @@ fn asset_scan_checks_managed_files_and_local_import() {
         whisper.local_path.as_deref(),
         models.join(WHISPER_MODEL).to_str()
     );
+}
+
+#[test]
+fn whisper_model_change_reloads_and_saves_missing_selection() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut current = state.core.get_config().unwrap();
+    current.asr.provider_mode = AsrProviderMode::LocalWhisper;
+    state.core.update_config(current.clone()).unwrap();
+    assert!(state
+        .prepare_asr_update(&current, &current.asr, &current.llm)
+        .unwrap()
+        .is_none());
+
+    let mut next = current.clone();
+    next.asr.model_id = assets::WHISPER_LARGE_TURBO_MODEL_ID.into();
+    let saved = state.update_config(next, Some("voice")).unwrap();
+    let filename = assets::whisper_model_filename(&saved.asr.model_id).unwrap();
+    let backend = state.health().unwrap().asr;
+    assert_eq!(backend.kind, AsrBackendKind::Mock);
+    assert!(backend.fallback_reason.unwrap().contains(&filename));
+    assert_eq!(
+        config::load(&state.config_path).unwrap().asr.model_id,
+        assets::WHISPER_LARGE_TURBO_MODEL_ID
+    );
+
+    // A successful import of the other tier must leave the missing selection in place.
+    let models = state.asset_destination(AssetKind::WhisperModel);
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join(WHISPER_MODEL), b"other tier").unwrap();
+    assert!(!state.reload_asset_engine(AssetKind::WhisperModel).unwrap());
+    assert_eq!(state.core.get_config().unwrap().asr.model_id, saved.asr.model_id);
+
+    // Once the selected file exists, a runtime error must surface.
+    fs::write(models.join(filename), b"selected tier").unwrap();
+    assert!(matches!(
+        state.prepare_asr_update(&current, &saved.asr, &saved.llm),
+        Err(CoreError::Asr(_))
+    ));
+    assert!(matches!(
+        state.reload_asset_engine(AssetKind::WhisperModel),
+        Err(CoreError::Asr(_))
+    ));
+}
+
+#[test]
+fn deleting_selected_whisper_tier_persists_the_other_installed_tier() {
+    let small = assets::WHISPER_SMALL_MODEL_ID;
+    let large = assets::WHISPER_LARGE_TURBO_MODEL_ID;
+    let definitions = assets::builtin_asset_definitions();
+    for (selected, other) in [(small, large), (large, small)] {
+        let dir = TestDir::new();
+        let state = app_state(&dir.0);
+        let models = state.asset_destination(AssetKind::WhisperModel);
+        fs::create_dir_all(&models).unwrap();
+        let selected_file = models.join(assets::whisper_model_filename(selected).unwrap());
+        let other_file = models.join(assets::whisper_model_filename(other).unwrap());
+        fs::write(&selected_file, b"selected tier").unwrap();
+        fs::write(&other_file, b"other tier").unwrap();
+        let mut cfg = state.core.get_config().unwrap();
+        cfg.asr.provider_mode = AsrProviderMode::LocalWhisper;
+        cfg.asr.model_id = format!("whisper-{selected}");
+        state.core.update_config(cfg.clone()).unwrap();
+        config::save(&state.config_path, &cfg).unwrap();
+
+        let definition = definitions
+            .iter()
+            .find(|entry| entry.manifest.id == cfg.asr.model_id)
+            .unwrap();
+        let saved = state.delete_asset(definition).unwrap();
+        assert!(!selected_file.exists());
+        assert!(other_file.is_file());
+        assert_eq!(saved.asr.model_id, other);
+        assert_eq!(state.core.get_config().unwrap().asr.model_id, other);
+        assert_eq!(config::load(&state.config_path).unwrap().asr.model_id, other);
+
+        // No native DLLs are installed for this fixture. Reopening the other model
+        // reaches runtime initialization and publishes its error in the live status.
+        let reason = state.health().unwrap().asr.fallback_reason.unwrap();
+        assert!(reason.contains("missing vulkan backend DLL"), "{reason}");
+    }
 }
 
 #[test]

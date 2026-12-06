@@ -20,9 +20,17 @@ const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
   openJtalkDict: "为 VOICEVOX 生成日语读音，新装应用使用内置配音前需要安装。",
   linderaDict: "把日语句子拆成单词并补上汉字读音，装好后可离线分词和标注假名。",
 };
-const reazonPurposes: Record<string, string> = {
+const modelPurposes: Record<string, string> = {
   "reazonspeech-ja-int8": "占用空间和内存更少，适合日常离线日语转写。",
   "reazonspeech-ja-fp32": "保留完整精度，适合希望使用原始模型精度的日语转写。",
+  "whisper-ggml-small-q5_1": "占用空间和显存更少，适合轻量级中日离线转写。",
+  "whisper-ggml-large-v3-turbo-q5_0": "中日混合与学习者口音识别精度更高，适合高精度离线转写。",
+};
+const modelDownloadLabels: Record<string, string | undefined> = {
+  "reazonspeech-ja-int8": "下载轻量版 / 续传",
+  "reazonspeech-ja-fp32": "下载全量版 / 续传",
+  "whisper-ggml-small-q5_1": "下载轻量版 / 续传",
+  "whisper-ggml-large-v3-turbo-q5_0": "下载全量版 / 续传",
 };
 
 function ResourceGroup({ id, title, children }: { id: string; title: string; children: ReactNode }) {
@@ -130,7 +138,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
         {downloading ? "下载中" : statusLabel}
       </span>
     </div>
-    <p className="text-slate-600">{assetPurposes[item.kind]} {reazonPurposes[item.id]}</p>
+    <p className="text-slate-600">{assetPurposes[item.kind]} {modelPurposes[item.id]}</p>
     {installed && item.localPath && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
       <span className="break-all">{item.localPath}</span>
       <CopyPathButton key={item.localPath} path={item.localPath} />
@@ -141,8 +149,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
       检测到 V1 已有 Whisper 模型，一键复用
     </button>}
     <AssetDownloadControls item={item} resources={resources} disabled={importing || deleting}
-      label={item.id === "reazonspeech-ja-int8" ? "下载轻量版 / 续传" :
-        item.id === "reazonspeech-ja-fp32" ? "下载全量版 / 续传" : undefined} />
+      label={modelDownloadLabels[item.id]} />
     {item.kind !== "reazonSpeechModel" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
         ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
