@@ -1181,29 +1181,17 @@ fn cloud_sentence_splitting_persists_through_all_voice_scopes() {
 }
 
 #[test]
-fn wake_reply_can_use_a_cloud_cache_hit_and_never_synthesizes_a_cloud_miss() {
-    use nihonco_core::dto::TtsResolveRequest;
-
+fn wake_reply_synthesizes_once_and_reuses_cache_for_cloud_tts() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);
     let mut cfg = state.core.get_config().unwrap();
     cfg.tts.mode = TtsProviderMode::CloudAi;
     state.core.update_config(cfg).unwrap();
     let text = "どうしたの？";
-    let fail = state.synthesize_wake_reply(text.into()).unwrap_err();
-    assert!(fail.to_string().contains("唤醒短回应未缓存"));
-    let request = state.core.resolve_tts_request(&TtsResolveRequest {
-        text: text.into(),
-        mode: None,
-        scene_id: None,
-        expression: None,
-        instruction_override: None,
-        expected_ruby: None,
-        use_cache: true,
-    }).unwrap();
-    let seeded = state.synthesize_tts_cached(&request).unwrap();
+    let first = state.synthesize_wake_reply(text.into()).unwrap();
+    assert!(!first.wav_base64.is_empty());
     let hit = state.synthesize_wake_reply(text.into()).unwrap();
-    assert_eq!(seeded.wav_base64, hit.wav_base64);
+    assert_eq!(first.wav_base64, hit.wav_base64);
     assert_eq!(hit.elapsed_ms, 0);
 }
 

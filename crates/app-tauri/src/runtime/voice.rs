@@ -9,7 +9,7 @@ use nihonco_audio::asr_cloud::{CloudAiAsrConfig, CloudAiAsrEngine};
 use nihonco_audio::asr_reazon::ReazonSpeechEngine;
 use nihonco_audio::asr_whisper::{WhisperConfig, WhisperDynamicEngine};
 use nihonco_audio::tts_cloud::{CloudAiTtsConfig, CloudAiTtsEngine};
-use nihonco_audio::tts_http::{is_loopback, ExternalHttpTtsConfig, ExternalHttpTtsEngine};
+use nihonco_audio::tts_http::{ExternalHttpTtsConfig, ExternalHttpTtsEngine};
 use nihonco_audio::tts_voicevox::{VoicevoxConfig, VoicevoxCoreEngine};
 use nihonco_core::assets;
 use nihonco_core::dto::{
@@ -78,13 +78,13 @@ impl AppState {
             })?;
             (req, self.voice_epoch())
         };
-        self.synthesize_shared(&req, None, epoch, true)
+        self.synthesize_shared(&req, None, epoch)
     }
 
     /// Synthesizes TTS audio, transparently serving fixed phrases (such as the 13 touch reactions)
     /// from an in-memory + on-disk cache keyed by TTS engine configuration signature + text + parameters.
     pub(super) fn synthesize_shared(
-        &self, req: &TtsRequest, preview: Option<&Preview>, admitted: VoiceEpoch, offline: bool,
+        &self, req: &TtsRequest, preview: Option<&Preview>, admitted: VoiceEpoch,
     ) -> CoreResult<TtsSynthesisResponse> {
         // Config and engine are published together under config_write.
         let config_guard = self.config_write.lock().map_err(config_lock_error)?;
@@ -141,9 +141,6 @@ impl AppState {
             }
         }
 
-        if offline && !wake_can_synthesize_locally(&cfg.tts) {
-            return Err(CoreError::Tts("唤醒短回应未缓存".into()));
-        }
         drop(config_guard);
         let synthesized = nihonco_core::CoreService::synthesize_on(engine.as_ref(), req)?;
         let _config_guard = self.config_write.lock().map_err(config_lock_error)?;
@@ -725,16 +722,6 @@ impl TtsEngine for IdleVoicevox {
         self.engine.unload_idle()?;
         *last_use = None;
         Ok(())
-    }
-}
-
-fn wake_can_synthesize_locally(tts: &TtsConfig) -> bool {
-    match tts.mode {
-        TtsProviderMode::VoicevoxBuiltin => true,
-        TtsProviderMode::CloudAi => false,
-        TtsProviderMode::ExternalHttp => tts.external_url.as_deref()
-            .and_then(|url| reqwest::Url::parse(url).ok())
-            .is_some_and(|url| is_loopback(&url)),
     }
 }
 
