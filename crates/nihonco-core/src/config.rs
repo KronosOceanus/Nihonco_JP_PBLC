@@ -307,6 +307,7 @@ pub fn normalize(cfg: &mut AppConfig) {
     trim_in_place(&mut cfg.tts.vvm_file);
     normalize_optional_string(&mut cfg.tts.external_url);
     normalize_optional_string(&mut cfg.tts.aivis.engine_dir);
+    normalize_optional_string(&mut cfg.tts.aivis.cuda_engine_dir);
     normalize_optional_string(&mut cfg.tts.cloud_base_url);
     normalize_optional_string(&mut cfg.tts.cloud_api_key);
     normalize_optional_string(&mut cfg.tts.cloud_model);
@@ -985,6 +986,13 @@ mod tests {
         assert!(configured.tts.aivis.auto_start);
         assert_eq!(configured.tts.aivis.port, 10102);
         assert!(configured.tts.aivis.use_gpu);
+        assert!(!configured.tts.aivis.prefer_cuda);
+        assert!(configured.tts.aivis.cuda_engine_dir.is_none());
+        let cuda = from_json_str(
+            r#"{"tts":{"aivis":{"preferCuda":true,"cudaEngineDir":" C:/Independent/CUDA "}}}"#,
+        ).unwrap();
+        assert!(cuda.tts.aivis.prefer_cuda);
+        assert_eq!(cuda.tts.aivis.cuda_engine_dir.as_deref(), Some("C:/Independent/CUDA"));
         assert_eq!(
             from_json_str(&serde_json::to_string(&configured).unwrap())
                 .unwrap()

@@ -265,6 +265,7 @@ fn reazon_manifest_matches_the_per_file_digests() {
 /// Each `local_path` is the destination filename relative to the asset directory.
 pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
     vec![
+        super::cuda::definition(),
         AssetDefinition {
             manifest: AssetManifestItem {
                 id: "whisper-ggml-small-q5_1".into(),

@@ -17,6 +17,19 @@ function autoOpen(config, assets = [], assetsScanned = true) {
   return shouldAutoOpenOnboarding({ config, assets, assetsScanned });
 }
 
+test('CUDA stays optional in every onboarding profile and preserves saved preferences', () => {
+  const config = freshConfig();
+  config.tts.aivis = {
+    ...config.tts.aivis, engineDir: 'C:/AivisSpeech', preferCuda: true, cudaEngineDir: 'C:/AivisCuda',
+  };
+  for (const profile of ['cloud', 'lightweight', 'heavy']) {
+    const assets = getOnboardingAssetIds(profile, 'reazonInt8');
+    assert.ok(!assets.includes('aivis-cuda128-pack'));
+    const { tts } = buildOnboardingVoicePatch(config, profile, 'reazonInt8');
+    assert.deepEqual(tts.aivis, config.tts.aivis);
+  }
+});
+
 test('new setups wait for both config and the initial asset scan', () => {
   const config = freshConfig();
   assert.equal(autoOpen(config), true);

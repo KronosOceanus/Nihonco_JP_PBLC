@@ -41,7 +41,7 @@ fn whisper_model_filenames_resolve_aliases_and_reject_unsafe_paths() {
 #[test]
 fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     let definitions = builtin_asset_definitions();
-    assert_eq!(definitions.len(), 9);
+    assert_eq!(definitions.len(), 10);
     let mut ids = std::collections::HashSet::new();
     let mut filenames = std::collections::HashSet::new();
     for definition in &definitions {

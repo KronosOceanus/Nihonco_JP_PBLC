@@ -57,6 +57,10 @@ pub async fn download_asset(
                 let _ = app.emit(ASSET_DOWNLOAD_PROGRESS, event);
             }
         };
+        if kind == AssetKind::CudaPack {
+            state.install_cuda_pack(&options, &download.cancelled, network.prefer_hf_mirror, progress)?;
+            return Ok(None);
+        }
         if kind == AssetKind::ReazonSpeechModel || asset_id == assets::KWS_JA {
             assets::download_multifile_model(
                 &definition,
@@ -175,7 +179,9 @@ fn import_selected_asset(
         state.install_ipadic(Path::new(source_path), &AtomicBool::new(false))?;
         return Ok(finish());
     }
-    if kind == AssetKind::ReazonSpeechModel || definition.manifest.id == assets::KWS_JA {
+    if matches!(kind, AssetKind::ReazonSpeechModel | AssetKind::CudaPack)
+        || definition.manifest.id == assets::KWS_JA
+    {
         return Err(CoreError::Asset(format!(
             "请从资源中心下载 {}",
             definition.manifest.name

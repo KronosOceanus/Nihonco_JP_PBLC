@@ -123,7 +123,7 @@ export function AssetDownloadControls({ item, resources, disabled, label = "下�
             void navigator.clipboard?.writeText(item.termsUrl!).catch(() => undefined);
             setError(`无法打开浏览器（已尝试复制链接 ${item.termsUrl}）：${errorMessage(failure)}`);
           });
-        }}>角色使用条款</a>}
+        }}>{item.kind === "cudaPack" ? "NVIDIA CUDA 许可条款" : "角色使用条款"}</a>}
         {item.status !== "installed" && !downloading && <label className="flex items-center gap-2">
           <input type="checkbox" checked={terms} onChange={(event) => setTerms(event.target.checked)} />
           我已阅读并同意使用条款
@@ -134,9 +134,10 @@ export function AssetDownloadControls({ item, resources, disabled, label = "下�
       <progress className="min-w-24 flex-1 accent-teal-800" max={total || 1} value={total ? downloaded : undefined}
         aria-label={`${item.name} 下载进度`} />
       <span className="tabular-nums text-slate-700">{cancelling ? "正在取消…" : applying ? "正在应用…" :
-        progress?.stage === "verifying" ? "正在校验…" : progress && total ? `${formatSize(downloaded)} / ${formatSize(total)}` : "正在连接…"}</span>
+        progress?.stage === "extracting" ? "正在解压…" : progress?.stage === "verifying" ? "正在校验…" :
+        progress && total ? `${formatSize(downloaded)} / ${formatSize(total)}` : "正在连接…"}</span>
       <button type="button" className={button} disabled={cancelling || applying} onClick={() => void cancel()}>取消</button>
-    </div> : item.sha256 && item.status !== "installed" && (
+    </div> : (item.sha256 || item.kind === "cudaPack") && item.status !== "installed" && (
       <button type="button" className={button}
         disabled={disabled || !resources.listenerReady || (item.requiresTermsAccept && !terms)}
         onClick={() => { setError(""); void resources.download(item, terms); }}>{label}</button>

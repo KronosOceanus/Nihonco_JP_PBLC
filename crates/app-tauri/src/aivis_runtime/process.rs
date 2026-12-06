@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use nihonco_core::dto::AivisConfig;
 use nihonco_core::{CoreError, CoreResult};
 
+use super::cuda::{self, Backend};
+
 #[cfg(windows)]
 use std::ffi::OsString;
 #[cfg(windows)]
@@ -44,9 +46,42 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
-#[cfg(any(windows, test))]
-const RECENT_LOG_LINES: usize = 40;
-pub(super) type EngineLogs = Arc<Mutex<VecDeque<String>>>;
+pub(super) type EngineLogs = Arc<Mutex<EngineLogState>>;
+
+#[derive(Default)]
+pub(super) struct EngineLogState {
+    pub(super) recent: VecDeque<String>,
+    pub(super) backend: Option<Backend>,
+    pub(super) cuda_error: Option<String>,
+}
+
+impl EngineLogState {
+    #[cfg(any(windows, test))]
+    fn push(&mut self, line: &str) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("using gpu (nvidia cuda)") {
+            self.backend = Some(Backend::Cuda);
+        } else if lower.contains("using gpu (directml)") {
+            self.backend = Some(Backend::DirectMl);
+        } else if lower.contains("using cpu for inference") || lower.contains("using cpu instead") {
+            self.backend = Some(Backend::Cpu);
+        }
+
+        let cuda_library = ["cuda", "cudnn", "cublas", "cufft", "nvrtc"]
+            .iter().any(|name| lower.contains(name));
+        let error = ["failed", "error:", "could not", "cannot", "not found", "missing", "unavailable", "[e:onnxruntime"]
+            .iter().any(|word| lower.contains(word));
+        if (cuda_library && error)
+            || (lower.contains("falling back to") && lower.contains("cpuexecutionprovider"))
+        {
+            self.cuda_error.get_or_insert_with(|| line.into());
+        }
+        if self.recent.len() == 40 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(line.into());
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Launch {
@@ -54,6 +89,8 @@ pub(super) struct Launch {
     pub(super) port: u16,
     use_gpu: bool,
     http_proxy: Option<String>,
+    pub(super) cuda_root: Option<PathBuf>,
+    source: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -64,11 +101,7 @@ pub(super) fn capture_logs(mut reader: impl Read, logs: &EngineLogs) {
         let decoded = String::from_utf8_lossy(line);
         let text = decoded.trim();
         if !text.is_empty() {
-            let mut logs = logs.lock().unwrap();
-            if logs.len() == RECENT_LOG_LINES {
-                logs.pop_front();
-            }
-            logs.push_back(text.to_owned());
+            logs.lock().unwrap().push(text);
         }
         line.clear();
     };
@@ -107,7 +140,35 @@ impl Launch {
             port: config.port,
             use_gpu: config.use_gpu,
             http_proxy,
+            cuda_root: None,
+            source: false,
         })
+    }
+
+    pub(super) fn for_cuda(
+        config: &AivisConfig,
+        http_proxy: Option<String>,
+        user_data: Option<&Path>,
+    ) -> CoreResult<Self> {
+        if config.port == 0 {
+            return Err(CoreError::InvalidInput("AivisSpeech 端口须大于 0".into()));
+        }
+        let directory = cuda::engine_directory(user_data, config)?;
+        let source = !directory.join("run.exe").metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+        Ok(Self {
+            directory,
+            port: config.port,
+            use_gpu: true,
+            http_proxy,
+            cuda_root: Some(cuda::pack_path(user_data)?),
+            source,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn executable(&self) -> PathBuf {
+        self.directory.join(if self.source { ".venv/Scripts/python.exe" } else { "run.exe" })
     }
 
     fn args(&self) -> Vec<String> {
@@ -264,23 +325,33 @@ fn write_gpu_preference(name: &[u16], high_performance: bool) {
 }
 
 #[cfg(windows)]
-fn environment(http_proxy: Option<&str>) -> Vec<u16> {
+fn environment(http_proxy: Option<&str>, cuda_root: Option<&Path>) -> io::Result<Vec<u16>> {
     let mut variables: Vec<_> = std::env::vars_os().collect();
-    let mut set = |name: &str, value: &str| {
+    let mut set = |name: &str, value: &std::ffi::OsStr| {
         variables.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
-        variables.push((OsString::from(name), OsString::from(value)));
+        variables.push((OsString::from(name), value.to_owned()));
     };
-    set("HF_ENDPOINT", "https://hf-mirror.com");
-    set("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
-    set("NO_PROXY", "127.0.0.1,localhost,::1");
-    set("PYTHONUNBUFFERED", "1");
-    set("PYTHONIOENCODING", "utf-8");
+    set("HF_ENDPOINT", "https://hf-mirror.com".as_ref());
+    set("HF_HUB_DISABLE_SYMLINKS_WARNING", "1".as_ref());
+    set("NO_PROXY", "127.0.0.1,localhost,::1".as_ref());
+    set("PYTHONUNBUFFERED", "1".as_ref());
+    set("PYTHONIOENCODING", "utf-8".as_ref());
     if let Some(proxy) = http_proxy
         .map(str::trim)
         .filter(|proxy| !proxy.is_empty() && !proxy.contains('\0'))
     {
-        set("HTTP_PROXY", proxy);
-        set("HTTPS_PROXY", proxy);
+        set("HTTP_PROXY", proxy.as_ref());
+        set("HTTPS_PROXY", proxy.as_ref());
+    }
+    if let Some(root) = cuda_root {
+        use nihonco_core::assets::{CUDA_BIN_DIR, CUDA_ORT_DIR};
+        let inherited = std::env::var_os("PATH");
+        let paths = [root.join(CUDA_BIN_DIR), root.join(CUDA_ORT_DIR)]
+            .into_iter()
+            .chain(inherited.as_ref().into_iter().flat_map(std::env::split_paths));
+        let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+        set("PATH", &path);
+        set("NIHONCO_AIVIS_CUDA_ROOT", root.as_os_str());
     }
     variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
@@ -293,8 +364,22 @@ fn environment(http_proxy: Option<&str>) -> Vec<u16> {
         );
     }
     block.push(0);
-    block
+    Ok(block)
 }
+
+// CPython 3.13 uses explicit DLL directories when importing extensions.
+// AivisSpeech source checkouts default to the separate -Dev data directory.
+#[cfg(windows)]
+const CUDA_PYTHON_BOOTSTRAP: &str = concat!(
+    "import os, pathlib, runpy, sys; ",
+    "root = pathlib.Path(os.environ['NIHONCO_AIVIS_CUDA_ROOT']); ",
+    "dll_dirs = [os.add_dll_directory(str(root / d)) for d in ('bin', 'onnxruntime/capi')]; ",
+    "sys.path.insert(0, str(root)); ",
+    "from platformdirs import user_data_dir; ",
+    "from voicevox_engine.utility import path_utility; ",
+    "path_utility.get_save_dir = lambda: pathlib.Path(user_data_dir('AivisSpeech-Engine', appauthor=False, roaming=True)); ",
+    "runpy.run_path('run.py', run_name='__main__')",
+);
 
 #[cfg(windows)]
 fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
@@ -380,13 +465,19 @@ pub(super) struct EngineProcess {
 #[cfg(windows)]
 impl EngineProcess {
     pub(super) fn spawn(launch: &Launch, logs: EngineLogs) -> io::Result<Self> {
-        let application = executable_path(&launch.directory.join("run.exe"));
-        write_gpu_preference(&application, launch.use_gpu);
+        let application = executable_path(&launch.executable());
+        if launch.cuda_root.is_none() {
+            write_gpu_preference(&application, launch.use_gpu);
+        }
+        let mut args = launch.args().join(" ");
+        if launch.source {
+            args = format!("-B -c \"{CUDA_PYTHON_BOOTSTRAP}\" {args}");
+        }
         Self::spawn_exe(
             &application,
             &launch.directory,
-            &launch.args().join(" "),
-            launch.http_proxy.as_deref(),
+            &args,
+            environment(launch.http_proxy.as_deref(), launch.cuda_root.as_deref())?,
             logs,
         )
     }
@@ -395,7 +486,7 @@ impl EngineProcess {
         application: &[u16],
         directory: &Path,
         args: &str,
-        http_proxy: Option<&str>,
+        env: Vec<u16>,
         logs: EngineLogs,
     ) -> io::Result<Self> {
         // SAFETY: Null security attributes create a non-inheritable handle.
@@ -433,7 +524,7 @@ impl EngineProcess {
         }
 
         // Build argv[0] from the same UTF-16 path as lpApplicationName. The remaining arguments are generated
-        // from the TCP port and fixed flags above, and contain no user-provided text.
+        // from the TCP port, fixed flags, and the optional fixed Python bootstrap.
         let mut command = vec![b'"' as u16];
         command.extend_from_slice(&application[..application.len() - 1]);
         command.extend("\" ".encode_utf16().chain(args.encode_utf16()).chain([0]));
@@ -446,7 +537,6 @@ impl EngineProcess {
         startup.StartupInfo.hStdOutput = stdio[1];
         startup.StartupInfo.hStdError = stdio[1];
         startup.lpAttributeList = attributes.list;
-        let env = environment(http_proxy);
         // SAFETY: All input buffers are NUL-terminated, the command buffer is writable, and
         // the attribute list and output structure remain valid for the call.
         if unsafe {
@@ -621,13 +711,14 @@ mod tests {
             &executable_path(&directory),
             directory.parent().unwrap(),
             "--nocapture --ignored --exact aivis_runtime::process::tests::job_child",
-            Some("http://127.0.0.1:3128"),
+            environment(Some("http://127.0.0.1:3128"), None).unwrap(),
             logs.clone(),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let lines = logs.lock().unwrap();
+            let logs = logs.lock().unwrap();
+            let lines = &logs.recent;
             if lines.iter().any(|line| line == "stderr: 启动中") {
                 assert!(lines.iter().any(|line| line == "stdout: 代理已设置"));
                 break;
@@ -636,7 +727,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "child logs: {lines:?}"
             );
-            drop(lines);
+            drop(logs);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(child.exit_code().unwrap(), None);
@@ -686,6 +777,31 @@ mod tests {
     }
 
     #[test]
+    fn managed_cuda_path_is_prepended_only_to_the_cuda_environment() {
+        let inherited = std::env::var_os("PATH");
+        let root = Path::new(r"C:\Test CUDA");
+        let cuda_env = String::from_utf16_lossy(&environment(None, Some(root)).unwrap());
+        let directml_env = String::from_utf16_lossy(&environment(None, None).unwrap());
+        let entry = cuda_env.split('\0').find(|entry| entry.starts_with("PATH=")).unwrap();
+        let paths = std::env::split_paths(&entry[5..]).collect::<Vec<_>>();
+        assert_eq!(paths[0], root.join("bin"));
+        assert_eq!(paths[1], root.join("onnxruntime/capi"));
+        assert!(!directml_env.contains(r"C:\Test CUDA"));
+        assert_eq!(std::env::var_os("PATH"), inherited);
+    }
+
+    #[test]
+    fn cuda_failure_survives_rotation_of_recent_logs() {
+        let logs = EngineLogs::default();
+        capture_logs("Using GPU (NVIDIA CUDA) for inference.\nCould not locate nvrtc64_120_0.dll.\n"
+            .bytes().chain("log\n".repeat(50).bytes()).collect::<Vec<_>>().as_slice(), &logs);
+        let logs = logs.lock().unwrap();
+        assert_eq!(logs.backend, Some(Backend::Cuda));
+        assert!(logs.cuda_error.as_deref().unwrap().contains("nvrtc64_120_0.dll"));
+        assert!(logs.recent.iter().all(|line| line == "log"));
+    }
+
+    #[test]
     #[ignore = "subprocess fixture for closing_the_job_terminates_a_live_windows_process"]
     fn job_child() {
         assert_eq!(
@@ -721,6 +837,8 @@ mod launch_tests {
             directory: PathBuf::new(),
             port: 10103,
             use_gpu: false,
+            cuda_root: None,
+            source: false,
             http_proxy: None,
         };
         assert_eq!(

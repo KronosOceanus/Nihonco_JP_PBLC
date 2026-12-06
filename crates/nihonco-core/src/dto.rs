@@ -317,6 +317,10 @@ pub struct AivisConfig {
     pub auto_start: bool,
     pub port: u16,
     pub use_gpu: bool,
+    #[serde(default)]
+    pub prefer_cuda: bool,
+    #[serde(default)]
+    pub cuda_engine_dir: Option<String>,
 }
 
 impl Default for AivisConfig {
@@ -326,6 +330,8 @@ impl Default for AivisConfig {
             auto_start: false,
             port: 10101,
             use_gpu: false,
+            prefer_cuda: false,
+            cuda_engine_dir: None,
         }
     }
 }
@@ -1625,7 +1631,6 @@ pub enum AssetKind {
     SherpaOnnxRuntime,
     SileroVadModel,
     VoicevoxVvm,
-    // Retained for deserializing legacy asset kinds.
     CudaPack,
     LinderaDict,
     OpenJtalkDict,

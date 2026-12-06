@@ -19,6 +19,7 @@ const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
   whisperModel: "离线识别日语、中文等多种语言。安装后可在语音设置中切换到 Whisper。",
   voicevoxVvm: "给桌宠增加对应角色的本地日语配音和语气，下载后可在语音设置中选用。",
   openJtalkDict: "为 VOICEVOX 生成日语读音，新装应用使用内置配音前需要安装。",
+  cudaPack: "解压后约 2.60 GB。需另选 CUDA 兼容 AivisSpeech 引擎。下载并解压期间请预留约 4.34 GB 空间。",
   linderaDict: "把日语句子拆成单词并补上汉字读音，装好后可离线分词和标注假名。",
 };
 const modelPurposes: Record<string, string> = {
@@ -91,6 +92,8 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
   const [status, setStatus] = useState<{ text: string; failed?: boolean }>();
   const downloading = resources.downloads[item.id]?.running ?? false;
   const installed = item.status === "installed";
+  const cuda = item.kind === "cudaPack";
+  const removable = installed || (cuda && item.status === "error");
   const statusLabel = installed && item.kind === "voicevoxVvm" ? "已下载" : assetStatuses[item.status];
 
   async function importFile(path: string) {
@@ -113,7 +116,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
   }
 
   async function remove() {
-    if (importing || downloading || deleting || !installed) return;
+    if (importing || downloading || deleting || !removable) return;
     setDeleting(true);
     setStatus(undefined);
     try {
@@ -135,7 +138,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
       <h4 className="font-medium">{item.name}</h4>
       <span className={item.status === "error" ? "text-red-800" : "text-slate-600"}>
         {item.sizeBytes != null && <span title={`${item.sizeBytes.toLocaleString()} 字节`}>
-          约 {(item.sizeBytes / 1_000_000).toFixed(2)} MB · </span>}
+          {cuda ? "约 1.73 GB 下载" : "约 " + (item.sizeBytes / 1_000_000).toFixed(2) + " MB"} · </span>}
         {downloading ? "下载中" : statusLabel}
       </span>
     </div>
@@ -151,14 +154,14 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     </button>}
     <AssetDownloadControls item={item} resources={resources} disabled={importing || deleting}
       label={modelDownloadLabels[item.id]} />
-    {item.kind !== "reazonSpeechModel" && item.id !== "kws-ja-phoneme" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+    {!cuda && item.kind !== "reazonSpeechModel" && item.id !== "kws-ja-phoneme" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
         ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
         disabled={importing || downloading || deleting} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
         {importing ? "正在导入…" : item.kind === "linderaDict" ? "导入本地词典（.tar.gz / .zip）" : "本地已有？浏览导入…"}
       </BrowseButton>
     </div>}
-    {installed && !downloading && !importing && (confirmDelete
+    {removable && !downloading && !importing && (confirmDelete
       ? <div className="flex flex-wrap items-center gap-2">
         <span>确认删除「{item.name}」？删除后可随时重新下载。</span>
         <button type="button" className={`${actionStyle} text-red-800`} disabled={deleting}
@@ -236,6 +239,7 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
       </details>
       <ul className="space-y-2">{rows("openJtalkDict")}</ul>
       <AivisVoiceLibrary>{aivis}</AivisVoiceLibrary>
+      <ul className="space-y-2">{rows("cudaPack")}</ul>
     </ResourceGroup>
     <ResourceGroup id="resources-dictionary" title="日语注音词典">
       <ul className="space-y-2">{rows("linderaDict")}</ul>

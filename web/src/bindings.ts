@@ -41,6 +41,8 @@ export const commands = {
 	isAivisEngineManaged: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("is_aivis_engine_managed", { directory }, options),
 	getAivisInstallation: (directory: string, options?: InvokeOptions) => __TAURI_INVOKE<AivisInstallation>("get_aivis_installation", { directory }, options),
 	pickAivisEngineDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_engine_directory", undefined, options),
+	inspectAivisCudaStatus: (config: AivisConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CudaStatus_Serialize>("inspect_aivis_cuda_status", { config }, options),
+	pickAivisCudaEngineDirectory: (config: AivisConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_aivis_cuda_engine_directory", { config }, options),
 	importAivmx: (externalUrl: string, path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AivmxImport>("import_aivmx", { externalUrl, path }, options),
 	downloadAivisEngine: (mode: AivisDownloadMode, options?: InvokeOptions) => __TAURI_INVOKE<string>("download_aivis_engine", { mode }, options),
 	cancelAivisDownload: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_aivis_download", undefined, options),
@@ -131,6 +133,8 @@ export type AivisConfig_Deserialize = {
 	autoStart?: boolean,
 	port?: number,
 	useGpu?: boolean,
+	preferCuda?: boolean,
+	cudaEngineDir?: string | null,
 };
 
 export type AivisConfig_Serialize = {
@@ -138,6 +142,8 @@ export type AivisConfig_Serialize = {
 	autoStart: boolean,
 	port: number,
 	useGpu: boolean,
+	preferCuda: boolean,
+	cudaEngineDir: string | null,
 };
 
 export type AivisDownloadMode = "official" | "compatible";
@@ -172,6 +178,8 @@ export type AivisStatus_Deserialize = {
 	endpoint?: string | null,
 	version?: string | null,
 	message?: string | null,
+	fallbackNotice?: string | null,
+	activeBackend?: Backend | null,
 	recentLogs: string[],
 };
 
@@ -180,6 +188,8 @@ export type AivisStatus_Serialize = {
 	endpoint: string | null,
 	version: string | null,
 	message: string | null,
+	fallbackNotice: string | null,
+	activeBackend: Backend | null,
 	recentLogs: string[],
 };
 
@@ -455,6 +465,8 @@ export type AvatarConfig_Serialize = {
 
 export type AvatarMode = "sprite" | "live2d";
 
+export type Backend = "cuda" | "directml" | "cpu";
+
 export type BubbleConfig = BubbleConfig_Serialize | BubbleConfig_Deserialize;
 
 export type BubbleConfig_Deserialize = {
@@ -651,6 +663,32 @@ export type CorrectionCard_Serialize = {
 	corrected: string,
 	explanationZh: string,
 	ruby: RubySpan_Serialize[],
+};
+
+export type CudaStatus = CudaStatus_Serialize | CudaStatus_Deserialize;
+
+export type CudaStatus_Deserialize = {
+	driverVersion?: number | null,
+	driverSupported: boolean,
+	driverMessage: string,
+	packInstalled: boolean,
+	nvrtcReady: boolean,
+	missingFiles: string[],
+	engineReady: boolean,
+	engineMessage: string,
+	activeBackend?: Backend | null,
+};
+
+export type CudaStatus_Serialize = {
+	driverVersion: number | null,
+	driverSupported: boolean,
+	driverMessage: string,
+	packInstalled: boolean,
+	nvrtcReady: boolean,
+	missingFiles: string[],
+	engineReady: boolean,
+	engineMessage: string,
+	activeBackend: Backend | null,
 };
 
 export type DownloadProgressEvent = DownloadProgressEvent_Serialize | DownloadProgressEvent_Deserialize;

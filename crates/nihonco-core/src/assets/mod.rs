@@ -4,7 +4,9 @@
 //! I/O operations, with a bounded request timeout. Optional package entries without
 //! published checksums support local import only until the catalog is configured.
 
+mod cuda;
 mod manifest;
+pub use cuda::*;
 pub use manifest::{
     asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
     KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
@@ -231,7 +233,11 @@ pub fn scan_definitions(
         .map(|definition| {
             let mut item = definition.manifest.clone();
             let root = root.as_ref();
-            let folder = if item.id == KWS_JA {
+            let folder = if item.id == CUDA_PACK_ID {
+                let path = root.join(CUDA_PACK_DIR);
+                let installed = cuda_missing_files(&path).is_empty();
+                Some((path, installed))
+            } else if item.id == KWS_JA {
                 let path = root.join(KWS_JA);
                 let installed = kws_ja_installed(&path);
                 Some((path, installed))
@@ -253,7 +259,11 @@ pub fn scan_definitions(
                     Ok(_) if installed => AssetStatus::Installed,
                     Ok(_) => AssetStatus::Error,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        AssetStatus::NotInstalled
+                        if item.id == CUDA_PACK_ID && root.join(CUDA_PACK_DOWNLOAD_DIR).exists() {
+                            AssetStatus::Error
+                        } else {
+                            AssetStatus::NotInstalled
+                        }
                     }
                     Err(_) => AssetStatus::Error,
                 };
@@ -517,7 +527,7 @@ where
     let target = target_path(&options.destination_dir, definition)?;
     let _lock = AssetLock::acquire(&target)?;
     if asr_archive_dir(definition.manifest.kind).is_some()
-        || definition.manifest.kind == AssetKind::LinderaDict
+        || matches!(definition.manifest.kind, AssetKind::LinderaDict | AssetKind::CudaPack)
     {
         reject_symlink(&target)?;
         if validate_file(&target, definition, true, cancelled).is_ok() {

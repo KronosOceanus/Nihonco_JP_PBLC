@@ -1,5 +1,6 @@
 mod assets;
 mod backup;
+mod cuda_pack;
 mod live2d;
 mod voice;
 mod preview;
@@ -143,7 +144,7 @@ impl AppState {
             Some(Box::new(move |status| {
                 let _ = aivis_handle.emit("aivis-status-changed", &status);
             })),
-        ));
+        ).with_cuda_assets(user_data.clone()));
         let core = CoreService::new(cfg, tts, asr, tokenizer, store.clone());
         let bundled_data = app.path().resource_dir()?.join("data");
         #[cfg(debug_assertions)]

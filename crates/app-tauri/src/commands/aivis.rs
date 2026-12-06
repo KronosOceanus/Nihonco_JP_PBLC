@@ -8,13 +8,39 @@ use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::aivis_runtime::{self, AivisDownloadMode, AivisInstallation, AivisStatus};
+use crate::aivis_runtime::{self, AivisDownloadMode, AivisInstallation, AivisStatus, CudaStatus};
 use crate::{runtime::open_external_tts, AppState};
 
 #[tauri::command]
 #[specta::specta]
 pub(crate) fn get_aivis_status(state: State<'_, AppState>) -> AivisStatus {
     state.aivis.status()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn inspect_aivis_cuda_status(
+    app: AppHandle,
+    config: AivisConfig,
+) -> Result<CudaStatus, ApiError> {
+    worker(move || Ok(app.state::<AppState>().aivis.inspect_cuda(&config))).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn pick_aivis_cuda_engine_directory(
+    app: AppHandle,
+    mut config: AivisConfig,
+) -> Result<Option<String>, ApiError> {
+    worker(move || {
+        let Some(selected) = app.dialog().file()
+            .set_title("选择独立的 CUDA 兼容 AivisSpeech 引擎目录")
+            .blocking_pick_folder() else { return Ok(None); };
+        let path = selected.into_path().map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+        config.cuda_engine_dir = Some(path.to_string_lossy().into_owned());
+        let path = app.state::<AppState>().aivis.select_cuda_directory(&config)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }).await
 }
 
 #[tauri::command]

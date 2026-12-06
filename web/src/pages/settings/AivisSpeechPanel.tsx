@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { commands, type AppConfig_Serialize, type AivisDownloadMode, type AivisDownloadProgress, type AivisStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AivisDownloadMode, type AivisDownloadProgress, type AivisStatus, type CudaStatus, type SpeakerInfo, type TtsConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle } from "./PathPicker";
 import { useSettingsNav } from "./settingsNav";
@@ -20,10 +20,98 @@ const phaseLabel = {
   failed: "启动或运行失败",
 };
 
-export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, refreshSpeakers, onApplyVoice }: {
+const backendLabel = { cuda: "NVIDIA CUDA", directml: "DirectML", cpu: "CPU" };
+
+function CudaSettings({ config, status, packStatus, disabled, onChange }: {
+  config: TtsConfig_Serialize["aivis"];
+  status?: AivisStatus;
+  packStatus?: string;
+  disabled: boolean;
+  onChange: (patch: Partial<TtsConfig_Serialize>) => void;
+}) {
+  const navigate = useSettingsNav();
+  const [open, setOpen] = useState(config.preferCuda);
+  const [probe, setProbe] = useState(0);
+  const [diagnostic, setDiagnostic] = useState<CudaStatus>();
+  const [checking, setChecking] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [inspectError, setInspectError] = useState("");
+  const [pickerError, setPickerError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setChecking(true);
+    setInspectError("");
+    void commands.inspectAivisCudaStatus(config).then(
+      (result) => { if (active) setDiagnostic(result); },
+      (failure) => { if (active) { setDiagnostic(undefined); setInspectError(errorMessage(failure)); } },
+    ).finally(() => { if (active) setChecking(false); });
+    return () => { active = false; };
+  }, [config, open, packStatus, probe]);
+
+  async function pick() {
+    setPicking(true);
+    setPickerError("");
+    try {
+      const directory = await commands.pickAivisCudaEngineDirectory(config);
+      if (directory) onChange({ aivis: { ...config, cudaEngineDir: directory } });
+    } catch (failure) {
+      setPickerError(errorMessage(failure));
+    } finally {
+      setPicking(false);
+    }
+  }
+
+  const backend = status ? status.activeBackend : diagnostic?.activeBackend;
+  return <details className="rounded-lg border border-slate-200 p-3" open={open}
+    onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary className="cursor-pointer font-medium">可选 NVIDIA CUDA 12.8 加速</summary>
+    <div className="mt-2 grid gap-2">
+      <label className="inline-flex items-center gap-2">
+        <input type="checkbox" checked={config.preferCuda} disabled={disabled}
+          onChange={(event) => onChange({ aivis: { ...config, preferCuda: event.target.checked } })} />
+        优先使用 NVIDIA CUDA 加速（失败自动回退官方 DirectML）
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={buttonStyle} onClick={() => void pick()} disabled={disabled || picking}>
+          选择独立 CUDA 引擎目录
+        </button>
+        {config.cudaEngineDir && <button type="button" className={buttonStyle} disabled={disabled || picking}
+          onClick={() => onChange({ aivis: { ...config, cudaEngineDir: null } })}>清除目录</button>}
+      </div>
+      <p className="break-all text-slate-600">{config.cudaEngineDir ||
+        "选择 CUDA 兼容的 run.exe 目录，或带 Python 3.13 虚拟环境的 run.py 源码目录。"}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={buttonStyle} disabled={checking}
+          onClick={() => setProbe((revision) => revision + 1)}>{checking ? "正在自检…" : "重新自检"}</button>
+        {!diagnostic?.packInstalled && <button type="button" className={buttonStyle}
+          onClick={() => navigate(document.getElementById("aivis-cuda128-pack") ? "aivis-cuda128-pack" : "resources")}>
+          前往资源中心安装加速包
+        </button>}
+      </div>
+      <div role="status" className="break-all text-slate-700">
+        <p>当前后端 · {backend ? backendLabel[backend] : "尚未识别"}</p>
+        {diagnostic && <>
+          <p>{diagnostic.driverMessage}{diagnostic.driverSupported && " · CUDA API " + diagnostic.driverVersion}</p>
+          <p>加速包{diagnostic.packInstalled ? "已就绪" : "未就绪"} · NVRTC {diagnostic.nvrtcReady ? "已就绪" : "未就绪"}</p>
+          <p>{diagnostic.engineMessage}</p>
+          {diagnostic.missingFiles.length > 0 && <details>
+            <summary className="cursor-pointer">查看缺少的运行库</summary>
+            <p>{diagnostic.missingFiles.join("、")}</p>
+          </details>}
+        </>}
+        {(inspectError || pickerError) && <p className="text-red-800">{pickerError || inspectError}</p>}
+      </div>
+    </div>
+  </details>;
+}
+
+export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatus, onChange, refreshSpeakers, onApplyVoice }: {
   config: TtsConfig_Serialize["aivis"];
   externalUrl: string;
   speakerId: number;
+  cudaPackStatus?: string;
   onChange: (patch: Partial<TtsConfig_Serialize>) => void;
   refreshSpeakers: (url: string, builtin: boolean) => Promise<void>;
   onApplyVoice: (patch: Partial<TtsConfig_Serialize>, speakers: SpeakerInfo[]) => Promise<void>;
@@ -178,11 +266,13 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
         {engineError || (appliedEndpoint && runningEndpoint === appliedEndpoint ? "引擎已启动并已自动应用为当前配音"
           : status?.message || (status ? phaseLabel[status.phase] : "正在读取状态…"))}
         {status?.phase === "running" && ` · ${status.endpoint} · v${status.version}`}
+        {status?.fallbackNotice && " · " + status.fallbackNotice}
       </span>
       {status?.phase === "starting" || status?.phase === "running" || operation === "start"
         ? <button type="button" className={buttonStyle} disabled={operation === "stop"}
             onClick={() => void toggleEngine("stop")}>停止引擎</button>
-        : <button type="button" className={buttonStyle} disabled={operation === "stop" || importing || !config.engineDir || !validPort}
+        : <button type="button" className={buttonStyle} disabled={operation === "stop" || importing || !validPort ||
+            (!config.engineDir && !(config.preferCuda && config.cudaEngineDir))}
             onClick={() => void toggleEngine("start")}>启动引擎</button>}
       <button type="button" className={buttonStyle}
         onClick={() => navigate("aivis-resources")}>
@@ -226,6 +316,7 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, onChange, ref
       </label>
     </div>
     <p className="break-all text-slate-600">{config.engineDir || "请在资源中心下载便携版或选择已解压的引擎目录。"}</p>
+    <CudaSettings config={config} status={status} packStatus={cudaPackStatus} disabled={!!operation} onChange={onChange} />
     <div id={aivisModelDropId}
       className={`grid justify-items-start gap-2 rounded-lg border-2 border-dashed p-4 ${dragging
         ? "border-teal-600 bg-teal-100" : "border-slate-300 bg-slate-50"}`}>

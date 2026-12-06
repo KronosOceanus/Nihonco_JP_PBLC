@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use nihonco_audio::tokenizer::LinderaTokenizer;
 use nihonco_audio::tts_voicevox::VoicevoxConfig;
-use nihonco_core::assets::{self, AssetDefinition};
+use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AsrProviderMode, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
-    ReazonModelVariant, TtsConfig, TtsProviderMode,
+    DownloadProgressEvent, ReazonModelVariant, TtsConfig, TtsProviderMode,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
@@ -150,7 +150,12 @@ impl AppState {
                 continue;
             }
             let dir = self.asset_destination(asset.kind);
-            if asset.kind == AssetKind::ReazonSpeechModel {
+            if asset.kind == AssetKind::CudaPack {
+                let staging = dir.join(assets::CUDA_PACK_DOWNLOAD_DIR).join("wheels");
+                for wheel in assets::CUDA_WHEELS {
+                    remove(staging.join(format!("{}.part", wheel.filename)))?;
+                }
+            } else if asset.kind == AssetKind::ReazonSpeechModel {
                 let variant = if asset.id == ReazonModelVariant::Int8.asset_id() {
                     ReazonModelVariant::Int8
                 } else {
@@ -268,6 +273,16 @@ impl AppState {
             items.push(item);
         }
         Ok(items)
+    }
+
+    pub(crate) fn install_cuda_pack(
+        &self,
+        options: &DownloadOptions,
+        cancelled: &AtomicBool,
+        prefer_mirrors: bool,
+        progress: impl FnMut(&DownloadProgressEvent),
+    ) -> CoreResult<()> {
+        super::cuda_pack::install(&self.user_data, options, cancelled, prefer_mirrors, progress)
     }
 
     pub(crate) fn install_ipadic(&self, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
@@ -407,6 +422,9 @@ impl AppState {
         };
         let managed_file = |path: &Path| checked_managed_removal(&self.user_data, path);
         match asset.kind {
+            AssetKind::CudaPack => {
+                self.aivis.release_cuda_pack(&cfg.tts, || super::cuda_pack::remove(&self.user_data, &root))?;
+            }
             AssetKind::KwsModel => {
                 let path = root.join(if asset.id == assets::KWS_JA {
                     assets::KWS_JA

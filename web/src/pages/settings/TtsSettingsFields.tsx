@@ -360,7 +360,8 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               onChange({ externalUrl: "http://127.0.0.1:50021" });
             }}>填入 VOICEVOX (127.0.0.1:50021)</button>
           </div>
-          <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} speakerId={tts.speakerId} onChange={(patch) => {
+          <AivisSpeechPanel config={tts.aivis} externalUrl={externalUrl} speakerId={tts.speakerId}
+            cudaPackStatus={resources.assets.find((asset) => asset.kind === "cudaPack")?.status} onChange={(patch) => {
             if (patch.externalUrl !== undefined && patch.externalUrl !== tts.externalUrl) clearSpeakers();
             onChange(patch);
           }} refreshSpeakers={refreshSpeakers} onApplyVoice={async (patch, catalog) => {
