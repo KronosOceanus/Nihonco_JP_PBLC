@@ -8,13 +8,94 @@ import {
 } from "../bubble/bubbleProtocol";
 import {
   holdPetExpression, isCurrent, micCommands, setPetExpression, wakeAvatar, type ChatMode, type Session, type
-  Turn,
+  Stage, type TouchReaction, type Turn,
 } from "./petSession";
 import type { PetState } from "./usePetState";
 import type { PetTurns } from "./usePetTurns";
 import { bubbleAudioKey, type PetVoice } from "./usePetVoice";
 
 const AUTO_PEEK_QUIET_MS = 15_000;
+export const VOICE_NOTICE_AUTO_HIDE_MS = 5_000;
+
+export function shouldAutoHideVoiceNotice(notice: string): boolean {
+  return !!notice && !notice.endsWith("…");
+}
+
+export function buildBubblePayload(params: {
+  studyMode: PetState["studyMode"];
+  error: string;
+  avatarError: string;
+  peeking: boolean;
+  screenReply: PetState["screenReply"];
+  reply: PetState["reply"];
+  chatOnly: boolean;
+  transcript: string;
+  stage: Stage;
+  touchReaction?: TouchReaction;
+  bubbleReplaying: boolean;
+  voiceNotice: string;
+}): BubbleContentPayload {
+  const {
+    studyMode, error, avatarError, peeking, screenReply, reply, chatOnly,
+    transcript, stage, touchReaction, bubbleReplaying, voiceNotice,
+  } = params;
+  if (studyMode) return { kind: "empty" };
+  if (error || avatarError) {
+    return { kind: "status", statusText: error || avatarError, isError: true };
+  }
+  if (peeking) {
+    return { kind: "status", statusText: "正在看屏幕…" };
+  }
+  if (screenReply) {
+    return {
+      kind: "screenPeek",
+      statusText: voiceNotice || undefined,
+      replyJp: screenReply.replyJp,
+      replyZh: screenReply.replyZh,
+      ruby: screenReply.ruby,
+      vocabPicks: screenReply.vocabPicks.slice(0, 2),
+      badge: "主动看屏",
+      canReplay: !!screenReply.speechText.trim(),
+      replaying: bubbleReplaying,
+    };
+  }
+  if (reply) {
+    const showCorrection = !chatOnly && reply.effectiveMode === "explain";
+    return {
+      kind: "chat",
+      isStartupGreeting: reply.isStartupGreeting,
+      statusText: voiceNotice || undefined,
+      replyJp: reply.response.replyJp,
+      replyZh: reply.response.replyZh,
+      ruby: reply.response.ruby,
+      echoJp: chatOnly ? null : reply.response.echoJp,
+      echoRuby: !chatOnly && reply.response.echoJp ? reply.response.echoRuby : undefined,
+      explanationZh: chatOnly ? null : reply.response.explanationZh,
+      correction: chatOnly ? null : reply.response.correction,
+      showCorrection,
+      badge: transcript ? `「${transcript}」` : undefined,
+      canReplay: !!reply.response.speechText.trim(),
+      replaying: bubbleReplaying,
+    };
+  }
+  if (transcript && stage === "processing") {
+    return { kind: "status", statusText: `「${transcript}」 · 思考中…` };
+  }
+  if (touchReaction) {
+    return {
+      kind: "touch",
+      statusText: voiceNotice || undefined,
+      replyJp: touchReaction.jp,
+      replyZh: touchReaction.zh,
+      canReplay: !!touchReaction.jp.trim(),
+      replaying: bubbleReplaying,
+    };
+  }
+  if (voiceNotice) {
+    return { kind: "status", statusText: voiceNotice };
+  }
+  return { kind: "empty" };
+}
 function effectiveChatMode(mode: ChatMode, companionMode: AppConfig_Serialize["companionMode"] | undefined): ChatMode {
   if (companionMode === "chatOnly") return "chat";
   if (companionMode === "studyOnly") return "explain";
@@ -61,64 +142,10 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
   }, []);
   const bubbleReplaying = stage === "playing" || audioPlaying || touchTtsBusy;
 
-  const bubblePayload = useMemo<BubbleContentPayload>(() => {
-    if (studyMode) return { kind: "empty" };
-    if (error || avatarError) {
-      return { kind: "status", statusText: error || avatarError, isError: true };
-    }
-    if (peeking) {
-      return { kind: "status", statusText: "正在看屏幕…" };
-    }
-    if (screenReply) {
-      return {
-        kind: "screenPeek",
-        statusText: voiceNotice || undefined,
-        replyJp: screenReply.replyJp,
-        replyZh: screenReply.replyZh,
-        ruby: screenReply.ruby,
-        vocabPicks: screenReply.vocabPicks.slice(0, 2),
-        badge: "主动看屏",
-        canReplay: !!screenReply.speechText.trim(),
-        replaying: bubbleReplaying,
-      };
-    }
-    if (reply) {
-      const showCorrection = !chatOnly && reply.effectiveMode === "explain";
-      return {
-        kind: "chat",
-        isStartupGreeting: reply.isStartupGreeting,
-        statusText: voiceNotice || undefined,
-        replyJp: reply.response.replyJp,
-        replyZh: reply.response.replyZh,
-        ruby: reply.response.ruby,
-        echoJp: chatOnly ? null : reply.response.echoJp,
-        echoRuby: !chatOnly && reply.response.echoJp ? reply.response.echoRuby : undefined,
-        explanationZh: chatOnly ? null : reply.response.explanationZh,
-        correction: chatOnly ? null : reply.response.correction,
-        showCorrection,
-        badge: transcript ? `「${transcript}」` : undefined,
-        canReplay: !!reply.response.speechText.trim(),
-        replaying: bubbleReplaying,
-      };
-    }
-    if (transcript) {
-      return { kind: "status", statusText: `「${transcript}」 · 思考中…` };
-    }
-    if (touchReaction) {
-      return {
-        kind: "touch",
-        statusText: voiceNotice || undefined,
-        replyJp: touchReaction.jp,
-        replyZh: touchReaction.zh,
-        canReplay: !!touchReaction.jp.trim(),
-        replaying: bubbleReplaying,
-      };
-    }
-    if (voiceNotice) {
-      return { kind: "status", statusText: voiceNotice };
-    }
-    return { kind: "empty" };
-  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, transcript, touchReaction, bubbleReplaying, voiceNotice]);
+  const bubblePayload = useMemo<BubbleContentPayload>(() => buildBubblePayload({
+    studyMode, error, avatarError, peeking, screenReply, reply, chatOnly,
+    transcript, stage, touchReaction, bubbleReplaying, voiceNotice,
+  }), [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, transcript, stage, touchReaction, bubbleReplaying, voiceNotice]);
 
   useLayoutEffect(() => {
     const runtime = session.current;
@@ -167,6 +194,18 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     config?.petUi.bubble.autoHideSecs,
     config?.petUi.bubble.touchAutoHideSecs,
   ]);
+
+  // Auto-hide transient status notices (such as idle continuous-conversation exit)
+  // unconditionally after 5s — even while hovered — while keeping active progress notices ("…").
+  useEffect(() => {
+    if (!shouldAutoHideVoiceNotice(voiceNotice)) return;
+    const notice = voiceNotice;
+    const timer = window.setTimeout(() => {
+      if (generation !== session.current?.generation.current) return;
+      setVoiceNotice((current) => (current === notice ? "" : current));
+    }, VOICE_NOTICE_AUTO_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [voiceNotice, generation]);
 
   function dismissBubble(generation: string) {
     const runtime = session.current;
@@ -469,6 +508,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       }
       turn.studyResolve?.(null);
       runtime.player.stop();
+      if (turn.stage === "processing") setTranscript("");
       endTurn(runtime);
     }
     setMode(next);

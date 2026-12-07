@@ -740,3 +740,68 @@ test('exiting study mode cancels an active study recording and rejects wake duri
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(cancel.mock.callCount(), 1);
 });
+
+test('stopping continuous mode preserves an in-flight cloud reply while hard mute clears transcript', async t => {
+  const transcripts = [];
+  const { recording, state, mock, runtime, writes, audio } = fixture(t, {
+    setTranscript: value => transcripts.push(value),
+  });
+  Object.assign(state.capture.current, { continuous: true, generation: 5 });
+  const delayed = Promise.withResolvers();
+  mock('stopContinuousConversation', async () => ({ continuousActive: false, muteSeq: 0 }));
+  mock('runChatTurn', async () => delayed.promise);
+
+  recording.acceptUtterance({ sessionGen: 5, text: 'だってさ金いないし', durationMs: 6216, asrElapsedMs: 120 });
+  assert.equal(runtime.turn?.chatPending, true);
+  assert.equal(transcripts.at(-1), 'だってさ金いないし');
+
+  // Clicking end continuous stops listening without dropping the in-flight cloud reply.
+  await recording.toggleContinuous();
+  assert.equal(state.capture.current.continuous, false);
+  assert.equal(runtime.turn?.continuous, false);
+  assert.equal(runtime.turn?.chatPending, true);
+
+  delayed.resolve({ replyJp: 'そっか、大変だね。', speechText: 'そっか、大変だね。', ruby: [] });
+  await flush();
+  assert.equal(writes.at(-1)?.response?.replyJp, 'そっか、大変だね。');
+  assert.deepEqual(audio, ['そっか、大変だね。']);
+  assert.equal(runtime.turn, null);
+
+  // Hard mute still aborts an in-flight continuous reply and clears stale transcript.
+  Object.assign(state.capture.current, { continuous: true, generation: 6 });
+  const mutedDelayed = Promise.withResolvers();
+  mock('runChatTurn', async () => mutedDelayed.promise);
+  recording.acceptUtterance({ sessionGen: 6, text: '聞こえる？', durationMs: 1000, asrElapsedMs: 40 });
+  recording.applyMute(true);
+  assert.equal(runtime.turn, null);
+  assert.equal(transcripts.at(-1), '');
+  mutedDelayed.resolve({ replyJp: '遅れた返事', speechText: '遅れた返事', ruby: [] });
+  await flush();
+  assert.deepEqual(writes.filter(Boolean).map(item => item.response.replyJp), ['そっか、大変だね。']);
+});
+
+test('thinking bubble only renders during processing and transient voice notices auto-hide', async () => {
+  const { buildBubblePayload, shouldAutoHideVoiceNotice, VOICE_NOTICE_AUTO_HIDE_MS } =
+    await vite.ssrLoadModule('/src/pages/pet/usePetChat.ts');
+  const base = {
+    studyMode: null, error: '', avatarError: '', peeking: false,
+    screenReply: undefined, reply: undefined, chatOnly: false,
+    transcript: 'だってさ金いないし', stage: 'processing',
+    touchReaction: undefined, bubbleReplaying: false, voiceNotice: '',
+  };
+  assert.deepEqual(buildBubblePayload(base), {
+    kind: 'status', statusText: '「だってさ金いないし」 · 思考中…',
+  });
+  // Once stage returns to idle, a leftover transcript must never freeze on "思考中…".
+  assert.deepEqual(buildBubblePayload({ ...base, stage: 'idle' }), { kind: 'empty' });
+  assert.deepEqual(
+    buildBubblePayload({ ...base, stage: 'idle', voiceNotice: '已因闲置结束连续对话' }),
+    { kind: 'status', statusText: '已因闲置结束连续对话' },
+  );
+  assert.equal(VOICE_NOTICE_AUTO_HIDE_MS, 5000);
+  assert.equal(shouldAutoHideVoiceNotice('已因闲置结束连续对话'), true);
+  assert.equal(shouldAutoHideVoiceNotice('どうしたの？'), true);
+  assert.equal(shouldAutoHideVoiceNotice(''), false);
+  assert.equal(shouldAutoHideVoiceNotice('配音引擎正在启动中…'), false);
+  assert.equal(shouldAutoHideVoiceNotice('首次启用本地显卡识别正在编译加速组件，仅首次出现，后续约 0.2 秒…'), false);
+});

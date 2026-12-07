@@ -35,7 +35,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   const onPushToTalk = useRef<(pressed: boolean) => void>(() => undefined);
   const {
     setResourceHint, setMicWarmingUp, session, shortcutTurn, recordGesture, whisperWarmed, ready, micWarmingUp,
-    setError, setAsrElapsedMs, mode, setShowLlmSetup, sceneBusy, studyMode,
+    setError, setTranscript, setAsrElapsedMs, mode, setShowLlmSetup, sceneBusy, studyMode,
     canRecordStudy,
   } = state;
 
@@ -47,7 +47,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   useEffect(() => wakeHold("screenPeek", state.peeking), [state.peeking]);
   const transitions = useRef(false);
   const minimumGeneration = useRef(0);
-  const executeVoiceCommand = usePetCommands(state, controls, endContinuous, applyMute);
+  const executeVoiceCommand = usePetCommands(state, controls, () => endContinuous(true), applyMute);
   const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous });
   useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous }; });
   type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
@@ -76,13 +76,22 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
         player?.playbackId === event.playbackId) player.stop();
   }
 
-  function endContinuous() {
+  function endContinuous(abortPending = false) {
     const wasContinuous = capture.current.continuous;
     capture.current.continuous = false;
     setContinuous(false);
     const runtime = session.current;
-    if (runtime && wasContinuous && (!runtime.turn || runtime.turn.continuous)) runtime.player.stop();
-    if (runtime?.turn?.continuous) turns.endTurn(runtime);
+    if (!runtime) return;
+    const turn = runtime.turn;
+    if (turn?.continuous && turn.chatPending && !abortPending) {
+      turn.continuous = false;
+      return;
+    }
+    if (wasContinuous && (!turn || turn.continuous)) runtime.player.stop();
+    if (turn?.continuous) {
+      if (turn.stage === "processing") setTranscript("");
+      turns.endTurn(runtime);
+    }
   }
 
   function applyMute(muted: boolean, seq: number | null = lastMuteSeq.current) {
@@ -92,12 +101,13 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     capture.current.muted = muted;
     setHardMuted(muted);
     if (!muted) return;
-    endContinuous();
+    endContinuous(true);
     const runtime = session.current;
     if (runtime?.pendingRecord) runtime.pendingRecord.end = "cancel";
     if (runtime?.turn?.micStart) {
       runtime.turn.requestedEnd = "cancel";
       runtime.turn.studyResolve?.(null);
+      if (runtime.turn.stage === "processing") setTranscript("");
       turns.endTurn(runtime);
     }
     shortcutTurn.current = null;
@@ -178,7 +188,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
         if (!active || payload.sessionGen < minimumGeneration.current || payload.sessionGen < capture.current.generation) return;
         capture.current.generation = payload.sessionGen;
         if (!payload.active) {
-          handlers.current.endContinuous();
+          handlers.current.endContinuous(payload.reason === "hardMute");
           if (payload.reason === "idleTimeout") state.setVoiceNotice("已因闲置结束连续对话");
           else if (payload.reason && !["hardMute", "stopped"].includes(payload.reason)) setError(payload.reason);
         } else if (capture.current.continuous) setPhase(payload.phase);
