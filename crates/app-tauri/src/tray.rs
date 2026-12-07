@@ -37,7 +37,9 @@ impl PetAction {
             TOGGLE_BOTTOM_MENU => Some(Self::ToggleBottomMenu),
             RESET_BUBBLE => Some(Self::ResetBubble),
             RESET_STUDY_CARD => Some(Self::ResetStudyCard),
-            id => COMPANION_MODES.iter().find(|(key, _, _)| *key == id)
+            id => COMPANION_MODES
+                .iter()
+                .find(|(key, _, _)| *key == id)
                 .map(|(_, _, mode)| Self::CompanionMode(*mode)),
         }
     }
@@ -63,7 +65,46 @@ impl PetAction {
 }
 
 fn bottom_menu_label(collapsed: bool) -> &'static str {
-    if collapsed { "展开底部菜单" } else { "收起底部菜单" }
+    if collapsed {
+        "展开底部菜单"
+    } else {
+        "收起底部菜单"
+    }
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let toggle = MenuItem::with_id(app, TOGGLE_PET, "显示/隐藏桌宠", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
+    let config = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?;
+    let characters = Submenu::new(app, "切换角色", true)?;
+    for character in &config.characters {
+        characters.append(&CheckMenuItem::with_id(
+            app,
+            format!("switch-character-{}", character.id),
+            &character.persona.name,
+            true,
+            config.active_character_id == character.id,
+            None::<&str>,
+        )?)?;
+    }
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
+    let mute = MenuItem::with_id(app, "hard-mute", "彻底闭麦／解除闭麦", true, None::<&str>)?;
+    Menu::with_items(
+        app,
+        &[&toggle, &mute, &characters, &settings, &separator, &quit],
+    )
+}
+
+pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
+    let tray = app
+        .tray_by_id("nihonco")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Nihonco tray icon is not ready"))?;
+    tray.set_menu(Some(build_tray_menu(app)?))
 }
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
@@ -71,18 +112,31 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         .default_window_icon()
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing Nihonco icon"))?;
-    let toggle = MenuItem::with_id(app, TOGGLE_PET, "显示/隐藏桌宠", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
-    let mute = MenuItem::with_id(app, "hard-mute", "彻底闭麦／解除闭麦", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&toggle, &mute, &settings, &separator, &quit])?;
+    let menu = build_tray_menu(app.handle())?;
 
     app.on_menu_event(|app, event| {
         let result = match event.id().as_ref() {
             "hard-mute" => {
                 crate::runtime::conversation::toggle_mute(app);
                 Ok(())
+            }
+            id if id.starts_with("switch-character-") => {
+                let character_id = id.trim_start_matches("switch-character-").to_owned();
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let result = app
+                        .state::<AppState>()
+                        .switch_character(&character_id)
+                        .map_err(io::Error::other)
+                        .map_err(tauri::Error::from)
+                        .and_then(|_| app.emit_to("pet", window::PET_CONFIG_UPDATED, ()))
+                        .and_then(|_| app.emit_to("settings", window::PET_CONFIG_UPDATED, ()))
+                        .and_then(|_| refresh_tray_menu(&app));
+                    if let Err(error) = result {
+                        eprintln!("Could not switch character: {error}");
+                    }
+                });
+                return;
             }
             TOGGLE_PET => window::toggle_pet(app),
             HIDE_PET => window::hide_pet(app),
@@ -112,10 +166,14 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                     let app = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         let reset_study_card = matches!(action, PetAction::ResetStudyCard);
-                        let result = app.state::<AppState>().write_config(|config| {
-                            action.apply(config);
-                            Ok(())
-                        }).map_err(io::Error::other).map_err(tauri::Error::from)
+                        let result = app
+                            .state::<AppState>()
+                            .write_config(|config| {
+                                action.apply(config);
+                                Ok(())
+                            })
+                            .map_err(io::Error::other)
+                            .map_err(tauri::Error::from)
                             .and_then(|_| {
                                 if reset_study_card {
                                     let _ = app.emit_to("pet", "pet-study-card-reset", ());
@@ -171,10 +229,25 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let reset = MenuItem::with_id(app, RESET_AVATAR_OFFSET, "重置立绘位置", true, None::<&str>)?;
-    let config = app.state::<AppState>().core.get_config().map_err(io::Error::other)?;
-    let bottom_menu = MenuItem::with_id(app, TOGGLE_BOTTOM_MENU,
-        bottom_menu_label(config.pet_ui.menu.collapsed), true, None::<&str>)?;
-    let reset_bubble = MenuItem::with_id(app, RESET_BUBBLE, "重置对话框位置和大小", true, None::<&str>)?;
+    let config = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?;
+    let bottom_menu = MenuItem::with_id(
+        app,
+        TOGGLE_BOTTOM_MENU,
+        bottom_menu_label(config.pet_ui.menu.collapsed),
+        true,
+        None::<&str>,
+    )?;
+    let reset_bubble = MenuItem::with_id(
+        app,
+        RESET_BUBBLE,
+        "重置对话框位置和大小",
+        true,
+        None::<&str>,
+    )?;
     let reset_study_card = MenuItem::with_id(
         app,
         RESET_STUDY_CARD,
@@ -184,7 +257,25 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let modes = Submenu::new(app, "陪伴模式", true)?;
     for (id, label, mode) in COMPANION_MODES {
-        modes.append(&CheckMenuItem::with_id(app, id, label, true, config.companion_mode == mode, None::<&str>)?)?;
+        modes.append(&CheckMenuItem::with_id(
+            app,
+            id,
+            label,
+            true,
+            config.companion_mode == mode,
+            None::<&str>,
+        )?)?;
+    }
+    let characters = Submenu::new(app, "切换角色", true)?;
+    for character in &config.characters {
+        characters.append(&CheckMenuItem::with_id(
+            app,
+            format!("switch-character-{}", character.id),
+            &character.persona.name,
+            true,
+            config.active_character_id == character.id,
+            None::<&str>,
+        )?)?;
     }
     let separator = PredefinedMenuItem::separator(app)?;
     let hide_pet = MenuItem::with_id(app, HIDE_PET, "隐藏桌宠", true, None::<&str>)?;
@@ -194,6 +285,7 @@ pub fn show_pet_context_menu(app: &AppHandle) -> tauri::Result<()> {
         &[
             &settings,
             &on_top,
+            &characters,
             &bottom_menu,
             &modes,
             &reset,
@@ -232,10 +324,20 @@ mod tests {
     #[test]
     fn right_click_actions_toggle_menu_set_modes_and_reset_bubble_geometry() {
         let mut config = AppConfig::default();
-        assert_eq!(bottom_menu_label(config.pet_ui.menu.collapsed), "收起底部菜单");
-        PetAction::from_id(TOGGLE_BOTTOM_MENU).unwrap().apply(&mut config);
-        assert_eq!(bottom_menu_label(config.pet_ui.menu.collapsed), "展开底部菜单");
-        PetAction::from_id(TOGGLE_BOTTOM_MENU).unwrap().apply(&mut config);
+        assert_eq!(
+            bottom_menu_label(config.pet_ui.menu.collapsed),
+            "收起底部菜单"
+        );
+        PetAction::from_id(TOGGLE_BOTTOM_MENU)
+            .unwrap()
+            .apply(&mut config);
+        assert_eq!(
+            bottom_menu_label(config.pet_ui.menu.collapsed),
+            "展开底部菜单"
+        );
+        PetAction::from_id(TOGGLE_BOTTOM_MENU)
+            .unwrap()
+            .apply(&mut config);
         assert!(!config.pet_ui.menu.collapsed);
         for (id, _, mode) in [COMPANION_MODES[1], COMPANION_MODES[2], COMPANION_MODES[0]] {
             PetAction::from_id(id).unwrap().apply(&mut config);
@@ -245,7 +347,10 @@ mod tests {
         config.pet_ui.bubble.scale = 1.6;
         config.pet_ui.bubble.opacity = 0.55;
         PetAction::from_id(RESET_BUBBLE).unwrap().apply(&mut config);
-        assert_eq!(config.pet_ui.bubble.offset_y, BubbleConfig::default().offset_y);
+        assert_eq!(
+            config.pet_ui.bubble.offset_y,
+            BubbleConfig::default().offset_y
+        );
         assert_eq!(config.pet_ui.bubble.scale, BubbleConfig::default().scale);
         assert_eq!(config.pet_ui.bubble.opacity, 0.55);
         assert!(PetAction::from_id("unknown").is_none());

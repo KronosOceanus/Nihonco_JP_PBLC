@@ -25,12 +25,10 @@ fn a_turn_started_before_clear_cannot_restore_old_history() {
         .unwrap();
     let history = svc.history.read().unwrap();
     assert!(history.prompt_context().1.is_empty());
-    assert!(
-        history
-            .recent_memory_users
-            .snapshot(MemoryExtractionKind::Manual, None)
-            .is_empty()
-    );
+    assert!(history
+        .recent_memory_users
+        .snapshot(MemoryExtractionKind::Manual, None)
+        .is_empty());
 }
 
 #[test]
@@ -334,6 +332,28 @@ fn deleting_all_loaded_turns_still_backfills_older_remaining_turns_immediately()
         .map(|turn| turn.user)
         .collect();
     assert_eq!(live, reopened);
+}
+
+#[test]
+fn deleting_character_clears_its_transcript_summary_and_memory_cards() {
+    use crate::dto::{ChatSessionSummary, MemoryCardInput};
+    use crate::traits::StudyStore;
+
+    let store = Arc::new(SqliteStudyStore::open_in_memory().unwrap());
+    let service = memory_service(store.clone());
+    service.set_character("to_delete").unwrap();
+    service.record_test_chat("角色专属对话", super::now_ms(), false);
+    store.save_character_summary("to_delete", &ChatSessionSummary {
+        session_id: "delete-session".into(), summary_text: "专属摘要".into(),
+        covered_turn_seq: 1, updated_at_ms: super::now_ms(),
+    }).unwrap();
+    service.upsert_memory_episode(MemoryCardInput {
+        id: None, summary: "专属记忆卡".into(), tags: vec!["test".into()], pinned: false,
+    }).unwrap();
+    service.delete_character_data("to_delete").unwrap();
+    assert!(store.list_recent_chat_turns("to_delete", 50).unwrap().is_empty());
+    assert!(store.get_character_summary("to_delete").unwrap().is_none());
+    assert!(store.list_character_memory_cards("to_delete", 50, 0).unwrap().items.is_empty());
 }
 
 #[test]

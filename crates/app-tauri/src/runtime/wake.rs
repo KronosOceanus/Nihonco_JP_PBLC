@@ -35,6 +35,31 @@ pub(super) struct WakeStart {
     pub prefixes: Vec<String>,
 }
 
+fn character_wake_config(cfg: &AppConfig) -> AppConfig {
+    let mut next = cfg.clone();
+    if let Some(character) = cfg
+        .characters
+        .iter()
+        .find(|item| item.id == cfg.active_character_id)
+    {
+        if !character.wake.wake_words.is_empty() {
+            next.wake_word.ja_keywords = character
+                .wake
+                .wake_words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| WakeKeywordEntry {
+                    id: format!("character-{}-{index}", character.id),
+                    label: word.clone(),
+                    reading: word.clone(),
+                    ..WakeKeywordEntry::default()
+                })
+                .collect();
+        }
+    }
+    next
+}
+
 fn entries(cfg: &AppConfig) -> (Vec<WakeKeywordEntry>, Vec<WakeKeywordEntry>) {
     let w = &cfg.wake_word;
     let mut ja = w
@@ -76,6 +101,7 @@ impl AppState {
             .map_err(|e| CoreError::Audio(e.to_string()))
     }
     fn wake_snapshot(&self, cfg: &AppConfig) -> CoreResult<WakeStatusDto> {
+        let cfg = character_wake_config(cfg);
         let root = self.user_data.join("models");
         let runtime = assets::asr_archive_is_installed(
             AssetKind::SherpaOnnxRuntime,
@@ -87,7 +113,7 @@ impl AppState {
                 AssetKind::KwsModel,
                 &root.join(assets::KWS_ZH_DIR),
             );
-        let (ja, zh) = entries(cfg);
+        let (ja, zh) = entries(&cfg);
         let session = self.conversation_lock()?;
         let wake = self.wake_lock()?;
         let mic = self.mic.status()?;
@@ -187,6 +213,7 @@ impl AppState {
         cfg: AppConfig,
         mut status: WakeStatusDto,
     ) -> CoreResult<()> {
+        let cfg = character_wake_config(&cfg);
         let root = self.user_data.join("models");
         let runtime = root.join(assets::SHERPA_RUNTIME_DIR);
         let (ja, zh) = entries(&cfg);
@@ -262,8 +289,7 @@ impl AppState {
                     }
                 }
                 let latest = input.latest_captured_sample.load(Ordering::Acquire);
-                let history_floor =
-                    latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64);
+                let history_floor = latest.saturating_sub(nihonco_audio::mic::HISTORY_LEN as u64);
                 let (req_start, req_end) = verifier_slice_bounds(&hit, history_floor, latest);
                 let slice = self.mic.read_history_range(req_start, req_end)?;
                 let actual_start = req_end.saturating_sub(slice.len() as u64);
@@ -425,6 +451,21 @@ fn wake_prefixes_for_hit(cfg: &AppConfig, label: &str, reading: &str) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn character_wake_words_override_global_words_without_mutating_config() {
+        let mut cfg = AppConfig::default();
+        cfg.wake_word.ja_keywords = vec![WakeKeywordEntry::default()];
+        cfg.characters[0].wake.wake_words = vec!["ひより".into(), "にほんこ".into()];
+        let effective = character_wake_config(&cfg);
+        assert_eq!(effective.wake_word.ja_keywords.len(), 2);
+        assert_eq!(effective.wake_word.ja_keywords[0].label, "ひより");
+        assert_eq!(effective.wake_word.ja_keywords[1].reading, "にほんこ");
+        assert_eq!(cfg.wake_word.ja_keywords.len(), 1);
+
+        cfg.characters[0].wake.wake_words.clear();
+        assert_eq!(character_wake_config(&cfg).wake_word.ja_keywords.len(), 1);
+    }
 
     #[test]
     fn pure_wake_discard_guard_never_rewinds_before_latest_or_post_detection_tail() {

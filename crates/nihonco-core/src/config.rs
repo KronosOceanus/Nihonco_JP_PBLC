@@ -243,6 +243,7 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
     let has_onboarding = value.get("onboarding").is_some();
+    let has_characters = value.get("characters").is_some();
     let mut completed = value;
     let defaults = serde_json::to_value(AppConfig::default())?;
     fill_missing(&mut completed, &defaults);
@@ -250,6 +251,10 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
 
     let mut cfg: AppConfig = serde_json::from_value(completed)
         .map_err(|err| CoreError::Config(format!("invalid config values: {err}")))?;
+    if !has_characters || cfg.characters.is_empty() {
+        cfg.characters = vec![crate::dto::CharacterProfile::from_config(&cfg)];
+        cfg.active_character_id = crate::dto::DEFAULT_CHARACTER_ID.to_owned();
+    }
     if !has_onboarding
         && (!cfg.llm.api_key.trim().is_empty()
             || cfg
@@ -316,6 +321,37 @@ pub fn normalize(cfg: &mut AppConfig) {
     }
     if persona.first_person_ja.is_empty() {
         persona.first_person_ja = "私".to_owned();
+    }
+
+    for character in &mut cfg.characters {
+        let persona = &mut character.persona;
+        trim_in_place(&mut persona.name);
+        trim_in_place(&mut persona.reading_kana);
+        trim_in_place(&mut persona.first_person_ja);
+        persona
+            .style_prompt
+            .retain(|ch| ch == '\n' || !ch.is_control());
+        trim_in_place(&mut persona.style_prompt);
+        if persona.reading_kana.is_empty() && is_pure_kana(&persona.name) {
+            persona.reading_kana.clone_from(&persona.name);
+        }
+        if persona.first_person_ja.is_empty() {
+            persona.first_person_ja = "私".to_owned();
+        }
+        normalize_optional_string(&mut character.greeting_ja);
+        normalize_optional_string(&mut character.greeting_zh);
+        normalize_optional_string(&mut character.user_nickname_override);
+        normalize_optional_string(&mut character.avatar.live2d_model_path);
+        character.wake.wake_words =
+            normalize_list(character.wake.wake_words.iter().map(String::as_str));
+        character.wake.wake_replies =
+            normalize_list(character.wake.wake_replies.iter().map(String::as_str));
+        if let Some(theme) = &mut character.bubble_theme {
+            normalize_optional_hex_color(&mut theme.custom_bg_color);
+            normalize_optional_hex_color(&mut theme.custom_jp_color);
+            normalize_optional_hex_color(&mut theme.custom_example_color);
+            normalize_optional_hex_color(&mut theme.custom_zh_color);
+        }
     }
 
     trim_in_place(&mut cfg.llm.base_url);
@@ -394,6 +430,86 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
             "schemaVersion {} is newer than the supported version {CONFIG_SCHEMA_VERSION}",
             cfg.schema_version
         )));
+    }
+    if cfg.characters.is_empty() || cfg.characters.len() > 64 {
+        return Err(CoreError::Config(
+            "characters must contain between 1 and 64 profiles".into(),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for character in &cfg.characters {
+        if character.id.is_empty()
+            || character.id.len() > 64
+            || !character
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || !ids.insert(character.id.as_str())
+        {
+            return Err(CoreError::Config("角色 ID 无效或重复".into()));
+        }
+        let persona = &character.persona;
+        if !is_pure_kana(&persona.name) && !is_pure_kana(&persona.reading_kana) {
+            return Err(CoreError::Config(format!(
+                "角色 {} 的名字必须填写纯假名日语读音",
+                character.id
+            )));
+        }
+        if !persona.reading_kana.is_empty() && !is_pure_kana(&persona.reading_kana) {
+            return Err(CoreError::Config(format!(
+                "角色 {} 的日语读音必须是纯假名",
+                character.id
+            )));
+        }
+        if persona.style_prompt.chars().count() > PERSONA_STYLE_MAX_CHARS {
+            return Err(CoreError::Config(format!(
+                "角色 {} 的性格描述最多 {} 字",
+                character.id, PERSONA_STYLE_MAX_CHARS
+            )));
+        }
+        if persona.name.trim().is_empty()
+            || persona.name.chars().count() > PERSONA_NAME_MAX_CHARS
+            || persona.first_person_ja.trim().is_empty()
+            || persona.first_person_ja.chars().count() > PERSONA_FIRST_PERSON_MAX_CHARS
+        {
+            return Err(CoreError::Config(format!(
+                "角色 {} 的人设字段无效",
+                character.id
+            )));
+        }
+        validate_range_f32(
+            "character.avatar.scale",
+            character.avatar.scale,
+            AVATAR_SCALE_RANGE,
+        )?;
+        validate_range_f32(
+            "character.avatar.offsetY",
+            character.avatar.offset_y,
+            AVATAR_OFFSET_Y_RANGE,
+        )?;
+        if character.wake.wake_replies.len() > 16
+            || character.wake.wake_words.len() > 32
+            || character
+                .wake
+                .wake_words
+                .iter()
+                .any(|word| !is_pure_kana(word) || word.chars().count() > 40)
+            || character
+                .wake
+                .wake_replies
+                .iter()
+                .any(|reply| reply.chars().count() > 16)
+        {
+            return Err(CoreError::Config(format!(
+                "角色 {} 的唤醒词或应答超出长度限制",
+                character.id
+            )));
+        }
+    }
+    if !ids.contains(cfg.active_character_id.as_str()) {
+        return Err(CoreError::Config(
+            "activeCharacterId must reference an existing character".into(),
+        ));
     }
 
     let persona = &cfg.persona;
@@ -994,6 +1110,40 @@ mod tests {
             serde_json::to_value(actual).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_default_character_without_losing_character_fields() {
+        let raw = serde_json::json!({
+            "persona": {"name":"るな","readingKana":"るな","firstPersonJa":"ぼく","stylePrompt":"quiet"},
+            "tts": {"speakerId": 17, "speedScale": 1.3},
+            "avatar": {"scale": 1.4, "offsetY": 0.2},
+            "petUi": {"bubble": {"themePreset":"nightInk", "customBgColor":"#102030"}},
+            "wakeWord": {"enabled": true}
+        });
+        let cfg = from_json_value(raw).unwrap();
+        assert_eq!(cfg.active_character_id, "default");
+        assert_eq!(cfg.characters.len(), 1);
+        let character = &cfg.characters[0];
+        assert_eq!(character.id, "default");
+        assert_eq!(character.persona.name, "るな");
+        assert_eq!(character.persona.first_person_ja, "ぼく");
+        assert_eq!(character.tts.speaker_id, 17);
+        assert_eq!(character.tts.speed_scale, 1.3);
+        assert_eq!(character.avatar.scale, 1.4);
+        assert_eq!(character.avatar.offset_y, 0.2);
+        assert_eq!(
+            character
+                .bubble_theme
+                .as_ref()
+                .unwrap()
+                .custom_bg_color
+                .as_deref(),
+            Some("#102030")
+        );
+        assert!(cfg.wake_word.enabled);
+        assert_eq!(cfg.tts.speaker_id, 17);
+        assert_eq!(cfg.avatar.scale, 1.4);
     }
 
     #[test]

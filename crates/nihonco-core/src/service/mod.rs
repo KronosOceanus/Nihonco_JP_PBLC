@@ -17,10 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::StaticData;
-use crate::dto::{
-    AppConfig, AppHealth, ListModelsRequest, ListModelsResponse, LlmTestResult,
-    DEFAULT_CHARACTER_ID,
-};
+use crate::dto::{AppConfig, AppHealth, ListModelsRequest, ListModelsResponse, LlmTestResult};
 use crate::error::{CoreError, CoreResult};
 use crate::jp::lookup::LookupCache;
 use crate::llm::{client, memory_extract, session_summary::ChatHistory};
@@ -29,9 +26,9 @@ use crate::study::vocab_daily::VocabDaily;
 use crate::traits::{AsrEngine, StudyStore, Tokenizer, TtsEngine};
 
 pub use self::chat::ChatAdmission;
-pub use self::screen_peek::ScreenPeekAdmission;
 pub use self::fallback::{InMemoryStudyStore, MockAsrEngine, MockTokenizer, MockTtsEngine};
 pub use self::lookup::EnrichWordUpdate;
+pub use self::screen_peek::ScreenPeekAdmission;
 pub use crate::llm::memory_extract::{
     ManualMemoryBatch, MemoryExtractionKind, MemoryExtractionSnapshot, MemoryExtractionStart,
     MemoryExtractionUpdate, MemoryWorkStatus,
@@ -82,18 +79,25 @@ impl CoreService {
         let origin = config.llm.receiver_origin();
         let history = ChatHistory::load(
             store.as_ref(),
-            DEFAULT_CHARACTER_ID,
+            &config.active_character_id,
             config.auto_extract_memory,
             origin.clone(),
             now_ms(),
         )
         .unwrap_or_else(|_| {
-            ChatHistory::empty(DEFAULT_CHARACTER_ID, config.auto_extract_memory, origin)
+            ChatHistory::empty(
+                &config.active_character_id,
+                config.auto_extract_memory,
+                origin,
+            )
         });
         Self {
             config: RwLock::new(config),
             tts: RwLock::new(tts),
-            asr: RwLock::new(voice::AsrRoute { version: 0, engine: asr }),
+            asr: RwLock::new(voice::AsrRoute {
+                version: 0,
+                engine: asr,
+            }),
             tokenizer: RwLock::new(tokenizer),
             store,
             data: RwLock::new(None),
@@ -125,7 +129,8 @@ impl CoreService {
             .asr
             .read()
             .map_err(|e| CoreError::Asr(e.to_string()))?
-            .engine.active_backend();
+            .engine
+            .active_backend();
         let tts_engine_id = self.tts_engine()?.engine_id().to_owned();
 
         Ok(AppHealth {
@@ -139,7 +144,8 @@ impl CoreService {
     }
 
     pub fn tts_engine(&self) -> CoreResult<Arc<dyn TtsEngine>> {
-        Ok(self.tts
+        Ok(self
+            .tts
             .read()
             .map_err(|e| CoreError::Tts(e.to_string()))?
             .clone())
@@ -156,7 +162,11 @@ impl CoreService {
         self.update_config_with_asr(next, None)
     }
 
-    pub fn update_config_with_asr(&self, next: AppConfig, asr: Option<Arc<dyn AsrEngine>>) -> CoreResult<AppConfig> {
+    pub fn update_config_with_asr(
+        &self,
+        next: AppConfig,
+        asr: Option<Arc<dyn AsrEngine>>,
+    ) -> CoreResult<AppConfig> {
         let mut guard = self
             .config
             .write()
@@ -169,7 +179,9 @@ impl CoreService {
             history.switch_origin(next.llm.receiver_origin(), next.auto_extract_memory);
         }
         if guard.auto_extract_memory != next.auto_extract_memory {
-            history.recent_memory_users.set_auto_enabled(next.auto_extract_memory);
+            history
+                .recent_memory_users
+                .set_auto_enabled(next.auto_extract_memory);
         }
         if screen_peek::privacy_changed(&guard, &next) {
             history.peek_revision = history.peek_revision.wrapping_add(1);

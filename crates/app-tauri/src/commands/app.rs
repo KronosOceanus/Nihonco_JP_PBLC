@@ -43,6 +43,82 @@ pub async fn save_avatar_frame_rates(
 
 #[tauri::command]
 #[specta::specta]
+pub fn list_characters(
+    state: State<'_, AppState>,
+) -> Result<Vec<nihonco_core::dto::CharacterProfile>, ApiError> {
+    state.list_characters().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn switch_character(app: AppHandle, character_id: String) -> Result<AppConfig, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = app.state::<AppState>().switch_character(&character_id)?;
+        app.emit(
+            "chat-history-cleared",
+            app.state::<AppState>().core.chat_generation().to_string(),
+        )
+        .map_err(window_error)?;
+        app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        app.emit_to("settings", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        crate::tray::refresh_tray_menu(&app).map_err(window_error)?;
+        Ok(config)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("character switch worker failed: {error}")))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_character(
+    app: AppHandle,
+    profile: nihonco_core::dto::CharacterProfile,
+) -> Result<nihonco_core::dto::CharacterProfile, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = app.state::<AppState>().upsert_character(profile)?;
+        app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        crate::tray::refresh_tray_menu(&app).map_err(window_error)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("character save worker failed: {error}")))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn duplicate_character(
+    app: AppHandle,
+    character_id: String,
+) -> Result<nihonco_core::dto::CharacterProfile, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = app.state::<AppState>().duplicate_character(&character_id)?;
+        crate::tray::refresh_tray_menu(&app)
+            .map_err(|error| CoreError::Config(format!("refresh tray menu: {error}")))?;
+        Ok::<_, CoreError>(profile)
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("character duplicate worker failed: {error}")))?
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_character(app: AppHandle, character_id: String) -> Result<(), ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().delete_character(&character_id)?;
+        crate::tray::refresh_tray_menu(&app)
+            .map_err(|error| CoreError::Config(format!("refresh tray menu: {error}")))
+    })
+    .await
+    .map_err(|error| CoreError::Config(format!("character delete worker failed: {error}")))?
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn update_config(
     app: AppHandle,
     config: AppConfig,
@@ -58,7 +134,8 @@ pub async fn update_config(
         };
         let current = app.state::<AppState>().core.chat_generation();
         if current != generation {
-            app.emit("chat-history-cleared", current.to_string()).map_err(window_error)?;
+            app.emit("chat-history-cleared", current.to_string())
+                .map_err(window_error)?;
         }
         if matches!(scope.as_deref(), None | Some("companionMode" | "petUi")) {
             window::notify_pet_ui_config(&app).map_err(window_error)?;
@@ -66,7 +143,10 @@ pub async fn update_config(
             app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
                 .map_err(window_error)?;
         }
-        if matches!(scope.as_deref(), None | Some("voice" | "onboardingVoice" | "llm")) {
+        if matches!(
+            scope.as_deref(),
+            None | Some("voice" | "onboardingVoice" | "llm")
+        ) {
             let _ = app.emit_to("pet", crate::runtime::ASR_ENGINE_UPDATED, ());
             let _ = app.emit_to("settings", crate::runtime::ASR_ENGINE_UPDATED, ());
         }
@@ -91,7 +171,9 @@ pub async fn patch_pet_ui(
     auto_font_size_px: Option<u32>,
 ) -> Result<AppConfig, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let saved = app.state::<AppState>().patch_pet_ui(patch.0, auto_font_size_px)?;
+        let saved = app
+            .state::<AppState>()
+            .patch_pet_ui(patch.0, auto_font_size_px)?;
         window::notify_pet_ui_config(&app).map_err(window_error)?;
         Ok(saved)
     })

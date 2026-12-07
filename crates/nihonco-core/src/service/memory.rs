@@ -1,9 +1,9 @@
 use std::sync::atomic::Ordering;
 
 use super::{
-    CoreService, ManualMemoryBatch, MemoryExtractionKind, MemoryExtractionSnapshot,
+    now_ms, CoreService, ManualMemoryBatch, MemoryExtractionKind, MemoryExtractionSnapshot,
     MemoryExtractionStart, MemoryExtractionUpdate, MemoryWorkStatus, SessionSummaryKind,
-    SessionSummarySnapshot, SessionSummaryUpdate, now_ms,
+    SessionSummarySnapshot, SessionSummaryUpdate,
 };
 use crate::dto::{
     ChatSessionSummary, LogEntry, MemoryCard, MemoryCardInput, MemoryEpisode, MemoryEpisodePage,
@@ -14,6 +14,20 @@ use crate::llm::{memory_extract, session_summary::ChatHistory};
 use unicode_normalization::UnicodeNormalization;
 
 impl CoreService {
+    /// Remove all persistent conversation and memory rows owned by a deleted character.
+    pub fn delete_character_data(&self, character_id: &str) -> CoreResult<()> {
+        self.store.clear_character_chat(character_id)?;
+        let cards = self
+            .store
+            .list_character_memory_cards(character_id, u32::MAX, 0)?
+            .items;
+        for card in cards {
+            self.store
+                .delete_character_memory_card(character_id, &card.episode.id)?;
+        }
+        Ok(())
+    }
+
     /// Select the conversation namespace. The user profile stays global.
     pub fn set_character(&self, character_id: &str) -> CoreResult<()> {
         if character_id.is_empty()
@@ -151,7 +165,10 @@ impl CoreService {
     }
 
     /// Reserve only the unconsumed part of this click's original window.
-    pub fn snapshot_manual_memory_batch(&self, batch: &ManualMemoryBatch) -> CoreResult<MemoryExtractionStart> {
+    pub fn snapshot_manual_memory_batch(
+        &self,
+        batch: &ManualMemoryBatch,
+    ) -> CoreResult<MemoryExtractionStart> {
         self.reserve_memory_extraction(MemoryExtractionKind::Manual, Some(batch))
     }
 
@@ -180,7 +197,9 @@ impl CoreService {
             .map_err(|err| CoreError::Config(err.to_string()))?;
         let history = self.history.read().unwrap_or_else(|err| err.into_inner());
         if batch.is_some_and(|batch| batch.generation != history.generation) {
-            return Err(CoreError::InvalidInput("近期对话已清空，请重新提取。".into()));
+            return Err(CoreError::InvalidInput(
+                "近期对话已清空，请重新提取。".into(),
+            ));
         }
         let auto_epoch = if kind == MemoryExtractionKind::Auto {
             let Some(epoch) = history.recent_memory_users.auto_permission() else {
@@ -198,7 +217,9 @@ impl CoreService {
             return Ok(Empty);
         }
         let generation = history.generation;
-        let permit = history.recent_memory_users.send_permit(auto_epoch.is_some());
+        let permit = history
+            .recent_memory_users
+            .send_permit(auto_epoch.is_some());
         drop(history);
         let llm = config.llm.clone();
         drop(config);
@@ -261,7 +282,10 @@ impl CoreService {
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let before = self.store.get_memory_profile()?;
-        if !self.store.save_memory_profile_if_current(profile, before.updated_at_ms)? {
+        if !self
+            .store
+            .save_memory_profile_if_current(profile, before.updated_at_ms)?
+        {
             return Err(CoreError::MemoryProfileConflict);
         }
         memory.profile_edited(&before, profile, self.next_memory_revision());
@@ -279,7 +303,9 @@ impl CoreService {
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let before = self.store.get_memory_profile()?;
         if before.updated_at_ms != expected_updated_at_ms
-            || !self.store.save_memory_profile_if_current(profile, expected_updated_at_ms)?
+            || !self
+                .store
+                .save_memory_profile_if_current(profile, expected_updated_at_ms)?
         {
             return Err(CoreError::MemoryProfileConflict);
         }

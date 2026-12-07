@@ -87,7 +87,9 @@ async function synthesizeSpeech(runtime: Session, request: Parameters<typeof com
   return speech.wavBase64;
 }
 
-function pickGreeting() {
+function pickGreeting(config?: AppConfig_Serialize) {
+  const character = config?.characters?.find((item) => item.id === config?.activeCharacterId);
+  if (character?.greetingJa?.trim()) return [character.greetingJa, character.greetingZh ?? ""] as const;
   const hour = new Date().getHours();
   const options = hour >= 5 && hour < 11 ? greetings[0] :
     hour >= 11 && hour < 18 ? greetings[1] : greetings[2];
@@ -236,13 +238,16 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
 
   async function playWakeReply(runtime: Session, text: string, generation: number, chimeEnabled: boolean) {
     const { player } = runtime;
+    const replies = runtime.config?.characters?.find((character) => character.id === runtime.config?.activeCharacterId)?.wake.wakeReplies
+      .map((reply) => reply.trim()).filter(Boolean) ?? [];
+    const reply = replies.length ? replies[Math.floor(Math.random() * replies.length)] : text;
     const revision = touchVoiceRevision.current;
     const stillListening = () => runtime.alive && !runtime.turn && !runtime.clearing &&
       touchVoiceRevision.current === revision && state.capture.current.continuous &&
       !state.capture.current.muted && state.capture.current.generation === generation;
     try {
       if ((!player.unlocked && !await player.tryStartupUnlock()) || !stillListening() || player.playing) return;
-      await player.playSequence([text], async (phrase) => {
+      await player.playSequence([reply], async (phrase) => {
         const speech = await commands.synthesizeWakeReply(phrase);
         if (!stillListening() || speech.engineId === "mock-tts" || !speech.wavBase64) {
           throw new Error("唤醒短回应不可用");
@@ -310,7 +315,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
 
   function attachStartupVoice(runtime: Session, waitForAvatar: () => Promise<void>, report: (failure: unknown) => void) {
     let startupStarted = false;
-    const [greetingJp, greetingZh] = pickGreeting();
+    const [greetingJp, greetingZh] = pickGreeting(config);
     let deferredStartupGreeting = false;
     let sawAivisStarting = false;
     let aivisStartingNotice = "";
