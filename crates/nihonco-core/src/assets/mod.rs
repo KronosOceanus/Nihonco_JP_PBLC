@@ -8,8 +8,8 @@ mod cuda;
 mod manifest;
 pub use cuda::*;
 pub use manifest::{
-    KWS_JA, KWS_ZH, KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
-    ZH_FILES, asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas,
+    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
+    KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
 };
 
 use crate::dto::{
@@ -40,6 +40,7 @@ pub struct DownloadOptions {
     pub http_proxy: Option<String>,
     /// For example `https://proxy.example/`, followed by the full GitHub URL.
     pub github_proxy_prefix: Option<String>,
+    pub use_builtin_github_mirrors: bool,
     pub terms_accepted: bool,
 }
 
@@ -49,6 +50,7 @@ impl DownloadOptions {
             destination_dir: destination_dir.into(),
             http_proxy: None,
             github_proxy_prefix: None,
+            use_builtin_github_mirrors: true,
             terms_accepted: false,
         }
     }
@@ -533,7 +535,7 @@ where
     if asr_archive_dir(definition.manifest.kind).is_some()
         || matches!(
             definition.manifest.kind,
-            AssetKind::LinderaDict | AssetKind::CudaPack
+            AssetKind::LinderaDict | AssetKind::SudachiDict | AssetKind::CudaPack
         )
     {
         reject_symlink(&target)?;
@@ -556,17 +558,20 @@ where
     let mut last_error = asset_error("asset has no download sources");
     for source in &definition.sources {
         check_cancelled(cancelled)?;
-        let attempt =
-            apply_github_proxy(source, options.github_proxy_prefix.as_deref()).and_then(|source| {
-                download_from_source(
-                    &client, &source, definition, &target, &part, cancelled, progress,
-                )
-            });
-        match attempt {
-            Ok(()) => return Ok(target),
-            Err(error) => {
-                check_cancelled(cancelled)?;
-                last_error = error;
+        for candidate in github_candidates(
+            source,
+            options.github_proxy_prefix.as_deref(),
+            options.use_builtin_github_mirrors,
+        )? {
+            let attempt = download_from_source(
+                &client, &candidate, definition, &target, &part, cancelled, progress,
+            );
+            match attempt {
+                Ok(()) => return Ok(target),
+                Err(error) => {
+                    check_cancelled(cancelled)?;
+                    last_error = error;
+                }
             }
         }
     }
@@ -584,21 +589,47 @@ fn reject_symlink(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> {
+/// Live-verified public GitHub release mirrors (all downloads are strictly SHA-256 verified).
+pub const BUILTIN_GITHUB_MIRRORS: &[&str] = &[
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://wget.la/",
+];
+
+pub fn github_candidates(
+    source: &str,
+    custom: Option<&str>,
+    builtins: bool,
+) -> CoreResult<Vec<String>> {
     let parsed = url::Url::parse(source).map_err(|e| asset_error(e.to_string()))?;
-    if matches!(
+    if !matches!(
         parsed.host_str(),
         Some("github.com" | "raw.githubusercontent.com")
     ) {
-        if let Some(prefix) = prefix.filter(|value| !value.is_empty()) {
-            let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
-            if !matches!(proxy.scheme(), "http" | "https") {
-                return Err(asset_error("GitHub proxy prefix requires HTTP(S)"));
-            }
-            return Ok(format!("{}/{source}", prefix.trim_end_matches('/')));
+        return Ok(vec![source.to_owned()]);
+    }
+    let mut candidates = Vec::new();
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = custom.filter(|v| !v.trim().is_empty()) {
+        prefixes.push(prefix.trim());
+    }
+    if builtins {
+        prefixes.extend_from_slice(BUILTIN_GITHUB_MIRRORS);
+    }
+    for prefix in prefixes {
+        let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
+        if !matches!(proxy.scheme(), "http" | "https") {
+            return Err(asset_error("GitHub proxy prefix requires HTTP(S)"));
+        }
+        let candidate = format!("{}/{source}", prefix.trim_end_matches('/'));
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
-    Ok(source.to_owned())
+    if !candidates.iter().any(|c| c == source) {
+        candidates.push(source.to_owned());
+    }
+    Ok(candidates)
 }
 
 fn build_client(
@@ -632,7 +663,7 @@ pub fn voice_sample_cache_keys() -> impl Iterator<Item = &'static str> {
 /// Fetches one official voice sample, verifying it before publishing the cache file.
 pub fn fetch_voice_sample(
     speaker: &str,
-    mut options: DownloadOptions,
+    options: DownloadOptions,
     mut progress: impl FnMut(&VoiceSampleProgress),
 ) -> CoreResult<(Vec<u8>, bool)> {
     let Some(&(_, key, size, hash)) = manifest::VOICE_SAMPLES
@@ -670,39 +701,44 @@ pub fn fetch_voice_sample(
             }
         }
         report(VoiceSampleStage::Connecting, 0);
-        let source = apply_github_proxy(&source, options.github_proxy_prefix.take().as_deref())?;
-        let client = build_client(
-            &options,
-            std::slice::from_ref(&source),
-            Duration::from_secs(25),
+        let candidates = github_candidates(
+            &source,
+            options.github_proxy_prefix.as_deref(),
+            options.use_builtin_github_mirrors,
         )?;
-        let mut response = client
-            .get(source)
-            .send()
-            .and_then(Response::error_for_status)
-            .map_err(|error| {
-                asset_error(format!(
-                    "无法拉取 VOICEVOX 官方试听：{}",
-                    error.without_url()
-                ))
-            })?;
-        let mut bytes = Vec::with_capacity(size as usize);
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let count = response.read(&mut chunk)?;
-            if count == 0 {
-                break;
+        let client = build_client(&options, &candidates, Duration::from_secs(25))?;
+        let mut last_error = asset_error("无法拉取 VOICEVOX 官方试听");
+        let mut verified = None;
+        for candidate in candidates {
+            downloaded = 0;
+            report(VoiceSampleStage::Connecting, downloaded);
+            let attempt = (|| -> CoreResult<Vec<u8>> {
+                let mut response = client
+                    .get(&candidate)
+                    .send()
+                    .and_then(Response::error_for_status)
+                    .map_err(|error| asset_error(format!("无法拉取 VOICEVOX 官方试听：{}", error.without_url())))?;
+                let mut bytes = Vec::with_capacity(size as usize);
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let count = response.read(&mut chunk)?;
+                    if count == 0 { break; }
+                    if bytes.len() + count > size as usize {
+                        return Err(asset_error("官方试听的响应大小不符"));
+                    }
+                    bytes.extend_from_slice(&chunk[..count]);
+                    downloaded = bytes.len() as u32;
+                    report(VoiceSampleStage::Downloading, downloaded);
+                }
+                if !valid(&bytes) { return Err(asset_error("官方试听的校验值不符")); }
+                Ok(bytes)
+            })();
+            match attempt {
+                Ok(bytes) => { verified = Some(bytes); break; }
+                Err(error) => last_error = error,
             }
-            if bytes.len() + count > size as usize {
-                return Err(asset_error("官方试听的响应大小不符"));
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-            downloaded = bytes.len() as u32;
-            report(VoiceSampleStage::Downloading, downloaded);
         }
-        if !valid(&bytes) {
-            return Err(asset_error("官方试听的校验值不符"));
-        }
+        let bytes = verified.ok_or(last_error)?;
         let part = suffixed(&target, ".part");
         reject_symlink(&part)?;
         fs::write(&part, &bytes)?;
@@ -1077,6 +1113,30 @@ fn resume_reazon_model_and_publish_only_after_verification() {
 #[cfg(test)]
 mod sanitization_tests {
     use super::*;
+
+    #[test]
+    fn github_candidates_order_deduplicates_and_preserves_non_github() {
+        let got = github_candidates(
+            "https://github.com/a/b/archive.zip",
+            Some("https://custom/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(got[0], "https://custom/https://github.com/a/b/archive.zip");
+        assert!(got.iter().any(|v| v.starts_with("https://gh-proxy.com/")));
+        assert_eq!(got.last().unwrap(), "https://github.com/a/b/archive.zip");
+        assert_eq!(
+            github_candidates("https://huggingface.co/x", None, true).unwrap(),
+            vec!["https://huggingface.co/x"]
+        );
+    }
+
+    #[test]
+    fn github_candidates_support_raw_source_and_disabled_mirrors() {
+        let got =
+            github_candidates("https://raw.githubusercontent.com/a/b/main/x", None, false).unwrap();
+        assert_eq!(got, vec!["https://raw.githubusercontent.com/a/b/main/x"]);
+    }
 
     #[test]
     fn invalid_proxy_error_does_not_echo_credentials() {

@@ -28,11 +28,26 @@ fn whisper_model_filenames_resolve_aliases_and_reject_unsafe_paths() {
             assert_eq!(whisper_model_filename(input).unwrap(), filename);
         }
     }
-    assert_eq!(whisper_model_filename(" ggml-custom ").unwrap(), "ggml-custom.bin");
+    assert_eq!(
+        whisper_model_filename(" ggml-custom ").unwrap(),
+        "ggml-custom.bin"
+    );
     assert_eq!(whisper_model_filename("custom.BIN").unwrap(), "custom.BIN");
     for invalid in [
-        "", "  ", ".", "..", "a..b", "../model", r"foo\model", "a/b", "a\0b",
-        "C:model", "test:stream.bin", "NUL.bin", "COM1", "LPT².bin",
+        "",
+        "  ",
+        ".",
+        "..",
+        "a..b",
+        "../model",
+        r"foo\model",
+        "a/b",
+        "a\0b",
+        "C:model",
+        "test:stream.bin",
+        "NUL.bin",
+        "COM1",
+        "LPT².bin",
     ] {
         assert!(whisper_model_filename(invalid).is_err(), "{invalid:?}");
     }
@@ -41,14 +56,18 @@ fn whisper_model_filenames_resolve_aliases_and_reject_unsafe_paths() {
 #[test]
 fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     let definitions = builtin_asset_definitions();
-    assert_eq!(definitions.len(), 10);
+    assert_eq!(definitions.len(), 11);
     let mut ids = std::collections::HashSet::new();
     let mut filenames = std::collections::HashSet::new();
     for definition in &definitions {
         assert!(ids.insert(&definition.manifest.id));
         assert!(filenames.insert(definition.manifest.local_path.as_deref().unwrap()));
     }
-    for id in ["whisper-ggml-small-q5_1", "lindera-ipadic", "open-jtalk-dict"] {
+    for id in [
+        "whisper-ggml-small-q5_1",
+        "lindera-ipadic",
+        "open-jtalk-dict",
+    ] {
         assert!(ids.contains(&id.to_string()));
     }
 
@@ -87,6 +106,22 @@ fn builtin_catalog_preserves_existing_assets_and_has_five_verified_vvms() {
     assert_eq!(
         dictionary.sources,
         ["https://github.com/lindera/lindera/releases/download/v7.2.0/lindera-ipadic-7.2.0.zip"]
+    );
+
+    let sudachi = definitions
+        .iter()
+        .find(|def| def.manifest.id == "sudachidict-core")
+        .unwrap();
+    assert_eq!(sudachi.manifest.kind, AssetKind::SudachiDict);
+    assert_eq!(sudachi.manifest.version, "20261015");
+    assert_eq!(sudachi.manifest.size_bytes, 76_937_904);
+    assert_eq!(
+        sudachi.manifest.sha256,
+        "5cf5cb7f1ea943a988e2fb5d285a9a8b3538861faefa7a2604c2cd18c387f503"
+    );
+    assert_eq!(
+        sudachi.manifest.local_path.as_deref(),
+        Some("sudachi-dictionary-20261015-core.zip")
     );
 
     let expected = [

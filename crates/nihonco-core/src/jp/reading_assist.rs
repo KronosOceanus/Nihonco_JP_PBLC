@@ -342,7 +342,12 @@ fn plan_cloud_speech_text(
             pattern
                 .find_iter(reply_jp)
                 .filter(|m| {
-                    persona_name_match_has_boundary(reply_jp, m.start(), m.end(), persona.name.trim())
+                    persona_name_match_has_boundary(
+                        reply_jp,
+                        m.start(),
+                        m.end(),
+                        persona.name.trim(),
+                    )
                 })
                 .map(|m| (m.start(), m.end()))
                 .collect()
@@ -418,8 +423,7 @@ fn plan_cloud_speech_text(
             .any(|h| h.surface == tok.surface);
         let unique_in_reply =
             light_hint_matches && reply_jp.matches(tok.surface.as_str()).count() == 1;
-        let ambiguous_light =
-            raw_full_bounds.is_none() && light_hint_matches && !unique_in_reply;
+        let ambiguous_light = raw_full_bounds.is_none() && light_hint_matches && !unique_in_reply;
         let explicit_full_annotated = raw_full_bounds.as_deref().is_some_and(|raw| {
             raw.iter().any(|&(rs, re, rspan)| {
                 rs >= tok_start
@@ -776,65 +780,7 @@ fn split_trailing_ruby_target(pending: &str) -> (&str, &str) {
 
 /// Aligns prefix/suffix okurigana in `surface` against `reading_hira` so `<ruby>` attaches to kanji.
 fn align_surface_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
-    if surface.is_empty() {
-        return;
-    }
-    if !surface.chars().any(is_kanji) || reading_hira.is_empty() || reading_hira == surface {
-        out.push(RubySpan {
-            text: surface.to_owned(),
-            reading: None,
-        });
-        return;
-    }
-
-    let surf_chars: Vec<char> = surface.chars().collect();
-    let read_chars: Vec<char> = reading_hira.chars().collect();
-
-    let mut p = 0usize;
-    while p < surf_chars.len()
-        && p < read_chars.len()
-        && !is_kanji(surf_chars[p])
-        && to_hira_char(surf_chars[p]) == read_chars[p]
-    {
-        p += 1;
-    }
-
-    let mut s_end = surf_chars.len();
-    let mut r_end = read_chars.len();
-    while s_end > p
-        && r_end > p
-        && !is_kanji(surf_chars[s_end - 1])
-        && to_hira_char(surf_chars[s_end - 1]) == read_chars[r_end - 1]
-    {
-        s_end -= 1;
-        r_end -= 1;
-    }
-
-    if p > 0 {
-        out.push(RubySpan {
-            text: surf_chars[..p].iter().collect(),
-            reading: None,
-        });
-    }
-    let core_text: String = surf_chars[p..s_end].iter().collect();
-    let core_read: String = read_chars[p..r_end].iter().collect();
-    if !core_text.is_empty() {
-        let reading = if !core_read.is_empty() && core_text.chars().any(is_kanji) {
-            Some(core_read)
-        } else {
-            None
-        };
-        out.push(RubySpan {
-            text: core_text,
-            reading,
-        });
-    }
-    if s_end < surf_chars.len() {
-        out.push(RubySpan {
-            text: surf_chars[s_end..].iter().collect(),
-            reading: None,
-        });
-    }
+    out.extend(super::ruby_align::split_pieces(surface, reading_hira));
 }
 
 fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
@@ -920,18 +866,6 @@ pub fn expand_japanese_digits_to_kana(text: &str) -> String {
         "じゅういち",
         "じゅうに",
     ];
-    const DATES: [&str; 10] = [
-        "ついたち",
-        "ふつか",
-        "みっか",
-        "よっか",
-        "いつか",
-        "むいか",
-        "なのか",
-        "ようか",
-        "ここのか",
-        "とおか",
-    ];
     const THINGS: [&str; 9] = [
         "ひとつ",
         "ふたつ",
@@ -962,6 +896,11 @@ pub fn expand_japanese_digits_to_kana(text: &str) -> String {
         }
         let number = digits.parse::<usize>().unwrap_or(usize::MAX);
         let counter = chars.peek().copied();
+        // Keep number + 日 intact: surface alone cannot distinguish dates from durations.
+        if counter == Some('日') {
+            out.push_str(&digits);
+            continue;
+        }
         let special = match (counter, number) {
             (Some('月'), 1..=12) => {
                 chars.next();
@@ -969,30 +908,106 @@ pub fn expand_japanese_digits_to_kana(text: &str) -> String {
                 out.push_str("がつ");
                 continue;
             }
-            (Some('日'), 1..=10) => Some(DATES[number - 1]),
-            (Some('日'), 14) => Some("じゅうよっか"),
-            (Some('日'), 20) => Some("はつか"),
-            (Some('日'), 24) => Some("にじゅうよっか"),
             (Some('つ'), 1..=9) => Some(THINGS[number - 1]),
             (Some('人'), 1) => Some("ひとり"),
             (Some('人'), 2) => Some("ふたり"),
+            (Some('本'), 1) => Some("いっぽん"),
+            (Some('本'), 2) => Some("にほん"),
+            (Some('本'), 3) => Some("さんぼん"),
+            (Some('本'), 4) => Some("よんほん"),
+            (Some('本'), 5) => Some("ごほん"),
+            (Some('本'), 6) => Some("ろっぽん"),
+            (Some('本'), 7) => Some("ななほん"),
+            (Some('本'), 8) => Some("はっぽん"),
+            (Some('本'), 9) => Some("きゅうほん"),
+            (Some('本'), 10) => Some("じゅっぽん"),
+            (Some('匹'), 1) => Some("いっぴき"),
+            (Some('匹'), 2) => Some("にひき"),
+            (Some('匹'), 3) => Some("さんびき"),
+            (Some('匹'), 4) => Some("よんひき"),
+            (Some('匹'), 5) => Some("ごひき"),
+            (Some('匹'), 6) => Some("ろっぴき"),
+            (Some('匹'), 7) => Some("ななひき"),
+            (Some('匹'), 8) => Some("はっぴき"),
+            (Some('匹'), 9) => Some("きゅうひき"),
+            (Some('匹'), 10) => Some("じゅっぴき"),
+            (Some('杯'), 1) => Some("いっぱい"),
+            (Some('杯'), 2) => Some("にはい"),
+            (Some('杯'), 3) => Some("さんばい"),
+            (Some('杯'), 4) => Some("よんはい"),
+            (Some('杯'), 5) => Some("ごはい"),
+            (Some('杯'), 6) => Some("ろっぱい"),
+            (Some('杯'), 7) => Some("ななはい"),
+            (Some('杯'), 8) => Some("はっぱい"),
+            (Some('杯'), 9) => Some("きゅうはい"),
+            (Some('杯'), 10) => Some("じゅっぱい"),
+            (Some('分'), 1) => Some("いっぷん"),
+            (Some('分'), 2) => Some("にふん"),
+            (Some('分'), 3) => Some("さんぷん"),
+            (Some('分'), 4) => Some("よんふん"),
+            (Some('分'), 5) => Some("ごふん"),
+            (Some('分'), 6) => Some("ろっぷん"),
+            (Some('分'), 7) => Some("ななふん"),
+            (Some('分'), 8) => Some("はっぷん"),
+            (Some('分'), 9) => Some("きゅうふん"),
+            (Some('分'), 10) => Some("じゅっぷん"),
+            (Some('歳'), 1) => Some("いっさい"),
+            (Some('歳'), 2) => Some("にさい"),
+            (Some('歳'), 3) => Some("さんさい"),
+            (Some('歳'), 4) => Some("よんさい"),
+            (Some('歳'), 5) => Some("ごさい"),
+            (Some('歳'), 6) => Some("ろくさい"),
+            (Some('歳'), 7) => Some("ななさい"),
+            (Some('歳'), 8) => Some("はっさい"),
+            (Some('歳'), 9) => Some("きゅうさい"),
+            (Some('歳'), 10) => Some("じゅっさい"),
+            (Some('回'), 1) => Some("いっかい"),
+            (Some('回'), 6) => Some("ろっかい"),
+            (Some('回'), 8) => Some("はっかい"),
+            (Some('回'), 10) => Some("じゅっかい"),
+            (Some('階'), 3) => Some("さんがい"),
+            (Some('階'), 1) => Some("いっかい"),
+            (Some('階'), 6) => Some("ろっかい"),
+            (Some('階'), 8) => Some("はっかい"),
+            (Some('階'), 10) => Some("じゅっかい"),
+            (Some('時'), 4) => Some("よじ"),
+            (Some('時'), 7) => Some("しちじ"),
+            (Some('時'), 9) => Some("くじ"),
+            (Some('羽'), 1) => Some("いちわ"),
+            (Some('羽'), 2) => Some("にわ"),
+            (Some('羽'), 3) => Some("さんば"),
+            (Some('羽'), 4) => Some("よんわ"),
+            (Some('羽'), 5) => Some("ごわ"),
+            (Some('羽'), 6) => Some("ろくわ"),
+            (Some('羽'), 7) => Some("ななわ"),
+            (Some('羽'), 8) => Some("はちわ"),
+            (Some('羽'), 9) => Some("きゅうわ"),
+            (Some('羽'), 10) => Some("じゅうわ"),
             _ => None,
         };
         if let Some(reading) = special {
             chars.next();
             out.push_str(reading);
-        } else if number < 100_000 {
+        } else if number <= 9_999 {
             push_number_kana(&mut out, number);
-            match counter {
-                Some('日') => {
-                    chars.next();
-                    out.push_str("にち");
-                }
-                Some('人') => {
-                    chars.next();
-                    out.push_str("にん");
-                }
-                _ => {}
+            let suffix = match counter {
+                Some('人') => Some("にん"),
+                Some('本') => Some("ほん"),
+                Some('匹') => Some("ひき"),
+                Some('杯') => Some("はい"),
+                Some('分') => Some("ふん"),
+                Some('歳') => Some("さい"),
+                Some('回') => Some("かい"),
+                Some('階') => Some("かい"),
+                Some('羽') => Some("わ"),
+                Some('時') => Some("じ"),
+                Some('月') => Some("がつ"),
+                Some('つ') => Some("つ"),
+                _ => None,
+            };
+            if let Some(suffix) = suffix {
+                chars.next();
+                out.push_str(suffix);
             }
         } else {
             out.push_str(&digits);
@@ -1017,10 +1032,6 @@ fn push_number_kana(out: &mut String, number: usize) {
     let thousands = number / 1000 % 10;
     let hundreds = number / 100 % 10;
     let tens = number / 10 % 10;
-    if number >= 10_000 {
-        out.push_str(DIGITS[number / 10_000]);
-        out.push_str("まん");
-    }
     let thousands_reading = match thousands {
         0 => "",
         1 => "せん",
@@ -1327,16 +1338,12 @@ mod tests {
         let updated = apply_reading_hints_to_ruby(baseline, &hints);
         let joined: String = updated.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "この店は人気が高いし、開くのも早いよ。");
-        assert!(
-            updated
-                .iter()
-                .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき"))
-        );
-        assert!(
-            updated
-                .iter()
-                .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ"))
-        );
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき")));
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ")));
 
         let speech = build_assisted_speech_text(
             "この店は人気が高いし、開くのも早いよ。",
@@ -1410,10 +1417,14 @@ mod tests {
 #[test]
 fn expands_asr_digits_before_japanese_counter_segmentation() {
     assert_eq!(
-        expand_japanese_digits_to_kana("５月12日、14日、20日、24日、1つ、2人、10000"),
-        "ごがつじゅうににち、じゅうよっか、はつか、にじゅうよっか、ひとつ、ふたり、いちまん"
+        expand_japanese_digits_to_kana("５月12日、14日、20日、24日、1つ、2人、3本、5分、24歳、33、八月、10000"),
+        "ごがつ12日、14日、20日、24日、ひとつ、ふたり、さんぼん、ごふん、にじゅうよんさい、さんじゅうさん、八月、10000"
     );
-    assert_eq!(expand_japanese_digits_to_kana("4月7日"), "しがつなのか");
+    assert_eq!(expand_japanese_digits_to_kana("4月7日"), "しがつ7日");
+    assert_eq!(
+        expand_japanese_digits_to_kana("9999"),
+        "きゅうせんきゅうひゃくきゅうじゅうきゅう"
+    );
 }
 
 #[test]
@@ -1451,11 +1462,9 @@ fn strips_leaked_inline_ruby_and_backfills_missing_kanji_and_sanitizes_laugh() {
         },
     ];
     let merged = sanitize_laugh_ruby(backfill_missing_kanji_ruby(full, &baseline));
-    assert!(
-        merged
-            .iter()
-            .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの"))
-    );
+    assert!(merged
+        .iter()
+        .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの")));
     assert!(!merged.iter().any(|s| s.text == "笑" && s.reading.is_some()));
 }
 
@@ -1549,9 +1558,13 @@ mod cloud_speech_tests {
     #[test]
     fn rewrites_only_explicit_positions_and_keeps_everyday_kanji_intact() {
         let reply = "人気の店も夜は人気がない。";
-        let full_raw = parse_inline_ruby("人気[にんき]の店も夜は人気[ひとけ]がない。", reply).unwrap();
-        let display_ruby =
-            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", reply).unwrap();
+        let full_raw =
+            parse_inline_ruby("人気[にんき]の店も夜は人気[ひとけ]がない。", reply).unwrap();
+        let display_ruby = parse_inline_ruby(
+            "人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。",
+            reply,
+        )
+        .unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("人気", "にんき"),
@@ -1594,7 +1607,11 @@ mod cloud_speech_tests {
         // either occurrence into the wrong reading.
         let light_hints = vec![ReadingHint::new("人気", "ひとけ").unwrap()];
         let light_ruby = apply_reading_hints_to_ruby(
-            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[にんき]がない。", reply).unwrap(),
+            parse_inline_ruby(
+                "人気[にんき]の店[みせ]も夜[よる]は人気[にんき]がない。",
+                reply,
+            )
+            .unwrap(),
             &light_hints,
         );
         assert_eq!(
@@ -1615,8 +1632,10 @@ mod cloud_speech_tests {
     #[test]
     fn persona_replacement_preserves_neighboring_explicit_disambiguation_and_okurigana() {
         let reply = "星、今日は日和が開くね。";
-        let full_raw = parse_inline_ruby("星[ほし]、今日は日和[ひより]が開[あ]くね。", reply).unwrap();
-        let ruby = parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
+        let full_raw =
+            parse_inline_ruby("星[ほし]、今日は日和[ひより]が開[あ]くね。", reply).unwrap();
+        let ruby =
+            parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("星", "ほし"),
@@ -1712,7 +1731,8 @@ mod cloud_speech_tests {
     #[test]
     fn missing_dictionary_never_mass_converts_kanji_for_cloud_tts() {
         let reply = "今日は可愛い名前だね。";
-        let ruby = parse_inline_ruby("今日[きょう]は可愛[かわい]い名前[なまえ]だね。", reply).unwrap();
+        let ruby =
+            parse_inline_ruby("今日[きょう]は可愛[かわい]い名前[なまえ]だね。", reply).unwrap();
         let mock = crate::service::MockTokenizer;
         assert_eq!(
             build_cloud_speech_text_for_persona(reply, &ruby, &mock, &PersonaConfig::default()),

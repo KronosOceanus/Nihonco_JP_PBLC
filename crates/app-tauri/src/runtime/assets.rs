@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nihonco_audio::sudachi_tokenizer::{SudachiSplitMode, SudachiTokenizer};
 use nihonco_audio::tokenizer::LinderaTokenizer;
 use nihonco_audio::tts_voicevox::VoicevoxConfig;
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::config;
 use nihonco_core::dto::{
     AppConfig, AsrProviderMode, AssetKind, AssetManifestItem, AssetPathsDto, AssetStatus,
-    DownloadProgressEvent, ReazonModelVariant, TtsConfig, TtsProviderMode,
+    DownloadProgressEvent, JpDictionaryEngine, ReazonModelVariant, TtsConfig, TtsProviderMode,
 };
 use nihonco_core::service::{MockAsrEngine, MockTokenizer, MockTtsEngine};
 use nihonco_core::traits::{AsrEngine, Tokenizer, TtsEngine};
@@ -229,9 +230,10 @@ impl AppState {
             | AssetKind::SherpaOnnxRuntime
             | AssetKind::SileroVadModel => self.user_data.join("models"),
             AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
-            AssetKind::CudaPack | AssetKind::LinderaDict | AssetKind::OpenJtalkDict => {
-                self.user_data.join("assets")
-            }
+            AssetKind::CudaPack
+            | AssetKind::LinderaDict
+            | AssetKind::SudachiDict
+            | AssetKind::OpenJtalkDict => self.user_data.join("assets"),
         }
     }
 
@@ -250,6 +252,18 @@ impl AppState {
                     (self.tokenizer_ready.load(Ordering::Relaxed) && fallback.is_dir())
                         .then_some(fallback)
                 });
+                item.status = if installed.is_some() {
+                    AssetStatus::Installed
+                } else {
+                    AssetStatus::NotInstalled
+                };
+                item.local_path = installed.map(|path| path.to_string_lossy().into_owned());
+                items.push(item);
+                continue;
+            }
+            if kind == AssetKind::SudachiDict {
+                let mut item = definition.manifest;
+                let installed = managed_sudachi_dir(&dir);
                 item.status = if installed.is_some() {
                     AssetStatus::Installed
                 } else {
@@ -315,12 +329,29 @@ impl AppState {
         let root = self.asset_destination(AssetKind::LinderaDict);
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let previous = managed_ipadic_dir(&root);
-        let tokenizer = install_ipadic_archive(archive, &root, cancelled)?;
-        self.core.set_tokenizer(Arc::new(tokenizer))?;
+        let _ = install_ipadic_archive(archive, &root, cancelled)?;
+        let config = self.core.get_config()?;
+        let selected = open_selected_tokenizer(
+            &root,
+            &self.runtime_root,
+            config.pet_ui.jp_dictionary_engine,
+        )?;
+        self.core.set_tokenizer(selected)?;
         self.tokenizer_ready.store(true, Ordering::Relaxed);
         if let Some(previous) = previous {
             // An in-flight tokenizer can still have files mapped on Windows.
             let _ = fs::remove_dir_all(previous);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_sudachi(&self, archive: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+        let root = self.asset_destination(AssetKind::SudachiDict);
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        let tokenizer = install_sudachi_archive(archive, &root, cancelled)?;
+        if self.core.get_config()?.pet_ui.jp_dictionary_engine == JpDictionaryEngine::SudachiCore {
+            self.core.set_tokenizer(Arc::new(tokenizer))?;
+            self.tokenizer_ready.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -419,6 +450,7 @@ impl AppState {
                 destination_dir: self.user_data.join("tts-cache").join("samples"),
                 http_proxy: network.http_proxy,
                 github_proxy_prefix: network.github_proxy_prefix,
+                use_builtin_github_mirrors: network.use_builtin_github_mirrors,
                 terms_accepted: false,
             },
             progress,
@@ -480,6 +512,53 @@ impl AppState {
                     }
                 }
                 removal?;
+            }
+            AssetKind::SudachiDict => {
+                let archive = root.join(name);
+                let directory = root.join(SUDACHI_DIR);
+                let mut exists = false;
+                if managed_file(&archive)? {
+                    exists = true;
+                }
+                if managed_file(&directory)? {
+                    exists = true;
+                }
+                if !exists {
+                    return Err(CoreError::NotFound(
+                        "Nihonco 托管目录内没有 SudachiDict".into(),
+                    ));
+                }
+                if cfg.pet_ui.jp_dictionary_engine == JpDictionaryEngine::SudachiCore {
+                    let previous = self.core.replace_tokenizer(Arc::new(MockTokenizer))?;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Arc::strong_count(&previous) > 1 {
+                        if Instant::now() >= deadline {
+                            self.core.set_tokenizer(previous)?;
+                            return Err(CoreError::Asset(
+                                "Sudachi 词典仍在使用中，请稍后重试删除".into(),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(previous);
+                    self.tokenizer_ready.store(false, Ordering::Relaxed);
+                }
+                if managed_file(&directory)? {
+                    remove_resource_path(&directory)?;
+                }
+                if managed_file(&archive)? {
+                    remove_resource_path(&archive)?;
+                }
+                if cfg.pet_ui.jp_dictionary_engine == JpDictionaryEngine::SudachiCore {
+                    if let Ok(tokenizer) = open_selected_tokenizer(
+                        &root,
+                        &self.runtime_root,
+                        cfg.pet_ui.jp_dictionary_engine,
+                    ) {
+                        self.core.set_tokenizer(tokenizer)?;
+                        self.tokenizer_ready.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             AssetKind::LinderaDict => {
                 let marker = root.join(IPADIC_ACTIVE);
@@ -736,6 +815,25 @@ impl AppState {
         let _write = self.config_write.lock().map_err(config_lock_error)?;
         let mut cfg = self.core.get_config()?;
         match kind {
+            AssetKind::LinderaDict | AssetKind::SudachiDict => {
+                let tokenizer = open_selected_tokenizer(
+                    &self.asset_destination(AssetKind::SudachiDict),
+                    &self.runtime_root,
+                    cfg.pet_ui.jp_dictionary_engine,
+                );
+                match tokenizer {
+                    Ok(tokenizer) => {
+                        self.core.set_tokenizer(tokenizer)?;
+                        self.tokenizer_ready.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = self.core.set_tokenizer(Arc::new(MockTokenizer));
+                        self.tokenizer_ready.store(false, Ordering::Relaxed);
+                        Err(error)
+                    }
+                }
+            }
             AssetKind::ReazonSpeechModel
             | AssetKind::SherpaOnnxRuntime
             | AssetKind::SileroVadModel
@@ -924,6 +1022,36 @@ const IPADIC_FILES: [&str; 9] = [
     "metadata.json",
 ];
 const IPADIC_ACTIVE: &str = "lindera-ipadic.active";
+const SUDACHI_DIR: &str = "sudachidict-core-20261015";
+const SUDACHI_MEMBER: &str = "sudachi-dictionary-20261015/system_core.dic";
+const SUDACHI_SYSTEM_DIC_BYTES: u64 = 202_236_003;
+
+pub(super) fn managed_sudachi_dir(root: &Path) -> Option<PathBuf> {
+    let path = root.join(SUDACHI_DIR);
+    fs::symlink_metadata(path.join("system_core.dic"))
+        .is_ok_and(|meta| meta.is_file() && meta.len() == SUDACHI_SYSTEM_DIC_BYTES)
+        .then_some(path)
+}
+
+pub(super) fn open_selected_tokenizer(
+    managed: &Path,
+    runtime: &Path,
+    selected: JpDictionaryEngine,
+) -> CoreResult<Arc<dyn Tokenizer>> {
+    if selected == JpDictionaryEngine::SudachiCore {
+        if let Some(directory) = managed_sudachi_dir(managed) {
+            match SudachiTokenizer::from_dir(directory, SudachiSplitMode::B) {
+                Ok(tokenizer) => return Ok(Arc::new(tokenizer)),
+                Err(error) => warn_mock("Sudachi tokenizer", &error),
+            }
+        } else {
+            tracing::warn!(
+                "Sudachi Core was selected but is not installed; falling back to IPADIC"
+            );
+        }
+    }
+    open_lindera(managed, runtime).map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+}
 
 pub(super) fn managed_ipadic_dir(root: &Path) -> Option<PathBuf> {
     let name = fs::read_to_string(root.join(IPADIC_ACTIVE)).ok()?;
@@ -1000,6 +1128,65 @@ pub(super) fn install_ipadic_archive(
         .map_err(|error| error.error)?;
     let _ = staging.keep();
     Ok(tokenizer)
+}
+
+pub(super) fn install_sudachi_archive(
+    archive: &Path,
+    root: &Path,
+    cancelled: &AtomicBool,
+) -> CoreResult<SudachiTokenizer> {
+    check_ipadic_cancelled(cancelled)?;
+    fs::create_dir_all(root)?;
+    let target = root.join(SUDACHI_DIR);
+    if managed_sudachi_dir(root).is_some() {
+        return SudachiTokenizer::from_dir(target, SudachiSplitMode::B);
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".sudachi-core-")
+        .tempdir_in(root)?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(ipadic_zip_error)?;
+    let mut found = false;
+    for index in 0..zip.len() {
+        check_ipadic_cancelled(cancelled)?;
+        let mut entry = zip.by_index(index).map_err(ipadic_zip_error)?;
+        if entry.name() != SUDACHI_MEMBER {
+            continue;
+        }
+        if !entry.is_file()
+            || entry.is_symlink()
+            || entry.size() != SUDACHI_SYSTEM_DIC_BYTES
+            || found
+        {
+            return Err(CoreError::Asset("Sudachi archive entry is invalid".into()));
+        }
+        found = true;
+        let output = staging.path().join("system_core.dic");
+        let mut file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .open(&output)?;
+        let copied = io::copy(&mut entry, &mut file)?;
+        file.sync_all()?;
+        if copied != SUDACHI_SYSTEM_DIC_BYTES {
+            return Err(CoreError::Asset(
+                "Sudachi system dictionary size mismatch".into(),
+            ));
+        }
+    }
+    if !found {
+        return Err(CoreError::Asset(
+            "Sudachi archive is missing system_core.dic".into(),
+        ));
+    }
+    let tokenizer = SudachiTokenizer::from_dir(staging.path(), SudachiSplitMode::B)?;
+    tokenizer.tokenize("日本語を勉強します。")?;
+    check_ipadic_cancelled(cancelled)?;
+    if fs::symlink_metadata(&target).is_ok() {
+        remove_resource_path(&target)?;
+    }
+    let staged = staging.keep();
+    fs::rename(staged, &target)?;
+    SudachiTokenizer::from_dir(target, SudachiSplitMode::B)
 }
 
 fn ipadic_members<T>(entries: &[(T, PathBuf)]) -> CoreResult<Vec<(&T, &'static str)>> {

@@ -7,7 +7,7 @@ use nihonco_audio::asr_reazon;
 use nihonco_core::assets::{self, AssetDefinition, DownloadOptions};
 use nihonco_core::dto::{
     AppConfig, AssetKind, AssetManifestItem, AssetPathsDto, DownloadProgressEvent,
-    DroppedImportReport, LogEntry, V1ImportRequest, V1ImportSummary,
+    DroppedImportReport, JpDictionaryEngine, LogEntry, V1ImportRequest, V1ImportSummary,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::async_runtime::spawn_blocking;
@@ -26,6 +26,46 @@ pub async fn list_asset_manifest(app: AppHandle) -> Result<Vec<AssetManifestItem
 
 #[tauri::command]
 #[specta::specta]
+pub async fn save_network_settings(
+    app: AppHandle,
+    http_proxy: Option<String>,
+    github_proxy_prefix: Option<String>,
+    use_builtin_github_mirrors: bool,
+) -> Result<AppConfig, ApiError> {
+    asset_worker(move || {
+        app.state::<AppState>().write_config(|config| {
+            config.network.http_proxy = http_proxy;
+            config.network.github_proxy_prefix = github_proxy_prefix;
+            config.network.use_builtin_github_mirrors = use_builtin_github_mirrors;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_jp_dictionary_engine(
+    app: AppHandle,
+    engine: JpDictionaryEngine,
+) -> Result<AppConfig, ApiError> {
+    asset_worker(move || {
+        let state = app.state::<AppState>();
+        let mut config = state.core.get_config()?;
+        config.pet_ui.jp_dictionary_engine = engine;
+        let config = state.update_config(config, Some("petUi"))?;
+        match state.reload_asset_engine(AssetKind::SudachiDict) {
+            Ok(_) | Err(CoreError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let _ = app.emit_to("pet", window::PET_CONFIG_UPDATED, ());
+        Ok(config)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn download_asset(
     app: AppHandle,
     asset_id: String,
@@ -40,6 +80,7 @@ pub async fn download_asset(
             destination_dir: state.asset_destination(kind),
             http_proxy: network.http_proxy,
             github_proxy_prefix: network.github_proxy_prefix,
+            use_builtin_github_mirrors: network.use_builtin_github_mirrors,
             terms_accepted,
         };
         let download = state.begin_download(asset_id.clone())?;
@@ -58,7 +99,12 @@ pub async fn download_asset(
             }
         };
         if kind == AssetKind::CudaPack {
-            state.install_cuda_pack(&options, &download.cancelled, network.prefer_hf_mirror, progress)?;
+            state.install_cuda_pack(
+                &options,
+                &download.cancelled,
+                network.prefer_hf_mirror,
+                progress,
+            )?;
             return Ok(None);
         }
         if kind == AssetKind::ReazonSpeechModel || asset_id == assets::KWS_JA {
@@ -81,8 +127,10 @@ pub async fn download_asset(
         }
         let archive =
             assets::download_asset(&definition, &options, &download.cancelled, |event| {
-                if matches!(kind, AssetKind::LinderaDict | AssetKind::OpenJtalkDict)
-                    && event.stage == "complete"
+                if matches!(
+                    kind,
+                    AssetKind::LinderaDict | AssetKind::SudachiDict | AssetKind::OpenJtalkDict
+                ) && event.stage == "complete"
                 {
                     progress(&DownloadProgressEvent {
                         stage: "verifying".into(),
@@ -92,9 +140,14 @@ pub async fn download_asset(
                     progress(event);
                 }
             })?;
-        if matches!(kind, AssetKind::LinderaDict | AssetKind::OpenJtalkDict) {
+        if matches!(
+            kind,
+            AssetKind::LinderaDict | AssetKind::SudachiDict | AssetKind::OpenJtalkDict
+        ) {
             if kind == AssetKind::LinderaDict {
                 state.install_ipadic(&archive, &download.cancelled)?;
+            } else if kind == AssetKind::SudachiDict {
+                state.install_sudachi(&archive, &download.cancelled)?;
             } else {
                 state.install_open_jtalk(&archive, &download.cancelled)?;
             }
@@ -177,6 +230,13 @@ fn import_selected_asset(
     let _import = state.begin_asset_import(definition.manifest.id.clone())?;
     if kind == AssetKind::LinderaDict {
         state.install_ipadic(Path::new(source_path), &AtomicBool::new(false))?;
+        return Ok(finish());
+    }
+    if kind == AssetKind::SudachiDict {
+        let archive =
+            assets::import_local_asset(source_path, &definition, state.asset_destination(kind))?;
+        state.install_sudachi(&archive, &AtomicBool::new(false))?;
+        let _ = fs::remove_file(archive);
         return Ok(finish());
     }
     if matches!(kind, AssetKind::ReazonSpeechModel | AssetKind::CudaPack)
