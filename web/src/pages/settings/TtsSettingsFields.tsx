@@ -410,8 +410,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
                 disabled={!character || loading} onClick={() => void onApplyVoice()}>应用当前声线</button>
             </div>
             {packStatus && <p role="status" className="text-slate-700">{packStatus}</p>}
-            <details className="rounded-lg border border-slate-200 p-3">
-              <summary className="cursor-pointer font-medium">查看未下载的官方声线（{notDownloadedCount} 个）</summary>
+            <details className="group rounded-lg border border-slate-200 p-3">
+              <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 font-medium [&::-webkit-details-marker]:hidden">
+                <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+                <span>查看未下载的官方声线（{notDownloadedCount} 个）</span>
+              </summary>
               {packsToDownload.length ? <ul className="mt-2 space-y-2">
                 {packsToDownload.map(({ item, voices }) => (
                   <li key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">

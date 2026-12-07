@@ -535,9 +535,10 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
       </div>
 
       {!connectionError && !!voices?.length && (
-        <details className="rounded-lg border border-slate-200 p-2.5">
-          <summary className="w-fit cursor-pointer font-medium text-slate-800">
-            详细信息（共 {voices.length} 个复刻声线）
+        <details className="group rounded-lg border border-slate-200 p-2.5">
+          <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 font-medium text-slate-800 [&::-webkit-details-marker]:hidden">
+            <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+            <span>详细信息（共 {voices.length} 个复刻声线）</span>
           </summary>
           <ul className="mt-2 grid gap-2" aria-label="复刻声线详细信息">
             {voices.map((voice) => {

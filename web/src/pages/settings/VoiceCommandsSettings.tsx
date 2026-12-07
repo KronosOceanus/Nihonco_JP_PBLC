@@ -153,8 +153,11 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
       {actionGroups.map(({ label, kinds }) => {
         const bindings = draft.bindings.filter(({ action }) => kinds.includes(action.kind));
         if (!bindings.length) return null;
-        return <details key={label} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-          <summary className="cursor-pointer font-medium">{label} · {bindings.length} 项</summary>
+        return <details key={label} className="group rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+          <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 font-medium [&::-webkit-details-marker]:hidden">
+            <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+            <span>{label} · {bindings.length} 项</span>
+          </summary>
           <div className="mt-2 grid gap-2 sm:grid-cols-2">
               {bindings.map(b => <fieldset key={b.id} className="grid min-w-0 gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
                 <legend>{b.label}</legend>

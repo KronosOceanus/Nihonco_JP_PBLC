@@ -150,10 +150,11 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
           尚未导入 Cubism Core，请先导入第一步的 SDK 才能显示 Live2D。
         </p>}
       </div>
-      <details className="rounded-lg border border-slate-200 p-3">
-        <summary className="cursor-pointer font-medium text-slate-800">
-          导入 Live2D 模型与 Cubism Core（点击展开导入说明与工具）
-          <span className="float-right ml-2 rounded bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-700">
+      <details className="group rounded-lg border border-slate-200 p-3">
+        <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-2 font-medium text-slate-800 [&::-webkit-details-marker]:hidden">
+          <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+          <span>导入 Live2D 模型与 Cubism Core（点击展开导入说明与工具）</span>
+          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-700">
             {savedCorePath ? "Cubism Core 已就绪" : "尚未导入 Cubism Core"}
           </span>
         </summary>
@@ -227,8 +228,11 @@ export function AvatarLibrary({ config, busy, onBusy, onConfig, dragging, dropRe
           </div>
         </div>
       )}
-      <details>
-        <summary className="cursor-pointer text-slate-700">高级：手动路径</summary>
+      <details className="group">
+        <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 text-slate-700 [&::-webkit-details-marker]:hidden">
+          <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+          <span>高级：手动路径</span>
+        </summary>
         <form className="mt-2 space-y-3" onSubmit={saveManual}>
           <PathField label="Cubism Core 脚本" value={corePath} disabled={disabled} onChange={setCorePath}
             options={{ filters: [{ name: "Cubism Core", extensions: ["js"] }] }} onError={reportError} />

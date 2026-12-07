@@ -54,9 +54,10 @@ export function LlmSettingsPanel({ draft, setDraft, disabled, models, apiKeyInpu
           onChange={(model) => setDraft({ ...draft, model })} />
         <ReasoningEffortField value={draft.reasoningEffort}
           onChange={(reasoningEffort) => setDraft({ ...draft, reasoningEffort })} />
-        <details className="rounded-lg border border-slate-200 px-3 py-2 sm:col-span-2">
-          <summary className="cursor-pointer text-slate-700">
-            高级参数 · Temperature {draft.temperature || "—"} · 超时 {draft.timeoutSecs || "—"} 秒
+        <details className="group rounded-lg border border-slate-200 px-3 py-2 sm:col-span-2">
+          <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 text-slate-700 [&::-webkit-details-marker]:hidden">
+            <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+            <span>高级参数 · Temperature {draft.temperature || "—"} · 超时 {draft.timeoutSecs || "—"} 秒</span>
           </summary>
           <div className="mt-3 grid grid-cols-2 gap-3">
             <label className="grid gap-1">

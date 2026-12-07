@@ -66,7 +66,9 @@ function CudaSettings({ config, status, packStatus, disabled, onChange }: {
   const backend = status ? status.activeBackend : diagnostic?.activeBackend;
   return <details className="rounded-lg border border-slate-200 p-3" open={open}
     onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary className="cursor-pointer font-medium">可选 NVIDIA CUDA 12.8 加速</summary>
+    <summary className="inline-flex w-fit justify-self-start list-none cursor-pointer items-center gap-1.5 font-medium [&::-webkit-details-marker]:hidden">
+      <span aria-hidden="true">▸</span> 可选 NVIDIA CUDA 12.8 加速
+    </summary>
     <div className="mt-2 grid gap-2">
       <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={config.preferCuda} disabled={disabled}
@@ -97,7 +99,9 @@ function CudaSettings({ config, status, packStatus, disabled, onChange }: {
           <p>加速包{diagnostic.packInstalled ? "已就绪" : "未就绪"} · NVRTC {diagnostic.nvrtcReady ? "已就绪" : "未就绪"}</p>
           <p>{diagnostic.engineMessage}</p>
           {diagnostic.missingFiles.length > 0 && <details>
-            <summary className="cursor-pointer">查看缺少的运行库</summary>
+            <summary className="inline-flex w-fit justify-self-start list-none cursor-pointer items-center gap-1 [&::-webkit-details-marker]:hidden">
+              <span aria-hidden="true">▸</span> 查看缺少的运行库
+            </summary>
             <p>{diagnostic.missingFiles.join("、")}</p>
           </details>}
         </>}
@@ -295,25 +299,25 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
         className="max-h-48 min-w-0 cursor-text select-text overflow-auto whitespace-pre-wrap break-all text-xs">{logs}</pre>
     </div>}
     <div className="grid gap-2">
-      <label className="grid gap-1">
-        <span className="inline-flex items-center gap-2">
+      <div className="grid gap-1">
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
           <input type="checkbox" checked={config.useGpu} disabled={!!operation}
             onChange={(event) => onChange({ aivis: { ...config, useGpu: event.target.checked } })} />
-          启用 GPU 加速（DirectML）
-        </span>
-        <span className="text-slate-600">勾选后将自动为引擎请求独显高性能模式；若无独立显卡或发声异常卡顿，请取消勾选改用 CPU。</span>
-      </label>
-      <label className="grid gap-1">
-        <span className="inline-flex items-center gap-2">
+          <span>启用 GPU 加速（DirectML）</span>
+        </label>
+        <p className="pl-5 text-slate-600">勾选后将自动为引擎请求独显高性能模式；若无独立显卡或发声异常卡顿，请取消勾选改用 CPU。</p>
+      </div>
+      <div className="grid gap-1">
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
           <input type="checkbox" checked={config.autoStart} disabled={!!operation || !validPort}
             onChange={(event) => onChange({
               aivis: { ...config, autoStart: event.target.checked },
               ...(event.target.checked ? { externalUrl: managedUrl } : {}),
             })} />
-          使用此外部地址时随桌宠自动启动引擎
-        </span>
-        <span className="text-slate-600">开启后打开桌宠会自动启动引擎，关闭桌宠或切回其他配音时自动停止。</span>
-      </label>
+          <span>使用此外部地址时随桌宠自动启动引擎</span>
+        </label>
+        <p className="pl-5 text-slate-600">开启后打开桌宠会自动启动引擎，关闭桌宠或切回其他配音时自动停止。</p>
+      </div>
     </div>
     <div className="flex flex-wrap items-center gap-2 text-slate-600">
       <span className="break-all">{config.engineDir || "请在资源中心下载便携版或选择已解压的引擎目录。"}</span>
@@ -333,7 +337,9 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
       {modelStatus && <p role="status">{modelStatus}</p>}
     </div>
     <details className="text-sm" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer text-slate-700">高级设置（自定义端口，默认 10101）</summary>
+      <summary className="inline-flex w-fit justify-self-start list-none cursor-pointer items-center gap-1.5 text-slate-700 [&::-webkit-details-marker]:hidden">
+        <span aria-hidden="true">▸</span> 高级设置（自定义端口，默认 10101）
+      </summary>
       <label className="mt-2 inline-flex w-fit justify-self-start items-center gap-2">端口
         <input className={`${fieldStyle} w-24`} type="number" min={1} max={65535} step={1} required disabled={!!operation}
           value={port || ""} onChange={(event) => {
@@ -455,9 +461,9 @@ export function AivisSpeechResources({ directory, onDirectory, onDeleted }: {
     {directory && <p className="break-all text-slate-700">{directory}
       {installation?.directory === directory && ` · ${installation.text}`}</p>}
     <div className="flex flex-wrap gap-2">
-      <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("official")}>官方下载</button>
+      <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("official")}>官方下载（约 220 MB）</button>
       <button type="button" className={buttonStyle} disabled={!!action}
-        onClick={() => void select("compatible")}>兼容下载</button>
+        onClick={() => void select("compatible")}>兼容下载（国内镜像 · 220 MB）</button>
       <button type="button" className={buttonStyle} disabled={!!action} onClick={() => void select("pick")}>选择本地引擎目录</button>
       {downloading && <button type="button" className={buttonStyle} disabled={cancelling}
         onClick={() => void cancel()}>{cancelling ? "正在取消…" : "取消下载"}</button>}

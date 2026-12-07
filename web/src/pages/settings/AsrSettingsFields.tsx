@@ -202,23 +202,26 @@ export function MicKeepAliveFields({ mode, setMode, releaseSeconds, setReleaseSe
   statusError: string;
   disabled: boolean;
 }) {
-  return <details className="rounded-xl border border-slate-200 bg-white p-4">
-    <summary className="cursor-pointer truncate font-medium">
-      麦克风保活 · {micModes[status?.effectiveMode ?? mode].name} · 当前设备 {status ? status.deviceName ?? "未连接" : "读取中…"}
+  return <details className="group rounded-xl border border-slate-200 bg-white p-4">
+    <summary className="inline-flex w-fit max-w-full justify-self-start cursor-pointer list-none items-center gap-1.5 font-medium [&::-webkit-details-marker]:hidden">
+      <span className="shrink-0 text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+      <span className="truncate">
+        麦克风保活 · {micModes[status?.effectiveMode ?? mode].name} · 当前设备 {status ? status.deviceName ?? "未连接" : "读取中…"}
+      </span>
     </summary>
     <p className="my-2 text-slate-600">Windows 麦克风通道（WASAPI）负责采集声音。保活可以缩短下一次录音的等待时间。</p>
     <fieldset className="space-y-2" disabled={disabled}>
       {(Object.keys(micModes) as MicKeepAliveMode[]).map((key) => {
         const item = micModes[key];
         return (
-          <label key={key} className="flex items-start gap-2 rounded border border-slate-200 p-2">
-            <input className="mt-1" name="mic-mode" type="radio" checked={mode === key} onChange={() => setMode(key)} />
-            <span className="grid gap-1">
-              <span className="font-medium">{item.name}</span>
-              <span>利 · {item.benefit}</span>
-              <span>弊 · {item.drawback}</span>
-            </span>
-          </label>
+          <div key={key} className="grid gap-1 rounded border border-slate-200 p-2">
+            <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2 font-medium">
+              <input name="mic-mode" type="radio" checked={mode === key} onChange={() => setMode(key)} />
+              <span>{item.name}</span>
+            </label>
+            <span className="pl-5 text-slate-700">利 · {item.benefit}</span>
+            <span className="pl-5 text-slate-600">弊 · {item.drawback}</span>
+          </div>
         );
       })}
       {mode === "timed" && (

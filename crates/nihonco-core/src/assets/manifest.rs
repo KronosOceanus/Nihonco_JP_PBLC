@@ -435,7 +435,7 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
             manifest: AssetManifestItem {
                 id: "sudachidict-core".into(),
                 kind: AssetKind::SudachiDict,
-                name: "SudachiDict Core 外置词典（推荐）".into(),
+                name: "SudachiDict Core 外置词典".into(),
                 version: "20261015".into(),
                 size_bytes: 76_937_904,
                 sha256: "5cf5cb7f1ea943a988e2fb5d285a9a8b3538861faefa7a2604c2cd18c387f503".into(),

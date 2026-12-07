@@ -21,7 +21,6 @@ import { AsrSettingsFields, MicKeepAliveFields, type ReazonVariant, type Whisper
 import { DataTools, RecentLogs } from "./DataTools";
 import { LlmSettingsPanel, type LlmDraft } from "./LlmSettingsPanel";
 import { MemorySettings } from "./MemorySettings";
-import { NetworkSettingsCard } from "./NetworkSettingsCard";
 import { buildOnboardingVoicePatch, shouldAutoOpenOnboarding, type OnboardingAsrChoice } from "./onboardingModel";
 import { OnboardingWizard } from "./OnboardingWizard";
 import { fieldStyle, primaryButton } from "./PathPicker";
@@ -101,7 +100,6 @@ export function SettingsPage() {
   const [ttsDraft, setTtsDraft] = useState<TtsConfig_Serialize>();
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
-  const [networkStatus, setNetworkStatus] = useState("");
   const [llmDraft, setLlmDraft] = useState<LlmDraft>({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "", reasoningEffort: "auto" });
   const [showApiKey, setShowApiKey] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ text: string; failed?: boolean }>({ text: "" });
@@ -160,6 +158,7 @@ export function SettingsPage() {
 
   // Every page stays mounted (only `hidden`), so cross-page jumps can resolve targets before switching.
   const navigate = useCallback<SettingsNavigate>((targetId, options) => {
+    window.dispatchEvent(new CustomEvent("nihonco-reveal-resource", { detail: targetId }));
     const element = document.getElementById(targetId);
     if (!element) return;
     const owner = element.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage as SettingsPageId | undefined;
@@ -284,6 +283,8 @@ export function SettingsPage() {
     };
   }, [refreshHealth, refreshMicStatus, navigate]);
 
+  const importDroppedRef = useRef<(paths: string[], installBundledCore: boolean) => Promise<void>>(async () => undefined);
+
   useEffect(() => {
     let active = true;
     let importing = false;
@@ -300,6 +301,7 @@ export function SettingsPage() {
     }
 
     async function importDropped(paths: string[], installBundledCore: boolean) {
+      if (importing) return;
       importing = true;
       setDropBusy(true);
       setDropError("");
@@ -319,6 +321,7 @@ export function SettingsPage() {
         if (active) setDropBusy(false);
       }
     }
+    importDroppedRef.current = importDropped;
 
     async function listenForDrops() {
       let draggingResources = false;
@@ -543,19 +546,6 @@ export function SettingsPage() {
   const patchTts = useCallback((patch: Partial<TtsConfig_Serialize>) => {
     setTtsDraft((previous) => previous && { ...previous, ...patch });
   }, []);
-
-  async function saveNetwork(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!config || saving) return;
-    await saveConfig({
-      ...config,
-      network: {
-        ...config.network,
-        httpProxy: httpProxy.trim() || null,
-        githubProxyPrefix: githubProxyPrefix.trim() || null,
-      },
-    }, "network", setNetworkStatus);
-  }
 
   async function saveLlm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -821,14 +811,24 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="resources" page={page}>
-              <NetworkSettingsCard httpProxy={httpProxy} setHttpProxy={setHttpProxy}
-                githubProxyPrefix={githubProxyPrefix} setGithubProxyPrefix={setGithubProxyPrefix}
-                saved={config?.network} disabled={!config || saving} status={networkStatus}
-                onSubmit={(event) => void saveNetwork(event)} />
-              <ResourceCenter resources={resources} dragging={dropDragging} dropBusy={dropBusy} dropReport={dropReport}
+              <ResourceCenter
+                config={config}
+                resources={resources}
+                dragging={dropDragging}
+                dropBusy={dropBusy}
+                dropReport={dropReport}
+                httpProxy={httpProxy}
+                setHttpProxy={setHttpProxy}
+                githubProxyPrefix={githubProxyPrefix}
+                setGithubProxyPrefix={setGithubProxyPrefix}
                 onAssetDeleted={applyResourceConfig}
+                onNetworkSaved={(updated) => setConfig(updated)}
+                onImportPaths={(paths, installBundledCore) => importDroppedRef.current(paths, installBundledCore)}
+                onClearDropReport={() => setDropReport(null)}
+                onOpenOnboarding={openOnboarding}
                 aivis={config && <AivisSpeechResources directory={config.tts.aivis.engineDir}
-                  onDirectory={saveAivisDirectory} onDeleted={applyResourceConfig} />} />
+                  onDirectory={saveAivisDirectory} onDeleted={applyResourceConfig} />}
+              />
             </SettingsSection>
 
             <SettingsSection id="learning" page={page}>

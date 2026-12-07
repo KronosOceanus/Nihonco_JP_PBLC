@@ -50,7 +50,8 @@ export function NetworkSettingsCard({ httpProxy, setHttpProxy, githubProxyPrefix
   }
 
   return <details id="network" className="group scroll-mt-6 rounded-xl border border-slate-200 bg-white text-sm">
-    <summary className="flex cursor-pointer flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-4 py-3">
+    <summary className="inline-flex w-fit max-w-full justify-self-start cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-3 [&::-webkit-details-marker]:hidden">
+      <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
       <span className="font-semibold">下载网络设置</span>
       <span className="min-w-0 truncate text-slate-600">{saved ? summary : "读取中…"}</span>
     </summary>
