@@ -701,6 +701,69 @@ impl Default for PetMenuConfig {
     }
 }
 
+fn default_fifty_f32() -> f32 {
+    50.0
+}
+
+fn default_scrim_opacity() -> f32 {
+    0.45
+}
+
+fn default_frosted_glass_blur_px() -> u32 {
+    8
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct CardBackgroundSlot {
+    /// Filename of a managed image in the app's bubble-backgrounds directory.
+    #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default = "default_fifty_f32")]
+    pub focus_x: f32,
+    #[serde(default = "default_fifty_f32")]
+    pub focus_y: f32,
+    #[serde(default = "default_scrim_opacity")]
+    pub scrim_opacity: f32,
+}
+
+impl Default for CardBackgroundSlot {
+    fn default() -> Self {
+        Self {
+            image_id: None,
+            focus_x: default_fifty_f32(),
+            focus_y: default_fifty_f32(),
+            scrim_opacity: default_scrim_opacity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedBubbleBackground {
+    pub id: String,
+    pub path: String,
+    pub size_bytes: u32,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct BubbleConfigPatch {
+    pub share_background_image: Option<bool>,
+    pub shared_background: Option<CardBackgroundSlot>,
+    pub chat_background: Option<CardBackgroundSlot>,
+    pub vocab_background: Option<CardBackgroundSlot>,
+    pub pattern_background: Option<CardBackgroundSlot>,
+    pub frosted_glass_enabled: Option<bool>,
+    pub frosted_glass_blur_px: Option<u32>,
+    pub system_acrylic_enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -753,6 +816,33 @@ pub struct BubbleConfig {
     /// Optional custom Chinese translation hex color (`#RRGGBB`).
     #[serde(default)]
     pub custom_zh_color: Option<String>,
+    #[serde(default = "default_true")]
+    pub share_background_image: bool,
+    #[serde(default)]
+    pub shared_background: CardBackgroundSlot,
+    #[serde(default)]
+    pub chat_background: CardBackgroundSlot,
+    #[serde(default)]
+    pub vocab_background: CardBackgroundSlot,
+    #[serde(default)]
+    pub pattern_background: CardBackgroundSlot,
+    #[serde(default = "default_true")]
+    pub frosted_glass_enabled: bool,
+    #[serde(default = "default_frosted_glass_blur_px")]
+    pub frosted_glass_blur_px: u32,
+    #[serde(default)]
+    pub system_acrylic_enabled: bool,
+}
+
+impl BubbleConfig {
+    pub fn background_slots_mut(&mut self) -> [&mut CardBackgroundSlot; 4] {
+        [
+            &mut self.shared_background,
+            &mut self.chat_background,
+            &mut self.vocab_background,
+            &mut self.pattern_background,
+        ]
+    }
 }
 
 impl Default for BubbleConfig {
@@ -774,6 +864,14 @@ impl Default for BubbleConfig {
             custom_jp_color: None,
             custom_example_color: None,
             custom_zh_color: None,
+            share_background_image: true,
+            shared_background: CardBackgroundSlot::default(),
+            chat_background: CardBackgroundSlot::default(),
+            vocab_background: CardBackgroundSlot::default(),
+            pattern_background: CardBackgroundSlot::default(),
+            frosted_glass_enabled: true,
+            frosted_glass_blur_px: default_frosted_glass_blur_px(),
+            system_acrylic_enabled: false,
         }
     }
 }

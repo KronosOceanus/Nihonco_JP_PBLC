@@ -1,13 +1,14 @@
 import { listen } from "@tauri-apps/api/event";
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type PointerEvent,
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent,
   type ReactNode,
 } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import { commands, type AivisStatus_Serialize, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { resolveBubbleThemeVars, resolveBubbleToneVars } from "../../theme/bubbleTheme";
+import { resolveBubbleThemeVars, resolveBubbleToneVars, resolveCardBackdrop, useBubbleBackgroundLibrary } from "../../theme/bubbleTheme";
+import { BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbleProtocol";
 import { CHAT_CLEARED_EVENT, ChatGeneration } from "./chatGeneration";
 import { DailyStudyCard } from "./DailyStudy";
 import { clamp, computeBalancedMenuRows } from "./dialogLayout";
@@ -381,6 +382,25 @@ export function PetPage() {
   const scene = scenes.find(({ id }) => id === activeScene);
   const canSubmit = canStartTurn && !!input.trim();
   const grammarActive = mode === "explain" || config?.companionMode === "studyOnly";
+  const { assets: backgroundAssets } = useBubbleBackgroundLibrary();
+  const [studyPreview, setStudyPreview] = useState<Extract<BubblePreviewPayload, { active: true }> | null>(null);
+  useEffect(() => {
+    let mounted = true;
+    let sentAt = -Infinity;
+    const subscription = listen<BubblePreviewPayload>(BUBBLE_PREVIEW_EVENT, ({ payload }) => {
+      if (!mounted || payload.sentAt < sentAt) return;
+      sentAt = payload.sentAt;
+      setStudyPreview(payload.active ? payload : null);
+    });
+    void subscription.catch(() => undefined);
+    return () => {
+      mounted = false;
+      void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
+  const studyBackdrop = studyMode
+    ? studyPreview?.backdrops[studyMode] ?? resolveCardBackdrop(config?.petUi.bubble ?? {}, studyMode, backgroundAssets)
+    : undefined;
   const studyThemeStyle = useMemo(
     () => ({
       ...resolveBubbleThemeVars(config?.petUi.bubble ?? {}),
@@ -610,6 +630,7 @@ export function PetPage() {
                 speaking={stage === "playing" || audioPlaying || touchTtsBusy}
                 furigana={furigana}
                 themeStyle={studyThemeStyle}
+                backdrop={studyBackdrop}
                 studyVoiceState={session.current?.turn?.studyResolve && stage !== "playing" ? stage : "idle"}
                 onStartStudyVoice={captureStudyVoice}
                 onStopStudyVoice={() => void finishRecording()}

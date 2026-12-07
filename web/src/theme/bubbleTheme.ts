@@ -1,4 +1,10 @@
-import type { BubbleConfig_Serialize, BubbleTextContrast, BubbleThemePreset } from "../bindings";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  commands, type BubbleConfig_Serialize, type BubbleTextContrast, type BubbleThemePreset,
+  type CardBackgroundSlot_Serialize, type ManagedBubbleBackground,
+} from "../bindings";
 
 export type BubbleTheme = Pick<BubbleConfig_Serialize,
   "themePreset" | "textContrast" | "customBgColor" | "customJpColor" | "customExampleColor" | "customZhColor">;
@@ -133,4 +139,79 @@ export function resolveBubbleToneVars(bubble: Partial<BubbleTheme>): Record<stri
   };
   for (const [key, value] of Object.entries(semanticTones[tone])) vars[`--tone-${key}`] = value;
   return vars;
+}
+
+export type BackgroundMode = "chat" | "vocab" | "pattern";
+export const backgroundSlots = { chat: "chatBackground", vocab: "vocabBackground", pattern: "patternBackground" } as const;
+export type BackgroundSlotKey = (typeof backgroundSlots)[BackgroundMode] | "sharedBackground";
+export type BackgroundSettings = Pick<BubbleConfig_Serialize,
+  BackgroundSlotKey | "shareBackgroundImage" | "frostedGlassEnabled" | "frostedGlassBlurPx" | "systemAcrylicEnabled">;
+export type CardBackdrop = {
+  url: string | null;
+  focusX: number;
+  focusY: number;
+  scrimOpacity: number;
+  glassEnabled: boolean;
+  blurPx: number;
+};
+export const emptyBackgroundSlot = {
+  imageId: null, focusX: 50, focusY: 50, scrimOpacity: 0.45,
+} satisfies CardBackgroundSlot_Serialize;
+
+export function resolveCardBackdrop(
+  bubble: Partial<BackgroundSettings>, mode: BackgroundMode, assets: readonly ManagedBubbleBackground[],
+): CardBackdrop {
+  const key = (bubble.shareBackgroundImage ?? true) ? "sharedBackground" : backgroundSlots[mode];
+  const slot = bubble[key] ?? emptyBackgroundSlot;
+  const asset = assets.find(({ id }) => id === slot.imageId);
+  const glassEnabled = bubble.frostedGlassEnabled ?? true;
+  return {
+    url: asset ? convertFileSrc(asset.path) : null,
+    focusX: slot.focusX ?? emptyBackgroundSlot.focusX,
+    focusY: slot.focusY ?? emptyBackgroundSlot.focusY,
+    scrimOpacity: slot.scrimOpacity ?? emptyBackgroundSlot.scrimOpacity,
+    glassEnabled,
+    blurPx: glassEnabled ? bubble.frostedGlassBlurPx ?? 8 : 0,
+  };
+}
+
+export function cardBackdropVars(backdrop: CardBackdrop): CSSProperties {
+  return {
+    "--bubble-bg-position": `${backdrop.focusX}% ${backdrop.focusY}%`,
+    "--bubble-bg-scrim": `${backdrop.scrimOpacity * 100}%`,
+    "--bubble-bg-blur": `${backdrop.blurPx}px`,
+    "--bubble-bg-scale": backdrop.blurPx > 0 ? 1.06 : 1,
+    "--study-glass-blur": `${backdrop.blurPx}px`,
+  } as CSSProperties;
+}
+
+export function useBubbleBackgroundLibrary() {
+  const [assets, setAssets] = useState<ManagedBubbleBackground[]>([]);
+  const [failure, setFailure] = useState<unknown>(null);
+  const revision = useRef(0);
+  const refresh = useCallback(async () => {
+    const request = ++revision.current;
+    try {
+      const items = await commands.listBubbleBackgrounds();
+      if (request === revision.current) {
+        setAssets(items);
+        setFailure(null);
+      }
+    } catch (error) {
+      if (request === revision.current) setFailure(error);
+    }
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const subscription = listen("bubble-background-library-updated", () => {
+      if (active) void refresh();
+    });
+    void subscription.then(() => { if (active) void refresh(); }, () => { if (active) void refresh(); });
+    return () => {
+      active = false;
+      revision.current++;
+      void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, [refresh]);
+  return { assets, failure, refresh };
 }

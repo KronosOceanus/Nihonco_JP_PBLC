@@ -352,6 +352,14 @@ pub fn normalize(cfg: &mut AppConfig) {
     normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_jp_color);
     normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_example_color);
     normalize_optional_hex_color(&mut cfg.pet_ui.bubble.custom_zh_color);
+    let bubble = &mut cfg.pet_ui.bubble;
+    bubble.frosted_glass_blur_px = bubble.frosted_glass_blur_px.min(20);
+    let defaults = crate::dto::CardBackgroundSlot::default();
+    for slot in bubble.background_slots_mut() {
+        slot.focus_x = clamp_background_value(slot.focus_x, 100.0, defaults.focus_x);
+        slot.focus_y = clamp_background_value(slot.focus_y, 100.0, defaults.focus_y);
+        slot.scrim_opacity = clamp_background_value(slot.scrim_opacity, 0.92, defaults.scrim_opacity);
+    }
 
     trim_in_place(&mut cfg.shortcuts.push_to_talk);
     trim_in_place(&mut cfg.shortcuts.toggle_pet);
@@ -728,6 +736,14 @@ fn trim_in_place(value: &mut String) {
     }
 }
 
+fn clamp_background_value(value: f32, max: f32, default: f32) -> f32 {
+    if value.is_nan() {
+        default
+    } else {
+        value.clamp(0.0, max)
+    }
+}
+
 fn normalize_optional_string(value: &mut Option<String>) {
     if let Some(inner) = value {
         trim_in_place(inner);
@@ -985,6 +1001,52 @@ mod tests {
         let cfg = default_config();
         assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
         validate(&cfg).expect("default config must validate");
+    }
+
+    #[test]
+    fn legacy_bubbles_get_background_and_glass_defaults() {
+        use crate::dto::{BubbleConfig, CardBackgroundSlot};
+
+        let mut bubble: BubbleConfig = serde_json::from_str(r#"{"fontSizePx":17}"#).unwrap();
+        assert_eq!(bubble.font_size_px, 17);
+        assert!(bubble.share_background_image);
+        assert!(bubble.frosted_glass_enabled);
+        assert_eq!(bubble.frosted_glass_blur_px, 8);
+        assert!(!bubble.system_acrylic_enabled);
+        for slot in bubble.background_slots_mut() {
+            assert_eq!(*slot, CardBackgroundSlot::default());
+            assert_eq!(
+                (slot.focus_x, slot.focus_y, slot.scrim_opacity),
+                (50.0, 50.0, 0.45)
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_background_ranges_for_every_slot() {
+        let mut cfg = default_config();
+        cfg.pet_ui.bubble.frosted_glass_blur_px = 26;
+        for slot in cfg.pet_ui.bubble.background_slots_mut() {
+            (slot.focus_x, slot.focus_y, slot.scrim_opacity) = (-15.0, 115.0, 1.4);
+        }
+        normalize(&mut cfg);
+        assert_eq!(cfg.pet_ui.bubble.frosted_glass_blur_px, 20);
+        for slot in cfg.pet_ui.bubble.background_slots_mut() {
+            assert_eq!(
+                (slot.focus_x, slot.focus_y, slot.scrim_opacity),
+                (0.0, 100.0, 0.92)
+            );
+            (slot.focus_x, slot.focus_y, slot.scrim_opacity) = (f32::NAN, 60.0, -0.5);
+        }
+        cfg.pet_ui.bubble.frosted_glass_blur_px = 0;
+        normalize(&mut cfg);
+        assert_eq!(cfg.pet_ui.bubble.frosted_glass_blur_px, 0);
+        for slot in cfg.pet_ui.bubble.background_slots_mut() {
+            assert_eq!(
+                (slot.focus_x, slot.focus_y, slot.scrim_opacity),
+                (50.0, 60.0, 0.0)
+            );
+        }
     }
 
     #[test]

@@ -112,6 +112,10 @@ export const commands = {
 	deleteWordbookEntry: (word: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_wordbook_entry", { word }, options),
 	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry_Serialize[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
+	listBubbleBackgrounds: (options?: InvokeOptions) => __TAURI_INVOKE<ManagedBubbleBackground[]>("list_bubble_backgrounds", undefined, options),
+	saveBubbleBackground: (bytesBase64: string, ext: string, options?: InvokeOptions) => __TAURI_INVOKE<ManagedBubbleBackground>("save_bubble_background", { bytesBase64, ext }, options),
+	patchBubbleBackgrounds: (patch: BubbleConfigPatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("patch_bubble_backgrounds", { patch }, options),
+	deleteBubbleBackground: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_bubble_background", { id }, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
 	setJpDictionaryEngine: (engine: JpDictionaryEngine, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("set_jp_dictionary_engine", { engine }, options),
 	saveNetworkSettings: (httpProxy: string | null, githubProxyPrefix: string | null, useBuiltinGithubMirrors: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("save_network_settings", { httpProxy, githubProxyPrefix, useBuiltinGithubMirrors }, options),
@@ -478,6 +482,30 @@ export type Backend = "cuda" | "directml" | "cpu";
 
 export type BubbleConfig = BubbleConfig_Serialize | BubbleConfig_Deserialize;
 
+export type BubbleConfigPatch = BubbleConfigPatch_Serialize | BubbleConfigPatch_Deserialize;
+
+export type BubbleConfigPatch_Deserialize = {
+	shareBackgroundImage?: boolean | null,
+	sharedBackground?: CardBackgroundSlot_Deserialize | null,
+	chatBackground?: CardBackgroundSlot_Deserialize | null,
+	vocabBackground?: CardBackgroundSlot_Deserialize | null,
+	patternBackground?: CardBackgroundSlot_Deserialize | null,
+	frostedGlassEnabled?: boolean | null,
+	frostedGlassBlurPx?: number | null,
+	systemAcrylicEnabled?: boolean | null,
+};
+
+export type BubbleConfigPatch_Serialize = {
+	shareBackgroundImage: boolean | null,
+	sharedBackground: CardBackgroundSlot_Serialize | null,
+	chatBackground: CardBackgroundSlot_Serialize | null,
+	vocabBackground: CardBackgroundSlot_Serialize | null,
+	patternBackground: CardBackgroundSlot_Serialize | null,
+	frostedGlassEnabled: boolean | null,
+	frostedGlassBlurPx: number | null,
+	systemAcrylicEnabled: boolean | null,
+};
+
 export type BubbleConfig_Deserialize = {
 	/**  Vertical offset in logical pixels relative to the default head-anchored position. */
 	offsetY?: number | null,
@@ -511,6 +539,14 @@ export type BubbleConfig_Deserialize = {
 	customExampleColor?: string | null,
 	/**  Optional custom Chinese translation hex color (`#RRGGBB`). */
 	customZhColor?: string | null,
+	shareBackgroundImage?: boolean,
+	sharedBackground?: CardBackgroundSlot_Deserialize,
+	chatBackground?: CardBackgroundSlot_Deserialize,
+	vocabBackground?: CardBackgroundSlot_Deserialize,
+	patternBackground?: CardBackgroundSlot_Deserialize,
+	frostedGlassEnabled?: boolean,
+	frostedGlassBlurPx?: number,
+	systemAcrylicEnabled?: boolean,
 };
 
 export type BubbleConfig_Serialize = {
@@ -546,6 +582,14 @@ export type BubbleConfig_Serialize = {
 	customExampleColor: string | null,
 	/**  Optional custom Chinese translation hex color (`#RRGGBB`). */
 	customZhColor: string | null,
+	shareBackgroundImage: boolean,
+	sharedBackground: CardBackgroundSlot_Serialize,
+	chatBackground: CardBackgroundSlot_Serialize,
+	vocabBackground: CardBackgroundSlot_Serialize,
+	patternBackground: CardBackgroundSlot_Serialize,
+	frostedGlassEnabled: boolean,
+	frostedGlassBlurPx: number,
+	systemAcrylicEnabled: boolean,
 };
 
 export type BubbleFontSizeMode = "auto" | "manual";
@@ -580,6 +624,24 @@ export type CacheClearSummaryDto = {
 	enrichEntries: number | null,
 	partialFiles: number | null,
 	freedBytes: number | null,
+};
+
+export type CardBackgroundSlot = CardBackgroundSlot_Serialize | CardBackgroundSlot_Deserialize;
+
+export type CardBackgroundSlot_Deserialize = {
+	/**  Filename of a managed image in the app's bubble-backgrounds directory. */
+	imageId?: string | null,
+	focusX?: number | null,
+	focusY?: number | null,
+	scrimOpacity?: number | null,
+};
+
+export type CardBackgroundSlot_Serialize = {
+	/**  Filename of a managed image in the app's bubble-backgrounds directory. */
+	imageId: string | null,
+	focusX: number | null,
+	focusY: number | null,
+	scrimOpacity: number | null,
 };
 
 /**  Compressed context for the current continuous conversation. */
@@ -919,6 +981,13 @@ export type LookupResult_Serialize = {
 	glossZh: string[],
 	examples: LookupExample_Serialize[],
 	inWordbook: boolean,
+};
+
+export type ManagedBubbleBackground = {
+	id: string,
+	path: string,
+	sizeBytes: number,
+	createdAtMs: number | null,
 };
 
 /**  A character's editable World Info card. MemoryEpisode is also used by the V1 importer. */

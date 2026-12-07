@@ -1,5 +1,5 @@
 import type { BubbleFontSizeMode, CorrectionCard, RubySpan, ScreenVocabPick } from "../../bindings";
-import type { BubbleTheme } from "../../theme/bubbleTheme";
+import type { BackgroundMode, BubbleTheme, CardBackdrop } from "../../theme/bubbleTheme";
 
 export const BUBBLE_CONTENT_EVENT = "bubble-content";
 export const BUBBLE_PREVIEW_EVENT = "bubble-preview";
@@ -40,4 +40,5 @@ export type BubblePreviewPayload = { sentAt: number } & (
       fontSizePx: number;
       fontSizeMode: BubbleFontSizeMode;
       allowTextSelect: boolean;
+      backdrops: Record<BackgroundMode, CardBackdrop>;
     } & Partial<BubbleTheme>));

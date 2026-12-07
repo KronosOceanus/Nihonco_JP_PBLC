@@ -1,9 +1,12 @@
 import { emitTo, listen, TauriEvent } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type BubbleTextContrast, type BubbleThemePreset, type CompanionMode, type JpReadingAssistMode, type PetMenuConfig_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type BubbleConfig_Serialize, type BubbleTextContrast, type BubbleThemePreset,
+  type CardBackgroundSlot_Serialize, type CompanionMode, type JpReadingAssistMode, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { resolveBubbleThemeVars, type BubbleTheme } from "../../theme/bubbleTheme";
+import { resolveBubbleThemeVars, resolveCardBackdrop, useBubbleBackgroundLibrary,
+  type BackgroundSettings, type BackgroundSlotKey, type BubbleTheme } from "../../theme/bubbleTheme";
 import { BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbleProtocol";
+import { BubbleBackgroundEditor } from "./BubbleBackgroundEditor";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
 const menuLabels = {
@@ -36,9 +39,21 @@ const colorFields = [
 ] as const;
 const defaultColors = { customBgColor: null, customJpColor: null, customExampleColor: null, customZhColor: null };
 
-type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">;
+type BubbleAppearance = BubbleTheme & Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect">
+  & Omit<BackgroundSettings, BackgroundSlotKey>
+  & Record<BackgroundSlotKey, Pick<CardBackgroundSlot_Serialize, "scrimOpacity">>;
 type BubblePreview = { active: false } | (Omit<Extract<BubblePreviewPayload, { active: true }>, "sentAt"> & BubbleTheme);
 type TimingEdits = Partial<Record<"autoHideSecs" | "touchAutoHideSecs" | "touchCooldownSecs", string>>;
+
+function applyAppearanceEdits(saved: BubbleConfig_Serialize, edits: Partial<BubbleAppearance>): BubbleConfig_Serialize {
+  return {
+    ...saved, ...edits,
+    sharedBackground: { ...saved.sharedBackground, ...edits.sharedBackground },
+    chatBackground: { ...saved.chatBackground, ...edits.chatBackground },
+    vocabBackground: { ...saved.vocabBackground, ...edits.vocabBackground },
+    patternBackground: { ...saved.patternBackground, ...edits.patternBackground },
+  };
+}
 
 export function PetUiSettings({ config, active, busy, hideRevision, save, onConfig }: {
   config: AppConfig_Serialize;
@@ -61,7 +76,8 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
   const previewActive = useRef(false);
   const pendingPreview = useRef(Promise.resolve());
   const menu = { ...config.petUi.menu, ...menuEdits };
-  const bubble = { ...config.petUi.bubble, ...bubbleEdits };
+  const bubble = applyAppearanceEdits(config.petUi.bubble, bubbleEdits);
+  const backgroundLibrary = useBubbleBackgroundLibrary();
   const themeVars = resolveBubbleThemeVars(bubble);
   const disabled = busy || savingAppearance;
 
@@ -120,7 +136,7 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
   function previewAppearance(patch: Partial<BubbleAppearance>) {
     const edits = { ...bubbleEditsRef.current, ...patch };
     updateBubbleEdits(edits);
-    const next = { ...config.petUi.bubble, ...edits };
+    const next = applyAppearanceEdits(config.petUi.bubble, edits);
     sendPreview({
       active: true,
       opacity: next.opacity ?? 1,
@@ -133,7 +149,38 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
       customJpColor: next.customJpColor ?? null,
       customExampleColor: next.customExampleColor ?? null,
       customZhColor: next.customZhColor ?? null,
+      backdrops: {
+        chat: resolveCardBackdrop(next, "chat", backgroundLibrary.assets),
+        vocab: resolveCardBackdrop(next, "vocab", backgroundLibrary.assets),
+        pattern: resolveCardBackdrop(next, "pattern", backgroundLibrary.assets),
+      },
     });
+  }
+
+  async function bindBackground(key: BackgroundSlotKey, slot: CardBackgroundSlot_Serialize, blurPx?: number) {
+    const edits = bubbleEditsRef.current;
+    setSavingAppearance(true);
+    try {
+      const saved = await commands.patchBubbleBackgrounds({
+        [key]: slot,
+        shareBackgroundImage: edits.shareBackgroundImage,
+        frostedGlassBlurPx: blurPx,
+        frostedGlassEnabled: blurPx === undefined ? undefined : edits.frostedGlassEnabled,
+      });
+      void backgroundLibrary.refresh();
+      const remaining = { ...bubbleEditsRef.current };
+      delete remaining[key];
+      delete remaining.shareBackgroundImage;
+      if (blurPx !== undefined) {
+        delete remaining.frostedGlassBlurPx;
+        delete remaining.frostedGlassEnabled;
+      }
+      onConfig(saved);
+      updateBubbleEdits(remaining);
+      endPreview();
+    } finally {
+      setSavingAppearance(false);
+    }
   }
 
   function changeColor(key: (typeof colorFields)[number]["key"], color: string) {
@@ -308,6 +355,16 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
             onChange={(event) => changeTiming("touchAutoHideSecs", event.target.value)} />
           <span className="text-slate-600">默认 2 秒（说完话后开始倒计时）。0 = 永不自动消失。</span>
         </div>
+        <BubbleBackgroundEditor
+          bubble={bubble}
+          active={active}
+          hideRevision={hideRevision}
+          disabled={disabled}
+          assets={backgroundLibrary.assets}
+          libraryFailure={backgroundLibrary.failure}
+          onPreview={previewAppearance}
+          onBind={bindBackground}
+        />
       </fieldset>
       <div className="space-y-2">
         <label className="grid max-w-xs gap-1">

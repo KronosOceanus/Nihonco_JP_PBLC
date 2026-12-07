@@ -7,6 +7,7 @@ pub(crate) mod aivis;
 pub mod app;
 pub mod assets;
 pub mod audio;
+pub mod backgrounds;
 pub mod chat;
 pub(crate) mod dto;
 pub mod live2d;

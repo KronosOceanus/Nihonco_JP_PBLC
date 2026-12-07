@@ -66,6 +66,8 @@ struct CachedMonitorWorkArea {
 struct BubbleAnchorState {
     visible: AtomicBool,
     dragging: AtomicBool,
+    #[cfg(windows)]
+    acrylic_requested: Arc<AtomicBool>,
     geometry: Mutex<BubbleAnchorGeometry>,
     toolbar_height_logical: Mutex<f64>,
     work_area_cache: Mutex<Option<CachedMonitorWorkArea>>,
@@ -84,6 +86,8 @@ impl BubbleAnchorState {
         Self {
             visible: AtomicBool::new(false),
             dragging: AtomicBool::new(false),
+            #[cfg(windows)]
+            acrylic_requested: Arc::new(AtomicBool::new(false)),
             geometry: Mutex::new(BubbleAnchorGeometry::from(cfg)),
             toolbar_height_logical: Mutex::new(96.0),
             work_area_cache: Mutex::new(None),
@@ -110,6 +114,8 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     let pet = ensure_window(app, "pet")?;
     let settings = ensure_window(app, "settings")?;
     let bubble = ensure_window(app, "bubble")?;
+    #[cfg(windows)]
+    sync_bubble_acrylic(app.handle(), config.pet_ui.bubble.system_acrylic_enabled);
     let path = app.path().app_config_dir()?.join("pet-window.state");
 
     if let Some(geometry) = Geometry::load(&path)? {
@@ -326,7 +332,62 @@ pub fn sync_bubble_from_config(app: &AppHandle) -> tauri::Result<BubbleGeometryD
             *geom = BubbleAnchorGeometry::from(&cfg.pet_ui.bubble);
         };
     }
+    #[cfg(windows)]
+    sync_bubble_acrylic(app, cfg.pet_ui.bubble.system_acrylic_enabled);
     sync_bubble_to_pet(app)
+}
+
+#[cfg(windows)]
+fn sync_bubble_acrylic(app: &AppHandle, enabled: bool) {
+    use tauri::window::{Color, Effect, EffectsBuilder};
+    use windows_sys::Win32::Foundation::HWND;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attribute: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DEFAULT: u32 = 0;
+    const DWMWCP_ROUND: u32 = 2;
+
+    let Some(bubble) = app.get_webview_window("bubble") else {
+        return;
+    };
+    let requested = app.state::<BubbleAnchorState>().acrylic_requested.clone();
+    if requested.swap(enabled, Ordering::AcqRel) == enabled {
+        return;
+    }
+    let window = bubble.clone();
+    let _ = bubble.run_on_main_thread(move || {
+        if requested.load(Ordering::Acquire) != enabled {
+            return;
+        }
+        let effects = enabled.then(|| {
+            EffectsBuilder::new()
+                .effect(Effect::Acrylic)
+                .color(Color(0, 0, 0, 32))
+                .build()
+        });
+        let _ = window.set_effects(effects);
+        if let Ok(hwnd) = window.hwnd() {
+            let preference = if enabled { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+            // The window owns the HWND. Older Windows versions can reject this attribute.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd.0.cast(),
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const preference).cast(),
+                    std::mem::size_of_val(&preference) as u32,
+                );
+            }
+        }
+    });
 }
 
 fn sync_bubble_visibility_with_pet(app: &AppHandle, pet_visible: bool) -> tauri::Result<()> {
