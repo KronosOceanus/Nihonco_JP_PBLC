@@ -190,7 +190,7 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
     <label className="grid gap-1">试测已保存的口令<input className={fieldStyle} value={sample} onChange={e => setSample(e.target.value)} /></label>
     <button className={fieldStyle} disabled={!sample.trim()} onClick={() => void testSample()}>测试匹配</button>
     <p role="status">{status}</p>
-    {dirty ? <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center gap-2 rounded-b-xl border-t border-slate-300 bg-slate-50 px-4 py-3 shadow-[0_-4px_12px_#0f172a15]">
+    {dirty ? <div className="sticky-save-bar sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center gap-2 rounded-b-xl border-t border-slate-300 bg-slate-50 px-4 py-3 shadow-[0_-4px_12px_#0f172a15]">
       <button type="button" className={primaryButton} disabled={busy || waiting || !!recordingId}
         onClick={() => void saveDraft()}>保存并应用口令</button>
       <button type="button" className={fieldStyle} disabled={busy || waiting || !!recordingId}

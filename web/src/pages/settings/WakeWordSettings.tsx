@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { commands, type AppConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { wakeStatusText, type WakeHit, type WakeStatus } from "../wakeStatus";
-import { fieldStyle, primaryButton } from "./PathPicker";
+import { fieldStyle } from "./PathPicker";
+import { StickySaveBar } from "./StickySaveBar";
 
 type Config = AppConfig_Serialize["wakeWord"];
 type Entry = Config["jaKeywords"][number];
@@ -43,6 +44,7 @@ export function WakeWordSettings({ config, busy, save, resources }: {
   const [status, setStatus] = useState<WakeStatus>();
   const [message, report] = useState("");
   const [lastHit, setLastHit] = useState("");
+  const dirty = JSON.stringify(draft) !== JSON.stringify(config);
   useEffect(() => setDraft(config), [config]);
   useEffect(() => {
     let live = true, revision = 0;
@@ -98,8 +100,17 @@ export function WakeWordSettings({ config, busy, save, resources }: {
         <option value="6">6 dB 较灵敏</option><option value="9">9 dB 默认</option><option value="12">12 dB 保守</option>
       </select></label>
       <p className="text-xs">耳机最稳，外放参考失锁时自动退回半双工。</p>
-      <button className={primaryButton}>保存并应用</button>
-      <p role="status">{message}</p><p aria-live="polite">最近试喊：{lastHit || "等待命中"}</p>
+      <p aria-live="polite">最近试喊：{lastHit || "等待命中"}</p>
     </fieldset>
+    <div className="mt-3">
+      <StickySaveBar
+        dirty={dirty}
+        saving={busy}
+        disabled={busy}
+        saveLabel="保存并应用"
+        onDiscard={() => { setDraft(config); report(""); }}
+        status={message}
+      />
+    </div>
   </form>;
 }

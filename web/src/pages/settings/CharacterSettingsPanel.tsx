@@ -4,6 +4,7 @@ import { errorMessage } from "../../errors";
 import { AvatarLibrary } from "./AvatarLibrary";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { SubTabs, useSettingsNav } from "./settingsNav";
+import { StickySaveBar } from "./StickySaveBar";
 
 type Character = AppConfig_Serialize["characters"][number];
 const bubblePresetLabels: Record<NonNullable<Character["bubbleTheme"]>["themePreset"], string> = {
@@ -89,6 +90,7 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
     finally { setSaving(false); }
   }
   function patch(patch: Partial<Character>) { setDraft((current) => current && ({ ...current, ...patch })); }
+  const dirty = Boolean(draft && selected && JSON.stringify(draft) !== JSON.stringify(selected));
 
   return <div className="space-y-4 text-sm">
     <div id="avatar" tabIndex={-1} className="scroll-mt-6" aria-label="旧版桌宠形象设置入口" />
@@ -175,7 +177,16 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
           finally { setSaving(false); }
         }}>按性格 AI 一键生成</button>
       </section>
-      <button type="button" className={primaryButton} disabled={saving} onClick={() => void saveCharacter()}>保存角色卡</button>
+      <StickySaveBar
+        dirty={dirty}
+        saving={saving}
+        disabled={saving}
+        saveLabel="保存角色卡"
+        inset="none"
+        onSave={() => void saveCharacter()}
+        onDiscard={() => { if (selected) setDraft(structuredClone(selected)); setStatus(""); }}
+        status={status}
+      />
     </>}
   </div>;
 }

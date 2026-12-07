@@ -47,11 +47,17 @@ const palettes = {
   },
 } satisfies Record<Exclude<BubbleThemePreset, "custom">, Palette>;
 
-export function resolveBubbleThemeVars(bubble: Partial<BubbleTheme>) {
-  const preset = bubble.themePreset ?? "warmPaper";
-  const custom = preset === "custom" ? bubble : undefined;
+export function effectiveBubbleTheme(bubble: Partial<BubbleTheme>, darkMode = false): Partial<BubbleTheme> {
+  if (!darkMode) return bubble;
+  return { ...bubble, themePreset: "nightInk" };
+}
+
+export function resolveBubbleThemeVars(bubble: Partial<BubbleTheme>, darkMode = false) {
+  const effective = effectiveBubbleTheme(bubble, darkMode);
+  const preset = effective.themePreset ?? "warmPaper";
+  const custom = preset === "custom" ? effective : undefined;
   const palette = palettes[preset === "custom" ? "warmPaper" : preset];
-  const { jp, example, zh } = palette.text[bubble.textContrast ?? "standard"];
+  const { jp, example, zh } = palette.text[effective.textContrast ?? "standard"];
   return {
     "--bubble-surface": custom?.customBgColor ?? palette.surface,
     "--bubble-ink": custom?.customJpColor ?? jp,
@@ -120,13 +126,14 @@ function isDarkColor(color?: string | null): boolean {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.18;
 }
 
-export function resolveBubbleToneVars(bubble: Partial<BubbleTheme>): Record<string, string> {
-  const preset = bubble.themePreset ?? "warmPaper";
+export function resolveBubbleToneVars(bubble: Partial<BubbleTheme>, darkMode = false): Record<string, string> {
+  const effective = effectiveBubbleTheme(bubble, darkMode);
+  const preset = effective.themePreset ?? "warmPaper";
   const isCustom = preset === "custom";
-  const tone: Tone = isCustom ? (isDarkColor(bubble.customBgColor) ? "dark" : "light") : toneOf[preset];
+  const tone: Tone = isCustom ? (isDarkColor(effective.customBgColor) ? "dark" : "light") : toneOf[preset];
   const base = isCustom ? (tone === "dark" ? "nightInk" : "warmPaper") : preset;
-  const surface = bubble.customBgColor ?? palettes.warmPaper.surface;
-  const ink = bubble.customJpColor ?? palettes.warmPaper.text[bubble.textContrast ?? "standard"].jp;
+  const surface = effective.customBgColor ?? palettes.warmPaper.surface;
+  const ink = effective.customJpColor ?? palettes.warmPaper.text[effective.textContrast ?? "standard"].jp;
   const vars: Record<string, string> = {
     "--bubble-edge": isCustom ? `color-mix(in srgb, ${ink} 30%, ${surface})` : palettes[base].border,
     "--bubble-accent": accentOf[base],
@@ -134,7 +141,7 @@ export function resolveBubbleToneVars(bubble: Partial<BubbleTheme>): Record<stri
     "--bubble-highlight": toneMetrics[tone].highlight,
     "--bubble-tone-mix": toneMetrics[tone].mix,
     "--bubble-edge-mix": toneMetrics[tone].edge,
-    "--bubble-ink-pull": inkPull[bubble.textContrast ?? "standard"],
+    "--bubble-ink-pull": inkPull[effective.textContrast ?? "standard"],
     "--bubble-scheme": tone,
   };
   for (const [key, value] of Object.entries(semanticTones[tone])) vars[`--tone-${key}`] = value;
@@ -159,17 +166,20 @@ export const emptyBackgroundSlot = {
 } satisfies CardBackgroundSlot_Serialize;
 
 export function resolveCardBackdrop(
-  bubble: Partial<BackgroundSettings>, mode: BackgroundMode, assets: readonly ManagedBubbleBackground[],
+  bubble: Partial<BackgroundSettings>, mode: BackgroundMode, assets: readonly ManagedBubbleBackground[], darkMode = false,
 ): CardBackdrop {
   const key = (bubble.shareBackgroundImage ?? true) ? "sharedBackground" : backgroundSlots[mode];
   const slot = bubble[key] ?? emptyBackgroundSlot;
   const asset = assets.find(({ id }) => id === slot.imageId);
   const glassEnabled = bubble.frostedGlassEnabled ?? true;
+  const baseScrim = slot.scrimOpacity ?? emptyBackgroundSlot.scrimOpacity;
+  // Plan A: in dark mode with a custom background image, apply a sleek dark scrim floor for guaranteed readability.
+  const scrimOpacity = darkMode && asset ? Math.max(baseScrim, 0.56) : baseScrim;
   return {
     url: asset ? convertFileSrc(asset.path) : null,
     focusX: slot.focusX ?? emptyBackgroundSlot.focusX,
     focusY: slot.focusY ?? emptyBackgroundSlot.focusY,
-    scrimOpacity: slot.scrimOpacity ?? emptyBackgroundSlot.scrimOpacity,
+    scrimOpacity,
     glassEnabled,
     blurPx: glassEnabled ? bubble.frostedGlassBlurPx ?? 8 : 0,
   };

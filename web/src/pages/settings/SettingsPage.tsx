@@ -31,6 +31,7 @@ import { ResourceCenter } from "./ResourceCenter";
 import { ScreenPeekSettings } from "./ScreenPeekSettings";
 import { SettingsSidebar } from "./SettingsSidebar";
 import { ShortcutSettings } from "./ShortcutSettings";
+import { StickySaveBar } from "./StickySaveBar";
 import { StudyProgress } from "./StudyProgress";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { useVoiceAssets } from "./VoiceAssets";
@@ -85,6 +86,7 @@ export function SettingsPage() {
   const apiKeyInput = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState("");
   const [frameRates, setFrameRates] = useState<AvatarFrameRates>();
+  const [savedFrameRates, setSavedFrameRates] = useState<AvatarFrameRates>();
   const [frameRateStatus, setFrameRateStatus] = useState("");
   const [saving, setSaving] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
@@ -237,7 +239,10 @@ export function SettingsPage() {
     });
 
     commands.getAvatarFrameRates().then((rates) => {
-      if (active) setFrameRates(rates);
+      if (active) {
+        setFrameRates(rates);
+        setSavedFrameRates(rates);
+      }
     }).catch((failure) => {
       if (active) setFrameRateStatus(errorMessage(failure));
     });
@@ -412,7 +417,9 @@ export function SettingsPage() {
     setSaving(true);
     setFrameRateStatus("");
     try {
-      setFrameRates(await commands.saveAvatarFrameRates(...frameRates));
+      const saved = await commands.saveAvatarFrameRates(...frameRates);
+      setFrameRates(saved);
+      setSavedFrameRates(saved);
       setFrameRateStatus("已保存并应用");
     } catch (failure) {
       setFrameRateStatus(errorMessage(failure));
@@ -617,6 +624,25 @@ export function SettingsPage() {
   const showPreparation = !onboardingOpen && preparationNeeded && !(voiceReady && llmReady && avatarReady);
   const preparationDone = preparationItems.filter(({ done }) => done).length;
 
+  const darkMode = config?.petUi.darkMode ?? false;
+  useEffect(() => {
+    document.documentElement.classList.toggle("settings-dark", darkMode);
+    return () => { document.documentElement.classList.remove("settings-dark"); };
+  }, [darkMode]);
+
+  async function toggleDarkMode() {
+    if (!config || saving) return;
+    setSaving(true);
+    try {
+      const saved = await commands.patchPetUi({ darkMode: !darkMode }, null);
+      setConfig(saved);
+    } catch (failure) {
+      setStatus(errorMessage(failure));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   function hideSettings() {
     setHideRevision((revision) => revision + 1);
     void commands.hideSettingsWindow().catch((failure) => setStatus(errorMessage(failure)));
@@ -634,15 +660,20 @@ export function SettingsPage() {
     }
   }
 
+  const frameRatesDirty = Boolean(
+    frameRates && savedFrameRates && (frameRates[0] !== savedFrameRates[0] || frameRates[1] !== savedFrameRates[1]),
+  );
+
   return (
     <SettingsNavProvider value={navigate}>
-      <div className="flex h-full w-full flex-col bg-[#f7f5f1] text-slate-900 md:flex-row">
+      <div className={`flex h-full w-full flex-col bg-[#f7f5f1] text-slate-900 md:flex-row ${darkMode ? "settings-dark" : ""}`}>
         {(dropDragging || dropBusy) && (
           <p role="status" className="pointer-events-none fixed inset-x-6 top-3 z-30 rounded-lg bg-teal-800 px-3 py-2 text-center text-sm font-medium text-white shadow-lg">
             {dropBusy ? "正在导入拖入的资源，请稍候…" : "松开鼠标即可自动识别并导入资源"}
           </p>
         )}
         <SettingsSidebar page={page} onSelect={selectPage} onHide={hideSettings}
+          darkMode={darkMode} onToggleDarkMode={() => void toggleDarkMode()}
           badges={{
             llm: showPreparation && <span className="rounded-full bg-teal-100 px-1.5 text-[11px] font-medium text-teal-900">
               {preparationDone}/3<span className="sr-only"> 项准备已完成</span>
@@ -691,7 +722,7 @@ export function SettingsPage() {
                   </ol>
                 </section>
               )}
-              <LlmSettingsPanel draft={llmDraft} setDraft={setLlmDraft} disabled={!config || saving} models={chatModels}
+              <LlmSettingsPanel draft={llmDraft} saved={config?.llm} setDraft={setLlmDraft} disabled={!config || saving} models={chatModels}
                 apiKeyInput={apiKeyInput} showApiKey={showApiKey} setShowApiKey={setShowApiKey} status={llmStatus}
                 onSubmit={(event) => void saveLlm(event)} />
             </SettingsSection>
@@ -794,8 +825,15 @@ export function SettingsPage() {
                   </div>
                   <p className="text-slate-600">FPS 与 Cubism Core 路径属于全局引擎设置，不随角色切换。</p>
                 </fieldset>
-                <button type="submit" className={primaryButton} disabled={!frameRates || saving}>保存帧率</button>
-                <p role="status" className="text-slate-700">{frameRateStatus}</p>
+                <StickySaveBar
+                  dirty={frameRatesDirty}
+                  saving={saving}
+                  disabled={!frameRates || saving}
+                  saveLabel="保存帧率"
+                  inset="p5"
+                  onDiscard={() => { if (savedFrameRates) setFrameRates(savedFrameRates); setFrameRateStatus(""); }}
+                  status={frameRateStatus}
+                />
               </form>
             </SettingsSection>
 

@@ -33,14 +33,13 @@ impl CoreService {
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let data = self.vocab_data()?;
-        let effective_no_speaking = match no_speaking_mode {
-            Some(v) => v,
-            None => self.get_config()?.pet_ui.vocab_no_speaking_mode,
-        };
+        let cfg_pet_ui = self.get_config()?.pet_ui;
+        let effective_drill_mode = drill_mode.unwrap_or(cfg_pet_ui.vocab_drill_mode);
+        let effective_no_speaking = no_speaking_mode.unwrap_or(cfg_pet_ui.vocab_no_speaking_mode);
         daily.get_with_options(
             self.store.as_ref(),
             data.as_ref(),
-            drill_mode.unwrap_or(VocabDrillMode::SmartCycle),
+            effective_drill_mode,
             effective_no_speaking,
             now_ms(),
         )
@@ -65,14 +64,13 @@ impl CoreService {
             .lock()
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         let data = self.vocab_data()?;
-        let effective_no_speaking = match no_speaking_mode {
-            Some(v) => v,
-            None => self.get_config()?.pet_ui.vocab_no_speaking_mode,
-        };
+        let cfg_pet_ui = self.get_config()?.pet_ui;
+        let effective_drill_mode = drill_mode.unwrap_or(cfg_pet_ui.vocab_drill_mode);
+        let effective_no_speaking = no_speaking_mode.unwrap_or(cfg_pet_ui.vocab_no_speaking_mode);
         daily.advance_day(
             self.store.as_ref(),
             data.as_ref(),
-            drill_mode.unwrap_or(VocabDrillMode::SmartCycle),
+            effective_drill_mode,
             effective_no_speaking,
             now_ms(),
         )

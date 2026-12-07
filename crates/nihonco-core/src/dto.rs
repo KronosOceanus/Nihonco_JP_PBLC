@@ -1074,6 +1074,16 @@ pub enum JpDictionaryEngine {
     SudachiCore,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleDisplayLangMode {
+    #[default]
+    Both,
+    Jp,
+    Zh,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -1082,6 +1092,18 @@ pub struct PetUiConfig {
     pub menu: PetMenuConfig,
     #[serde(default)]
     pub bubble: BubbleConfig,
+    /// Global dark mode covering Settings UI, standalone speech bubble, and study cards.
+    #[serde(default)]
+    pub dark_mode: bool,
+    /// Persisted speech bubble language display mode (`both` / `jp` / `zh`).
+    #[serde(default)]
+    pub bubble_lang_mode: BubbleDisplayLangMode,
+    /// Persisted furigana toggle on the speech bubble & study cards.
+    #[serde(default = "default_true")]
+    pub bubble_show_furigana: bool,
+    /// Persisted middle-click clean mode on the speech bubble (hides top-left lang & furigana controls).
+    #[serde(default)]
+    pub bubble_clean_mode: bool,
     #[serde(default = "default_true")]
     pub touch_interaction_enabled: bool,
     /// Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30).
@@ -1095,6 +1117,9 @@ pub struct PetUiConfig {
     /// Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress.
     #[serde(default)]
     pub vocab_no_speaking_mode: bool,
+    /// Persisted vocab study drill mode (`smartCycle`, `readOnly`, `writeOnly`, `listenOnly`, `speakOnly`).
+    #[serde(default)]
+    pub vocab_drill_mode: VocabDrillMode,
     /// Saved vertical offset (logical px) for the pet study card (vocab / pattern).
     #[serde(default)]
     pub study_card_offset_y: f32,
@@ -1111,11 +1136,16 @@ impl Default for PetUiConfig {
         Self {
             menu: PetMenuConfig::default(),
             bubble: BubbleConfig::default(),
+            dark_mode: false,
+            bubble_lang_mode: BubbleDisplayLangMode::default(),
+            bubble_show_furigana: true,
+            bubble_clean_mode: false,
             touch_interaction_enabled: true,
             touch_cooldown_secs: default_touch_cooldown_secs(),
             jp_reading_assist_mode: JpReadingAssistMode::default(),
             jp_dictionary_engine: JpDictionaryEngine::default(),
             vocab_no_speaking_mode: false,
+            vocab_drill_mode: VocabDrillMode::default(),
             study_card_offset_y: 0.0,
             study_card_width: None,
             study_card_height: None,

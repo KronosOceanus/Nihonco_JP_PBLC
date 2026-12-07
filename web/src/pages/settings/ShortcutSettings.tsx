@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { commands, type AppConfig_Serialize, type ShortcutConfig } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { fieldStyle, primaryButton } from "./PathPicker";
+import { fieldStyle } from "./PathPicker";
+import { StickySaveBar } from "./StickySaveBar";
 
 const fields = {
   pushToTalk: "按住说话",
@@ -65,6 +66,8 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
     }
   }
 
+  const dirty = Boolean(config && draft && JSON.stringify(draft) !== JSON.stringify(config.shortcuts));
+
   return (
     <section id="shortcuts" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">全局快捷键</h2>
@@ -95,11 +98,18 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
           <p className="text-slate-600 sm:col-span-2">鼠标停在桌宠身上时按住即可说话。移开后自动停用快捷键，已开始的录音在松键时提交。支持 F2、反引号或 V 等单键。</p>
         </fieldset>
         {inactive.length > 0 && <p role="alert" className="text-red-800">启动时未能注册：{inactive.join("、")}。请更换组合后保存。</p>}
-        <div className="flex flex-wrap gap-2">
-          <button type="submit" className={primaryButton} disabled={!draft || busy}>保存快捷键</button>
-          <button type="button" className={fieldStyle} disabled={!draft || busy} onClick={() => void restore()}>恢复默认</button>
-        </div>
-        <p role={status.failed ? "alert" : "status"} className={status.failed ? "text-red-800" : "text-slate-700"}>{status.text}</p>
+        <StickySaveBar
+          dirty={dirty}
+          saving={busy}
+          disabled={!draft || busy}
+          saveLabel="保存快捷键"
+          onDiscard={() => { if (config) setDraft(config.shortcuts); setStatus({ text: "" }); }}
+          status={status.text}
+          statusFailed={status.failed}
+          extraActions={
+            <button type="button" className={fieldStyle} disabled={!draft || busy} onClick={() => void restore()}>恢复默认</button>
+          }
+        />
       </form>
     </section>
   );

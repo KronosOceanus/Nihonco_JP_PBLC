@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { AppConfig_Serialize } from "../../bindings";
-import { fieldStyle, primaryButton } from "./PathPicker";
+import { fieldStyle } from "./PathPicker";
+import { StickySaveBar } from "./StickySaveBar";
 
 type Settings = AppConfig_Serialize["voiceSession"];
 
@@ -11,6 +12,7 @@ export function VoiceSessionSettings({ config, busy, onSave }: {
 }) {
   const [draft, setDraft] = useState<Settings>(config.voiceSession);
   const [status, setStatus] = useState("");
+  const dirty = JSON.stringify(draft) !== JSON.stringify(config.voiceSession);
   useEffect(() => { setDraft(config.voiceSession); }, [config.voiceSession]);
   return <form className="rounded-xl border border-slate-200 bg-white p-4 text-sm" onSubmit={event => {
     event.preventDefault();
@@ -29,8 +31,16 @@ export function VoiceSessionSettings({ config, busy, onSave }: {
         <input className={fieldStyle} type="number" required min={320} max={600} value={draft.echoCooldownMs || ""} onChange={e => setDraft({ ...draft, echoCooldownMs: Number(e.target.value) })} />
       </label>
       <p>播报期间及冷却窗内自动暂停收句。蓝牙耳机也可使用连续对话，结束后按麦克风策略释放设备。</p>
-      <button className={primaryButton} type="submit">保存连续对话设置</button>
-      <p role="status">{status}</p>
     </fieldset>
+    <div className="mt-3">
+      <StickySaveBar
+        dirty={dirty}
+        saving={busy}
+        disabled={busy}
+        saveLabel="保存连续对话设置"
+        onDiscard={() => { setDraft(config.voiceSession); setStatus(""); }}
+        status={status}
+      />
+    </div>
   </form>;
 }

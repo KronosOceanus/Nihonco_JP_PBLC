@@ -5,6 +5,7 @@ import {
 } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle, primaryButton } from "./PathPicker";
+import { StickySaveBar } from "./StickySaveBar";
 
 const pageSize = 30;
 const turnSources = { chat: "聊天", practice: "场景练习", screen_peek: "看屏", private: "私密" };
@@ -484,13 +485,20 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
               </ul>
             </div>
           )}
-          <button type="submit" className={primaryButton} disabled={!dirty || busy || !!editor?.conflicts.length}>
-            {action === "save" ? "正在保存…" : "保存记忆档案"}
-          </button>
+          <StickySaveBar
+            dirty={dirty}
+            saving={action === "save"}
+            disabled={!dirty || busy || !!editor?.conflicts.length}
+            saveLabel="保存记忆档案"
+            onDiscard={() => {
+              if (editor) setEditor({ base: editor.base, draft: toDraft(editor.base), conflicts: [] });
+              setProfileStatus("");
+            }}
+            status={profileStatus || profileError}
+            statusFailed={Boolean(profileError)}
+          />
         </form>
         {!editor && !profileReadError && <p role="status">正在读取记忆档案…</p>}
-        {profileStatus && <p role="status">{profileStatus}</p>}
-        {profileError && <p role="alert" className="break-words text-red-800">{profileError}</p>}
         {profileReadError && <div className="flex flex-wrap items-center gap-2">
           <p role="alert" className="break-words text-red-800">读取档案失败。{profileReadError}</p>
           <button type="button" className={secondaryButton} disabled={busy}

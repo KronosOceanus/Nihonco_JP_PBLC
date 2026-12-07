@@ -606,6 +606,8 @@ export type BubbleConfig_Serialize = {
 	systemAcrylicEnabled: boolean,
 };
 
+export type BubbleDisplayLangMode = "both" | "jp" | "zh";
+
 export type BubbleFontSizeMode = "auto" | "manual";
 
 export type BubbleGeometryDto = {
@@ -1377,6 +1379,14 @@ export type PetUiConfig = PetUiConfig_Serialize | PetUiConfig_Deserialize;
 export type PetUiConfig_Deserialize = {
 	menu?: PetMenuConfig_Deserialize,
 	bubble?: BubbleConfig_Deserialize,
+	/**  Global dark mode covering Settings UI, standalone speech bubble, and study cards. */
+	darkMode?: boolean,
+	/**  Persisted speech bubble language display mode (`both` / `jp` / `zh`). */
+	bubbleLangMode?: BubbleDisplayLangMode,
+	/**  Persisted furigana toggle on the speech bubble & study cards. */
+	bubbleShowFurigana?: boolean,
+	/**  Persisted middle-click clean mode on the speech bubble (hides top-left lang & furigana controls). */
+	bubbleCleanMode?: boolean,
 	touchInteractionEnabled?: boolean,
 	/**  Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30). */
 	touchCooldownSecs?: number,
@@ -1385,6 +1395,8 @@ export type PetUiConfig_Deserialize = {
 	jpDictionaryEngine?: JpDictionaryEngine,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode?: boolean,
+	/**  Persisted vocab study drill mode (`smartCycle`, `readOnly`, `writeOnly`, `listenOnly`, `speakOnly`). */
+	vocabDrillMode?: VocabDrillMode,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
 	studyCardOffsetY?: number | null,
 	/**  Saved custom width (logical px) for the pet study card; `None` uses default responsive width. */
@@ -1396,6 +1408,14 @@ export type PetUiConfig_Deserialize = {
 export type PetUiConfig_Serialize = {
 	menu: PetMenuConfig_Serialize,
 	bubble: BubbleConfig_Serialize,
+	/**  Global dark mode covering Settings UI, standalone speech bubble, and study cards. */
+	darkMode: boolean,
+	/**  Persisted speech bubble language display mode (`both` / `jp` / `zh`). */
+	bubbleLangMode: BubbleDisplayLangMode,
+	/**  Persisted furigana toggle on the speech bubble & study cards. */
+	bubbleShowFurigana: boolean,
+	/**  Persisted middle-click clean mode on the speech bubble (hides top-left lang & furigana controls). */
+	bubbleCleanMode: boolean,
 	touchInteractionEnabled: boolean,
 	/**  Short quiet cooldown in seconds after a touch voice line finishes playing (0..=30). */
 	touchCooldownSecs: number,
@@ -1404,6 +1424,8 @@ export type PetUiConfig_Serialize = {
 	jpDictionaryEngine: JpDictionaryEngine,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode: boolean,
+	/**  Persisted vocab study drill mode (`smartCycle`, `readOnly`, `writeOnly`, `listenOnly`, `speakOnly`). */
+	vocabDrillMode: VocabDrillMode,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
 	studyCardOffsetY: number | null,
 	/**  Saved custom width (logical px) for the pet study card; `None` uses default responsive width. */

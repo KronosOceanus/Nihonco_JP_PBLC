@@ -13,6 +13,7 @@ export const BUBBLE_FURIGANA_SYNC_EVENT = "bubble-furigana-changed";
 
 export const BUBBLE_LANG_MODE_STORAGE_KEY = "nihonco.bubble.langMode";
 export const BUBBLE_FURIGANA_STORAGE_KEY = "nihonco.bubble.furigana";
+export const BUBBLE_CLEAN_MODE_STORAGE_KEY = "nihonco.bubble.cleanMode";
 export type BubbleLangMode = "both" | "jp" | "zh";
 
 export function readStoredBubbleLangMode(): BubbleLangMode {
@@ -28,6 +29,14 @@ export function readStoredBubbleFurigana(): boolean {
     return window.localStorage.getItem(BUBBLE_FURIGANA_STORAGE_KEY) !== "false";
   } catch {
     return true;
+  }
+}
+
+export function readStoredBubbleCleanMode(): boolean {
+  try {
+    return window.localStorage.getItem(BUBBLE_CLEAN_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
   }
 }
 

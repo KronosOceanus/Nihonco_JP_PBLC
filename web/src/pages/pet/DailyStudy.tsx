@@ -92,19 +92,22 @@ export function useDailyStudy(mode: StudyMode | null) {
   const [submitting, setSubmitting] = useState(false);
   const [advancingDay, setAdvancingDay] = useState(false);
   const [reload, setReload] = useState(0);
-  const [drillMode, setDrillMode] = useState<VocabDrillMode>("smartCycle");
+  const [drillModePreference, setDrillModePreference] = useState<VocabDrillMode | null>(null);
   const [noSpeakingPreference, setNoSpeakingPreference] = useState<boolean | null>(null);
   const [savingPreference, setSavingPreference] = useState(false);
   const [hintedCard, setHintedCard] = useState<string>();
   const pending = useRef(false);
   const preferencePending = useRef(false);
   const revision = useRef(0);
-  const requestedDrill = mode === "vocab" ? drillMode : null;
+  const requestedDrill = mode === "vocab" ? drillModePreference : null;
   const requestedNoSpeaking = mode === "vocab" ? noSpeakingPreference : null;
 
   useEffect(() => {
-    if (mode !== "vocab" && noSpeakingPreference !== null) setNoSpeakingPreference(null);
-  }, [mode, noSpeakingPreference]);
+    if (mode !== "vocab") {
+      if (noSpeakingPreference !== null) setNoSpeakingPreference(null);
+      if (drillModePreference !== null) setDrillModePreference(null);
+    }
+  }, [mode, noSpeakingPreference, drillModePreference]);
 
   useLayoutEffect(() => {
     const request = ++revision.current;
@@ -138,6 +141,7 @@ export function useDailyStudy(mode: StudyMode | null) {
 
   const current = batch?.mode === mode ? batch : undefined;
   const vocabBatch = current?.mode === "vocab" ? current.data : undefined;
+  const drillMode: VocabDrillMode = drillModePreference ?? (vocabBatch?.drillMode ?? "smartCycle");
   const pickedSlot = vocabBatch && drillMode === "readOnly" && pickedReadWord
     ? vocabBatch.dailySlots.find((s) => s.word === pickedReadWord)
     : undefined;
@@ -158,7 +162,8 @@ export function useDailyStudy(mode: StudyMode | null) {
   function changeDrillMode(value: VocabDrillMode) {
     if (mode === "vocab" && !pending.current && !preferencePending.current) {
       setPickedReadWord(null);
-      setDrillMode(value);
+      setDrillModePreference(value);
+      void commands.patchPetUi({ vocabDrillMode: value }, null).catch(() => undefined);
     }
   }
 
@@ -499,21 +504,36 @@ function VocabStudyCard(props: StudyCardProps) {
     )}
 
     {word && skill ? <>
-      <div className="pet-study-actions pet-study-meta">
-        <span className="pet-study-badge">{skillLabels[skill]}练习 · {stageName(word.masteryStage)}</span>
-        {word.isConsolidation && <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>}
-      </div>
+      {word.isConsolidation && (
+        <div className="pet-study-actions pet-study-meta">
+          <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>
+        </div>
+      )}
       <div className="pet-study-stage" data-skill={skill} data-feedback={visibleFeedback ? "true" : undefined}>
+        <span className="pet-study-stage-corner">{skillLabels[skill]} · {stageName(word.masteryStage)}</span>
         {skill === "read" && <div className="pet-study-read-prompt">
-          <button type="button" className="pet-study-word-trigger" lang="ja" title="点击朗读日语"
+          <button type="button" className="pet-study-word-trigger" lang="ja" title="点击原速朗读日语"
             disabled={busy || speaking}
             onClick={() => speak(word.word, {
               mode: "vocab",
               expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
             })}>
-            <strong>{word.word}</strong>{reading && <span>（{reading}）</span>}
+            <strong>{word.word}</strong>{reading && <span>{reading}</span>}
           </button>
           <p className="pet-translation">{word.glossZh}</p>
+          <div className="pet-study-read-audio">
+            <button type="button" className="pet-study-audio-chip pet-study-speak-btn" disabled={busy || speaking}
+              onClick={() => speak(word.word, {
+                mode: "vocab",
+                expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+              })}>原速朗读</button>
+            <button type="button" className="pet-study-audio-chip pet-study-slow-chip" disabled={busy || speaking}
+              onClick={() => speak(word.word, {
+                mode: "vocab",
+                speedScale: 0.75,
+                expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+              })}>0.75× 慢速</button>
+          </div>
         </div>}
         {skill === "write" && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
         {skill === "write" && usedHint && <p className="pet-study-muted pet-study-hint" lang="ja">{word.reading}</p>}
@@ -603,6 +623,7 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
   const corrected = feedback?.correctedJp;
   return <>
     <div className="pet-study-stage" data-skill="pattern" data-feedback={feedback ? "true" : undefined}>
+      <span className="pet-study-stage-corner">{pattern.jlptLevel} 句型</span>
       <div className="pet-study-actions pet-study-pattern-head">
         <strong className="pet-study-pattern-main"><span lang="ja">{label?.[1] ?? pattern.pattern}</span>{label && <span className="pet-study-pattern-note" lang="zh">{label[2]}</span>}</strong>
         <button type="button" className="pet-study-speak-btn" disabled={blocked || speaking}

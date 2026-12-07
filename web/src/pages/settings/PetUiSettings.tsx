@@ -7,7 +7,8 @@ import { resolveBubbleThemeVars, resolveCardBackdrop, useBubbleBackgroundLibrary
   type BackgroundSettings, type BackgroundSlotKey, type BubbleTheme } from "../../theme/bubbleTheme";
 import { BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbleProtocol";
 import { BubbleBackgroundEditor } from "./BubbleBackgroundEditor";
-import { fieldStyle, primaryButton } from "./PathPicker";
+import { fieldStyle } from "./PathPicker";
+import { StickySaveBar } from "./StickySaveBar";
 
 const menuLabels = {
   showModeToggle: "语法纠错开关",
@@ -77,9 +78,16 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
   const pendingPreview = useRef(Promise.resolve());
   const menu = { ...config.petUi.menu, ...menuEdits };
   const bubble = applyAppearanceEdits(config.petUi.bubble, bubbleEdits);
+  const darkMode = config.petUi.darkMode;
   const backgroundLibrary = useBubbleBackgroundLibrary();
-  const themeVars = resolveBubbleThemeVars(bubble);
+  const themeVars = resolveBubbleThemeVars(bubble, darkMode);
   const disabled = busy || savingAppearance;
+  const dirty = Object.keys(menuEdits).length > 0
+    || Object.keys(bubbleEdits).length > 0
+    || Object.keys(timingEdits).length > 0
+    || touchEdit !== undefined
+    || noSpeakingEdit !== undefined
+    || readingAssistEdit !== undefined;
 
   const updateBubbleEdits = useCallback((edits: Partial<BubbleAppearance>) => {
     bubbleEditsRef.current = edits;
@@ -150,9 +158,9 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
       customExampleColor: next.customExampleColor ?? null,
       customZhColor: next.customZhColor ?? null,
       backdrops: {
-        chat: resolveCardBackdrop(next, "chat", backgroundLibrary.assets),
-        vocab: resolveCardBackdrop(next, "vocab", backgroundLibrary.assets),
-        pattern: resolveCardBackdrop(next, "pattern", backgroundLibrary.assets),
+        chat: resolveCardBackdrop(next, "chat", backgroundLibrary.assets, darkMode),
+        vocab: resolveCardBackdrop(next, "vocab", backgroundLibrary.assets, darkMode),
+        pattern: resolveCardBackdrop(next, "pattern", backgroundLibrary.assets, darkMode),
       },
     });
   }
@@ -276,11 +284,14 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
       </fieldset>
       <fieldset disabled={disabled} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">对话框外观与交互</legend>
-        <ul className="space-y-1 text-slate-600 sm:col-span-2">
-          <li><strong>移动气泡</strong>：在气泡内避开按钮和链接，按住鼠标右键拖动。</li>
-          <li><strong>调整大小</strong>：用鼠标左键拖动气泡边缘，或在气泡上滚动滚轮缩放。</li>
-          <li><strong>桌宠本体</strong>：左键拖动位置，中键收起或展开底部菜单。</li>
-        </ul>
+        {darkMode && (
+          <p className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-950 sm:col-span-2">
+            当前已开启全局黑夜模式：气泡与学习卡自动采用夜墨深色（自定义背景图自动叠加暗色毛玻璃遮罩）。此处保存的日间配色将在切回日间时自动恢复。
+          </p>
+        )}
+        <p className="text-xs text-slate-600 sm:col-span-2">
+          快捷提示：气泡内点击<strong>鼠标中键</strong>可切换清爽模式（隐藏/显示左上角语言与振假名开关）；完整手势说明可在「对话模型」页展开查看。
+        </p>
         <label className="grid gap-1">
           配色预设
           <select className={fieldStyle} value={bubble.themePreset ?? "warmPaper"}
@@ -383,12 +394,27 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
           ))}
         </dl>
       </div>
-      <div className="flex flex-wrap gap-2">
-        <button type="submit" className={primaryButton} disabled={disabled}>保存桌宠设置</button>
-        <button type="button" className={`${fieldStyle} disabled:opacity-40`} disabled={disabled || !Object.keys(bubbleEdits).length}
-          onClick={() => { sendPreview({ active: false }); updateBubbleEdits({}); }}>还原预览</button>
-      </div>
-      {uiStatus && <p role="status">{uiStatus}</p>}
+      <StickySaveBar
+        dirty={dirty}
+        saving={savingAppearance}
+        disabled={disabled}
+        saveLabel="保存桌宠设置"
+        onDiscard={() => {
+          sendPreview({ active: false });
+          setMenuEdits({});
+          updateBubbleEdits({});
+          setTimingEdits({});
+          setTouchEdit(undefined);
+          setNoSpeakingEdit(undefined);
+          setReadingAssistEdit(undefined);
+          setUiStatus("");
+        }}
+        status={uiStatus}
+        extraActions={Object.keys(bubbleEdits).length > 0 ? (
+          <button type="button" className={`${fieldStyle} disabled:opacity-40`} disabled={disabled}
+            onClick={() => { sendPreview({ active: false }); updateBubbleEdits({}); }}>还原预览</button>
+        ) : undefined}
+      />
     </form>
   </section>;
 }

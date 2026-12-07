@@ -7,11 +7,14 @@ import { cardBackdropVars, resolveBubbleThemeVars, resolveBubbleToneVars, resolv
 import { ChatGeneration, CHAT_CLEARED_EVENT } from "../pet/chatGeneration";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
-  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_FURIGANA_STORAGE_KEY,
-  BUBBLE_FURIGANA_SYNC_EVENT, BUBBLE_INTERACTION_EVENT, BUBBLE_LANG_MODE_STORAGE_KEY, BUBBLE_PREVIEW_EVENT,
-  BUBBLE_READY_EVENT, BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT, readStoredBubbleFurigana, readStoredBubbleLangMode,
+  BUBBLE_CLEAN_MODE_STORAGE_KEY, BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT,
+  BUBBLE_FURIGANA_STORAGE_KEY, BUBBLE_FURIGANA_SYNC_EVENT, BUBBLE_INTERACTION_EVENT, BUBBLE_LANG_MODE_STORAGE_KEY,
+  BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT,
+  readStoredBubbleCleanMode, readStoredBubbleFurigana, readStoredBubbleLangMode,
   type BubbleContentPayload, type BubbleInteractionPayload, type BubbleLangMode, type BubblePreviewPayload,
 } from "./bubbleProtocol";
+
+const MIDDLE_CLICK_COOLDOWN_MS = 250;
 
 const langModeOrder: readonly BubbleLangMode[] = ["both", "jp", "zh"];
 const langModeLabels: Record<BubbleLangMode, string> = { both: "中日", jp: "日", zh: "中" };
@@ -380,13 +383,16 @@ export function BubblePage() {
   const [error, setError] = useState("");
   const [langMode, setLangMode] = useState<BubbleLangMode>(readStoredBubbleLangMode);
   const [showFurigana, setShowFurigana] = useState(readStoredBubbleFurigana);
+  const [cleanMode, setCleanMode] = useState(readStoredBubbleCleanMode);
+  const [darkMode, setDarkMode] = useState(false);
+  const lastMiddleClickAt = useRef(0);
   const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
   const { assets } = useBubbleBackgroundLibrary();
-  const backdrop = preview?.backdrops.chat ?? resolveCardBackdrop(savedAppearance, "chat", assets);
+  const backdrop = preview?.backdrops.chat ?? resolveCardBackdrop(savedAppearance, "chat", assets, darkMode);
   const isPreviewSample = Boolean(preview && !previewDismissed && content.kind === "empty");
   const renderedContent = isPreviewSample ? previewContent : content;
   const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
-  const showDisplayControls = renderedContent.kind !== "status" && renderedContent.kind !== "empty";
+  const showDisplayControls = !cleanMode && renderedContent.kind !== "status" && renderedContent.kind !== "empty";
   const effectiveFurigana = langMode !== "zh" && showFurigana;
   const compact = !lookup && !error && (renderedContent.isStartupGreeting || renderedContent.kind === "touch" ||
     (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
@@ -491,7 +497,18 @@ export function BubblePage() {
       const revision = ++configRevision;
       try {
         const config = await commands.getConfig();
-        if (revision === configRevision) applySaved(config.petUi.bubble);
+        if (revision === configRevision && mounted) {
+          applySaved(config.petUi.bubble);
+          setDarkMode(config.petUi.darkMode);
+          setLangMode(config.petUi.bubbleLangMode);
+          setShowFurigana(config.petUi.bubbleShowFurigana);
+          setCleanMode(config.petUi.bubbleCleanMode);
+          try {
+            window.localStorage.setItem(BUBBLE_LANG_MODE_STORAGE_KEY, config.petUi.bubbleLangMode);
+            window.localStorage.setItem(BUBBLE_FURIGANA_STORAGE_KEY, String(config.petUi.bubbleShowFurigana));
+            window.localStorage.setItem(BUBBLE_CLEAN_MODE_STORAGE_KEY, String(config.petUi.bubbleCleanMode));
+          } catch { /* ignore */ }
+        }
       } catch (error) {
         report(error);
       }
@@ -690,19 +707,38 @@ export function BubblePage() {
     const next = langModeOrder[(langModeOrder.indexOf(langMode) + 1) % langModeOrder.length];
     setLangMode(next);
     try { window.localStorage.setItem(BUBBLE_LANG_MODE_STORAGE_KEY, next); } catch { /* ignore */ }
+    void commands.patchPetUi({ bubbleLangMode: next }, null).catch(console.error);
   }
 
   function toggleFurigana(checked: boolean) {
     setShowFurigana(checked);
     try { window.localStorage.setItem(BUBBLE_FURIGANA_STORAGE_KEY, String(checked)); } catch { /* ignore */ }
     void emitTo("pet", BUBBLE_FURIGANA_SYNC_EVENT, checked).catch(() => undefined);
+    void commands.patchPetUi({ bubbleShowFurigana: checked }, null).catch(console.error);
+  }
+
+  function handleMiddleClick(event: MouseEvent<HTMLElement>) {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    const now = performance.now();
+    if (now - lastMiddleClickAt.current < MIDDLE_CLICK_COOLDOWN_MS) return;
+    lastMiddleClickAt.current = now;
+    setCleanMode((previous) => {
+      const next = !previous;
+      try { window.localStorage.setItem(BUBBLE_CLEAN_MODE_STORAGE_KEY, String(next)); } catch { /* ignore */ }
+      void commands.patchPetUi({ bubbleCleanMode: next }, null).catch(console.error);
+      return next;
+    });
   }
 
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
-    data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"} data-lang-mode={langMode}
-    style={{ ...resolveBubbleThemeVars(appearance), ...resolveBubbleToneVars(appearance), ...cardBackdropVars(backdrop),
+    data-compact={compact ? "true" : "false"} data-theme={darkMode ? "nightInk" : (appearance.themePreset ?? "warmPaper")} data-lang-mode={langMode}
+    data-clean={cleanMode ? "true" : undefined}
+    style={{ ...resolveBubbleThemeVars(appearance, darkMode), ...resolveBubbleToneVars(appearance, darkMode), ...cardBackdropVars(backdrop),
       "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
       fontSize: appearance.fontSizePx } as CSSProperties}
+    onMouseDownCapture={handleMiddleClick}
+    onAuxClickCapture={(event) => { if (event.button === 1) event.preventDefault(); }}
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
     {backdrop.url && <div className="bubble-bg-layer" aria-hidden="true"><img src={backdrop.url} alt="" draggable={false} /></div>}

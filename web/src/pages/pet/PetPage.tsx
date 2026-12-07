@@ -61,7 +61,7 @@ export function PetPage() {
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, avatarGesture,
     modeSelected, whisperWarmed, ready, setReady, micWarmingUp, stage, audioPlaying, touchTtsBusy,
     dialogOffsetY, setDialogOffsetY, studyCardSize, setStudyCardSize, menuMaxWidth, chatMaxWidth,
-    auxWidths, setAuxWidths, setError, setMode, input, setInput, furigana, clearing,
+    auxWidths, setAuxWidths, setError, setMode, input, setInput, furigana, setFurigana, clearing,
     peeking, setAutoPeekInterval, config, setConfig, asrElapsedMs, resourceHint, textOpen,
     setTextOpen, menu, expanded, chatOnly, mode, showLlmSetup, setShowLlmSetup, scenes, activeScene,
     sceneBusy, studyMode, study, modeLocked, canStartTurn,
@@ -137,6 +137,7 @@ export function PetPage() {
         chat.applyChatConfig(runtime, previous, config);
         voice.applyVoiceConfig(runtime, previous, config);
         setConfig(config);
+        setFurigana(config.petUi.bubbleShowFurigana);
         if (!previous || previous.petUi.studyCardOffsetY !== config.petUi.studyCardOffsetY ||
             previous.petUi.studyCardWidth !== config.petUi.studyCardWidth ||
             previous.petUi.studyCardHeight !== config.petUi.studyCardHeight) {
@@ -398,15 +399,16 @@ export function PetPage() {
       void subscription.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
+  const darkMode = config?.petUi.darkMode ?? false;
   const studyBackdrop = studyMode
-    ? studyPreview?.backdrops[studyMode] ?? resolveCardBackdrop(config?.petUi.bubble ?? {}, studyMode, backgroundAssets)
+    ? studyPreview?.backdrops[studyMode] ?? resolveCardBackdrop(config?.petUi.bubble ?? {}, studyMode, backgroundAssets, darkMode)
     : undefined;
   const studyThemeStyle = useMemo(
     () => ({
-      ...resolveBubbleThemeVars(config?.petUi.bubble ?? {}),
-      ...resolveBubbleToneVars(config?.petUi.bubble ?? {}),
+      ...resolveBubbleThemeVars(studyPreview ?? config?.petUi.bubble ?? {}, darkMode),
+      ...resolveBubbleToneVars(studyPreview ?? config?.petUi.bubble ?? {}, darkMode),
     }) as CSSProperties,
-    [config?.petUi.bubble],
+    [config?.petUi.bubble, studyPreview, darkMode],
   );
 
   // Build visible auxiliary menu items in visual order so balanced multi-row partitioning matches
@@ -557,6 +559,7 @@ export function PetPage() {
   return (
     <main
       className="pet"
+      data-dark={darkMode ? "true" : undefined}
       onMouseDownCapture={(event) => {
         if (event.button !== 1) return;
         event.preventDefault();

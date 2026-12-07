@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import type { AppConfig_Serialize, LlmConfig_Serialize, ScreenPeekConfig_Serialize } from "../../bindings";
-import { fieldStyle, primaryButton } from "./PathPicker";
+import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, ReasoningEffortField, useProviderModels } from "./ProviderModels";
+import { StickySaveBar } from "./StickySaveBar";
 
 export function ScreenPeekSettings({ initial, llm, saving, save }: {
   initial: ScreenPeekConfig_Serialize;
@@ -45,6 +46,13 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
       setIntervalValue(String(saved.screenPeek.autoIntervalMins));
     }
   }
+
+  const initialReuse = !(
+    initial.visionBaseUrl?.trim() || initial.visionApiKey?.trim() || initial.visionModel?.trim() || initial.visionReasoningEffort !== "auto"
+  );
+  const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
+    || interval !== String(initial.autoIntervalMins)
+    || reuseLlm !== initialReuse;
 
   return (
     <section id="screen-peek" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
@@ -153,8 +161,19 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
             </div>
           </fieldset>
         </fieldset>
-        <button type="submit" className={`${primaryButton} justify-self-start`} disabled={saving}>保存屏幕陪伴设置</button>
-        <p role="status" className="text-slate-700">{status}</p>
+        <StickySaveBar
+          dirty={dirty}
+          saving={saving}
+          disabled={saving}
+          saveLabel="保存屏幕陪伴设置"
+          onDiscard={() => {
+            setDraft(initial);
+            setIntervalValue(String(initial.autoIntervalMins));
+            setReuseLlm(initialReuse);
+            setStatus("");
+          }}
+          status={status}
+        />
       </form>
     </section>
   );
