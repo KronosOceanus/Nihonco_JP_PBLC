@@ -105,7 +105,7 @@ impl Tokenizer for LinderaTokenizer {
         let tokens = self.tokenize(text)?;
         let mut raw_spans = Vec::with_capacity(tokens.len());
         for tok in &tokens {
-            align_token_ruby(&tok.surface, &tok.reading_kana, &mut raw_spans);
+            align_token_ruby_dp(&tok.surface, &tok.reading_kana, &mut raw_spans);
         }
         Ok(merge_plain_spans(raw_spans))
     }
@@ -166,98 +166,11 @@ fn is_kana(c: char) -> bool {
 /// Aligns okurigana and prefix/interior kana against a token's hiragana reading so that
 /// `<ruby>` tags attach strictly to kanji runs (e.g., `食べる` -> `食[た]` + `べる`,
 /// `お買い物` -> `お` + `買[か]` + `い` + `物[もの]`, `今日` -> `今日[きょう]`).
-fn align_token_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
+fn align_token_ruby_dp(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
     out.extend(nihonco_core::jp::ruby_align::split_pieces(
         surface,
         reading_hira,
     ));
-}
-
-/// Aligns a segment that starts and ends with kanji (or non-matching chars) and may contain
-/// interior kana anchors (e.g. `買い物` with `かいもの`, `取り戻` with `とりもど`).
-#[cfg(test)]
-#[allow(dead_code)]
-fn contains_kanji(s: &str) -> bool {
-    s.chars().any(is_kanji)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-fn align_core_segment(surf: &[char], surf_hira: &[char], read: &[char], out: &mut Vec<RubySpan>) {
-    if surf.is_empty() {
-        return;
-    }
-    if read.is_empty() {
-        out.push(RubySpan {
-            text: surf.iter().collect(),
-            reading: None,
-        });
-        return;
-    }
-
-    // Look for an interior pure-kana anchor surrounded by kanji on both sides.
-    if let Some((k_start, k_end)) = find_first_interior_kana_run(surf) {
-        let anchor = &surf_hira[k_start..k_end];
-        // Need at least 1 reading char before anchor and 1 reading char after anchor.
-        let min_r = 1usize;
-        let max_r = read.len().saturating_sub(anchor.len() + 1);
-        if min_r <= max_r {
-            let matches: Vec<usize> = (min_r..=max_r)
-                .filter(|&pos| &read[pos..pos + anchor.len()] == anchor)
-                .collect();
-            // Split unambiguously when there is a single match (or pick first if unambiguous left).
-            if matches.len() == 1 {
-                let r_pos = matches[0];
-                align_core_segment(&surf[..k_start], &surf_hira[..k_start], &read[..r_pos], out);
-                out.push(RubySpan {
-                    text: surf[k_start..k_end].iter().collect(),
-                    reading: None,
-                });
-                align_core_segment(
-                    &surf[k_end..],
-                    &surf_hira[k_end..],
-                    &read[r_pos + anchor.len()..],
-                    out,
-                );
-                return;
-            }
-        }
-    }
-
-    let text: String = surf.iter().collect();
-    let reading: String = read.iter().collect();
-    if contains_kanji(&text) && reading != text {
-        out.push(RubySpan {
-            text,
-            reading: Some(reading),
-        });
-    } else {
-        out.push(RubySpan {
-            text,
-            reading: None,
-        });
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-fn find_first_interior_kana_run(surf: &[char]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i < surf.len() && is_kanji(surf[i]) {
-        i += 1;
-    }
-    if i == 0 || i >= surf.len() {
-        return None;
-    }
-    let start = i;
-    while i < surf.len() && is_kana(surf[i]) {
-        i += 1;
-    }
-    if i > start && i < surf.len() && is_kanji(surf[i]) {
-        Some((start, i))
-    } else {
-        None
-    }
 }
 
 fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
@@ -309,7 +222,7 @@ mod tests {
     #[test]
     fn ruby_alignment_okurigana_and_interior_kana() {
         let mut out = Vec::new();
-        align_token_ruby("食べる", "たべる", &mut out);
+        align_token_ruby_dp("食べる", "たべる", &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].text, "食");
         assert_eq!(out[0].reading.as_deref(), Some("た"));
@@ -317,7 +230,7 @@ mod tests {
         assert_eq!(out[1].reading, None);
 
         let mut out2 = Vec::new();
-        align_token_ruby("お買い物", "おかいもの", &mut out2);
+        align_token_ruby_dp("お買い物", "おかいもの", &mut out2);
         assert_eq!(out2.len(), 4);
         assert_eq!(
             (out2[0].text.as_str(), out2[0].reading.as_deref()),
@@ -337,7 +250,7 @@ mod tests {
         );
 
         let mut out3 = Vec::new();
-        align_token_ruby("今日", "きょう", &mut out3);
+        align_token_ruby_dp("今日", "きょう", &mut out3);
         assert_eq!(out3.len(), 1);
         assert_eq!(
             (out3[0].text.as_str(), out3[0].reading.as_deref()),

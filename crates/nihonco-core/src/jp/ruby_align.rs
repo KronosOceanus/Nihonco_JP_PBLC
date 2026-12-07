@@ -34,6 +34,11 @@ fn hira(c: char) -> char {
     }
 }
 
+#[inline]
+fn is_reading_kana(c: char) -> bool {
+    (0x3041..=0x3096).contains(&(c as u32)) || c == 'ー'
+}
+
 /// Aligns grouped kanji/numeric chunks with a strictly consumed kana reading.
 /// Kana and other characters are literal anchors. If any full alignment is impossible,
 /// the entire token is emitted without ruby rather than risking a shifted annotation.
@@ -74,12 +79,14 @@ pub fn split_pieces(surface: &str, reading: &str) -> Vec<RubySpan> {
             Class::Kanji => {
                 let min = (b - a).max(1);
                 let max = (8 * (b - a)).min(r.len().saturating_sub(ri));
-                (min..=max).find_map(|n| {
-                    solve(ix + 1, ri + n, runs, s, r, memo).map(|mut tail| {
-                        tail.insert(0, (a, b, ri, ri + n));
-                        tail
+                (min..=max)
+                    .filter(|&n| r[ri..ri + n].iter().all(|&c| is_reading_kana(c)))
+                    .find_map(|n| {
+                        solve(ix + 1, ri + n, runs, s, r, memo).map(|mut tail| {
+                            tail.insert(0, (a, b, ri, ri + n));
+                            tail
+                        })
                     })
-                })
             }
             _ => {
                 let expected: Vec<char> = s[a..b].iter().copied().map(hira).collect();
@@ -137,6 +144,14 @@ mod tests {
             assert!(spans.iter().any(|x| x.reading.is_some()), "{s}");
         }
     }
+    #[test]
+    fn malformed_reading_never_becomes_ruby() {
+        let spans = split_pieces("漢字", "xzy");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "漢字");
+        assert_eq!(spans[0].reading, None);
+    }
+
     #[test]
     fn failed_alignment_is_unannotated() {
         let v = split_pieces("食べる", "べる");

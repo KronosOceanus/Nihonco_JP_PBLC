@@ -29,18 +29,18 @@ use crate::live2d::Live2dLibrary;
 use crate::memory_scheduler::MemoryScheduler;
 
 pub use assets::AssetDownload;
-use assets::{AssetOperations, open_lindera};
 pub(crate) use assets::{checked_managed_removal, remove_resource_path};
-use live2d::{DEFAULT_AVATAR_FRAME_RATES, load_avatar_frame_rates};
+use assets::{open_selected_tokenizer, AssetOperations};
+use live2d::{load_avatar_frame_rates, DEFAULT_AVATAR_FRAME_RATES};
+use voice::{open_asr, open_tts, warn_mock, UnavailableAsr};
 pub use voice::{
-    ASR_ENGINE_UPDATED, MIC_WARMUP_READY, open_cloud_asr, open_cloud_tts, open_external_tts,
+    open_cloud_asr, open_cloud_tts, open_external_tts, ASR_ENGINE_UPDATED, MIC_WARMUP_READY,
 };
-use voice::{UnavailableAsr, open_asr, open_tts, warn_mock};
 
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
-use assets::{install_ipadic_archive, managed_ipadic_dir};
+use assets::{install_ipadic_archive, managed_ipadic_dir, open_lindera};
 #[cfg(test)]
 use nihonco_core::dto::{TtsConfig, TtsRequest};
 #[cfg(test)]
@@ -128,14 +128,17 @@ impl AppState {
                     Arc::new(UnavailableAsr::new(cfg.asr.provider_mode, error))
                 }
             };
-        let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) =
-            match open_lindera(&user_data.join("assets"), &root) {
-                Ok(engine) => (Arc::new(engine), true),
-                Err(error) => {
-                    warn_mock("tokenizer", &error);
-                    (Arc::new(MockTokenizer), false)
-                }
-            };
+        let (tokenizer, tokenizer_ready): (Arc<dyn Tokenizer>, bool) = match open_selected_tokenizer(
+            &user_data.join("assets"),
+            &root,
+            cfg.pet_ui.jp_dictionary_engine,
+        ) {
+            Ok(engine) => (engine, true),
+            Err(error) => {
+                warn_mock("tokenizer", &error);
+                (Arc::new(MockTokenizer), false)
+            }
+        };
 
         let mic_warming_up = Arc::new(AtomicBool::new(cfg.mic.mode == MicKeepAliveMode::AlwaysOn));
         let mic = Arc::new(NativeMicRecorder::new(cfg.mic.clone()));
@@ -527,11 +530,9 @@ fn official_ipadic_archive_smoke() {
     let engine = install_ipadic_archive(&archive, root.path(), &AtomicBool::new(false)).unwrap();
     let tokens = engine.tokenize("日本語を勉強します。").unwrap();
     println!("{tokens:?}");
-    assert!(
-        tokens
-            .iter()
-            .any(|token| token.surface == "日本語" && token.reading_kana == "にほんご")
-    );
+    assert!(tokens
+        .iter()
+        .any(|token| token.surface == "日本語" && token.reading_kana == "にほんご"));
     assert!(managed_ipadic_dir(root.path()).is_some());
     assert_eq!(
         open_lindera(root.path(), root.path())
@@ -548,7 +549,7 @@ mod external_probe_revision_tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     #[test]

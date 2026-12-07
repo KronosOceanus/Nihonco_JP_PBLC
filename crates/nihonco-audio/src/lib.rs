@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod kws;
 pub mod loopback;
 pub mod mic;
+pub mod sudachi_tokenizer;
 pub mod tokenizer;
 pub mod tts_cloud;
 pub mod tts_http;

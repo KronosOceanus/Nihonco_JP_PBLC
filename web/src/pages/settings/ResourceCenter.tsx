@@ -1,6 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { commands, type AppConfig_Serialize, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize } from "../../bindings";
+import { commands, type AppConfig_Serialize, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize, type JpDictionaryEngine } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle } from "./PathPicker";
 import { ResourceDropZone } from "./ResourceDropZone";
@@ -21,6 +21,7 @@ const assetPurposes: Partial<Record<AssetManifestItem["kind"], string>> = {
   openJtalkDict: "为 VOICEVOX 生成日语读音，新装应用使用内置配音前需要安装。",
   cudaPack: "解压后约 2.60 GB。需另选 CUDA 兼容 AivisSpeech 引擎。下载并解压期间请预留约 4.34 GB 空间。",
   linderaDict: "把日语句子拆成单词并补上汉字读音，装好后可离线分词和标注假名。",
+  sudachiDict: "现代日语词典，提供更细致的新词与复合词切分；词典保存在外置磁盘并按需 mmap。",
 };
 const modelPurposes: Record<string, string> = {
   "reazonspeech-ja-int8": "占用空间和内存更少，适合日常离线日语转写。",
@@ -102,7 +103,7 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     setStatus(undefined);
     try {
       const result = await commands.importLocalAssetReport(item.id, path);
-      const copied = item.kind === "linderaDict"
+      const copied = item.kind === "linderaDict" || item.kind === "sudachiDict"
         ? "词典已解压并加载，日语注音可立即使用。"
         : "已复制到 Nihonco 本地资源目录。";
       const reload = result.reloaded ? "引擎重载完成。" : "当前引擎无需重载。";
@@ -155,10 +156,10 @@ function AssetRow({ item, resources, v1WhisperCandidate, onDeleted }: {
     <AssetDownloadControls item={item} resources={resources} disabled={importing || deleting}
       label={modelDownloadLabels[item.id]} />
     {!cuda && item.kind !== "reazonSpeechModel" && item.id !== "kws-ja-phoneme" && <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict"
-        ? [{ name: "IPADIC 词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
+      <BrowseButton options={{ title: `选择 ${item.name} 的本地文件`, filters: item.kind === "linderaDict" || item.kind === "sudachiDict"
+        ? [{ name: "外置词典压缩包", extensions: ["zip", "gz"] }] : undefined }}
         disabled={importing || downloading || deleting} onSelect={importFile} onError={(text) => setStatus({ text, failed: true })}>
-        {importing ? "正在导入…" : item.kind === "linderaDict" ? "导入本地词典（.tar.gz / .zip）" : "本地已有？浏览导入…"}
+        {importing ? "正在导入…" : item.kind === "linderaDict" || item.kind === "sudachiDict" ? "导入本地词典压缩包" : "本地已有？浏览导入…"}
       </BrowseButton>
     </div>}
     {removable && !downloading && !importing && (confirmDelete
@@ -186,6 +187,9 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
   const [paths, setPaths] = useState<AssetPathsDto_Serialize>();
   const [pathsError, setPathsError] = useState("");
   const [openError, setOpenError] = useState("");
+  const [dictionaryEngine, setDictionaryEngine] = useState<JpDictionaryEngine>("ipadic");
+  const [dictionaryStatus, setDictionaryStatus] = useState("");
+  const [switchingDictionary, setSwitchingDictionary] = useState(false);
   const navigate = useSettingsNav();
   const loadPaths = useCallback(async () => {
     try {
@@ -196,6 +200,34 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
     }
   }, []);
   useEffect(() => { void loadPaths(); }, [loadPaths]);
+  useEffect(() => {
+    void commands.getConfig().then((config) => setDictionaryEngine(config.petUi.jpDictionaryEngine ?? "ipadic"))
+      .catch((failure) => setDictionaryStatus(`读取词典设置失败 · ${errorMessage(failure)}`));
+  }, []);
+
+  async function selectDictionary(engine: JpDictionaryEngine) {
+    if (switchingDictionary || engine === dictionaryEngine) return;
+    setSwitchingDictionary(true);
+    setDictionaryStatus("");
+    try {
+      const config = await commands.setJpDictionaryEngine(engine);
+      setDictionaryEngine(config.petUi.jpDictionaryEngine);
+      onAssetDeleted(config);
+      const item = resources.assets.find((asset) => asset.id === (engine === "sudachiCore" ? "sudachidict-core" : "lindera-ipadic"));
+      if (item?.status !== "installed") {
+        setDictionaryStatus(engine === "sudachiCore"
+          ? "已保存选择；SudachiDict 尚未安装，当前会优雅回退到 IPADIC（若已安装）。请先下载下方词典。"
+          : "已保存选择；IPADIC 尚未安装，请先下载下方词典。未安装时不会加载内嵌词典。");
+      } else {
+        setDictionaryStatus(engine === "sudachiCore" ? "已切换至 SudachiDict Core。" : "已切换至轻量 IPADIC。");
+      }
+      await resources.refresh();
+    } catch (failure) {
+      setDictionaryStatus(`切换词典失败 · ${errorMessage(failure)}`);
+    } finally {
+      setSwitchingDictionary(false);
+    }
+  }
 
   async function openDirectory(subdir: string | null) {
     setOpenError("");
@@ -242,7 +274,22 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
       <ul className="space-y-2">{rows("cudaPack")}</ul>
     </ResourceGroup>
     <ResourceGroup id="resources-dictionary" title="日语注音词典">
-      <ul className="space-y-2">{rows("linderaDict")}</ul>
+      <fieldset disabled={switchingDictionary} className="space-y-2 rounded-lg border border-slate-200 p-3">
+        <legend className="font-medium">注音分词引擎</legend>
+        <label className="inline-flex w-fit justify-self-start items-center gap-2">
+          <input type="radio" name="jp-dictionary-engine" value="ipadic" checked={dictionaryEngine === "ipadic"}
+            onChange={() => void selectDictionary("ipadic")} />
+          轻量 IPADIC（默认）
+        </label>
+        <label className="inline-flex w-fit justify-self-start items-center gap-2">
+          <input type="radio" name="jp-dictionary-engine" value="sudachiCore" checked={dictionaryEngine === "sudachiCore"}
+            onChange={() => void selectDictionary("sudachiCore")} />
+          现代 SudachiDict Core（推荐）
+        </label>
+        <p className="text-slate-600">词典从外置磁盘 mmap 加载，不会编入程序。未安装所选词典时会回退至已安装的 IPADIC。</p>
+        {dictionaryStatus && <p role="status" className="text-slate-700">{dictionaryStatus}</p>}
+      </fieldset>
+      <ul className="space-y-2">{rows("linderaDict")}{rows("sudachiDict")}</ul>
     </ResourceGroup>
     <ResourceGroup id="resources-live2d" title="桌宠立绘（Live2D）">
       <div className="space-y-2 rounded-lg border border-slate-200 p-3">

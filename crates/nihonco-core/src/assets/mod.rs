@@ -535,7 +535,7 @@ where
     if asr_archive_dir(definition.manifest.kind).is_some()
         || matches!(
             definition.manifest.kind,
-            AssetKind::LinderaDict | AssetKind::CudaPack
+            AssetKind::LinderaDict | AssetKind::SudachiDict | AssetKind::CudaPack
         )
     {
         reject_symlink(&target)?;
@@ -625,13 +625,6 @@ fn github_candidates(
     Ok(candidates)
 }
 
-fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> {
-    Ok(github_candidates(source, prefix, false)?
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| source.to_owned()))
-}
-
 fn build_client(
     options: &DownloadOptions,
     sources: &[String],
@@ -663,7 +656,7 @@ pub fn voice_sample_cache_keys() -> impl Iterator<Item = &'static str> {
 /// Fetches one official voice sample, verifying it before publishing the cache file.
 pub fn fetch_voice_sample(
     speaker: &str,
-    mut options: DownloadOptions,
+    options: DownloadOptions,
     mut progress: impl FnMut(&VoiceSampleProgress),
 ) -> CoreResult<(Vec<u8>, bool)> {
     let Some(&(_, key, size, hash)) = manifest::VOICE_SAMPLES
@@ -701,39 +694,44 @@ pub fn fetch_voice_sample(
             }
         }
         report(VoiceSampleStage::Connecting, 0);
-        let source = apply_github_proxy(&source, options.github_proxy_prefix.take().as_deref())?;
-        let client = build_client(
-            &options,
-            std::slice::from_ref(&source),
-            Duration::from_secs(25),
+        let candidates = github_candidates(
+            &source,
+            options.github_proxy_prefix.as_deref(),
+            options.use_builtin_github_mirrors,
         )?;
-        let mut response = client
-            .get(source)
-            .send()
-            .and_then(Response::error_for_status)
-            .map_err(|error| {
-                asset_error(format!(
-                    "无法拉取 VOICEVOX 官方试听：{}",
-                    error.without_url()
-                ))
-            })?;
-        let mut bytes = Vec::with_capacity(size as usize);
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let count = response.read(&mut chunk)?;
-            if count == 0 {
-                break;
+        let client = build_client(&options, &candidates, Duration::from_secs(25))?;
+        let mut last_error = asset_error("无法拉取 VOICEVOX 官方试听");
+        let mut verified = None;
+        for candidate in candidates {
+            downloaded = 0;
+            report(VoiceSampleStage::Connecting, downloaded);
+            let attempt = (|| -> CoreResult<Vec<u8>> {
+                let mut response = client
+                    .get(&candidate)
+                    .send()
+                    .and_then(Response::error_for_status)
+                    .map_err(|error| asset_error(format!("无法拉取 VOICEVOX 官方试听：{}", error.without_url())))?;
+                let mut bytes = Vec::with_capacity(size as usize);
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let count = response.read(&mut chunk)?;
+                    if count == 0 { break; }
+                    if bytes.len() + count > size as usize {
+                        return Err(asset_error("官方试听的响应大小不符"));
+                    }
+                    bytes.extend_from_slice(&chunk[..count]);
+                    downloaded = bytes.len() as u32;
+                    report(VoiceSampleStage::Downloading, downloaded);
+                }
+                if !valid(&bytes) { return Err(asset_error("官方试听的校验值不符")); }
+                Ok(bytes)
+            })();
+            match attempt {
+                Ok(bytes) => { verified = Some(bytes); break; }
+                Err(error) => last_error = error,
             }
-            if bytes.len() + count > size as usize {
-                return Err(asset_error("官方试听的响应大小不符"));
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-            downloaded = bytes.len() as u32;
-            report(VoiceSampleStage::Downloading, downloaded);
         }
-        if !valid(&bytes) {
-            return Err(asset_error("官方试听的校验值不符"));
-        }
+        let bytes = verified.ok_or(last_error)?;
         let part = suffixed(&target, ".part");
         reject_symlink(&part)?;
         fs::write(&part, &bytes)?;

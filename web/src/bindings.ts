@@ -108,6 +108,8 @@ export const commands = {
 	listPatternProgress: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<PatternEntry_Serialize[]>("list_pattern_progress", { limit, offset }, options),
 	listAssetManifest: (options?: InvokeOptions) => __TAURI_INVOKE<AssetManifestItem_Serialize[]>("list_asset_manifest", undefined, options),
 	downloadAsset: (assetId: string, termsAccepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("download_asset", { assetId, termsAccepted }, options),
+	setJpDictionaryEngine: (engine: JpDictionaryEngine, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("set_jp_dictionary_engine", { engine }, options),
+	saveNetworkSettings: (httpProxy: string | null, githubProxyPrefix: string | null, useBuiltinGithubMirrors: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("save_network_settings", { httpProxy, githubProxyPrefix, useBuiltinGithubMirrors }, options),
 	deleteAsset: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("delete_asset", { assetId }, options),
 	cancelAssetDownload: (assetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_asset_download", { assetId }, options),
 	importLocalAsset: (assetId: string, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("import_local_asset", { assetId, sourcePath }, options),
@@ -383,7 +385,7 @@ export type AsrStudyMode =
 /**  Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`). */
 "zhMeaning";
 
-export type AssetKind = "kwsModel" | "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "openJtalkDict";
+export type AssetKind = "kwsModel" | "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "sudachiDict" | "openJtalkDict";
 
 export type AssetManifestItem = AssetManifestItem_Serialize | AssetManifestItem_Deserialize;
 
@@ -761,6 +763,8 @@ export type DroppedResourceKind = "live2dCore" | "live2dModel" | "whisperModel" 
 
 export type EndpointProfile = "steady" | "responsive";
 
+export type JpDictionaryEngine = "ipadic" | "sudachiCore";
+
 /**  Optional AI-assisted furigana and TTS reading/pausing accuracy mode. */
 export type JpReadingAssistMode = 
 /**  Local Lindera IPADIC dictionary only (zero extra LLM tokens/latency). */
@@ -1002,12 +1006,14 @@ export type NetworkConfig = NetworkConfig_Serialize | NetworkConfig_Deserialize;
 export type NetworkConfig_Deserialize = {
 	preferHfMirror: boolean,
 	githubProxyPrefix?: string | null,
+	useBuiltinGithubMirrors?: boolean,
 	httpProxy?: string | null,
 };
 
 export type NetworkConfig_Serialize = {
 	preferHfMirror: boolean,
 	githubProxyPrefix: string | null,
+	useBuiltinGithubMirrors: boolean,
 	httpProxy: string | null,
 };
 
@@ -1148,6 +1154,7 @@ export type PetUiConfig_Deserialize = {
 	touchCooldownSecs?: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode?: JpReadingAssistMode,
+	jpDictionaryEngine?: JpDictionaryEngine,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode?: boolean,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */
@@ -1166,6 +1173,7 @@ export type PetUiConfig_Serialize = {
 	touchCooldownSecs: number,
 	/**  AI-assisted furigana and TTS reading disambiguation mode. */
 	jpReadingAssistMode: JpReadingAssistMode,
+	jpDictionaryEngine: JpDictionaryEngine,
 	/**  Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress. */
 	vocabNoSpeakingMode: boolean,
 	/**  Saved vertical offset (logical px) for the pet study card (vocab / pattern). */

@@ -778,6 +778,15 @@ impl Default for BubbleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum JpDictionaryEngine {
+    #[default]
+    Ipadic,
+    SudachiCore,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -794,6 +803,8 @@ pub struct PetUiConfig {
     /// AI-assisted furigana and TTS reading disambiguation mode.
     #[serde(default)]
     pub jp_reading_assist_mode: JpReadingAssistMode,
+    #[serde(default)]
+    pub jp_dictionary_engine: JpDictionaryEngine,
     /// Vocab 「免开口模式」: downgrades Read/Speak tasks to non-speaking equivalents while sharing SRS progress.
     #[serde(default)]
     pub vocab_no_speaking_mode: bool,
@@ -816,6 +827,7 @@ impl Default for PetUiConfig {
             touch_interaction_enabled: true,
             touch_cooldown_secs: default_touch_cooldown_secs(),
             jp_reading_assist_mode: JpReadingAssistMode::default(),
+            jp_dictionary_engine: JpDictionaryEngine::default(),
             vocab_no_speaking_mode: false,
             study_card_offset_y: 0.0,
             study_card_width: None,
@@ -1651,6 +1663,7 @@ pub enum AssetKind {
     VoicevoxVvm,
     CudaPack,
     LinderaDict,
+    SudachiDict,
     OpenJtalkDict,
 }
 

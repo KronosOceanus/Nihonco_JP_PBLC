@@ -170,7 +170,8 @@ fn kws_definitions() -> [AssetDefinition; 2] {
         local_path: Some(KWS_JA.into()),
     };
     let archive = format!("{KWS_ZH_DIR}.tar.bz2");
-    let url = format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{archive}");
+    let url =
+        format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{archive}");
     let zh = AssetManifestItem {
         id: KWS_ZH.into(),
         name: "中文拼音唤醒模型".into(),
@@ -181,8 +182,14 @@ fn kws_definitions() -> [AssetDefinition; 2] {
         ..ja.clone()
     };
     [
-        AssetDefinition {manifest: ja, sources: Vec::new()},
-        AssetDefinition {manifest: zh, sources: vec![url]},
+        AssetDefinition {
+            manifest: ja,
+            sources: Vec::new(),
+        },
+        AssetDefinition {
+            manifest: zh,
+            sources: vec![url],
+        },
     ]
 }
 
@@ -423,6 +430,21 @@ pub fn builtin_asset_definitions() -> Vec<AssetDefinition> {
                 local_path: Some("lindera-ipadic-7.2.0.zip".into()),
             },
             sources: vec!["https://github.com/lindera/lindera/releases/download/v7.2.0/lindera-ipadic-7.2.0.zip".into()],
+        },
+        AssetDefinition {
+            manifest: AssetManifestItem {
+                id: "sudachidict-core".into(),
+                kind: AssetKind::SudachiDict,
+                name: "SudachiDict Core 外置词典（推荐）".into(),
+                version: "20261015".into(),
+                size_bytes: 76_937_904,
+                sha256: "5cf5cb7f1ea943a988e2fb5d285a9a8b3538861faefa7a2604c2cd18c387f503".into(),
+                terms_url: Some("https://github.com/WorksApplications/SudachiDict/blob/v20261015/LICENSE-2.0.txt".into()),
+                requires_terms_accept: false,
+                status: AssetStatus::NotInstalled,
+                local_path: Some("sudachi-dictionary-20261015-core.zip".into()),
+            },
+            sources: vec!["https://github.com/WorksApplications/SudachiDict/releases/download/v20261015/sudachi-dictionary-20261015-core.zip".into()],
         },
     ]
 }
