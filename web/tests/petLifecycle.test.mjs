@@ -283,11 +283,13 @@ test('a submitted conversation recording forwards one transcript and its duratio
   const { mock, recording, writes } = fixture(t);
   mock('startMicRecording', async () => {});
   let transcriptions = 0;
-  mock('stopMicAndTranscribe', async opts => {
+  mock('stopMicAndTranscribe', async (opts, ordinaryChat) => {
     assert.equal(opts.studyMode, 'none');
+    assert.equal(ordinaryChat, true);
     transcriptions++;
-    return { asr: { backend: { kind: 'cloud' }, text: 'こんにちは。' }, durationMs: 120 };
+    return { asr: { backend: { kind: 'cpu' }, text: '雨だから帰る。' }, chatText: '雨だから、帰る。', durationMs: 120 };
   });
+  mock('matchVoiceCommand', async text => { assert.equal(text, '雨だから帰る。'); return null; });
   const chats = [];
   mock('runChatTurn', async req => {
     chats.push(req);
@@ -296,7 +298,7 @@ test('a submitted conversation recording forwards one transcript and its duratio
   await recording.startRecording();
   await recording.finishRecording();
   assert.equal(transcriptions, 1);
-  assert.deepEqual(chats, [{ mode: 'explain', userText: 'こんにちは。', audioDurationMs: 120 }]);
+  assert.deepEqual(chats, [{ mode: 'explain', userText: '雨だから、帰る。', audioDurationMs: 120 }]);
   assert.equal(writes.at(-1).response.replyJp, 'はい。');
 });
 
@@ -438,6 +440,24 @@ function matched(action, fastPath = false) {
     binding: { id: 'fixture', label: '测试动作', aliases: ['测试口令'], enabled: true, fastPath, action } };
 }
 
+for (const studyMode of ['jpKana', 'jpSentence']) {
+  test(`PTT keeps ${studyMode} on the baseline recording path`, async t => {
+    const { mock, recording } = fixture(t, { studyMode: 'vocab', canRecordStudy: true });
+    mock('startMicRecording', async () => {});
+    mock('stopMicAndTranscribe', async (opts, ordinaryChat) => {
+      assert.equal(opts.studyMode, studyMode === 'jpKana' ? 'jpKana' : 'none');
+      assert.equal(ordinaryChat, false);
+      return { asr: { text: '雨だから帰る', backend: { kind: 'cpu' } }, chatText: '雨だから、帰る' };
+    });
+    mock('matchVoiceCommand', assert.fail);
+    mock('runChatTurn', assert.fail);
+    const answer = Promise.withResolvers();
+    await recording.startRecording({ voiceMode: studyMode, resolve: answer.resolve, reject: answer.reject });
+    await recording.finishRecording();
+    assert.equal(await answer.promise, '雨だから帰る');
+  });
+}
+
 test('PTT consumes a local command without a chat key or a chat call', async t => {
   const notices = [];
   const { mock, runtime, recording } = fixture(t, { setVoiceNotice: message => notices.push(message) });
@@ -446,8 +466,11 @@ test('PTT consumes a local command without a chat key or a chat call', async t =
   const chat = mock('runChatTurn', assert.fail);
   const hit = matched({ kind: 'mediaPause' });
   mock('startMicRecording', async () => {});
-  mock('stopMicAndTranscribe', async () => ({ durationMs: 500, asr: { text: ' 暂停！ ', elapsedMs: 10, backend: { kind: 'cpu' } } }));
-  mock('matchVoiceCommand', async text => { assert.equal(text, '暂停！'); return hit.binding; });
+  mock('stopMicAndTranscribe', async () => ({
+    durationMs: 500, chatText: '音楽を止めて、ください！',
+    asr: { text: ' 音楽を止めてください！ ', elapsedMs: 10, backend: { kind: 'cpu' } },
+  }));
+  mock('matchVoiceCommand', async text => { assert.equal(text, '音楽を止めてください！'); return hit.binding; });
   const media = mock('executeSmtcCommand', async action => {
     assert.deepEqual(action, hit.binding.action);
     return { ok: true, message: '已暂停' };

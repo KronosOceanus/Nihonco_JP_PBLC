@@ -12,6 +12,8 @@ pub mod dto;
 pub mod error;
 pub mod jp;
 pub mod llm;
+#[doc(hidden)]
+pub mod pause_comma;
 pub mod service;
 pub mod storage;
 pub mod study;

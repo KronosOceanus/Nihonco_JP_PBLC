@@ -139,6 +139,14 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
               onClick={() => navigate("silero-vad")}>前往资源中心下载</button>
           </div>}
       </div>
+      <div className="space-y-1 sm:col-span-2">
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
+          <input type="checkbox" checked={asr.reazonPauseComma}
+            onChange={(event) => patch({ reazonPauseComma: event.target.checked })} />
+          句中停顿自动补读点（、，实验）
+        </label>
+        <p className="text-slate-600">普通日语对话中，停顿和词法边界都明确时补上读点。</p>
+      </div>
       {!resources.assets.some((item) => item.kind === "sherpaOnnxRuntime" && item.status === "installed") &&
         <p className="text-slate-600 sm:col-span-2">
           启用 ReazonSpeech 还需要<a className="font-medium text-teal-800 underline" href="#sherpa-onnx-win-x64"

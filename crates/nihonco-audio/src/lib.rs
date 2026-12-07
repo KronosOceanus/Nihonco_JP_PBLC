@@ -12,6 +12,7 @@
 pub mod asr_cloud;
 pub mod asr_reazon;
 pub mod asr_whisper;
+mod pause_syntax;
 pub mod barge_in;
 pub mod endpoint;
 pub mod kws;

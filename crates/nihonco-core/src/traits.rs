@@ -4,6 +4,7 @@ use crate::dto::{
     TtsRequest, WordProgress, DEFAULT_CHARACTER_ID,
 };
 use crate::error::CoreResult;
+use crate::pause_comma::{SegmentPauses, SyntaxBoundary};
 
 /// Text-to-Speech engine contract.
 ///
@@ -50,6 +51,17 @@ pub trait AsrEngine: Send + Sync {
     ) -> CoreResult<AsrResult> {
         self.transcribe(pcm_16k, opts)
     }
+    /// Optional owned evidence for ReazonSpeech chat. Default engines only transcribe.
+    fn transcribe_with_pauses(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+    ) -> CoreResult<(AsrResult, Vec<SegmentPauses>)> {
+        self.transcribe_segment(pcm_16k, opts, evidence)
+            .map(|result| (result, Vec::new()))
+    }
+
     /// Transcribe 16kHz mono float32 PCM samples in `[-1.0, 1.0]`.
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult>;
 }
@@ -89,6 +101,11 @@ impl SurfaceReadingRisk {
 pub trait Tokenizer: Send + Sync {
     fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>>;
     fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>>;
+
+    /// Internal ASR syntax evidence with offsets into the exact input text.
+    fn pause_comma_boundaries(&self, _text: &str) -> Vec<SyntaxBoundary> {
+        Vec::new()
+    }
     /// Inspect dictionary reading ambiguity for an exact morphological token surface.
     /// Defaults to `dictionary_available: false` so mock/fallback tokenizers never trigger mass rewriting.
     fn reading_risk(&self, _surface: &str) -> SurfaceReadingRisk {

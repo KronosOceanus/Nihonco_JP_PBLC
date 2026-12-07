@@ -12,7 +12,10 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use nihonco_core::dto::{RubySpan, Token};
 pub use nihonco_core::jp::reading_assist::katakana_to_hiragana;
+use nihonco_core::pause_comma::SyntaxBoundary;
 use nihonco_core::traits::{SurfaceReadingRisk, Tokenizer};
+
+use crate::pause_syntax::{self, Morpheme};
 use nihonco_core::{CoreError, CoreResult};
 
 /// Thread-safe Japanese morphological tokenizer backed by an external mmap IPADIC dictionary.
@@ -104,6 +107,28 @@ impl Tokenizer for LinderaTokenizer {
         }
         let tokens = self.tokenize(text)?;
         Ok(nihonco_core::jp::ruby_align::align_tokens_to_ruby(&tokens))
+    }
+
+    fn pause_comma_boundaries(&self, text: &str) -> Vec<SyntaxBoundary> {
+        let Ok(mut tokens) = self.segmenter.segment(Cow::Borrowed(text)) else {
+            return Vec::new();
+        };
+        let mut end = 0;
+        let mut syntax = Vec::with_capacity(tokens.len());
+        for token in &mut tokens {
+            let span = token.byte_start..token.byte_end;
+            if span.is_empty() || span.start != end || text.get(span.clone()) != Some(token.surface.as_ref()) {
+                return Vec::new();
+            }
+            end = span.end;
+            let oov = token.word_id.is_unknown();
+            let role = pause_syntax::role(&token.details(), oov);
+            syntax.push(Morpheme { span, role });
+        }
+        if end != text.len() {
+            return Vec::new();
+        }
+        pause_syntax::boundaries(text, &syntax)
     }
 
     fn reading_risk(&self, surface: &str) -> SurfaceReadingRisk {

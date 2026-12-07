@@ -427,12 +427,13 @@ impl AppState {
                 state.phase(app, "thinking", "");
                 drop(state);
                 let result = with_capture_permit(permit, || {
-                    self.core.transcribe_pcm_on_route(
-                        &pcm,
-                        &options,
-                        AsrInputEvidence::Endpointed { speech_ms },
-                        Some(route),
-                    )
+                    let evidence = AsrInputEvidence::Endpointed { speech_ms };
+                    if fast {
+                        self.core.transcribe_pcm_on_route(&pcm, &options, evidence, Some(route))
+                            .map(|result| (result, Default::default()))
+                    } else {
+                        self.core.transcribe_chat_pcm_on_route(&pcm, &options, evidence, Some(route))
+                    }
                 });
                 let mut state = self.conversation_lock()?;
                 if state.generation != generation || state.active.is_none() || state.hard_muted {
@@ -441,7 +442,7 @@ impl AppState {
                 if self.core.asr_route_version()? != route || state.playback_revision != revision {
                     continue;
                 }
-                let mut result = match result {
+                let (result, commas) = match result {
                     Ok(result) => result,
                     Err(_) if fast => {
                         state.phase(app, "listening", "");
@@ -449,6 +450,8 @@ impl AppState {
                     }
                     Err(error) => return Err(error),
                 };
+                let remainder;
+                let mut text = result.text.as_str();
                 let active = state.active.as_mut().unwrap();
                 if let Some(prefixes) = &active.wake_prefixes {
                     use nihonco_core::wake::{strip_wake_prefix_with_tokens, WakePrefixOutcome};
@@ -461,7 +464,10 @@ impl AppState {
                             state.phase(app, "listening", "");
                             continue;
                         }
-                        WakePrefixOutcome::Remainder(clean) => result.text = clean,
+                        WakePrefixOutcome::Remainder(clean) => {
+                            remainder = clean;
+                            text = &remainder;
+                        }
                         WakePrefixOutcome::NoPrefix => {}
                     }
                     if !fast {
@@ -469,23 +475,25 @@ impl AppState {
                     }
                 }
                 let config = self.core.get_config()?.voice_commands;
-                if let Some(binding) = match_voice_command(&config, &result.text, fast) {
+                if let Some(binding) = match_voice_command(&config, text, fast) {
                     if fast {
                         let a = state.active.as_mut().unwrap();
                         a.wake_prefixes = None;
                         a.endpoint.commit_fast_match();
                     }
                     let _ = app.emit_to("pet", "continuous-command-matched", serde_json::json!({
-                        "sessionGen":generation, "text":result.text, "binding":binding,
+                        "sessionGen":generation, "text":text, "binding":binding,
                         "durationMs":pcm.len()/16, "asrElapsedMs":result.elapsed_ms, "fastPath":fast
                     }));
                 } else if fast {
                     // Keep both the endpoint's utterance and unprocessed frames from this chunk.
                     state.phase(app, "listening", "");
                     continue;
-                } else if !result.text.trim().is_empty() {
+                } else if !text.trim().is_empty() {
+                    let rendered = commas.render(&result.text, text);
+                    let text = rendered.as_deref().unwrap_or(text);
                     let _ = app.emit_to("pet","continuous-utterance-ready",serde_json::json!({
-                        "sessionGen":generation,"text":result.text,"durationMs":pcm.len()/16,"asrElapsedMs":result.elapsed_ms
+                        "sessionGen":generation,"text":text,"durationMs":pcm.len()/16,"asrElapsedMs":result.elapsed_ms
                     }));
                 }
                 state.phase(app, "listening", "");

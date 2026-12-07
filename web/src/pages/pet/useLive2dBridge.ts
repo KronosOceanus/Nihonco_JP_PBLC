@@ -32,7 +32,7 @@ const touchReactionPools: Record<AvatarReactionKind, readonly Omit<TouchReaction
     { jp: "ちょっと、くすぐったいってば！", zh: "喂，很痒的啦！", expression: "shy" },
   ],
   tapBody: [
-    { jp: "はーい、何か用？", zh: "在呢，有什么事吗？", expression: "happy" },
+    { jp: "ーはい、何か用？", zh: "在呢，有什么事吗？", expression: "happy" },
     { jp: "なになに、一緒に話そっか！", zh: "怎么啦怎么啦，一起聊聊天吧！", expression: "happy" },
   ],
   pokeAnnoyed: [

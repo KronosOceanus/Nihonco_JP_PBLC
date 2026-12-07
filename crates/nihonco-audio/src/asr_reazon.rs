@@ -19,8 +19,12 @@ use nihonco_core::dto::{
     AsrBackendInfo, AsrBackendKind, AsrIntonationHint, AsrOptions, AsrResult, AsrSegment,
     AsrStudyMode, AssetKind, ReazonModelVariant,
 };
+use nihonco_core::pause_comma::{SegmentPauses, TimedBoundary};
 use nihonco_core::traits::{AsrEngine, AsrInputEvidence};
 use nihonco_core::{CoreError, CoreResult};
+
+#[path = "asr_reazon_pause.rs"]
+mod pause;
 
 const SAMPLE_RATE: i32 = 16_000;
 const SAMPLES_PER_MS: usize = SAMPLE_RATE as usize / 1_000;
@@ -653,7 +657,7 @@ impl AsrEngine for ReazonSpeechEngine {
     }
 
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult> {
-        self.recognize(pcm_16k, opts, false)
+        self.recognize(pcm_16k, opts, false, false).map(|(result, _)| result)
     }
 
     fn transcribe_segment(
@@ -664,8 +668,17 @@ impl AsrEngine for ReazonSpeechEngine {
     ) -> CoreResult<AsrResult> {
         match evidence {
             AsrInputEvidence::RawPtt => self.transcribe(pcm_16k, opts),
-            AsrInputEvidence::Endpointed { .. } => self.recognize(pcm_16k, opts, true),
+            AsrInputEvidence::Endpointed { .. } => self.recognize(pcm_16k, opts, true, false).map(|(result, _)| result),
         }
+    }
+
+    fn transcribe_with_pauses(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+    ) -> CoreResult<(AsrResult, Vec<SegmentPauses>)> {
+        self.recognize(pcm_16k, opts, matches!(evidence, AsrInputEvidence::Endpointed { .. }), true)
     }
 }
 
@@ -675,7 +688,21 @@ impl ReazonSpeechEngine {
         pcm_16k: &[f32],
         opts: &AsrOptions,
         endpointed: bool,
-    ) -> CoreResult<AsrResult> {
+        collect_pauses: bool,
+    ) -> CoreResult<(AsrResult, Vec<SegmentPauses>)> {
+        self.recognize_with(pcm_16k, opts, endpointed, collect_pauses, |recognizer, input, origin| {
+            self.decode(recognizer, input, origin)
+        })
+    }
+
+    fn recognize_with(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        endpointed: bool,
+        collect_pauses: bool,
+        mut decode: impl FnMut(&Handle<OfflineRecognizer>, &[f32], DecodeOrigin<'_>) -> CoreResult<Decoded>,
+    ) -> CoreResult<(AsrResult, Vec<SegmentPauses>)> {
         let language = opts.language.trim();
         if opts.translate || (!language.is_empty() && !language.eq_ignore_ascii_case("ja")) {
             return Err(CoreError::InvalidInput(
@@ -721,9 +748,16 @@ impl ReazonSpeechEngine {
             }
         }
 
+        let mut evidence = Vec::new();
         for (index, range) in ranges.iter().enumerate() {
             let padded = padded_range(&ranges, index, pcm_16k.len());
-            let text = self.decode(&session.recognizer, &pcm_16k[padded])?;
+            let input = model_input(&pcm_16k[padded.clone()]);
+            let origin = DecodeOrigin {
+                start: padded.start,
+                physical: range,
+                collect_pauses,
+            };
+            let Decoded { text, anchors } = decode(&session.recognizer, &input, origin)?;
             if text.is_empty() {
                 continue;
             }
@@ -733,6 +767,9 @@ impl ReazonSpeechEngine {
                 } else {
                     None
                 };
+            if !anchors.is_empty() {
+                evidence.push((result.segments.len(), range.clone(), anchors));
+            }
             result.text.push_str(&text);
             // Keep acoustic boundaries for pause punctuation. Padding is only for decoding.
             result.segments.push(AsrSegment {
@@ -742,21 +779,45 @@ impl ReazonSpeechEngine {
                 intonation,
             });
         }
+        drop(session);
+        let pauses = evidence
+            .into_iter()
+            .filter_map(|(segment, range, anchors)| {
+                let valleys = pause::valleys(pcm_16k, range);
+                (!valleys.is_empty()).then_some(SegmentPauses { segment, anchors, valleys })
+            })
+            .collect();
         result.elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        Ok(result)
+        Ok((result, pauses))
     }
+}
+
+struct DecodeOrigin<'a> {
+    start: usize,
+    physical: &'a Range<usize>,
+    collect_pauses: bool,
+}
+
+struct Decoded {
+    text: String,
+    anchors: Vec<TimedBoundary>,
+}
+
+fn model_input(samples: &[f32]) -> Vec<f32> {
+    let mut padded = Vec::with_capacity(MODEL_PAD_SAMPLES + samples.len() + MODEL_PAD_SAMPLES);
+    padded.resize(MODEL_PAD_SAMPLES, 0.0);
+    padded.extend_from_slice(samples);
+    padded.resize(padded.len() + MODEL_PAD_SAMPLES, 0.0);
+    padded
 }
 
 impl ReazonSpeechEngine {
     fn decode(
         &self,
         recognizer: &Handle<OfflineRecognizer>,
-        samples: &[f32],
-    ) -> CoreResult<String> {
-        let mut padded = Vec::with_capacity(MODEL_PAD_SAMPLES + samples.len() + MODEL_PAD_SAMPLES);
-        padded.resize(MODEL_PAD_SAMPLES, 0.0);
-        padded.extend_from_slice(samples);
-        padded.resize(padded.len() + MODEL_PAD_SAMPLES, 0.0);
+        padded: &[f32],
+        origin: DecodeOrigin<'_>,
+    ) -> CoreResult<Decoded> {
         // SAFETY: The caller holds the session mutex, and every stream and result is
         // released before the mutex is unlocked. Native calls use live sample slices.
         unsafe {
@@ -779,12 +840,14 @@ impl ReazonSpeechEngine {
                 self.api.destroy_result,
                 "无法读取 ReazonSpeech 识别结果。",
             )?;
-            let text = result.ptr.as_ref().text;
-            Ok(if text.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(text).to_string_lossy().trim().to_owned()
-            })
+            let native = result.ptr.as_ref();
+            let raw = (!native.text.is_null()).then(|| CStr::from_ptr(native.text));
+            let text = raw.map_or_else(String::new, |raw| raw.to_string_lossy().trim().to_owned());
+            let anchors = raw
+                .filter(|_| origin.collect_pauses)
+                .and_then(|raw| pause::anchors(native, raw, padded.len(), origin))
+                .unwrap_or_default();
+            Ok(Decoded { text, anchors })
         }
     }
 }
@@ -1450,6 +1513,129 @@ mod tests {
             .transcribe(&[0.0; 16_000], &AsrOptions::default())
             .unwrap();
         assert!(silence.text.is_empty() && silence.segments.is_empty());
+    }
+
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[ignore = "requires the installed ReazonSpeech fixtures used by the architecture review"]
+    fn pause_evidence_preserves_g1_g4_and_native_seams() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::path::PathBuf;
+
+        use nihonco_core::traits::Tokenizer;
+
+        use crate::sudachi_tokenizer::{SudachiSplitMode, SudachiTokenizer};
+        use crate::tokenizer::LinderaTokenizer;
+
+        let source = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_ROOT").unwrap());
+        let runtime = source.join(SHERPA_RUNTIME_DIR).join("lib");
+        let vad = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SMOKE_VAD").unwrap());
+        let wavs = PathBuf::from(std::env::var_os("NIHONCO_REAZON_SEAM_WAVS").unwrap());
+        let dictionary = LinderaTokenizer::from_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/lindera-ipadic"),
+        ).unwrap();
+        let sudachi = SudachiTokenizer::from_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/sudachi/20261015"),
+            SudachiSplitMode::A,
+        ).unwrap();
+        let dictionaries: [&dyn Tokenizer; 2] = [&dictionary, &sudachi];
+        let read = |name: &str| crate::wav::wav_to_16k_f32(&fs::read(wavs.join(name)).unwrap()).unwrap();
+        let clip = |name| {
+            let pcm = read(name);
+            let mut active = pcm.as_chunks::<160>().0.iter().enumerate()
+                .filter(|(_, frame)| rms(frame.as_slice()) >= 0.01)
+                .map(|(index, _)| index);
+            let start = active.next().unwrap() * 160;
+            let end = (active.next_back().unwrap() + 1) * 160;
+            pcm[start..end].to_vec()
+        };
+        let (left, right) = (clip("3.wav"), clip("2.wav"));
+        assert_eq!(left.len(), 5_080 * SAMPLES_PER_MS);
+        let opening = read("1.wav");
+        let short_quiet: Vec<_> = opening.iter().copied().take(3_200).map(|x| x * 0.15).collect();
+        let split = opening.len() / 2;
+        let quiet_prefix: Vec<_> = opening[..split].iter().map(|x| x * 0.05)
+            .chain(opening[split..].iter().copied()).collect();
+        let fan: Vec<_> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.0001).collect();
+        let mut click = vec![0.0; 16_000];
+        click[2_000] = 0.8;
+        let options = AsrOptions::default();
+
+        for variant in [ReazonModelVariant::Int8, ReazonModelVariant::Fp32] {
+            for vad_path in [None, Some(vad.as_path())] {
+                let engine = ReazonSpeechEngine::new(&source, &runtime, variant, vad_path).unwrap();
+                assert_eq!(engine.session.lock().unwrap().vad.is_some(), vad_path.is_some());
+                let compare = |pcm: &[f32], endpointed| {
+                    let recognize = |collect| {
+                        let mut calls = Vec::new();
+                        let (result, pauses) = engine.recognize_with(
+                            pcm, &options, endpointed, collect, |recognizer, input, origin| {
+                                assert!(input[..14_400].iter().all(|x| *x == 0.0));
+                                assert!(input[input.len() - 14_400..].iter().all(|x| *x == 0.0));
+                                let mut hash = DefaultHasher::new();
+                                for sample in input {
+                                    sample.to_bits().to_le_bytes().hash(&mut hash);
+                                }
+                                calls.push((origin.start, origin.physical.clone(), input.len(), hash.finish()));
+                                engine.decode(recognizer, input, origin)
+                            }
+                        ).unwrap();
+                        (result, pauses, calls)
+                    };
+                    let (off, disabled, expected) = recognize(false);
+                    let (on, pauses, observed) = recognize(true);
+                    assert!(disabled.is_empty());
+                    assert_eq!(observed, expected);
+                    assert_eq!(off.text, on.text);
+                    assert_eq!(serde_json::to_value(&off.segments).unwrap(), serde_json::to_value(&on.segments).unwrap());
+                    if endpointed {
+                        assert_eq!(observed.len(), 1);
+                    }
+                    (on, pauses)
+                };
+                for pcm in [&short_quiet, &quiet_prefix, &fan, &click] {
+                    compare(pcm, false);
+                }
+                for pause_ms in [0_usize, 500, 800] {
+                    let pcm = [&left[..], &vec![0.0; pause_ms * SAMPLES_PER_MS], &right].concat();
+                    compare(&pcm, false);
+                    let (asr, pauses) = compare(&pcm, true);
+                    let text = &asr.segments[0].text;
+                    let expected = text.find("早くおじいさん").unwrap();
+
+                    let seam = pauses.iter().flat_map(|p| p.valleys.iter()).find(|valley| {
+                        valley.start <= left.len() + 20 * SAMPLES_PER_MS
+                            && valley.end >= left.len() + pause_ms.saturating_sub(20) * SAMPLES_PER_MS
+                            && valley.start.abs_diff(left.len()) < 40 * SAMPLES_PER_MS
+                    });
+                    if pause_ms == 0 {
+                        assert!(seam.is_none());
+                    } else {
+                        assert!(seam.is_some(), "{variant:?} {pause_ms} ms: {:?}", pauses.iter().map(|p| &p.valleys).collect::<Vec<_>>());
+                        let anchor = pauses[0].anchors.iter().find(|a| a.byte == expected).unwrap();
+                        let expected_ms: i64 = if pause_ms == 500 { 4500 } else { 4760 };
+                        assert!((anchor.sample - expected_ms * 16).abs() <= 1, "{anchor:?}");
+                        for dictionary in dictionaries {
+                            let valley = seam.unwrap();
+                            let center = (valley.start + valley.end) as i64 / 2;
+                            let matching: Vec<_> = dictionary.pause_comma_boundaries(text)
+                                .into_iter().filter(|cut| pauses[0].anchors.iter().any(|a| {
+                                    a.byte == cut.byte && (a.sample - center).abs() <= 16_000
+                                })).map(|cut| cut.byte).collect();
+                            assert_eq!(matching, [expected], "{text}");
+                        }
+                    }
+                }
+                let pcm = [vec![0.0; 8_000], opening.clone()].concat();
+                let (asr, pauses) = compare(&pcm, true);
+                assert!(asr.text.contains("気象庁"));
+                let start = asr.text.find("気象庁").unwrap();
+                let syntax = dictionary.pause_comma_boundaries(&asr.segments[0].text);
+                assert!(syntax.iter().all(|cut| !(start + 1..start + "気象庁".len()).contains(&cut.byte)));
+                assert!(pauses.iter().flat_map(|p| &p.valleys).all(|valley| valley.start > 8_000));
+            }
+        }
     }
 
     #[test]
