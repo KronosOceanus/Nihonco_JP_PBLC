@@ -61,7 +61,7 @@ export function PetPage() {
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, avatarGesture,
     modeSelected, whisperWarmed, ready, setReady, micWarmingUp, stage, audioPlaying, touchTtsBusy,
     dialogOffsetY, setDialogOffsetY, studyCardSize, setStudyCardSize, menuMaxWidth, chatMaxWidth,
-    auxWidths, setAuxWidths, setError, setMode, input, setInput, furigana, setFurigana, clearing,
+    auxWidths, setAuxWidths, setError, setMode, input, setInput, furigana, clearing,
     peeking, setAutoPeekInterval, config, setConfig, asrElapsedMs, resourceHint, textOpen,
     setTextOpen, menu, expanded, chatOnly, mode, showLlmSetup, setShowLlmSetup, scenes, activeScene,
     sceneBusy, studyMode, study, modeLocked, canStartTurn,
@@ -656,9 +656,6 @@ export function PetPage() {
       </div>
       {!studyMode && expanded && menu?.showTextInputButton && textOpen && (
         <form className="pet-chat-input" data-pet-control style={{ maxWidth: `${chatMaxWidth}px` }} onSubmit={(event) => void submitText(event)}>
-          <label className="pet-furigana">
-            <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
-          </label>
           <button type="button" className="pet-chat-clear" disabled={!ready || clearing} onClick={() => void clearHistory()}>清空上下文</button>
           <input autoFocus aria-label="对话输入" placeholder="日语或中文"
             value={input} onChange={(event) => setInput(event.target.value)} />

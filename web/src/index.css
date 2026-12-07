@@ -577,6 +577,7 @@ input, textarea, [contenteditable="true"] {
 .pet-study-toolbar label {
   display: inline-flex;
   width: fit-content;
+  flex: 0 0 auto;
   align-items: center;
   gap: 0.3em;
   padding: 0.15em 0.5em;
@@ -1562,13 +1563,60 @@ body.bubble-route #root {
 }
 
 /* 头部幽灵按钮 */
+.bubble-display-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32em;
+  margin-right: auto;
+  min-width: 0;
+}
 .bubble-controls button {
   border-color: transparent;
   background: transparent;
   opacity: 0.78;
 }
 .bubble-window:hover .bubble-controls button,
-.bubble-controls button:focus-visible { opacity: 1; }
+.bubble-controls button:focus-visible,
+.bubble-window:hover .bubble-furigana,
+.bubble-furigana:focus-within { opacity: 1; }
+
+.bubble-window button.bubble-lang-toggle {
+  padding-inline: 0.52em;
+  font-weight: 700;
+  font-size: 0.82em;
+  border-color: color-mix(in srgb, var(--bubble-border) 75%, transparent);
+  background: color-mix(in srgb, var(--bubble-surface) 65%, transparent);
+}
+.bubble-furigana {
+  display: inline-flex;
+  width: fit-content;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.28em;
+  padding: 0.14em 0.45em;
+  border-radius: 999px;
+  font-size: 0.8em;
+  line-height: 1.2;
+  color: var(--bubble-muted);
+  opacity: 0.78;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.bubble-furigana:hover {
+  background: color-mix(in srgb, var(--bubble-ink) 7%, transparent);
+  color: var(--bubble-ink);
+}
+.bubble-furigana input[type="checkbox"] {
+  width: 0.95em;
+  height: 0.95em;
+  margin: 0;
+  accent-color: var(--bubble-accent);
+  cursor: pointer;
+}
+/* 双重保险：仅中文模式下彻底隐藏任何振假名注音 */
+.bubble-window[data-lang-mode="zh"] rt { display: none; }
 
 .bubble-window button.bubble-replay { padding-inline: 0.5em 0.68em; font-weight: 700; }
 .bubble-window button.bubble-replay svg { width: 1.05em; height: 1.05em; }

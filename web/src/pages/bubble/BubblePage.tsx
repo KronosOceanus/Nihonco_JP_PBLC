@@ -7,10 +7,19 @@ import { cardBackdropVars, resolveBubbleThemeVars, resolveBubbleToneVars, resolv
 import { ChatGeneration, CHAT_CLEARED_EVENT } from "../pet/chatGeneration";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
-  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_INTERACTION_EVENT,
-  BUBBLE_PREVIEW_EVENT, BUBBLE_READY_EVENT, BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT,
-  type BubbleContentPayload, type BubbleInteractionPayload, type BubblePreviewPayload,
+  BUBBLE_CLOSED_EVENT, BUBBLE_CONTENT_EVENT, BUBBLE_FONT_SIZE_SYNCED_EVENT, BUBBLE_FURIGANA_STORAGE_KEY,
+  BUBBLE_FURIGANA_SYNC_EVENT, BUBBLE_INTERACTION_EVENT, BUBBLE_LANG_MODE_STORAGE_KEY, BUBBLE_PREVIEW_EVENT,
+  BUBBLE_READY_EVENT, BUBBLE_REPLAY_EVENT, BUBBLE_SPEAK_EVENT, readStoredBubbleFurigana, readStoredBubbleLangMode,
+  type BubbleContentPayload, type BubbleInteractionPayload, type BubbleLangMode, type BubblePreviewPayload,
 } from "./bubbleProtocol";
+
+const langModeOrder: readonly BubbleLangMode[] = ["both", "jp", "zh"];
+const langModeLabels: Record<BubbleLangMode, string> = { both: "中日", jp: "日", zh: "中" };
+const langModeTitles: Record<BubbleLangMode, string> = {
+  both: "当前：中日双语（点击切换为仅显示日语）",
+  jp: "当前：只显示日语（点击切换为只显示中文）",
+  zh: "当前：只显示中文（点击切换为中日双语）",
+};
 
 const defaultWidth = 360;
 const defaultHeight = 220;
@@ -235,7 +244,7 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
   function onPointerDown(event: PointerEvent) {
     const target = event.target;
     if (!(target instanceof Element) || gesture || wheelAnchor || nativeDragging) return;
-    if (event.button === 2 && !target.closest("button, a, [role=button]")) {
+    if (event.button === 2 && !target.closest("button, a, label, input, [role=button]")) {
       if (running || pending || saveRequested) return;
       event.preventDefault();
       void dragNative();
@@ -294,52 +303,61 @@ function bindBubbleMotion(element: HTMLElement, callbacks: {
 
 type Lookup = { query: string; result?: LookupResult_Serialize; enriching?: boolean; error?: string };
 
-function BubbleMessage({ content, lookup, speak }: {
+function BubbleMessage({ content, langMode, showFurigana, lookup, speak }: {
   content: BubbleContentPayload;
+  langMode: BubbleLangMode;
+  showFurigana: boolean;
   lookup: (word: string) => void;
   speak: (text: string) => void;
 }) {
   const { kind, statusText, isError, replyJp, replyZh, ruby, echoJp, explanationZh, correction, showCorrection, vocabPicks, badge } = content;
   const visibleCorrection = showCorrection ? correction : null;
   const explanation = explanationZh?.trim();
+  const effectiveFurigana = langMode !== "zh" && showFurigana;
+  const hasJp = Boolean(replyJp || (kind === "touch" && statusText));
+  const hasZh = Boolean(replyZh?.trim());
+  const showJpReply = hasJp && (langMode !== "zh" || !hasZh);
+  const showZhReply = hasZh && (langMode !== "jp" || !hasJp);
   if (kind === "empty") return null;
   return <div className="bubble-message">
     {badge && <p className="bubble-badge">{badge}</p>}
     {kind === "status" && <p className={isError ? "bubble-error" : undefined} role={isError ? "alert" : "status"}>{statusText}</p>}
-    {kind === "chat" && echoJp && <div className="bubble-card bubble-echo">
+    {kind === "chat" && echoJp && langMode !== "zh" && <div className="bubble-card bubble-echo">
       <strong>更自然的日语说法</strong>
-      <p className="bubble-japanese"><JapaneseText text={echoJp} ruby={content.echoRuby} showFurigana onLookup={lookup} /></p>
+      <p className="bubble-japanese"><JapaneseText text={echoJp} ruby={content.echoRuby} showFurigana={effectiveFurigana} onLookup={lookup} /></p>
     </div>}
     {kind !== "status" && <div aria-live="polite">
-      {(replyJp || (kind === "touch" && statusText)) && <p className="bubble-japanese bubble-reply">
-        <JapaneseText text={replyJp ?? statusText ?? ""} ruby={ruby} showFurigana onLookup={lookup} />
+      {showJpReply && <p className="bubble-japanese bubble-reply">
+        <JapaneseText text={replyJp ?? statusText ?? ""} ruby={effectiveFurigana ? ruby : undefined} showFurigana={effectiveFurigana} onLookup={lookup} />
       </p>}
-      {replyZh && <p className="bubble-translation">{replyZh}</p>}
+      {showZhReply && <p className="bubble-translation">{replyZh}</p>}
       {(kind !== "touch" || replyJp) && statusText && <p className="bubble-badge" role="status">{statusText}</p>}
     </div>}
     {kind === "chat" && visibleCorrection && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
       <strong>语法纠错</strong>
-      <p className="bubble-original" lang="ja">{visibleCorrection.original}</p>
-      <p className="bubble-japanese"><span className="bubble-arrow" aria-hidden="true">→ </span>
-        <JapaneseText text={visibleCorrection.corrected} ruby={visibleCorrection.ruby} showFurigana onLookup={lookup} />
-      </p>
-      <p className="bubble-note">{visibleCorrection.explanationZh}</p>
+      {langMode !== "zh" && <>
+        <p className="bubble-original" lang="ja">{visibleCorrection.original}</p>
+        <p className="bubble-japanese"><span className="bubble-arrow" aria-hidden="true">→ </span>
+          <JapaneseText text={visibleCorrection.corrected} ruby={effectiveFurigana ? visibleCorrection.ruby : undefined} showFurigana={effectiveFurigana} onLookup={lookup} />
+        </p>
+      </>}
+      {langMode !== "jp" && <p className="bubble-note">{visibleCorrection.explanationZh}</p>}
     </aside>}
-    {kind === "chat" && !visibleCorrection && explanation && <aside className="bubble-card bubble-explanation" aria-label="用法讲解">
+    {kind === "chat" && !visibleCorrection && explanation && langMode !== "jp" && <aside className="bubble-card bubble-explanation" aria-label="用法讲解">
       <strong>用法讲解</strong>
       <p className="bubble-note">{explanation}</p>
     </aside>}
     {kind === "screenPeek" && !!vocabPicks?.length && <ul className="bubble-vocab" aria-label="画面词卡">
       {vocabPicks.map((word, index) => <li className="bubble-card bubble-word-card" key={`${word.jp}-${index}`}>
         <div className="bubble-card-heading">
-          <p lang="ja"><strong>{word.jp}</strong> {word.reading}</p>
+          <p lang="ja"><strong>{word.jp}</strong>{effectiveFurigana && word.reading ? ` ${word.reading}` : ""}</p>
           <div className="bubble-actions">
             <button type="button" aria-label={`查词 ${word.jp}`} onClick={() => lookup(word.jp)}>查词</button>
             <button type="button" className="bubble-speak" aria-label={`朗读 ${word.jp}`} onClick={() => speak(word.jp)}>朗读</button>
           </div>
         </div>
-        <p className="bubble-meaning">{word.zh}</p>
-        {word.noteZh && <p className="bubble-translation">{word.noteZh}</p>}
+        {langMode !== "jp" && <p className="bubble-meaning">{word.zh}</p>}
+        {langMode !== "jp" && word.noteZh && <p className="bubble-translation">{word.noteZh}</p>}
       </li>)}
     </ul>}
   </div>;
@@ -360,12 +378,16 @@ export function BubblePage() {
   const [zoomBadge, setZoomBadge] = useState<{ percent: number; revision: number }>();
   const [lookup, setLookup] = useState<Lookup>();
   const [error, setError] = useState("");
+  const [langMode, setLangMode] = useState<BubbleLangMode>(readStoredBubbleLangMode);
+  const [showFurigana, setShowFurigana] = useState(readStoredBubbleFurigana);
   const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
   const { assets } = useBubbleBackgroundLibrary();
   const backdrop = preview?.backdrops.chat ?? resolveCardBackdrop(savedAppearance, "chat", assets);
   const isPreviewSample = Boolean(preview && !previewDismissed && content.kind === "empty");
   const renderedContent = isPreviewSample ? previewContent : content;
   const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
+  const showDisplayControls = renderedContent.kind !== "status" && renderedContent.kind !== "empty";
+  const effectiveFurigana = langMode !== "zh" && showFurigana;
   const compact = !lookup && !error && (renderedContent.isStartupGreeting || renderedContent.kind === "touch" ||
     (renderedContent.kind === "status" && (renderedContent.statusText?.length ?? 0) <= 48));
 
@@ -663,8 +685,21 @@ export function BubblePage() {
     }
   }
 
+  function cycleLangMode(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation();
+    const next = langModeOrder[(langModeOrder.indexOf(langMode) + 1) % langModeOrder.length];
+    setLangMode(next);
+    try { window.localStorage.setItem(BUBBLE_LANG_MODE_STORAGE_KEY, next); } catch { /* ignore */ }
+  }
+
+  function toggleFurigana(checked: boolean) {
+    setShowFurigana(checked);
+    try { window.localStorage.setItem(BUBBLE_FURIGANA_STORAGE_KEY, String(checked)); } catch { /* ignore */ }
+    void emitTo("pet", BUBBLE_FURIGANA_SYNC_EVENT, checked).catch(() => undefined);
+  }
+
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
-    data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"}
+    data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"} data-lang-mode={langMode}
     style={{ ...resolveBubbleThemeVars(appearance), ...resolveBubbleToneVars(appearance), ...cardBackdropVars(backdrop),
       "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
       fontSize: appearance.fontSizePx } as CSSProperties}
@@ -672,6 +707,16 @@ export function BubblePage() {
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
     {backdrop.url && <div className="bubble-bg-layer" aria-hidden="true"><img src={backdrop.url} alt="" draggable={false} /></div>}
     <header className="bubble-controls">
+      {showDisplayControls && <div className="bubble-display-controls">
+        <button type="button" className="bubble-lang-toggle" title={langModeTitles[langMode]} aria-label={langModeTitles[langMode]}
+          onPointerDown={(event) => event.stopPropagation()} onClick={cycleLangMode}>
+          {langModeLabels[langMode]}
+        </button>
+        {langMode !== "zh" && <label className="bubble-furigana" onPointerDown={(event) => event.stopPropagation()}>
+          <input type="checkbox" checked={showFurigana} onChange={(event) => toggleFurigana(event.target.checked)} />
+          <span>振假名</span>
+        </label>}
+      </div>}
       {showReplay && <button type="button" className="bubble-replay" data-playing={Boolean(content.replaying)} title={content.replaying ? "停止语音" : "重播语音"}
         onPointerDown={(event) => event.stopPropagation()} onClick={replay}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
@@ -704,7 +749,7 @@ export function BubblePage() {
             <p className="bubble-meaning">{lookup.result.glossZh.join("；") || "暂无中文释义"}</p>
             {lookup.result.examples.map((example, index) => <div className="bubble-example" key={`${example.jp}-${index}`}>
               <div className="bubble-card-heading">
-                <p className="bubble-example-japanese"><JapaneseText text={example.jp} ruby={example.ruby} showFurigana /></p>
+                <p className="bubble-example-japanese"><JapaneseText text={example.jp} ruby={effectiveFurigana ? example.ruby : undefined} showFurigana={effectiveFurigana} /></p>
                 <button type="button" className="bubble-speak" aria-label="朗读例句" onClick={() => speak(example.jp)}>朗读</button>
               </div>
               <p className="bubble-translation">{example.zh}</p>
@@ -713,7 +758,7 @@ export function BubblePage() {
           {lookup.error && <p className="bubble-error" role="alert">{lookup.error}</p>}
         </div>
       </aside>}
-      <BubbleMessage content={renderedContent} lookup={(word) => void lookupWord(word)} speak={speak} />
+      <BubbleMessage content={renderedContent} langMode={langMode} showFurigana={showFurigana} lookup={(word) => void lookupWord(word)} speak={speak} />
     </div>
     {zoomBadge && <output key={zoomBadge.revision} className="bubble-zoom" aria-hidden="true">{zoomBadge.percent}%</output>}
     {resizeEdges.map((edge) => <span key={edge} className="bubble-resize" data-resize-edge={edge} aria-hidden="true" />)}

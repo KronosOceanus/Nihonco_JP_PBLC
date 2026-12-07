@@ -1,4 +1,8 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import {
+  BUBBLE_FURIGANA_STORAGE_KEY, BUBBLE_FURIGANA_SYNC_EVENT, readStoredBubbleFurigana,
+} from "../bubble/bubbleProtocol";
 import type { AvatarReactionKind } from "../../avatar/controller";
 import type {
   AppConfig_Serialize, AppMode, ChatTurnResponse_Serialize, ScenePresetDto, ScreenPeekResponse,
@@ -59,7 +63,23 @@ export function usePetState() {
   const [transcript, setTranscript] = useState("");
   const [selectedMode, setMode] = useState<AppMode>("chat");
   const [input, setInput] = useState("");
-  const [furigana, setFurigana] = useState(true);
+  const [furigana, setFurigana] = useState(readStoredBubbleFurigana);
+  useEffect(() => {
+    let active = true;
+    const subscription = listen<boolean>(BUBBLE_FURIGANA_SYNC_EVENT, ({ payload }) => {
+      if (active && typeof payload === "boolean") setFurigana(payload);
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === BUBBLE_FURIGANA_STORAGE_KEY) setFurigana(readStoredBubbleFurigana());
+    };
+    window.addEventListener("storage", onStorage);
+    void subscription.catch(() => undefined);
+    return () => {
+      active = false;
+      window.removeEventListener("storage", onStorage);
+      void subscription.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
   const [clearing, setClearing] = useState(false);
   const [reply, setReply] = useState<{
     effectiveMode: ChatMode;

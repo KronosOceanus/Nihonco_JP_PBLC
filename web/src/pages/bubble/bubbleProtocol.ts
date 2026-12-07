@@ -9,6 +9,27 @@ export const BUBBLE_SPEAK_EVENT = "bubble-speak";
 export const BUBBLE_REPLAY_EVENT = "bubble-replay";
 export const BUBBLE_INTERACTION_EVENT = "bubble-interaction";
 export const BUBBLE_FONT_SIZE_SYNCED_EVENT = "bubble-font-size-synced";
+export const BUBBLE_FURIGANA_SYNC_EVENT = "bubble-furigana-changed";
+
+export const BUBBLE_LANG_MODE_STORAGE_KEY = "nihonco.bubble.langMode";
+export const BUBBLE_FURIGANA_STORAGE_KEY = "nihonco.bubble.furigana";
+export type BubbleLangMode = "both" | "jp" | "zh";
+
+export function readStoredBubbleLangMode(): BubbleLangMode {
+  try {
+    const raw = window.localStorage.getItem(BUBBLE_LANG_MODE_STORAGE_KEY);
+    if (raw === "jp" || raw === "zh" || raw === "both") return raw;
+  } catch { /* ignore storage restrictions */ }
+  return "both";
+}
+
+export function readStoredBubbleFurigana(): boolean {
+  try {
+    return window.localStorage.getItem(BUBBLE_FURIGANA_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
 
 export type BubbleInteractionPayload = { active: boolean; generation: string };
 

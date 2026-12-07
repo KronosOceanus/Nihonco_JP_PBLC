@@ -34,7 +34,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     modeSelected, touchBusyRef, touchVoiceRevision, autoPeekInFlightRef, autoPeekGenerationRef, lastInteractionEndedAt,
     bubbleInteractingRef, stage, setStage, audioPlaying, touchTtsBusy, bubbleInteracting,
     setBubbleInteracting, error, setError, voiceNotice, setVoiceNotice, avatarError, transcript,
-    setTranscript, setMode, input, setInput, furigana, reply, setReply, screenReply, setScreenReply,
+    setTranscript, setMode, input, setInput, reply, setReply, screenReply, setScreenReply,
     touchReaction, setTouchReaction, peeking, setPeeking, autoPeekInterval, config, chatOnly, mode,
     scenes, setScenes, setActiveScene, sceneBusy, setSceneBusy, studyMode, study,
   } = state;
@@ -75,7 +75,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
         statusText: voiceNotice || undefined,
         replyJp: screenReply.replyJp,
         replyZh: screenReply.replyZh,
-        ruby: furigana ? screenReply.ruby : undefined,
+        ruby: screenReply.ruby,
         vocabPicks: screenReply.vocabPicks.slice(0, 2),
         badge: "主动看屏",
         canReplay: !!screenReply.speechText.trim(),
@@ -90,9 +90,9 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
         statusText: voiceNotice || undefined,
         replyJp: reply.response.replyJp,
         replyZh: reply.response.replyZh,
-        ruby: furigana ? reply.response.ruby : undefined,
+        ruby: reply.response.ruby,
         echoJp: chatOnly ? null : reply.response.echoJp,
-        echoRuby: !chatOnly && furigana && reply.response.echoJp ? reply.response.echoRuby : undefined,
+        echoRuby: !chatOnly && reply.response.echoJp ? reply.response.echoRuby : undefined,
         explanationZh: chatOnly ? null : reply.response.explanationZh,
         correction: chatOnly ? null : reply.response.correction,
         showCorrection,
@@ -118,7 +118,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       return { kind: "status", statusText: voiceNotice };
     }
     return { kind: "empty" };
-  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, furigana, transcript, touchReaction, bubbleReplaying, voiceNotice]);
+  }, [studyMode, error, avatarError, peeking, screenReply, reply, chatOnly, transcript, touchReaction, bubbleReplaying, voiceNotice]);
 
   useLayoutEffect(() => {
     const runtime = session.current;
