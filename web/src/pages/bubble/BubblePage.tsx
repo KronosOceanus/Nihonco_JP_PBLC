@@ -2,7 +2,8 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type LookupResult_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { resolveBubbleThemeVars, resolveBubbleToneVars, type BubbleTheme } from "../../theme/bubbleTheme";
+import { cardBackdropVars, resolveBubbleThemeVars, resolveBubbleToneVars, resolveCardBackdrop,
+  useBubbleBackgroundLibrary, type BackgroundSettings, type BubbleTheme } from "../../theme/bubbleTheme";
 import { ChatGeneration, CHAT_CLEARED_EVENT } from "../pet/chatGeneration";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
@@ -20,7 +21,7 @@ const resizeEdges = ["n", "e", "s", "w", "ne", "se", "sw", "nw"] as const;
 type ResizeEdge = typeof resizeEdges[number];
 type Geometry = Pick<BubbleGeometryDto, "width" | "height" | "offsetY" | "scale">;
 type Preview = Extract<BubblePreviewPayload, { active: true }>;
-type Appearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect"> & Partial<BubbleTheme>;
+type Appearance = Pick<BubbleConfig_Serialize, "opacity" | "fontSizePx" | "fontSizeMode" | "allowTextSelect"> & Partial<BubbleTheme & BackgroundSettings>;
 
 const defaultAppearance: Appearance = { opacity: 0.94, fontSizePx: defaultFontSize, fontSizeMode: "auto", allowTextSelect: true };
 const emptyContent: BubbleContentPayload = { kind: "empty" };
@@ -360,6 +361,8 @@ export function BubblePage() {
   const [lookup, setLookup] = useState<Lookup>();
   const [error, setError] = useState("");
   const appearance = preview ? { ...savedAppearance, ...preview } : savedAppearance;
+  const { assets } = useBubbleBackgroundLibrary();
+  const backdrop = preview?.backdrops.chat ?? resolveCardBackdrop(savedAppearance, "chat", assets);
   const isPreviewSample = Boolean(preview && !previewDismissed && content.kind === "empty");
   const renderedContent = isPreviewSample ? previewContent : content;
   const showReplay = !isPreviewSample && content.canReplay && content.kind !== "status" && content.kind !== "empty";
@@ -662,10 +665,12 @@ export function BubblePage() {
 
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
     data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"}
-    style={{ ...resolveBubbleThemeVars(appearance), ...resolveBubbleToneVars(appearance), "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
+    style={{ ...resolveBubbleThemeVars(appearance), ...resolveBubbleToneVars(appearance), ...cardBackdropVars(backdrop),
+      "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
       fontSize: appearance.fontSizePx } as CSSProperties}
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
+    {backdrop.url && <div className="bubble-bg-layer" aria-hidden="true"><img src={backdrop.url} alt="" draggable={false} /></div>}
     <header className="bubble-controls">
       {showReplay && <button type="button" className="bubble-replay" data-playing={Boolean(content.replaying)} title={content.replaying ? "停止语音" : "重播语音"}
         onPointerDown={(event) => event.stopPropagation()} onClick={replay}>

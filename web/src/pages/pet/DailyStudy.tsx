@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
+import { cardBackdropVars, type CardBackdrop } from "../../theme/bubbleTheme";
 import {
   commands,
   type AppMode,
@@ -319,6 +320,7 @@ type StudyCardProps = {
   speaking?: boolean;
   furigana?: boolean;
   themeStyle?: CSSProperties;
+  backdrop?: CardBackdrop;
   studyVoiceState: StudyVoiceState;
   hardMuted?: boolean;
   onStartStudyVoice: (mode: StudyVoiceMode) => Promise<string | null>;
@@ -693,10 +695,15 @@ export function DailyStudyCard(props: StudyCardProps) {
   const activeModeSkill = drillModeSkill[study.drillMode];
 
   return (
-    <section ref={cardRef} className="pet-study" style={themeStyle}
+    <section ref={cardRef} className="pet-study"
+      style={props.backdrop ? { ...themeStyle, ...cardBackdropVars(props.backdrop) } : themeStyle}
+      data-frosted={props.backdrop?.glassEnabled ? "true" : undefined}
       data-mode={mode}
       data-skill={pattern ? "pattern" : mode === "vocab" ? study.word?.activeSkill : undefined}
       aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
+      {props.backdrop?.url && <div className="pet-study-bg-layer" aria-hidden="true">
+        <img src={props.backdrop.url} alt="" draggable={false} />
+      </div>}
       <div ref={contentRef} className="pet-study-content">
         <div className="pet-study-header">
           <span className="pet-study-header-spacer" aria-hidden="true" />

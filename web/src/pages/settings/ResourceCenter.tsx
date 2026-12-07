@@ -1,7 +1,9 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { commands, type AppConfig_Serialize, type AssetManifestItem, type AssetPathsDto_Serialize, type DroppedImportReport_Serialize, type JpDictionaryEngine } from "../../bindings";
 import { errorMessage } from "../../errors";
+import { useBubbleBackgroundLibrary } from "../../theme/bubbleTheme";
 import { BrowseButton, fieldStyle } from "./PathPicker";
 import { ResourceDropZone } from "./ResourceDropZone";
 import { useSettingsNav } from "./settingsNav";
@@ -41,6 +43,42 @@ function ResourceGroup({ id, title, children }: { id: string; title: string; chi
     <h3 id={id} className="text-base font-semibold text-slate-900">{title}</h3>
     {children}
   </section>;
+}
+
+function BackgroundLibraryGroup({ onDeleted }: { onDeleted: (config: AppConfig_Serialize) => void }) {
+  const { assets, failure, refresh } = useBubbleBackgroundLibrary();
+  const [deleting, setDeleting] = useState<string>();
+  const [status, setStatus] = useState("");
+  async function remove(id: string) {
+    setDeleting(id);
+    setStatus("");
+    try {
+      onDeleted(await commands.deleteBubbleBackground(id));
+      await refresh();
+      setStatus("已删除背景图并解除槽位绑定。");
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setDeleting(undefined);
+    }
+  }
+  return <ResourceGroup id="resources-bubble-backgrounds" title="气泡与学习卡背景库">
+    {failure ? <p role="alert" className="text-red-800">{errorMessage(failure)}</p>
+      : !assets.length && <p className="text-slate-600">还没有背景图。</p>}
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] gap-3">
+      {assets.map((asset, index) => <li key={asset.id} className="space-y-2 rounded-lg border border-slate-200 p-2">
+        <img alt={`背景 ${index + 1}`} loading="lazy" className="aspect-video w-full rounded object-cover" src={convertFileSrc(asset.path)} />
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <span className="text-xs text-slate-600">{(asset.sizeBytes / 1024).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} KB</span>
+          <button type="button" className={actionStyle} disabled={deleting !== undefined}
+            aria-label={`删除背景 ${index + 1}`} onClick={() => void remove(asset.id)}>
+            {deleting === asset.id ? "删除中…" : "删除"}
+          </button>
+        </div>
+      </li>)}
+    </ul>
+    {status && <p role="status">{status}</p>}
+  </ResourceGroup>;
 }
 
 function AivisVoiceLibrary({ children }: { children: ReactNode }) {
@@ -315,5 +353,6 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
         }}>下载与导入 Live2D</a>
       </div>
     </ResourceGroup>
+    <BackgroundLibraryGroup onDeleted={onAssetDeleted} />
   </section>;
 }
