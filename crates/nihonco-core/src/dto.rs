@@ -106,6 +106,10 @@ pub struct AppConfig {
     pub persona: PersonaConfig,
     #[serde(default)]
     pub onboarding: OnboardingConfig,
+    #[serde(default = "default_active_character_id")]
+    pub active_character_id: String,
+    #[serde(default)]
+    pub characters: Vec<CharacterProfile>,
 }
 
 impl Default for AppConfig {
@@ -130,6 +134,182 @@ impl Default for AppConfig {
             screen_peek: ScreenPeekConfig::default(),
             persona: PersonaConfig::default(),
             onboarding: OnboardingConfig::default(),
+            active_character_id: DEFAULT_CHARACTER_ID.to_owned(),
+            characters: vec![CharacterProfile::default()],
+        }
+    }
+}
+
+fn default_active_character_id() -> String {
+    DEFAULT_CHARACTER_ID.to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CharacterProfile {
+    pub id: String,
+    pub persona: PersonaConfig,
+    pub greeting_ja: Option<String>,
+    pub greeting_zh: Option<String>,
+    pub user_nickname_override: Option<String>,
+    pub use_global_user_profile: bool,
+    pub tts: CharacterTtsBinding,
+    pub avatar: CharacterAvatarBinding,
+    pub bubble_theme: Option<CharacterBubbleThemeOverride>,
+    pub wake: CharacterWakeBinding,
+}
+
+impl Default for CharacterProfile {
+    fn default() -> Self {
+        Self {
+            id: DEFAULT_CHARACTER_ID.to_owned(),
+            persona: PersonaConfig::default(),
+            greeting_ja: None,
+            greeting_zh: None,
+            user_nickname_override: None,
+            use_global_user_profile: true,
+            tts: CharacterTtsBinding::default(),
+            avatar: CharacterAvatarBinding::default(),
+            bubble_theme: None,
+            wake: CharacterWakeBinding::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CharacterTtsBinding {
+    pub mode: TtsProviderMode,
+    pub speaker_id: u32,
+    pub vvm_file: String,
+    pub cloud_model: Option<String>,
+    pub cloud_voice: Option<String>,
+    pub speed_scale: f32,
+    pub pitch_scale: f32,
+    pub intonation_scale: f32,
+    pub volume_scale: f32,
+    pub cloud_pitch_scale: f32,
+    pub auto_emotion_style: bool,
+    pub voice_rules: Vec<VoiceRouteRule>,
+}
+
+impl Default for CharacterTtsBinding {
+    fn default() -> Self {
+        let tts = TtsConfig::default();
+        Self {
+            mode: tts.mode,
+            speaker_id: tts.speaker_id,
+            vvm_file: tts.vvm_file,
+            cloud_model: tts.cloud_model,
+            cloud_voice: tts.cloud_voice,
+            speed_scale: tts.speed_scale,
+            pitch_scale: tts.pitch_scale,
+            intonation_scale: tts.intonation_scale,
+            volume_scale: tts.volume_scale,
+            cloud_pitch_scale: tts.cloud_pitch_scale,
+            auto_emotion_style: tts.auto_emotion_style,
+            voice_rules: tts.voice_rules,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CharacterAvatarBinding {
+    pub mode: AvatarMode,
+    pub live2d_model_path: Option<String>,
+    pub scale: f32,
+    pub offset_y: f32,
+}
+
+impl Default for CharacterAvatarBinding {
+    fn default() -> Self {
+        Self {
+            mode: AvatarMode::default(),
+            live2d_model_path: None,
+            scale: 1.0,
+            offset_y: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CharacterBubbleThemeOverride {
+    pub theme_preset: BubbleThemePreset,
+    pub text_contrast: BubbleTextContrast,
+    pub custom_bg_color: Option<String>,
+    pub custom_jp_color: Option<String>,
+    pub custom_example_color: Option<String>,
+    pub custom_zh_color: Option<String>,
+}
+
+impl Default for CharacterBubbleThemeOverride {
+    fn default() -> Self {
+        let bubble = BubbleConfig::default();
+        Self {
+            theme_preset: bubble.theme_preset,
+            text_contrast: bubble.text_contrast,
+            custom_bg_color: bubble.custom_bg_color,
+            custom_jp_color: bubble.custom_jp_color,
+            custom_example_color: bubble.custom_example_color,
+            custom_zh_color: bubble.custom_zh_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CharacterWakeBinding {
+    pub wake_words: Vec<String>,
+    pub wake_replies: Vec<String>,
+}
+
+impl CharacterProfile {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            id: DEFAULT_CHARACTER_ID.to_owned(),
+            persona: cfg.persona.clone(),
+            tts: CharacterTtsBinding {
+                mode: cfg.tts.mode,
+                speaker_id: cfg.tts.speaker_id,
+                vvm_file: cfg.tts.vvm_file.clone(),
+                cloud_model: cfg.tts.cloud_model.clone(),
+                cloud_voice: cfg.tts.cloud_voice.clone(),
+                speed_scale: cfg.tts.speed_scale,
+                pitch_scale: cfg.tts.pitch_scale,
+                intonation_scale: cfg.tts.intonation_scale,
+                volume_scale: cfg.tts.volume_scale,
+                cloud_pitch_scale: cfg.tts.cloud_pitch_scale,
+                auto_emotion_style: cfg.tts.auto_emotion_style,
+                voice_rules: cfg.tts.voice_rules.clone(),
+            },
+            avatar: CharacterAvatarBinding {
+                mode: cfg.avatar.mode,
+                live2d_model_path: cfg.avatar.live2d_model_path.clone(),
+                scale: cfg.avatar.scale,
+                offset_y: cfg.avatar.offset_y,
+            },
+            bubble_theme: Some(CharacterBubbleThemeOverride::from(&cfg.pet_ui.bubble)),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&BubbleConfig> for CharacterBubbleThemeOverride {
+    fn from(b: &BubbleConfig) -> Self {
+        Self {
+            theme_preset: b.theme_preset,
+            text_contrast: b.text_contrast,
+            custom_bg_color: b.custom_bg_color.clone(),
+            custom_jp_color: b.custom_jp_color.clone(),
+            custom_example_color: b.custom_example_color.clone(),
+            custom_zh_color: b.custom_zh_color.clone(),
         }
     }
 }

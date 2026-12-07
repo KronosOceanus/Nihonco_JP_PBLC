@@ -18,7 +18,6 @@ import {
 import { errorMessage } from "../../errors";
 import { AivisSpeechResources, aivisModelDropId, isAivmxPath } from "./AivisSpeechPanel";
 import { AsrSettingsFields, MicKeepAliveFields, type ReazonVariant, type WhisperVariant } from "./AsrSettingsFields";
-import { AvatarLibrary } from "./AvatarLibrary";
 import { DataTools, RecentLogs } from "./DataTools";
 import { LlmSettingsPanel, type LlmDraft } from "./LlmSettingsPanel";
 import { MemorySettings } from "./MemorySettings";
@@ -27,7 +26,7 @@ import { buildOnboardingVoicePatch, shouldAutoOpenOnboarding, type OnboardingAsr
 import { OnboardingWizard } from "./OnboardingWizard";
 import { fieldStyle, primaryButton } from "./PathPicker";
 import { useProviderModels } from "./ProviderModels";
-import { PersonaSettingsPanel } from "./PersonaSettingsPanel";
+import { CharacterSettingsPanel } from "./CharacterSettingsPanel";
 import { PetUiSettings } from "./PetUiSettings";
 import { ResourceCenter } from "./ResourceCenter";
 import { ScreenPeekSettings } from "./ScreenPeekSettings";
@@ -164,7 +163,7 @@ export function SettingsPage() {
     const element = document.getElementById(targetId);
     if (!element) return;
     const owner = element.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage as SettingsPageId | undefined;
-    if (owner) setPage(owner);
+    if (owner) setPage(owner === "avatar" ? "persona" : owner);
     selectSubtabFor(element);
     setPendingTarget({ id: targetId, focus: options?.focus });
   }, [selectSubtabFor]);
@@ -253,6 +252,11 @@ export function SettingsPage() {
         if (active) setConfig((current) => current && ({ ...current, petUi: latest.petUi, companionMode: latest.companionMode }));
       }).catch((failure) => { if (active) setStatus(errorMessage(failure)); });
     });
+    const characterListener = listen("pet-config-updated", () => {
+      void commands.getConfig().then((latest) => { if (active) setConfig(latest); })
+        .catch((failure) => { if (active) setStatus(errorMessage(failure)); });
+    });
+    void characterListener.catch((failure) => { if (active) setStatus(errorMessage(failure)); });
     const asrListener = listen("asr-engine-updated", () => {
       if (active) void refreshHealth();
     });
@@ -274,6 +278,7 @@ export function SettingsPage() {
       void uiListener.then((unlisten) => unlisten(), () => undefined);
       void sectionListener.then((unlisten) => unlisten(), () => undefined);
       void asrListener.then((unlisten) => unlisten(), () => undefined);
+      void characterListener.then((unlisten) => unlisten(), () => undefined);
       clearInterval(timer);
       window.removeEventListener("focus", refreshMicStatus);
     };
@@ -777,40 +782,27 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="persona" page={page}>
-              {config ? <PersonaSettingsPanel config={config} active={page === "persona"} saving={saving}
-                save={(persona, report) => saveConfig({ ...config, persona }, "persona", report)} />
+              {config ? <CharacterSettingsPanel config={config} saving={saving} setConfig={setConfig} setSaving={setSaving}
+                dropDragging={dropDragging} dropReport={dropReport} avatarRefreshToken={avatarRefreshToken} />
                 : <p role="status" className="text-sm text-slate-600">正在读取配置…</p>}
-            </SettingsSection>
-
-            <SettingsSection id="avatar" page={page}>
-              <section id="avatar" tabIndex={-1} aria-labelledby="avatar-heading"
-                className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-5 outline-none">
-                <h3 id="avatar-heading" className="mb-1 font-semibold">形象与模型导入</h3>
-                <p className="mb-4 text-sm text-slate-600">想让桌宠眨眼、动嘴或跟随光标，可导入 Live2D 动态形象和 Cubism Core 播放引擎。</p>
-                <AvatarLibrary config={config} busy={saving || dropBusy} onBusy={setSaving} onConfig={setConfig}
-                  dragging={dropDragging} dropReport={dropReport} refreshToken={avatarRefreshToken} />
-              </section>
               <form className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 text-sm" onSubmit={(event) => void saveFrameRates(event)}>
                 <fieldset disabled={!frameRates || saving} className="space-y-2">
-                  <legend className="mb-2 font-semibold">Live2D 帧率</legend>
+                  <legend className="mb-2 font-semibold">全局 Live2D 帧率</legend>
                   <div className="flex flex-wrap gap-3">
                     {(["活跃时帧率", "非活跃时帧率"] as const).map((label, index) => (
-                      <label key={label} className="grid gap-1">
-                        {label}
+                      <label key={label} className="grid gap-1">{label}
                         <select className={fieldStyle} value={frameRates?.[index] ?? ""} onChange={(event) => {
                           if (!frameRates) return;
                           const fps = Number(event.target.value);
                           setFrameRates(index === 0 ? [fps, frameRates[1]] : [frameRates[0], fps]);
                         }}>
                           {!frameRates && <option value="">读取中…</option>}
-                          {live2dFpsOptions.map((fps) => (
-                            <option key={fps} value={fps}>{fps ? `${fps} FPS` : "跟随屏幕刷新率"}</option>
-                          ))}
+                          {live2dFpsOptions.map((fps) => <option key={fps} value={fps}>{fps ? `${fps} FPS` : "跟随屏幕刷新率"}</option>)}
                         </select>
                       </label>
                     ))}
                   </div>
-                  <p className="text-slate-600">移动光标、拖动或播报时使用活跃帧率。两栏选择相同档位即可固定帧率。</p>
+                  <p className="text-slate-600">FPS 与 Cubism Core 路径属于全局引擎设置，不随角色切换。</p>
                 </fieldset>
                 <button type="submit" className={primaryButton} disabled={!frameRates || saving}>保存帧率</button>
                 <p role="status" className="text-slate-700">{frameRateStatus}</p>
@@ -848,6 +840,8 @@ export function SettingsPage() {
               <div data-subtab={subtabKey("learning", "memory")} hidden={subtabs.learning !== "memory"}>
                 <MemorySettings active={page === "learning" && subtabs.learning === "memory"} importRevision={importRevision}
                   autoExtractMemory={config?.autoExtractMemory} configSaving={saving}
+                  characterName={config?.characters.find((character) => character.id === config.activeCharacterId)?.persona.name ?? "默认角色"}
+                  characterId={config?.activeCharacterId ?? "default"}
                   onAutoExtractChange={async (enabled, report) => {
                     if (!config || saving) return;
                     await saveConfig({ ...config, autoExtractMemory: enabled }, "memory", report);

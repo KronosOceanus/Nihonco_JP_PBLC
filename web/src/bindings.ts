@@ -16,6 +16,11 @@ export const commands = {
 	getAvatarCapabilities: (options?: InvokeOptions) => __TAURI_INVOKE<AvatarCapabilitiesDto>("get_avatar_capabilities", undefined, options),
 	resetPetWindowZoom: (options?: InvokeOptions) => __TAURI_INVOKE<null>("reset_pet_window_zoom", undefined, options),
 	getConfig: (options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("get_config", undefined, options),
+	listCharacters: (options?: InvokeOptions) => __TAURI_INVOKE<CharacterProfile_Serialize[]>("list_characters", undefined, options),
+	switchCharacter: (characterId: string, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("switch_character", { characterId }, options),
+	upsertCharacter: (profile: CharacterProfile_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CharacterProfile_Serialize>("upsert_character", { profile }, options),
+	duplicateCharacter: (characterId: string, options?: InvokeOptions) => __TAURI_INVOKE<CharacterProfile_Serialize>("duplicate_character", { characterId }, options),
+	deleteCharacter: (characterId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_character", { characterId }, options),
 	getAvatarFrameRates: (options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("get_avatar_frame_rates", undefined, options),
 	saveAvatarFrameRates: (active: number, idle: number, options?: InvokeOptions) => __TAURI_INVOKE<[number, number]>("save_avatar_frame_rates", { active, idle }, options),
 	updateConfig: (config: AppConfig_Deserialize, scope: string | null, options?: InvokeOptions) => __TAURI_INVOKE<AppConfig_Serialize>("update_config", { config, scope }, options),
@@ -90,6 +95,7 @@ export const commands = {
 	setActiveScene: (sceneId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("set_active_scene", { sceneId }, options),
 	testLlmConnection: (options?: InvokeOptions) => __TAURI_INVOKE<LlmTestResult_Serialize>("test_llm_connection", undefined, options),
 	generatePersonaReading: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("generate_persona_reading", { name }, options),
+	generateCharacterWakeReplies: (persona: PersonaConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("generate_character_wake_replies", { persona }, options),
 	listProviderModels: (req: ListModelsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListModelsResponse_Serialize>("list_provider_models", { req }, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<string>("clear_chat_history", undefined, options),
 	getChatGeneration: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_chat_generation", undefined, options),
@@ -233,6 +239,8 @@ export type AppConfig_Deserialize = {
 	screenPeek?: ScreenPeekConfig_Deserialize,
 	persona?: PersonaConfig_Deserialize,
 	onboarding?: OnboardingConfig_Deserialize,
+	activeCharacterId?: string,
+	characters?: CharacterProfile_Deserialize[],
 };
 
 export type AppConfig_Serialize = {
@@ -256,6 +264,8 @@ export type AppConfig_Serialize = {
 	screenPeek: ScreenPeekConfig_Serialize,
 	persona: PersonaConfig_Serialize,
 	onboarding: OnboardingConfig_Serialize,
+	activeCharacterId: string,
+	characters: CharacterProfile_Serialize[],
 };
 
 export type AppHealth = AppHealth_Serialize | AppHealth_Deserialize;
@@ -580,6 +590,114 @@ export type CacheClearSummaryDto = {
 	enrichEntries: number | null,
 	partialFiles: number | null,
 	freedBytes: number | null,
+};
+
+export type CharacterAvatarBinding = CharacterAvatarBinding_Serialize | CharacterAvatarBinding_Deserialize;
+
+export type CharacterAvatarBinding_Deserialize = {
+	mode?: AvatarMode,
+	live2dModelPath?: string | null,
+	scale?: number | null,
+	offsetY?: number | null,
+};
+
+export type CharacterAvatarBinding_Serialize = {
+	mode: AvatarMode,
+	live2dModelPath: string | null,
+	scale: number | null,
+	offsetY: number | null,
+};
+
+export type CharacterBubbleThemeOverride = CharacterBubbleThemeOverride_Serialize | CharacterBubbleThemeOverride_Deserialize;
+
+export type CharacterBubbleThemeOverride_Deserialize = {
+	themePreset?: BubbleThemePreset,
+	textContrast?: BubbleTextContrast,
+	customBgColor?: string | null,
+	customJpColor?: string | null,
+	customExampleColor?: string | null,
+	customZhColor?: string | null,
+};
+
+export type CharacterBubbleThemeOverride_Serialize = {
+	themePreset: BubbleThemePreset,
+	textContrast: BubbleTextContrast,
+	customBgColor: string | null,
+	customJpColor: string | null,
+	customExampleColor: string | null,
+	customZhColor: string | null,
+};
+
+export type CharacterProfile = CharacterProfile_Serialize | CharacterProfile_Deserialize;
+
+export type CharacterProfile_Deserialize = {
+	id?: string,
+	persona?: PersonaConfig_Deserialize,
+	greetingJa?: string | null,
+	greetingZh?: string | null,
+	userNicknameOverride?: string | null,
+	useGlobalUserProfile?: boolean,
+	tts?: CharacterTtsBinding_Deserialize,
+	avatar?: CharacterAvatarBinding_Deserialize,
+	bubbleTheme?: CharacterBubbleThemeOverride_Deserialize | null,
+	wake?: CharacterWakeBinding_Deserialize,
+};
+
+export type CharacterProfile_Serialize = {
+	id: string,
+	persona: PersonaConfig_Serialize,
+	greetingJa: string | null,
+	greetingZh: string | null,
+	userNicknameOverride: string | null,
+	useGlobalUserProfile: boolean,
+	tts: CharacterTtsBinding_Serialize,
+	avatar: CharacterAvatarBinding_Serialize,
+	bubbleTheme: CharacterBubbleThemeOverride_Serialize | null,
+	wake: CharacterWakeBinding_Serialize,
+};
+
+export type CharacterTtsBinding = CharacterTtsBinding_Serialize | CharacterTtsBinding_Deserialize;
+
+export type CharacterTtsBinding_Deserialize = {
+	mode?: TtsProviderMode,
+	speakerId?: number,
+	vvmFile?: string,
+	cloudModel?: string | null,
+	cloudVoice?: string | null,
+	speedScale?: number | null,
+	pitchScale?: number | null,
+	intonationScale?: number | null,
+	volumeScale?: number | null,
+	cloudPitchScale?: number | null,
+	autoEmotionStyle?: boolean,
+	voiceRules?: VoiceRouteRule_Deserialize[],
+};
+
+export type CharacterTtsBinding_Serialize = {
+	mode: TtsProviderMode,
+	speakerId: number,
+	vvmFile: string,
+	cloudModel: string | null,
+	cloudVoice: string | null,
+	speedScale: number | null,
+	pitchScale: number | null,
+	intonationScale: number | null,
+	volumeScale: number | null,
+	cloudPitchScale: number | null,
+	autoEmotionStyle: boolean,
+	voiceRules: VoiceRouteRule_Serialize[],
+};
+
+export type CharacterWakeBinding = CharacterWakeBinding_Serialize | CharacterWakeBinding_Deserialize;
+
+export type CharacterWakeBinding_Deserialize = {
+	wakeWords?: string[],
+	wakeReplies?: string[],
+};
+
+export type CharacterWakeBinding_Serialize = {
+	wakeWords: string[],
+	wakeReplies: string[],
 };
 
 /**  Compressed context for the current continuous conversation. */

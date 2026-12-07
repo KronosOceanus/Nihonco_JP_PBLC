@@ -73,11 +73,13 @@ function profileInput({ base, draft }: Editor): MemoryProfile_Serialize {
   };
 }
 
-export function MemorySettings({ active, importRevision, autoExtractMemory, configSaving, onAutoExtractChange }: {
+export function MemorySettings({ active, importRevision, autoExtractMemory, configSaving, onAutoExtractChange, characterName, characterId }: {
   active: boolean;
   importRevision: number;
   autoExtractMemory?: boolean;
   configSaving: boolean;
+  characterName: string;
+  characterId: string;
   onAutoExtractChange: (enabled: boolean, report: (status: string) => void) => Promise<void>;
 }) {
   const [configStatus, setConfigStatus] = useState("");
@@ -152,7 +154,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       }
     });
     return () => { current = false; };
-  }, [active, importRevision, offset, pageRefresh]);
+  }, [active, importRevision, offset, pageRefresh, characterId]);
 
   useEffect(() => {
     if (!active) return;
@@ -173,7 +175,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       if (current) setSummaryError(errorMessage(error));
     });
     return () => { current = false; };
-  }, [active, importRevision, recentRefresh]);
+  }, [active, importRevision, recentRefresh, characterId]);
 
   useEffect(() => { if (!active) setConfirmClear(false); }, [active]);
   useEffect(() => { episodeList.current?.scrollTo({ top: 0 }); }, [page?.offset]);
@@ -373,7 +375,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
   return (
     <div className="space-y-4">
       <section className={panel} aria-labelledby="recent-chat-heading">
-        <h2 id="recent-chat-heading" className="font-semibold">最近对话</h2>
+        <h2 id="recent-chat-heading" className="font-semibold">最近对话 · 当前角色：{characterName}</h2>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={secondaryButton} disabled={busy || recentLoading} onClick={refreshRecent}>刷新</button>
           <button type="button" className={secondaryButton} disabled={busy || !turns?.length}
@@ -495,7 +497,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       </section>
 
       <section className={panel} aria-labelledby="episodes-heading">
-        <h2 id="episodes-heading" className="font-semibold">记忆卡片 · 世界书</h2>
+        <h2 id="episodes-heading" className="font-semibold">记忆卡片 · 世界书 · 当前角色：{characterName}</h2>
         <label className={checkboxClass}>
           <input className={checkboxClass} type="checkbox" checked={autoExtractMemory ?? false}
             disabled={autoExtractMemory === undefined || configSaving} aria-describedby="auto-memory-description"

@@ -29,7 +29,11 @@ pub async fn run_chat_turn(
         let _active = active;
         core.run_chat_with_preview(&req, admission, |request| {
             if preview_enabled {
-                preview_app.state::<AppState>().preview_first_sentence(&preview_app, epoch, request);
+                preview_app.state::<AppState>().preview_first_sentence(
+                    &preview_app,
+                    epoch,
+                    request,
+                );
             }
         })
     })
@@ -122,6 +126,16 @@ pub async fn generate_persona_reading(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn generate_character_wake_replies(
+    state: State<'_, AppState>,
+    persona: nihonco_core::dto::PersonaConfig,
+) -> Result<Vec<String>, ApiError> {
+    let core = state.core.clone();
+    chat_worker(move || core.generate_character_wake_replies(&persona)).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn test_llm_connection(state: State<'_, AppState>) -> Result<LlmTestResult, ApiError> {
     let core = state.core.clone();
     chat_worker(move || core.test_llm_connection()).await
@@ -144,7 +158,8 @@ pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
         let generation = state.clear_chat_and_previews()?;
         state.memory_scheduler.notify();
         Ok(generation.to_string())
-    }).await?;
+    })
+    .await?;
     app.emit("chat-history-cleared", &generation)
         .map_err(|_| CoreError::Storage("对话已清空，但窗口通知失败".into()))?;
     Ok(generation)
@@ -214,7 +229,9 @@ pub fn get_chat_generation(state: State<'_, AppState>) -> String {
 
 pub(crate) fn check_generation(expected: Option<&str>, actual: u64) -> CoreResult<()> {
     if expected.is_some_and(|s| s.parse::<u64>() != Ok(actual)) {
-        return Err(CoreError::InvalidInput("近期对话已清空，请重新开始。".into()));
+        return Err(CoreError::InvalidInput(
+            "近期对话已清空，请重新开始。".into(),
+        ));
     }
     Ok(())
 }

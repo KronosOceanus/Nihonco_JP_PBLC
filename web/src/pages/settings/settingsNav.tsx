@@ -15,8 +15,7 @@ export const settingsPageGroups: {
   },
   {
     id: "pet", label: "桌宠与交互", items: [
-      { id: "persona", label: "角色设定", title: "角色设定", description: "自定义桌宠的名字、日语假名读音、自称与说话性格。" },
-      { id: "avatar", label: "桌宠形象", title: "桌宠形象", description: "切换立绘或 Live2D 动态形象，并调整动画帧率。" },
+      { id: "persona", label: "角色与形象", title: "角色与形象", description: "管理多个独立角色的人设、形象、声线与专属记忆。" },
       { id: "pet-ui", label: "外观与交互", title: "外观与交互", description: "陪伴模式、对话气泡外观、桌宠菜单与全局快捷键。" },
       { id: "screen-peek", label: "看一眼屏幕", title: "看一眼屏幕", description: "让桌宠定时看看你的屏幕，陪你一起吐槽或学习。" },
     ],

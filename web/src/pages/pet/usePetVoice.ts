@@ -87,7 +87,9 @@ async function synthesizeSpeech(runtime: Session, request: Parameters<typeof com
   return speech.wavBase64;
 }
 
-function pickGreeting() {
+function pickGreeting(config?: AppConfig_Serialize) {
+  const character = config?.characters?.find((item) => item.id === config?.activeCharacterId);
+  if (character?.greetingJa?.trim()) return [character.greetingJa, character.greetingZh ?? ""] as const;
   const hour = new Date().getHours();
   const options = hour >= 5 && hour < 11 ? greetings[0] :
     hour >= 11 && hour < 18 ? greetings[1] : greetings[2];
@@ -310,7 +312,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
 
   function attachStartupVoice(runtime: Session, waitForAvatar: () => Promise<void>, report: (failure: unknown) => void) {
     let startupStarted = false;
-    const [greetingJp, greetingZh] = pickGreeting();
+    const [greetingJp, greetingZh] = pickGreeting(config);
     let deferredStartupGreeting = false;
     let sawAivisStarting = false;
     let aivisStartingNotice = "";

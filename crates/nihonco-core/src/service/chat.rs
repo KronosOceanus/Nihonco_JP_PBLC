@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{CoreService, TURN_SEQUENCE, now_ms};
+use super::{now_ms, CoreService, TURN_SEQUENCE};
 use crate::dto::{
     AppMode, ChatTurnRequest, ChatTurnResponse, CompanionMode, JpReadingAssistMode, LogEntry,
     MemoryCard, MemoryProfile, TtsProviderMode, TtsResolveRequest,
@@ -35,7 +35,9 @@ pub struct ChatAdmission {
 }
 
 impl ChatAdmission {
-    pub fn generation(&self) -> u64 { self.generation }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl CoreService {
@@ -80,7 +82,10 @@ impl CoreService {
     }
 
     pub fn chat_generation(&self) -> u64 {
-        self.history.read().unwrap_or_else(|err| err.into_inner()).generation
+        self.history
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
     }
 
     /// Clear recent turns and the current conversation summary, leaving the selected scene intact.
@@ -109,6 +114,13 @@ impl CoreService {
         persona_reading::generate(name, || Ok(self.get_config()?.llm))
     }
 
+    pub fn generate_character_wake_replies(
+        &self,
+        persona: &crate::dto::PersonaConfig,
+    ) -> CoreResult<Vec<String>> {
+        persona_reading::generate_wake_replies(persona, || Ok(self.get_config()?.llm))
+    }
+
     pub fn run_chat_turn(&self, req: &ChatTurnRequest) -> CoreResult<ChatTurnResponse> {
         let (response, log) = self.run_chat_turn_with_log(req)?;
         let _ = self.append_chat_turn_log(&log);
@@ -133,7 +145,9 @@ impl CoreService {
     }
 
     pub fn run_chat_with_preview(
-        &self, req: &ChatTurnRequest, admission: ChatAdmission,
+        &self,
+        req: &ChatTurnRequest,
+        admission: ChatAdmission,
         mut preview: impl FnMut(TtsResolveRequest),
     ) -> CoreResult<(ChatTurnResponse, LogEntry)> {
         if !matches!(req.mode, AppMode::Chat | AppMode::Explain) {
@@ -145,8 +159,13 @@ impl CoreService {
         }
         let cfg = self.get_config()?;
         let check = || {
-            if self.chat_generation() == admission.generation { Ok(()) }
-            else { Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into())) }
+            if self.chat_generation() == admission.generation {
+                Ok(())
+            } else {
+                Err(CoreError::InvalidInput(
+                    "近期对话已清空，请重新发送。".into(),
+                ))
+            }
         };
         let client = LlmClient::for_operation(&cfg.llm, &check)?;
         let suspect_chinese = looks_chinese_input(user_text);
@@ -169,7 +188,9 @@ impl CoreService {
         let (summary, recent_turns, time_anchor, scan_window, character_id) = {
             let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
             if history.generation != admission.generation {
-                return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
+                return Err(CoreError::InvalidInput(
+                    "近期对话已清空，请重新发送。".into(),
+                ));
             }
             history.observe_privacy(&[user_text], self.store.as_ref())?;
             history.begin_conversation(now_ms(), self.store.as_ref())?;
@@ -187,9 +208,28 @@ impl CoreService {
             CompanionMode::ChatOnly => AppMode::Chat,
             CompanionMode::StudyOnly => AppMode::Explain,
         };
-        let profile = self.store.get_memory_profile().ok();
+        let active_character = cfg
+            .characters
+            .iter()
+            .find(|character| character.id == character_id);
+        let use_global_profile =
+            active_character.is_none_or(|character| character.use_global_user_profile);
+        let profile = if use_global_profile {
+            self.store.get_memory_profile().ok()
+        } else {
+            None
+        };
         let level = profile.as_ref().and_then(|p| p.jlpt_target.as_deref());
         let mut system = prompt::base_system_prompt(effective_mode, scene, &cfg.persona)?;
+        if let Some(nickname) = active_character
+            .and_then(|character| character.user_nickname_override.as_deref())
+            .filter(|name| !name.trim().is_empty())
+        {
+            system.push_str(&format!(
+                "\\n\\n【对用户的称呼】\\n在自然合适时称呼对方为「{}」，不要强行每句都使用。",
+                nickname.trim()
+            ));
+        }
         if let Some(patch) = prompt::companion_mode_patch(cfg.companion_mode) {
             system.push_str("\n\n");
             system.push_str(patch);
@@ -249,21 +289,41 @@ impl CoreService {
             role: "user",
             content: &req.user_text,
         });
-        let mut scanner = crate::llm::stream::FirstSentence::new(reading_assist_mode == JpReadingAssistMode::Full);
+        let mut scanner = crate::llm::stream::FirstSentence::new(
+            reading_assist_mode == JpReadingAssistMode::Full,
+        );
         let raw = client.complete_streaming(&messages, |delta| {
-            let Some((sentence, expression)) = scanner.push(delta) else { return };
+            let Some((sentence, expression)) = scanner.push(delta) else {
+                return;
+            };
             let (plain, _) = reading_assist::strip_leaked_inline_ruby(&sentence);
             let plain = turn::normalize_laugh(&plain);
-            if !allows_japanese_for_persona(&plain, &cfg.persona) || check().is_err() { return; }
+            if !allows_japanese_for_persona(&plain, &cfg.persona) || check().is_err() {
+                return;
+            }
             let text = normalize_speech_text_for_persona(&plain, &cfg.persona);
-            let Some(text) = crate::llm::stream::first_sentence(&text, true) else { return };
-            let expected_ruby = (text == plain).then(|| self.furigana(&plain).ok())
-                .flatten().map(reading_assist::sanitize_laugh_ruby);
+            let Some(text) = crate::llm::stream::first_sentence(&text, true) else {
+                return;
+            };
+            let expected_ruby = (text == plain)
+                .then(|| self.furigana(&plain).ok())
+                .flatten()
+                .map(reading_assist::sanitize_laugh_ruby);
             preview(TtsResolveRequest {
-                text: text.into(), expression: (!expression.is_empty()).then_some(expression),
-                mode: Some(if effective_mode == AppMode::Explain { "explain" } else { "chat" }.into()),
-                scene_id: scene.map(|s| s.id.to_owned()), instruction_override: None,
-                expected_ruby, use_cache: false,
+                text: text.into(),
+                expression: (!expression.is_empty()).then_some(expression),
+                mode: Some(
+                    if effective_mode == AppMode::Explain {
+                        "explain"
+                    } else {
+                        "chat"
+                    }
+                    .into(),
+                ),
+                scene_id: scene.map(|s| s.id.to_owned()),
+                instruction_override: None,
+                expected_ruby,
+                use_cache: false,
             });
         })?;
         let created_at_ms = now_ms();
@@ -290,7 +350,8 @@ impl CoreService {
             // As in V1, never send a contaminated reply through the Japanese voice.
             response.reply_jp = "ごめん、今ちょっとうまく言えなかった。もう一回いい？".into();
             response.reply_zh = "抱歉，刚才没组织好。能再说一次吗？".into();
-            response.speech_text = normalize_speech_text_for_persona(&response.reply_jp, &cfg.persona);
+            response.speech_text =
+                normalize_speech_text_for_persona(&response.reply_jp, &cfg.persona);
             response.correction = None;
             response.expression = None;
             assist.inline_ruby_ja = None;
@@ -304,10 +365,13 @@ impl CoreService {
             let baseline = tokenizer.furigana(echo).unwrap_or_default();
             let ruby = match reading_assist_mode {
                 JpReadingAssistMode::Off => baseline,
-                JpReadingAssistMode::Light => {
-                    reading_assist::apply_reading_hints_to_ruby(baseline, &assist.echo_reading_hints)
-                }
-                JpReadingAssistMode::Full => assist.echo_ruby_ja.as_deref()
+                JpReadingAssistMode::Light => reading_assist::apply_reading_hints_to_ruby(
+                    baseline,
+                    &assist.echo_reading_hints,
+                ),
+                JpReadingAssistMode::Full => assist
+                    .echo_ruby_ja
+                    .as_deref()
                     .and_then(|ann| reading_assist::parse_inline_ruby(ann, echo))
                     // Unlike reply + follow-up, an echo has no synthetic join whitespace.
                     .filter(|spans| spans.iter().flat_map(|s| s.text.chars()).eq(echo.chars()))
@@ -396,7 +460,9 @@ impl CoreService {
         {
             let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
             if history.generation != admission.generation {
-                return Err(CoreError::InvalidInput("近期对话已清空，请重新发送。".into()));
+                return Err(CoreError::InvalidInput(
+                    "近期对话已清空，请重新发送。".into(),
+                ));
             }
             history.observe_privacy(
                 &[&response.reply_jp, &response.reply_zh],

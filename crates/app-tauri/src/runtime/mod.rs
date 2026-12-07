@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_core::config;
 use nihonco_core::dto::{
-    AppConfig, AppHealth, MicKeepAliveMode, OnboardingProfile, TtsProviderMode,
+    AppConfig, AppHealth, CharacterProfile, MicKeepAliveMode, OnboardingProfile, TtsProviderMode,
     TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockTokenizer, MockTtsEngine};
@@ -200,6 +200,97 @@ impl AppState {
             voice_sample_cache: Mutex::new(()),
             tokenizer_ready: AtomicBool::new(tokenizer_ready),
         })
+    }
+
+    pub fn list_characters(&self) -> CoreResult<Vec<CharacterProfile>> {
+        Ok(self.core.get_config()?.characters)
+    }
+
+    pub fn upsert_character(&self, profile: CharacterProfile) -> CoreResult<CharacterProfile> {
+        let saved = self.write_config(|cfg| {
+            let valid_id = !profile.id.is_empty()
+                && profile.id.len() <= 64
+                && profile
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            if !valid_id {
+                return Err(CoreError::InvalidInput("无效的角色 ID".into()));
+            }
+            if let Some(existing) = cfg.characters.iter_mut().find(|item| item.id == profile.id) {
+                *existing = profile.clone();
+            } else {
+                cfg.characters.push(profile.clone());
+            }
+            if cfg.active_character_id == profile.id {
+                apply_character_profile(cfg, &profile);
+            }
+            Ok(())
+        })?;
+        Ok(saved
+            .characters
+            .into_iter()
+            .find(|item| item.id == profile.id)
+            .expect("upserted character"))
+    }
+
+    pub fn duplicate_character(&self, id: &str) -> CoreResult<CharacterProfile> {
+        let mut profile = self
+            .core
+            .get_config()?
+            .characters
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CoreError::InvalidInput("角色不存在".into()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        profile.id = format!("character-{stamp}");
+        profile.persona.name = format!("{} 复制", profile.persona.name);
+        self.upsert_character(profile)
+    }
+
+    pub fn delete_character(&self, id: &str) -> CoreResult<()> {
+        let cfg = self.write_config(|cfg| {
+            if cfg.characters.len() <= 1 {
+                return Err(CoreError::InvalidInput("至少保留一个角色".into()));
+            }
+            if cfg.active_character_id == id {
+                return Err(CoreError::InvalidInput("请先切换到其他角色".into()));
+            }
+            if !cfg.characters.iter().any(|item| item.id == id) {
+                return Err(CoreError::InvalidInput("角色不存在".into()));
+            }
+            cfg.characters.retain(|item| item.id != id);
+            Ok(())
+        })?;
+        let _ = cfg;
+        self.core.delete_character_data(id)
+    }
+
+    pub fn switch_character(&self, id: &str) -> CoreResult<AppConfig> {
+        let config = self.write_config(|cfg| {
+            if cfg.active_character_id == id {
+                return Ok(());
+            }
+            let index = cfg
+                .characters
+                .iter()
+                .position(|item| item.id == id)
+                .ok_or_else(|| CoreError::InvalidInput("角色不存在".into()))?;
+            let active_id = cfg.active_character_id.clone();
+            let old_snapshot = cfg.clone();
+            if let Some(old) = cfg.characters.iter_mut().find(|item| item.id == active_id) {
+                sync_character_from_config(old, &old_snapshot);
+            }
+            let target = cfg.characters[index].clone();
+            apply_character_profile(cfg, &target);
+            cfg.active_character_id = id.to_owned();
+            Ok(())
+        })?;
+        self.core.set_character(id)?;
+        Ok(config)
     }
 
     pub fn health(&self) -> CoreResult<AppHealth> {
@@ -478,6 +569,71 @@ fn merge_pet_ui(current: &mut serde_json::Value, patch: serde_json::Value) {
         }
         (current, value) => *current = value,
     }
+}
+
+fn apply_character_profile(cfg: &mut AppConfig, profile: &CharacterProfile) {
+    cfg.persona = profile.persona.clone();
+    cfg.tts.mode = profile.tts.mode;
+    cfg.tts.speaker_id = profile.tts.speaker_id;
+    cfg.tts.vvm_file.clone_from(&profile.tts.vvm_file);
+    cfg.tts.cloud_model.clone_from(&profile.tts.cloud_model);
+    cfg.tts.cloud_voice.clone_from(&profile.tts.cloud_voice);
+    cfg.tts.speed_scale = profile.tts.speed_scale;
+    cfg.tts.pitch_scale = profile.tts.pitch_scale;
+    cfg.tts.intonation_scale = profile.tts.intonation_scale;
+    cfg.tts.volume_scale = profile.tts.volume_scale;
+    cfg.tts.cloud_pitch_scale = profile.tts.cloud_pitch_scale;
+    cfg.tts.auto_emotion_style = profile.tts.auto_emotion_style;
+    cfg.tts.voice_rules.clone_from(&profile.tts.voice_rules);
+    cfg.avatar.mode = profile.avatar.mode;
+    cfg.avatar
+        .live2d_model_path
+        .clone_from(&profile.avatar.live2d_model_path);
+    cfg.avatar.scale = profile.avatar.scale;
+    cfg.avatar.offset_y = profile.avatar.offset_y;
+    let bubble = &mut cfg.pet_ui.bubble;
+    if let Some(theme) = &profile.bubble_theme {
+        bubble.theme_preset = theme.theme_preset;
+        bubble.text_contrast = theme.text_contrast;
+        bubble.custom_bg_color.clone_from(&theme.custom_bg_color);
+        bubble.custom_jp_color.clone_from(&theme.custom_jp_color);
+        bubble
+            .custom_example_color
+            .clone_from(&theme.custom_example_color);
+        bubble.custom_zh_color.clone_from(&theme.custom_zh_color);
+    } else {
+        let defaults = nihonco_core::dto::BubbleConfig::default();
+        bubble.theme_preset = defaults.theme_preset;
+        bubble.text_contrast = defaults.text_contrast;
+        bubble.custom_bg_color = defaults.custom_bg_color;
+        bubble.custom_jp_color = defaults.custom_jp_color;
+        bubble.custom_example_color = defaults.custom_example_color;
+        bubble.custom_zh_color = defaults.custom_zh_color;
+    }
+}
+
+fn sync_character_from_config(profile: &mut CharacterProfile, cfg: &AppConfig) {
+    profile.persona = cfg.persona.clone();
+    profile.tts.mode = cfg.tts.mode;
+    profile.tts.speaker_id = cfg.tts.speaker_id;
+    profile.tts.vvm_file.clone_from(&cfg.tts.vvm_file);
+    profile.tts.cloud_model.clone_from(&cfg.tts.cloud_model);
+    profile.tts.cloud_voice.clone_from(&cfg.tts.cloud_voice);
+    profile.tts.speed_scale = cfg.tts.speed_scale;
+    profile.tts.pitch_scale = cfg.tts.pitch_scale;
+    profile.tts.intonation_scale = cfg.tts.intonation_scale;
+    profile.tts.volume_scale = cfg.tts.volume_scale;
+    profile.tts.cloud_pitch_scale = cfg.tts.cloud_pitch_scale;
+    profile.tts.auto_emotion_style = cfg.tts.auto_emotion_style;
+    profile.tts.voice_rules.clone_from(&cfg.tts.voice_rules);
+    profile.avatar.mode = cfg.avatar.mode;
+    profile
+        .avatar
+        .live2d_model_path
+        .clone_from(&cfg.avatar.live2d_model_path);
+    profile.avatar.scale = cfg.avatar.scale;
+    profile.avatar.offset_y = cfg.avatar.offset_y;
+    profile.bubble_theme = Some((&cfg.pet_ui.bubble).into());
 }
 
 fn open_directory_in_explorer(dir: &Path) -> CoreResult<()> {
