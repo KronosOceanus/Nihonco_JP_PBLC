@@ -34,7 +34,7 @@ fn admission_before_enable_stays_manual_and_admission_before_clear_cannot_start(
         core.run_admitted_chat_turn(&request("以前の話です。"), stale),
         Err(crate::CoreError::InvalidInput(_))
     ));
-    assert!(!core.memory_work_status().unwrap().restart_summary_due);
+    assert!(!core.memory_work_status().unwrap().prefix_summary_due);
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
@@ -52,8 +52,9 @@ fn stale_snapshots_are_rejected_before_the_first_post() {
     chat_server.join().unwrap();
 
     listener.set_nonblocking(false).unwrap();
+    core.fill_test_chat_window();
     let summary = core
-        .snapshot_session_summary(SessionSummaryKind::Restart)
+        .snapshot_session_summary(SessionSummaryKind::Prefix)
         .unwrap();
     let MemoryExtractionStart::Ready(auto) = core
         .snapshot_memory_extraction(MemoryExtractionKind::Auto)
@@ -157,8 +158,9 @@ fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
             };
             thread::spawn(move || snapshot.generate().err().unwrap())
         } else {
+            core.fill_test_chat_window();
             let snapshot = core
-                .snapshot_session_summary(SessionSummaryKind::Restart)
+                .snapshot_session_summary(SessionSummaryKind::Prefix)
                 .unwrap();
             thread::spawn(move || snapshot.generate().err().unwrap())
         };
@@ -185,6 +187,6 @@ fn background_memory_does_not_resend_after_revocation_or_clear_on_http_error() {
         );
         let status = core.memory_work_status().unwrap();
         assert_eq!(status.auto_extract_pending, 0);
-        assert!(is_extract || !status.restart_summary_due);
+        assert!(is_extract || !status.prefix_summary_due);
     }
 }

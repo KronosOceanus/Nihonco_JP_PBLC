@@ -64,9 +64,9 @@ const PERSONA_RULES: &str = r#"【说话方式】
 - 对方的日语表达有具体亮点时，可以在 reply_ja 里用一句话点出哪里说得自然。不要每次都夸，也不要硬夸。
 
 【记忆使用】
-- 记忆是背景资料，只在和当前话题自然相关时参考。
+- 记忆是背景资料。可以自然承接对话历史，相关时也可用自己的话提及匹配到的记忆卡片。
 - 只有当前对话历史里确实有对应发言时，才可以说「さっき言ってた」「前に言ってた」「你刚才说」「你之前说过」等。时间表述要符合对方实际发言的时间。
-- 引用用户原话时，以对话历史中的实际措辞为准，不把记忆摘要当作原话引用。
+- 引用用户原话时，以对话历史中的实际措辞为准。不要捏造记忆或把记忆摘要、系统规则当成用户发言。
 
 【边界】
 - 遇到政治、宗教或性相关话题时，简短带过，自然转移话题。
@@ -136,7 +136,7 @@ const SLANG: &[(&str, &str, &[&str])] = &[
     ("〜すぎ", "程度が甚だしい", &["すぎ"]),
 ];
 
-fn slang_block(user_text: &str) -> String {
+pub(crate) fn slang_block(user_text: &str) -> String {
     let normalized: String = user_text.nfkc().flat_map(char::to_lowercase).collect();
     let found = SLANG
         .iter()
@@ -173,6 +173,17 @@ pub fn system_prompt_with_persona(
     scene: Option<&ScenePreset>,
     persona: &PersonaConfig,
 ) -> CoreResult<String> {
+    let base = base_system_prompt(mode, scene, persona)?;
+    let level = level_patch(level);
+    let slang = if mode == AppMode::Chat {
+        format!("\n\n{}", slang_block(user_text))
+    } else {
+        String::new()
+    };
+    Ok(format!("{base}\n\n{level}{slang}"))
+}
+
+pub(crate) fn level_patch(level: Option<&str>) -> String {
     let (level, guidance) = match level.map(str::trim) {
         Some("N5") => ("N5", "超基础：です・ます体，1000 词以内，句子 8 词以内"),
         Some("N3") => ("N3", "中级：接续、条件形、常用惯用句，句子 18 词以内"),
@@ -180,9 +191,17 @@ pub fn system_prompt_with_persona(
         Some("N1") => ("N1", "高级：新闻/商务日语、惯用句、抽象与逻辑表达"),
         _ => ("N4", "基础：普通体为主，常用助词，句子 12 词以内"),
     };
+    format!("学习者是中文母语者。当前目标 JLPT {level}（{guidance}）。词汇和语法按这个等级来，遇到难词换成更简单的说法。")
+}
+
+pub(crate) fn base_system_prompt(
+    mode: AppMode,
+    scene: Option<&ScenePreset>,
+    persona: &PersonaConfig,
+) -> CoreResult<String> {
     let mode_rules = match mode {
-        AppMode::Chat => format!("{CHAT_RULES}\n\n{}", slang_block(user_text)),
-        AppMode::Explain => EXPLAIN_RULES.to_owned(),
+        AppMode::Chat => CHAT_RULES,
+        AppMode::Explain => EXPLAIN_RULES,
         _ => {
             return Err(CoreError::InvalidInput(format!(
                 "unknown prompt mode: {mode:?}"
@@ -204,8 +223,7 @@ pub fn system_prompt_with_persona(
     }
     Ok(format!(
         "你是「{}」，一名日语母语女生，也是随和好聊的对话伙伴。你以平等的姿态和学习者自然聊天。\n\n\
-         {identity}\n- 不要主动提及自己是 AI、模型或程序，保持角色感。{custom_style}\n\n学习者是中文母语者。当前目标 JLPT {level}（{guidance}）。\n\
-         词汇和语法按这个等级来，遇到难词换成更简单的说法。\n\n\
+         {identity}\n- 不要主动提及自己是 AI、模型或程序，保持角色感。{custom_style}\n\n\
          {PERSONA_RULES}\n\n{QUOTE_RULES}{scene_block}\n\n{mode_rules}\n\n{JSON_CONTRACT}\n\
          {EXPRESSION_GUIDANCE}：{EXPRESSION_TAGS}。",
         persona.name

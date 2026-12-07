@@ -85,6 +85,11 @@ impl ScreenPeekAdmission {
 }
 
 impl CoreService {
+    /// Let a host refresh its memory schedule when a screen turn advances the transcript.
+    pub fn on_screen_turn_recorded(&self, listener: impl Fn() + Send + Sync + 'static) {
+        let _ = self.screen_turn_listener.set(Box::new(listener));
+    }
+
     pub fn check_screen_peek(&self, admission: &ScreenPeekAdmission) -> CoreResult<()> {
         admission.check(&self.history.read().unwrap_or_else(|e| e.into_inner()))
     }
@@ -195,7 +200,15 @@ impl CoreService {
         {
             let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
             admission.check(&history)?;
-            history.record_peek(admission.generation, &response);
+            let hint = req.user_hint.as_deref().unwrap_or("");
+            history.observe_privacy(
+                &[hint, &response.reply_jp, &response.reply_zh],
+                self.store.as_ref(),
+            )?;
+            history.record_peek(req.user_hint.as_deref(), &response, self.store.as_ref())?;
+        }
+        if let Some(listener) = self.screen_turn_listener.get() {
+            listener();
         }
         let _ = self.store.append_log(&LogEntry {
             id: response.turn_id.clone(),

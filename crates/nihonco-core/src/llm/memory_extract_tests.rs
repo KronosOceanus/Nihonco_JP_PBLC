@@ -411,7 +411,7 @@ fn case_04_blocked_auto_extraction_preserves_chat_and_bounded_fifo() {
     core.extract_memory_from_recent().unwrap();
     let state = core.memory_work_status().unwrap();
     assert!(state.extraction_in_flight);
-    assert!(state.prefix_summary_due && state.restart_summary_due);
+    assert!(state.prefix_summary_due);
     assert_eq!(state.auto_extract_pending, 24);
     assert_eq!(state.dropped_memory_turns, 3);
     store.checkpoint().unwrap();
@@ -653,7 +653,7 @@ fn case_08_old_episodes_page_and_delete_without_prompt_injection() {
         .append_memory_episode(&MemoryEpisode {
             id: "recent".into(),
             summary: "近期经历标记".into(),
-            tags: Vec::new(),
+            tags: vec!["你好".into()],
             created_at_ms: now - 89 * day,
         })
         .unwrap();
@@ -662,18 +662,22 @@ fn case_08_old_episodes_page_and_delete_without_prompt_injection() {
     let page = core.list_memory_episodes_page(30, 30).unwrap();
     assert_eq!(page.total, 33);
     assert_eq!(page.items.len(), 3);
-    assert_eq!(page.items[0].id, "episode-30");
-    assert!(core.delete_memory_episode(&page.items[0].id).unwrap());
-    assert!(!core.delete_memory_episode(&page.items[0].id).unwrap());
+    assert_eq!(page.items[0].episode.id, "episode-30");
+    assert!(core
+        .delete_memory_episode(&page.items[0].episode.id)
+        .unwrap());
+    assert!(!core
+        .delete_memory_episode(&page.items[0].episode.id)
+        .unwrap());
     let page = core.list_memory_episodes_page(30, 30).unwrap();
     assert_eq!(page.total, 32);
-    assert_eq!(page.items[0].id, "episode-31");
+    assert_eq!(page.items[0].episode.id, "episode-31");
     assert!(core.delete_memory_episode("recent").unwrap());
     chat(&core, AppMode::Chat, "今天好吗");
 
     let requests = server.join().unwrap();
-    let first = requests[0].1["messages"][0]["content"].as_str().unwrap();
-    let after_delete = requests[1].1["messages"][0]["content"].as_str().unwrap();
+    let first = requests[0].1["messages"].to_string();
+    let after_delete = requests[1].1["messages"].to_string();
     assert!(first.contains("近期经历标记"));
     assert!(!first.contains("老经历标记"));
     assert!(!after_delete.contains("近期经历标记"));

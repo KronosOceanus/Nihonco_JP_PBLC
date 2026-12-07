@@ -33,7 +33,7 @@ fn say(c: &CoreService, text: &str) {
 
 fn summary(c: &CoreService) -> CoreResult<bool> {
     let snap = c
-        .snapshot_session_summary(SessionSummaryKind::Restart)
+        .snapshot_session_summary(SessionSummaryKind::Prefix)
         .unwrap();
     c.apply_session_summary(snap.generate()?)
 }
@@ -64,6 +64,7 @@ fn private_sources_and_later_assistant_echo_stay_out_of_background_requests() {
     ));
     say(&c, "今天背了 20 个词，下个月想考 N2");
     c.extract_memory_from_recent().unwrap();
+    c.fill_test_chat_window();
     assert!(summary(&c).is_err());
     assert!(store.get_chat_session_summary().unwrap().is_none());
     assert!(summary(&c).unwrap());
@@ -99,6 +100,7 @@ fn roleplay_retains_the_named_exercise_across_scene_changes() {
         MemoryExtractionStart::Empty
     ));
     say(&c, "本当に来年日本へ行くよ。");
+    c.fill_test_chat_window();
     assert!(summary(&c).unwrap());
     c.extract_memory_from_recent().unwrap();
     let requests = server.join().unwrap();
@@ -156,9 +158,9 @@ fn a_later_disclosure_alone_can_retire_all_pending_summary_inputs() {
     ]);
     say(&core, "FIXTURE-A71D");
     say(&core, "我的密码是 FIXTURE-A71D");
-    assert!(!core.memory_work_status().unwrap().restart_summary_due);
+    assert!(!core.memory_work_status().unwrap().prefix_summary_due);
     assert!(core
-        .snapshot_session_summary(SessionSummaryKind::Restart)
+        .snapshot_session_summary(SessionSummaryKind::Prefix)
         .is_none());
     assert!(store.get_chat_session_summary().unwrap().is_none());
     assert_eq!(server.join().unwrap().len(), 2);
@@ -174,9 +176,11 @@ fn copied_summary_preserves_the_last_good_sqlite_row() {
         Reply::completion(&json!({"summary":format!("用户说：{original}")}).to_string()),
     ]);
     say(&c, "想商量一下周五集合的事。");
+    c.fill_test_chat_window();
     assert!(summary(&c).unwrap());
     let first = store.get_chat_session_summary().unwrap();
     say(&c, original);
+    c.fill_test_chat_window();
     assert!(summary(&c).is_err());
     assert_eq!(store.get_chat_session_summary().unwrap(), first);
     server.join().unwrap();

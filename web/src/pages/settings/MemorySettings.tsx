@@ -1,9 +1,24 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { commands, type MemoryEpisodePage, type MemoryProfile_Serialize } from "../../bindings";
+import {
+  commands, type ChatSessionSummary, type MemoryCard, type MemoryCardInput_Serialize,
+  type MemoryEpisodePage, type MemoryProfile_Serialize, type RecentChatTurn_Serialize,
+} from "../../bindings";
 import { errorMessage } from "../../errors";
 import { fieldStyle, primaryButton } from "./PathPicker";
 
 const pageSize = 30;
+const turnSources = { chat: "聊天", practice: "场景练习", screen_peek: "看屏", private: "私密" };
+const checkboxClass = "inline-flex w-fit justify-self-start cursor-pointer items-center gap-2";
+const fieldLabelClass = "inline-flex w-fit justify-self-start flex-col gap-1";
+type CardDraft = Omit<MemoryCardInput_Serialize, "tags"> & { tagsText: string };
+const emptyCard: CardDraft = { id: null, summary: "", tagsText: "", pinned: false };
+
+function TurnTime({ timestamp }: { timestamp: number | null }) {
+  if (timestamp === null) return null;
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+  return <time className="text-slate-600" dateTime={date.toISOString()}>{date.toLocaleString()}</time>;
+}
 const levels = ["N5", "N4", "N3", "N2", "N1"];
 const panel = "space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm";
 const secondaryButton = `${fieldStyle} bg-white enabled:cursor-pointer disabled:opacity-40`;
@@ -80,14 +95,25 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
   const [pageError, setPageError] = useState("");
   const [episodeStatus, setEpisodeStatus] = useState("");
   const [episodeError, setEpisodeError] = useState("");
+  const [turns, setTurns] = useState<RecentChatTurn_Serialize[]>();
+  const [summary, setSummary] = useState<ChatSessionSummary | null>();
+  const [recentRefresh, setRecentRefresh] = useState(0);
+  const [recentLoading, setRecentLoading] = useState(false);
+  const [turnStatus, setTurnStatus] = useState("");
+  const [turnError, setTurnError] = useState("");
+  const [summaryError, setSummaryError] = useState("");
+  const [turnDraft, setTurnDraft] = useState<{ id: string; text: string }>();
+  const [cardDraft, setCardDraft] = useState<CardDraft>();
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearStatus, setClearStatus] = useState("");
   const [clearError, setClearError] = useState("");
-  const [action, setAction] = useState<"save" | "extract" | "delete">();
+  const [action, setAction] = useState<"save" | "extract" | "delete" | "turn" | "card">();
   const [clearing, setClearing] = useState(false);
+  const [extractionStatus, setExtractionStatus] = useState("");
+  const [extractionError, setExtractionError] = useState("");
   const extractionRevision = useRef(0);
   const busy = !!action || clearing;
-  const clearDisabled = clearing || action === "save" || action === "delete";
+  const clearDisabled = clearing || (!!action && action !== "extract");
   const dirty = !!editor && isDirty(editor);
 
   useEffect(() => {
@@ -127,6 +153,27 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     });
     return () => { current = false; };
   }, [active, importRevision, offset, pageRefresh]);
+
+  useEffect(() => {
+    if (!active) return;
+    let current = true;
+    setRecentLoading(true);
+    setTurnError("");
+    setSummaryError("");
+    void commands.listRecentChatTurns(null).then((next) => {
+      if (current) setTurns(next);
+    }).catch((error) => {
+      if (current) setTurnError(errorMessage(error));
+    }).finally(() => {
+      if (current) setRecentLoading(false);
+    });
+    void commands.getChatSessionSummary().then((next) => {
+      if (current) setSummary(next);
+    }).catch((error) => {
+      if (current) setSummaryError(errorMessage(error));
+    });
+    return () => { current = false; };
+  }, [active, importRevision, recentRefresh]);
 
   useEffect(() => { if (!active) setConfirmClear(false); }, [active]);
   useEffect(() => { episodeList.current?.scrollTo({ top: 0 }); }, [page?.offset]);
@@ -203,18 +250,18 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     if (busy) return;
     const revision = ++extractionRevision.current;
     setAction("extract");
-    setEpisodeError("");
-    setEpisodeStatus("正在从最近对话提取记忆…");
+    setExtractionError("");
+    setExtractionStatus("正在从最近对话提取记忆…");
     try {
       await commands.extractMemoryFromRecent();
       if (revision !== extractionRevision.current) return;
       setProfileRefresh((value) => value + 1);
       goToPage(0);
-      setEpisodeStatus("记忆提取已完成。");
+      setExtractionStatus("记忆提取已完成。");
     } catch (error) {
       if (revision !== extractionRevision.current) return;
-      setEpisodeStatus("");
-      setEpisodeError(`提取失败。${errorMessage(error)}`);
+      setExtractionStatus("");
+      setExtractionError(`提取失败。${errorMessage(error)}`);
     } finally {
       if (revision === extractionRevision.current) setAction(undefined);
     }
@@ -227,15 +274,64 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setEpisodeStatus("");
     try {
       const deleted = await commands.deleteMemoryEpisode(id);
+      setCardDraft((draft) => draft?.id === id ? undefined : draft);
       setPage((current) => {
         if (!current || !current.items.some((item) => item.id === id)) return current;
         const total = Math.max(0, current.total - 1);
         return { ...current, items: current.items.filter((item) => item.id !== id), total, atCapacity: total >= current.capacityLimit };
       });
       refreshEpisodes();
-      setEpisodeStatus(deleted ? "已删除这条经历。" : "这条经历已不存在。");
+      setEpisodeStatus(deleted ? "已删除这张卡片。" : "这张卡片已不存在。");
     } catch (error) {
       setEpisodeError(`删除失败。${errorMessage(error)}`);
+    } finally {
+      setAction(undefined);
+    }
+  }
+
+  function refreshRecent() {
+    setRecentRefresh((value) => value + 1);
+  }
+
+  async function reviseTurn(turnId: string, text?: string) {
+    if (busy) return;
+    setAction("turn");
+    setTurnStatus("");
+    setTurnError("");
+    try {
+      const changed = text === undefined
+        ? await commands.deleteRecentChatTurn(turnId)
+        : await commands.updateRecentChatTurnUserText(turnId, text);
+      setTurnDraft((current) => current?.id === turnId ? undefined : current);
+      setTurnStatus(changed
+        ? (text === undefined ? "已删除此条对话。" : "已保存修正。")
+        : "这条对话已不在近期列表中。");
+      refreshRecent();
+    } catch (error) {
+      setTurnError(errorMessage(error));
+    } finally {
+      setAction(undefined);
+    }
+  }
+
+  function editCard(card: MemoryCard) {
+    setEpisodeError("");
+    setCardDraft({ id: card.id, summary: card.summary, tagsText: card.tags.join("\n"), pinned: card.pinned });
+  }
+
+  async function saveCard(input: MemoryCardInput_Serialize, fromEditor: boolean) {
+    if (busy) return;
+    setAction("card");
+    setEpisodeStatus("");
+    setEpisodeError("");
+    try {
+      await commands.upsertMemoryEpisode(input);
+      if (fromEditor) setCardDraft(undefined);
+      setEpisodeStatus("已保存记忆卡片。");
+      if (input.id === null) goToPage(0);
+      else refreshEpisodes();
+    } catch (error) {
+      setEpisodeError(errorMessage(error));
     } finally {
       setAction(undefined);
     }
@@ -251,13 +347,18 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       if (action === "extract") {
         extractionRevision.current++;
         setAction(undefined);
-        setEpisodeStatus("");
-        setEpisodeError("");
+        setExtractionStatus("");
+        setExtractionError("");
         setProfileRefresh((value) => value + 1);
         refreshEpisodes();
       }
       setConfirmClear(false);
-      setClearStatus("已清空近期对话和续聊摘要。");
+      setTurnDraft(undefined);
+      setTurns([]);
+      setSummary(null);
+      setTurnStatus("");
+      refreshRecent();
+      setClearStatus("已清空近期对话与会话摘要。");
     } catch (error) {
       setClearError(`清空失败。${errorMessage(error)}`);
     } finally {
@@ -271,24 +372,15 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
 
   return (
     <div className="space-y-4">
-      <section className={panel} aria-labelledby="auto-memory-heading">
-        <h2 id="auto-memory-heading" className="font-semibold">自动提取长期记忆</h2>
-        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
-          <input type="checkbox" checked={autoExtractMemory ?? false} disabled={autoExtractMemory === undefined || configSaving}
-            aria-describedby="auto-memory-description"
-            onChange={(event) => void onAutoExtractChange(event.target.checked, setConfigStatus)} />
-          从日常聊天自动提取
-        </label>
-        <p id="auto-memory-description" className="text-slate-600">默认关闭。开启后，应用会调用当前对话模型，从新的日常聊天中提取长期档案和经历。关闭时仍可手动提取。</p>
-        {configStatus && <p role="status">{configStatus}</p>}
-      </section>
-
-      <section className={panel} aria-labelledby="session-summary-heading">
-        <h2 id="session-summary-heading" className="font-semibold">本地续聊摘要</h2>
-        <p className="text-slate-600">跨重启续聊的摘要由当前对话模型生成，仅保存在本地数据库。这里或桌宠的「清空上下文」都能清除近期对话原文和续聊摘要，已保存的长期档案和经历会保留。</p>
+      <section className={panel} aria-labelledby="recent-chat-heading">
+        <h2 id="recent-chat-heading" className="font-semibold">最近对话</h2>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={secondaryButton} disabled={busy || recentLoading} onClick={refreshRecent}>刷新</button>
+          <button type="button" className={secondaryButton} disabled={busy || !turns?.length}
+            onClick={() => void extract()}>从最近对话提取记忆卡片</button>
         {confirmClear ? (
           <fieldset className="space-y-2 rounded-lg border border-red-200 bg-red-50 p-3">
-            <legend className="px-1 font-medium text-red-900">确认清空近期对话和续聊摘要？</legend>
+            <legend className="px-1 font-medium text-red-900">确认清空当前角色的近期对话与会话摘要？</legend>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={dangerButton} disabled={clearDisabled} onClick={() => void clearHistory()}>
                 {clearing ? "正在清空…" : "确认清空"}
@@ -300,29 +392,73 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
           setClearError("");
           setClearStatus("");
           setConfirmClear(true);
-        }}>清空近期对话和摘要</button>}
+        }}>清空近期对话与会话摘要</button>}
+        </div>
+        {extractionStatus && <p role="status">{extractionStatus}</p>}
+        {extractionError && <p role="alert" className="break-words text-red-800">{extractionError}</p>}
+        {recentLoading && <p role="status">正在读取对话…</p>}
+        {turnStatus && <p role="status">{turnStatus}</p>}
+        {turnError && <p role="alert" className="break-words text-red-800">{turnError}</p>}
+        {turns?.length ? (
+          <ul className="max-h-96 divide-y divide-slate-100 overflow-auto">
+            {turns.map((item) => (
+              <li key={item.id} className="space-y-2 py-3">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <TurnTime timestamp={item.createdAtMs} />
+                  <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">{turnSources[item.source]}</span>
+                  {item.sceneTitle && <span>{item.sceneTitle}</span>}
+                </div>
+                {turnDraft?.id === item.id ? (
+                  <form className="space-y-2" onSubmit={(event) => {
+                    event.preventDefault();
+                    void reviseTurn(item.id, turnDraft.text);
+                  }}>
+                    <label className={fieldLabelClass}>修正我的发言
+                      <textarea className={fieldStyle} rows={3} value={turnDraft.text} disabled={busy}
+                        onChange={(event) => setTurnDraft({ id: item.id, text: event.target.value })} />
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      <button className={primaryButton} disabled={busy || !turnDraft.text.trim()}>保存修正</button>
+                      <button type="button" className={secondaryButton} disabled={busy}
+                        onClick={() => setTurnDraft(undefined)}>取消</button>
+                    </div>
+                  </form>
+                ) : (item.userText && <p className="whitespace-pre-wrap break-words"><strong>我：</strong>{item.userText}</p>)}
+                {item.replyJa && <p lang="ja" className="whitespace-pre-wrap break-words">{item.replyJa}</p>}
+                {item.replyZh && <p className="whitespace-pre-wrap break-words text-slate-600">{item.replyZh}</p>}
+                {item.source === "private" && !item.userText && <p className="text-slate-600">私密内容已隐藏。</p>}
+                <div className="flex flex-wrap gap-2">
+                  {turnDraft?.id !== item.id && <button type="button" className={secondaryButton} disabled={busy}
+                    onClick={() => setTurnDraft({ id: item.id, text: item.userText })}>修改我说的话</button>}
+                  <button type="button" className={dangerButton} disabled={busy}
+                    onClick={() => void reviseTurn(item.id)}>删除此条</button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : turns && !recentLoading && <p>暂无近期对话。</p>}
         {clearStatus && <p role="status">{clearStatus}</p>}
         {clearError && <p role="alert" className="break-words text-red-800">{clearError}</p>}
       </section>
 
       <section className={panel} aria-labelledby="memory-heading">
-        <h2 id="memory-heading" className="font-semibold">长期记忆与人格画像</h2>
+        <h2 id="memory-heading" className="font-semibold">我的全局档案</h2>
         <form className="space-y-3" onSubmit={(event) => void save(event)}>
           <fieldset className="grid gap-3 sm:grid-cols-2" disabled={!draft || busy}>
-            <label className="grid gap-1">用户称呼
+            <label className={fieldLabelClass}>用户称呼
               <input className={fieldStyle} value={draft?.userName ?? ""} onChange={(event) => change("userName", event.target.value)} />
             </label>
-            <label className="grid gap-1">目标 JLPT 等级
+            <label className={fieldLabelClass}>目标 JLPT 等级
               <select className={fieldStyle} value={draft?.jlptTarget ?? ""} onChange={(event) => change("jlptTarget", event.target.value)}>
                 <option value="">未设置</option>
                 {draft?.jlptTarget && !levels.includes(draft.jlptTarget) && <option value={draft.jlptTarget}>{draft.jlptTarget}</option>}
                 {levels.map((level) => <option key={level} value={level}>{level}</option>)}
               </select>
             </label>
-            <label className="grid gap-1">兴趣（每行一项）
+            <label className={fieldLabelClass}>兴趣（每行一项）
               <textarea className={fieldStyle} rows={3} value={draft?.interests ?? ""} onChange={(event) => change("interests", event.target.value)} />
             </label>
-            <label className="grid gap-1">备注（每行一项）
+            <label className={fieldLabelClass}>备注（每行一项）
               <textarea className={fieldStyle} rows={3} value={draft?.notes ?? ""} onChange={(event) => change("notes", event.target.value)} />
             </label>
           </fieldset>
@@ -359,39 +495,89 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
       </section>
 
       <section className={panel} aria-labelledby="episodes-heading">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="episodes-heading" className="font-semibold">记忆经历</h2>
-          <button type="button" className={secondaryButton} disabled={busy}
-            onClick={() => void extract()}>从最近对话提取记忆</button>
-        </div>
-        <p className="text-slate-600">删除经历后，如果同一话题仍在近期对话或续聊摘要中，可以清空近期对话一并移除。</p>
+        <h2 id="episodes-heading" className="font-semibold">记忆卡片 · 世界书</h2>
+        <label className={checkboxClass}>
+          <input className={checkboxClass} type="checkbox" checked={autoExtractMemory ?? false}
+            disabled={autoExtractMemory === undefined || configSaving} aria-describedby="auto-memory-description"
+            onChange={(event) => void onAutoExtractChange(event.target.checked, setConfigStatus)} />
+          从日常聊天自动提取
+        </label>
+        <p id="auto-memory-description" className="text-slate-600">
+          开启后，应用会在闲聊空闲时调用对话模型，自动提炼带触发词的记忆卡片。关闭后，短聊空闲时不会发起后台模型请求。
+        </p>
+        {configStatus && <p role="status">{configStatus}</p>}
+        <button type="button" className={secondaryButton} disabled={busy}
+          onClick={() => { setEpisodeError(""); setCardDraft(emptyCard); }}>+ 手动添加记忆卡片</button>
+        {cardDraft && <form className="space-y-2 rounded-lg border border-slate-200 p-3" onSubmit={(event) => {
+          event.preventDefault();
+          const { tagsText, ...input } = cardDraft;
+          void saveCard({ ...input, tags: tagsText.split(/[\n,，、]/).map((tag) => tag.trim()).filter(Boolean) }, true);
+        }}>
+          <h3 className="font-medium">{cardDraft.id === null ? "新记忆卡片" : "编辑记忆卡片"}</h3>
+          <div className="grid gap-2">
+            <label className={fieldLabelClass}>内容
+              <textarea className={fieldStyle} rows={3} maxLength={320} required value={cardDraft.summary}
+                disabled={busy} onChange={(event) => setCardDraft({ ...cardDraft, summary: event.target.value })} />
+            </label>
+            <label className={fieldLabelClass}>中／日触发词（换行或逗号分隔）
+              <textarea className={fieldStyle} rows={2} value={cardDraft.tagsText} disabled={busy}
+                onChange={(event) => setCardDraft({ ...cardDraft, tagsText: event.target.value })} />
+            </label>
+            <label className={checkboxClass}>
+              <input className={checkboxClass} type="checkbox" checked={cardDraft.pinned} disabled={busy}
+                onChange={(event) => setCardDraft({ ...cardDraft, pinned: event.target.checked })} />
+              常驻
+            </label>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className={primaryButton} disabled={busy || !cardDraft.summary.trim()}>保存卡片</button>
+            <button type="button" className={secondaryButton} disabled={busy} onClick={() => setCardDraft(undefined)}>取消</button>
+          </div>
+        </form>}
         {page?.atCapacity && <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-950">
-          自动记忆经历已达 {page.capacityLimit} 条上限，删除旧条目并腾出空间后可继续自动新增。
+          记忆卡片已达 {page.capacityLimit} 条上限，删除旧条目并腾出空间后可继续自动新增。
         </p>}
         {episodeStatus && <p role="status">{episodeStatus}</p>}
         {episodeError && <p role="alert" className="break-words text-red-800">{episodeError}</p>}
-        {pageLoading && <p role="status">正在读取记忆经历…</p>}
+        {pageLoading && <p role="status">正在读取记忆卡片…</p>}
         {pageError && <div className="flex flex-wrap items-center gap-2">
-          <p role="alert" className="break-words text-red-800">读取经历失败。{pageError}</p>
-          <button type="button" className={secondaryButton} disabled={busy} onClick={refreshEpisodes}>重新读取经历</button>
+          <p role="alert" className="break-words text-red-800">读取卡片失败。{pageError}</p>
+          <button type="button" className={secondaryButton} disabled={busy} onClick={refreshEpisodes}>重新读取卡片</button>
         </div>}
         {page && (page.items.length ? (
           <ul ref={episodeList} className="max-h-80 divide-y divide-slate-100 overflow-auto">
             {page.items.map((episode, index) => (
               <li key={episode.id} className="flex items-start justify-between gap-3 py-2">
                 <div className="min-w-0 space-y-0.5 break-words">
-                  {episode.createdAtMs !== null && <time className="text-slate-600">{new Date(episode.createdAtMs).toLocaleString()}</time>}
+                  <TurnTime timestamp={episode.createdAtMs} />
                   <p className="whitespace-pre-wrap">{episode.summary}</p>
-                  {episode.tags.length > 0 && <p className="text-slate-600">{episode.tags.join(" · ")}</p>}
+                  {episode.tags.length > 0 && (
+                    <ul aria-label="触发词" className="flex flex-wrap gap-1">
+                      {episode.tags.map((tag, i) => (
+                        <li key={tag + "-" + i} className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">{tag}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-                <button type="button" className={`${dangerButton} shrink-0`} disabled={busy || pageLoading}
-                  aria-label={`删除第 ${page.offset + index + 1} 条经历`} onClick={() => void removeEpisode(episode.id)}>删除</button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className={checkboxClass}>
+                    <input className={checkboxClass} type="checkbox" checked={episode.pinned} disabled={busy || pageLoading}
+                      onChange={(event) => void saveCard({
+                        id: episode.id, summary: episode.summary, tags: episode.tags, pinned: event.target.checked,
+                      }, false)} />
+                    常驻
+                  </label>
+                  <button type="button" className={secondaryButton} disabled={busy || pageLoading}
+                    onClick={() => editCard(episode)}>编辑</button>
+                  <button type="button" className={dangerButton} disabled={busy || pageLoading}
+                    aria-label={"删除第 " + (page.offset + index + 1) + " 张卡片"} onClick={() => void removeEpisode(episode.id)}>删除</button>
+                </div>
               </li>
             ))}
           </ul>
-        ) : !pageLoading && page.total === 0 && <p>暂无记忆经历。</p>)}
+        ) : !pageLoading && page.total === 0 && <p>暂无记忆卡片。</p>)}
         {page && (pages > 1 || page.offset > 0) && (
-          <nav aria-label="记忆经历分页" className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+          <nav aria-label="记忆卡片分页" className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
             <p className="text-slate-600">第 {page.offset / pageSize + 1} 页 / 共 {Math.max(pages, page.offset / pageSize + 1)} 页 · {page.total} 条</p>
             <div className="flex gap-2">
               <button type="button" className={secondaryButton} disabled={busy || pageLoading || page.offset === 0}
@@ -401,6 +587,24 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
             </div>
           </nav>
         )}
+      </section>
+
+      <section className={panel} aria-labelledby="session-summary-heading">
+        <details>
+          <summary id="session-summary-heading" className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2 font-semibold">
+            <span aria-hidden="true">▸</span> 会话摘要
+          </summary>
+          <div className="mt-3 space-y-2">
+            <p className="text-slate-600">单次连续对话超过 12 轮时生成。间隔达到 6 小时后再开聊，摘要会自动翻篇。</p>
+            {summaryError && <p role="alert" className="break-words text-red-800">读取摘要失败。{summaryError}</p>}
+            {summary ? (
+              <>
+                <TurnTime timestamp={summary.updatedAtMs} />
+                <p className="whitespace-pre-wrap break-words">{summary.summaryText}</p>
+              </>
+            ) : summary === null && <p>当前没有会话摘要。</p>}
+          </div>
+        </details>
       </section>
     </div>
   );

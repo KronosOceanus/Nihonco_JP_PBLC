@@ -16,11 +16,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::dto::{
-    ChatSessionSummary, LogEntry, MAX_AUTO_EPISODES, MemoryEpisode, MemoryEpisodePage,
-    MemoryProfile, PatternEntry, VocabSkill, WordProgress, WordStage,
+    ChatSessionSummary, LogEntry, MemoryCard, MemoryEpisode, MemoryEpisodePage, MemoryProfile,
+    PatternEntry, RecentChatSource, RecentChatTurn, VocabSkill, WordProgress, WordStage,
+    DEFAULT_CHARACTER_ID, MAX_AUTO_EPISODES, RECENT_CHAT_CAPACITY,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::llm::memory_extract::{episodes_are_duplicates, extracted_episode_id};
+use crate::llm::memory_extract::{
+    character_episode_id, episodes_are_duplicates, extracted_episode_id,
+};
 use crate::traits::StudyStore;
 
 use super::schema::{latest_schema_version, migrate};
@@ -124,10 +127,13 @@ impl SqliteStudyStore {
         self.path.as_deref()
     }
 
-    fn summary_revocation_marker(&self) -> Option<PathBuf> {
+    fn summary_revocation_marker(&self, character_id: &str) -> Option<PathBuf> {
         self.path.as_ref().map(|path| {
             let mut name = path.as_os_str().to_owned();
             name.push(".summary-revoked");
+            if character_id != DEFAULT_CHARACTER_ID {
+                name.push(format!(".{}", hex::encode(character_id)));
+            }
             PathBuf::from(name)
         })
     }
@@ -135,22 +141,63 @@ impl SqliteStudyStore {
     /// The backup contains only the main database. A pending out-of-band revocation
     /// must be applied before that database can be published on its own.
     pub fn verify_summary_revocation_flushed(&self) -> CoreResult<()> {
-        if let Some(marker) = self.summary_revocation_marker() {
-            if marker.try_exists()? {
-                return Err(CoreError::Storage("续聊摘要作废尚未写回数据库，请恢复数据库写权限后重试".into()));
+        if let Some(marker) = self.summary_revocation_marker(DEFAULT_CHARACTER_ID) {
+            let prefix = marker
+                .file_name()
+                .expect("marker has a filename")
+                .to_string_lossy();
+            let scoped_prefix = format!("{prefix}.");
+            let parent = marker
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            for entry in fs::read_dir(parent)? {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name == prefix || name.starts_with(&scoped_prefix) {
+                    return Err(CoreError::Storage(
+                        "续聊摘要作废尚未写回数据库，请恢复数据库写权限后重试".into(),
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    fn flush_summary_revocation(&self, conn: &Connection) -> CoreResult<()> {
-        if let Some(marker) = self.summary_revocation_marker() {
+    fn flush_summary_revocation(&self, conn: &Connection, character_id: &str) -> CoreResult<()> {
+        if let Some(marker) = self.summary_revocation_marker(character_id) {
             if marker.try_exists()? {
-                conn.execute("DELETE FROM chat_session_summary WHERE id=1", []).map_err(storage_err)?;
+                conn.execute(
+                    "DELETE FROM chat_session_summary WHERE character_id=?1",
+                    [character_id],
+                )
+                .map_err(storage_err)?;
                 fs::remove_file(marker)?;
             }
         }
         Ok(())
+    }
+
+    fn mutate_recent_chat_turn(
+        &self,
+        character_id: &str,
+        mutate: impl FnOnce(&Connection) -> rusqlite::Result<i64>,
+    ) -> CoreResult<bool> {
+        let mut conn = self.lock();
+        self.flush_summary_revocation(&conn, character_id)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let seq = mutate(&tx).optional().map_err(storage_err)?;
+        if let Some(seq) = seq {
+            tx.execute(
+                "DELETE FROM chat_session_summary WHERE character_id=?1 AND covered_turn_seq>=?2",
+                params![character_id, seq],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(seq.is_some())
     }
 
     /// Current `PRAGMA user_version` (the applied schema version).
@@ -244,7 +291,7 @@ impl SqliteStudyStore {
     /// Truncates the WAL file (used before backups / app shutdown).
     pub fn checkpoint(&self) -> CoreResult<()> {
         self.with_conn(|conn| {
-            self.flush_summary_revocation(conn)?;
+            self.flush_summary_revocation(conn, DEFAULT_CHARACTER_ID)?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .map_err(storage_err)
         })
@@ -529,7 +576,10 @@ impl StudyStore for SqliteStudyStore {
         for pattern in &plan.patterns {
             write_pattern(&tx, pattern)?;
         }
-        let existing = query_episode_page(&tx, u32::MAX, 0)?;
+        let existing = self::query_episode_page(&tx, DEFAULT_CHARACTER_ID, u32::MAX, 0)?
+            .into_iter()
+            .map(|card| card.episode)
+            .collect::<Vec<_>>();
         let changed = plan.changed_episodes(&existing);
         for episode in &changed {
             write_episode(&tx, episode)?;
@@ -610,16 +660,17 @@ impl StudyStore for SqliteStudyStore {
         Ok(matched)
     }
 
-    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
-        self.with_conn(|conn| query_episode_page(conn, limit, 0))
-    }
-
-    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage> {
+    fn list_character_memory_cards(
+        &self,
+        character_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<MemoryEpisodePage> {
         self.with_conn(|conn| {
-            // A single read snapshot keeps the count and rows consistent even across connections.
+            // Both queries see the same snapshot even across connections.
             let tx = conn.unchecked_transaction().map_err(storage_err)?;
-            let total = count_episodes(&tx)?;
-            let items = query_episode_page(&tx, limit, offset)?;
+            let total = count_episodes(&tx, character_id)?;
+            let items = query_episode_page(&tx, character_id, limit, offset)?;
             tx.commit().map_err(storage_err)?;
             Ok(MemoryEpisodePage::new(items, total))
         })
@@ -629,8 +680,30 @@ impl StudyStore for SqliteStudyStore {
         self.with_conn(|conn| write_episode(conn, episode))
     }
 
-    fn commit_memory_extraction(
+    fn upsert_memory_card(&self, card: &MemoryCard, create: bool) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let episode = &card.episode;
+            let tags = encode_json(&episode.tags)?;
+            let changed = if create {
+                conn.execute(
+                    "INSERT INTO memory_episodes (id, character_id, summary, tags_json, pinned, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![episode.id, card.character_id, episode.summary, tags, card.pinned, episode.created_at_ms],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE memory_episodes SET summary=?3, tags_json=?4, pinned=?5
+                     WHERE id=?1 AND character_id=?2",
+                    params![episode.id, card.character_id, episode.summary, tags, card.pinned],
+                )
+            };
+            changed.map(|rows| rows != 0).map_err(storage_err)
+        })
+    }
+
+    fn commit_character_memory_extraction(
         &self,
+        character_id: &str,
         profile: Option<(&MemoryProfile, &MemoryProfile)>,
         episodes: &[MemoryEpisode],
     ) -> CoreResult<()> {
@@ -652,9 +725,9 @@ impl StudyStore for SqliteStudyStore {
             // Extracted rows use the canonical ID. Legacy rows may use a different ID,
             // so compare their canonical summaries as well.
             let mut legacy = tx
-                .prepare("SELECT summary FROM memory_episodes WHERE id NOT GLOB 'extract-*'")
+                .prepare("SELECT summary FROM memory_episodes WHERE character_id=?1")
                 .map_err(storage_err)?;
-            let mut rows = legacy.query([]).map_err(storage_err)?;
+            let mut rows = legacy.query([character_id]).map_err(storage_err)?;
             let mut pending: HashSet<_> =
                 episodes.iter().map(|episode| episode.id.as_str()).collect();
             while !pending.is_empty() {
@@ -664,8 +737,8 @@ impl StudyStore for SqliteStudyStore {
                 let summary: String = row.get(0).map_err(storage_err)?;
                 pending.remove(extracted_episode_id(&summary).as_str());
             }
-            let mut total = count_episodes(&tx)?;
-            let mut recent = recent_episode_candidates(&tx, episodes)?;
+            let mut total = count_episodes(&tx, character_id)?;
+            let mut recent = recent_episode_candidates(&tx, character_id, episodes)?;
             let mut insert = tx
                 .prepare(INSERT_EXTRACTED_EPISODE_SQL)
                 .map_err(storage_err)?;
@@ -677,10 +750,11 @@ impl StudyStore for SqliteStudyStore {
                 }
                 let inserted = insert
                     .execute(params![
-                        episode.id,
+                        character_episode_id(character_id, &episode.id),
                         episode.summary,
                         encode_json(&episode.tags)?,
-                        episode.created_at_ms
+                        episode.created_at_ms,
+                        character_id
                     ])
                     .map_err(storage_err)?;
                 if inserted != 0 {
@@ -692,11 +766,15 @@ impl StudyStore for SqliteStudyStore {
         tx.commit().map_err(storage_err)
     }
 
-    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>> {
+    fn delete_character_memory_card(
+        &self,
+        character_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<String>> {
         self.with_conn(|conn| {
             conn.query_row(
-                "DELETE FROM memory_episodes WHERE id = ?1 RETURNING summary",
-                params![id],
+                "DELETE FROM memory_episodes WHERE id=?1 AND character_id=?2 RETURNING summary",
+                params![id, character_id],
                 |row| row.get(0),
             )
             .optional()
@@ -704,17 +782,14 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
-    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
+    fn get_character_summary(&self, character_id: &str) -> CoreResult<Option<ChatSessionSummary>> {
         self.with_conn(|conn| {
-            self.flush_summary_revocation(conn)?;
-            conn.query_row(GET_CHAT_SESSION_SUMMARY_SQL, [], |row| {
-                let seq: i64 = row.get(2)?;
-                let covered_turn_seq = u64::try_from(seq)
-                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, seq))?;
+            self.flush_summary_revocation(conn, character_id)?;
+            conn.query_row(GET_CHAT_SESSION_SUMMARY_SQL, [character_id], |row| {
                 Ok(ChatSessionSummary {
                     session_id: row.get(0)?,
                     summary_text: row.get(1)?,
-                    covered_turn_seq,
+                    covered_turn_seq: read_sequence(row, 2)?,
                     updated_at_ms: row.get(3)?,
                 })
             })
@@ -723,12 +798,16 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
-    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool> {
+    fn save_character_summary(
+        &self,
+        character_id: &str,
+        summary: &ChatSessionSummary,
+    ) -> CoreResult<bool> {
         let covered_turn_seq = i64::try_from(summary.covered_turn_seq).map_err(|_| {
             CoreError::Storage("chat session summary sequence is out of range".into())
         })?;
         self.with_conn(|conn| {
-            self.flush_summary_revocation(conn)?;
+            self.flush_summary_revocation(conn, character_id)?;
             // A single statement checks the existing row and replaces it atomically.
             let changed = conn
                 .execute(
@@ -738,6 +817,7 @@ impl StudyStore for SqliteStudyStore {
                         summary.summary_text.as_str(),
                         covered_turn_seq,
                         summary.updated_at_ms,
+                        character_id,
                     ],
                 )
                 .map_err(storage_err)?;
@@ -745,17 +825,21 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
-    fn invalidate_chat_session_summary(&self, row: &ChatSessionSummary) -> CoreResult<()> {
+    fn invalidate_character_summary(
+        &self,
+        character_id: &str,
+        row: &ChatSessionSummary,
+    ) -> CoreResult<()> {
         self.with_conn(|conn| {
             let seq = i64::try_from(row.covered_turn_seq).map_err(|e| CoreError::Storage(e.to_string()))?;
-            let version = params![row.session_id, seq, row.updated_at_ms];
-            let condition = "DELETE FROM chat_session_summary WHERE id=1 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3";
+            let version = params![row.session_id, seq, row.updated_at_ms, character_id];
+            let condition = "DELETE FROM chat_session_summary WHERE character_id=?4 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3";
             if conn.execute(condition, version).is_err() {
                 // An undeletable row can still be made ineligible for restoration.
-                if let Err(error) = conn.execute("UPDATE chat_session_summary SET summary_text='', covered_turn_seq=0 WHERE id=1 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3", version) {
+                if let Err(error) = conn.execute("UPDATE chat_session_summary SET summary_text='', covered_turn_seq=0 WHERE character_id=?4 AND session_id=?1 AND covered_turn_seq=?2 AND updated_at_ms=?3", version) {
                     // Even a read-only/locked DB can have a writable parent directory.
                     // No conversation text or private value is needed to deny restoration.
-                    if let Some(marker) = self.summary_revocation_marker() {
+                    if let Some(marker) = self.summary_revocation_marker(character_id) {
                         fs::File::create(marker)?.sync_all()?;
                     }
                     return Err(storage_err(error));
@@ -765,13 +849,129 @@ impl StudyStore for SqliteStudyStore {
         })
     }
 
-    fn clear_chat_session_summary(&self) -> CoreResult<()> {
+    fn clear_character_summary(&self, character_id: &str) -> CoreResult<()> {
         self.with_conn(|conn| {
-            self.flush_summary_revocation(conn)?;
-            conn.execute("DELETE FROM chat_session_summary WHERE id = 1", [])
-                .map_err(storage_err)?;
+            self.flush_summary_revocation(conn, character_id)?;
+            conn.execute(
+                "DELETE FROM chat_session_summary WHERE character_id=?1",
+                [character_id],
+            )
+            .map_err(storage_err)?;
             Ok(())
         })
+    }
+
+    fn list_recent_chat_turns(
+        &self,
+        character_id: &str,
+        limit: u32,
+    ) -> CoreResult<Vec<RecentChatTurn>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, character_id, turn_seq, source, scene_title, user_text, reply_ja,
+                        reply_zh, created_at_ms, receiver_origin, screen_context
+                 FROM recent_chat_turns WHERE character_id=?1 ORDER BY turn_seq DESC LIMIT ?2",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(
+                    params![character_id, limit.min(RECENT_CHAT_CAPACITY)],
+                    row_to_recent_turn,
+                )
+                .map_err(storage_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_err)
+        })
+    }
+
+    fn append_recent_chat_turn(&self, turn: &RecentChatTurn) -> CoreResult<u64> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let latest: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(turn_seq), 0) FROM recent_chat_turns WHERE character_id=?1",
+                [&turn.character_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        let requested =
+            i64::try_from(turn.turn_seq).map_err(|err| CoreError::Storage(err.to_string()))?;
+        let seq = requested.max(
+            latest
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Storage("对话序号已用尽".into()))?,
+        );
+        tx.execute(
+            "INSERT INTO recent_chat_turns (id, character_id, turn_seq, source, scene_title, user_text,
+                 reply_ja, reply_zh, created_at_ms, receiver_origin, screen_context)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![turn.id, turn.character_id, seq, turn.source.as_str(), turn.scene_title,
+                turn.user_text, turn.reply_ja, turn.reply_zh, turn.created_at_ms,
+                turn.receiver_origin, turn.screen_context],
+        ).map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM recent_chat_turns WHERE character_id=?1 AND turn_seq < (
+                SELECT turn_seq FROM recent_chat_turns WHERE character_id=?1
+                ORDER BY turn_seq DESC LIMIT 1 OFFSET ?2
+            )",
+            params![turn.character_id, RECENT_CHAT_CAPACITY - 1],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        u64::try_from(seq).map_err(|err| CoreError::Storage(err.to_string()))
+    }
+
+    fn update_recent_chat_turn(
+        &self,
+        character_id: &str,
+        turn_id: &str,
+        user_text: &str,
+        private: bool,
+    ) -> CoreResult<bool> {
+        self.mutate_recent_chat_turn(character_id, |tx| {
+            tx.query_row(
+                "UPDATE recent_chat_turns SET
+                user_text=CASE WHEN ?4 THEN '' ELSE ?3 END,
+                source=CASE WHEN ?4 THEN 'private' ELSE source END,
+                reply_ja=CASE WHEN ?4 THEN '' ELSE reply_ja END,
+                reply_zh=CASE WHEN ?4 THEN '' ELSE reply_zh END
+             WHERE character_id=?1 AND id=?2 RETURNING turn_seq",
+                params![character_id, turn_id, user_text, private],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    fn delete_recent_chat_turn(&self, character_id: &str, turn_id: &str) -> CoreResult<bool> {
+        self.mutate_recent_chat_turn(character_id, |tx| {
+            tx.query_row(
+                "DELETE FROM recent_chat_turns WHERE character_id=?1 AND id=?2 RETURNING turn_seq",
+                params![character_id, turn_id],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    fn clear_character_chat(&self, character_id: &str) -> CoreResult<()> {
+        let mut conn = self.lock();
+        self.flush_summary_revocation(&conn, character_id)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM recent_chat_turns WHERE character_id=?1",
+            [character_id],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM chat_session_summary WHERE character_id=?1",
+            [character_id],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)
     }
 
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>> {
@@ -960,24 +1160,67 @@ ON CONFLICT(id) DO UPDATE SET
     updated_at_ms  = excluded.updated_at_ms
 "#;
 
-const LIST_EPISODES_SQL: &str = r#"
-SELECT id, summary, tags_json, created_at_ms
-FROM memory_episodes
-ORDER BY created_at_ms DESC, id DESC
-LIMIT ?1 OFFSET ?2
-"#;
-
-fn query_episode_page(conn: &Connection, limit: u32, offset: u32) -> CoreResult<Vec<MemoryEpisode>> {
-    let mut statement = conn.prepare(LIST_EPISODES_SQL).map_err(storage_err)?;
+fn query_episode_page(
+    conn: &Connection,
+    character_id: &str,
+    limit: u32,
+    offset: u32,
+) -> CoreResult<Vec<MemoryCard>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, summary, tags_json, created_at_ms, pinned
+         FROM memory_episodes WHERE character_id=?1 ORDER BY created_at_ms DESC, id DESC
+         LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(storage_err)?;
     let rows = statement
-        .query_map(params![limit, offset], row_to_memory_episode)
+        .query_map(params![character_id, limit, offset], |row| {
+            Ok(MemoryCard {
+                episode: row_to_memory_episode(row)?,
+                character_id: character_id.to_owned(),
+                pinned: row.get(4)?,
+            })
+        })
         .map_err(storage_err)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)
 }
 
-fn count_episodes(conn: &Connection) -> CoreResult<u32> {
-    conn.query_row("SELECT COUNT(*) FROM memory_episodes", [], |row| row.get(0))
-        .map_err(storage_err)
+fn count_episodes(conn: &Connection, character_id: &str) -> CoreResult<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM memory_episodes WHERE character_id=?1",
+        [character_id],
+        |row| row.get(0),
+    )
+    .map_err(storage_err)
+}
+
+fn read_sequence(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let seq: i64 = row.get(index)?;
+    u64::try_from(seq).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, seq))
+}
+
+fn row_to_recent_turn(row: &Row<'_>) -> rusqlite::Result<RecentChatTurn> {
+    let source: String = row.get(3)?;
+    let source = match source.as_str() {
+        "chat" => RecentChatSource::Chat,
+        "practice" => RecentChatSource::Practice,
+        "screen_peek" => RecentChatSource::ScreenPeek,
+        "private" => RecentChatSource::Private,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(RecentChatTurn {
+        id: row.get(0)?,
+        character_id: row.get(1)?,
+        turn_seq: read_sequence(row, 2)?,
+        source,
+        scene_title: row.get(4)?,
+        user_text: row.get(5)?,
+        reply_ja: row.get(6)?,
+        reply_zh: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        receiver_origin: row.get(9)?,
+        screen_context: row.get(10)?,
+    })
 }
 
 const EPISODE_DEDUP_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
@@ -989,6 +1232,7 @@ pub(crate) fn recent_episode_duplicate(left: &MemoryEpisode, right: &MemoryEpiso
 
 fn recent_episode_candidates(
     conn: &Connection,
+    character_id: &str,
     episodes: &[MemoryEpisode],
 ) -> CoreResult<Vec<MemoryEpisode>> {
     let (start, end) = episodes.iter().map(|episode| episode.created_at_ms).fold(
@@ -996,11 +1240,15 @@ fn recent_episode_candidates(
         |(start, end), time| (start.min(time), end.max(time)),
     );
     let mut statement = conn
-        .prepare("SELECT id, summary, tags_json, created_at_ms FROM memory_episodes WHERE created_at_ms BETWEEN ?1 AND ?2")
+        .prepare("SELECT id, summary, tags_json, created_at_ms FROM memory_episodes WHERE character_id=?3 AND created_at_ms BETWEEN ?1 AND ?2")
         .map_err(storage_err)?;
     let rows = statement
         .query_map(
-            params![start.saturating_sub(EPISODE_DEDUP_WINDOW_MS), end.saturating_add(EPISODE_DEDUP_WINDOW_MS)],
+            params![
+                start.saturating_sub(EPISODE_DEDUP_WINDOW_MS),
+                end.saturating_add(EPISODE_DEDUP_WINDOW_MS),
+                character_id
+            ],
             row_to_memory_episode,
         )
         .map_err(storage_err)?;
@@ -1013,8 +1261,8 @@ VALUES (?1, ?2, ?3, ?4)
 "#;
 
 const INSERT_EXTRACTED_EPISODE_SQL: &str = r#"
-INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
-VALUES (?1, ?2, ?3, ?4)
+INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms, character_id)
+VALUES (?1, ?2, ?3, ?4, ?5)
 ON CONFLICT(id) DO NOTHING
 "#;
 
@@ -1026,18 +1274,19 @@ ON CONFLICT(id) DO UPDATE SET
     summary = excluded.summary,
     tags_json = excluded.tags_json,
     created_at_ms = excluded.created_at_ms
+WHERE memory_episodes.character_id = 'default'
 "#;
 
 const GET_CHAT_SESSION_SUMMARY_SQL: &str = r#"
 SELECT session_id, summary_text, covered_turn_seq, updated_at_ms
 FROM chat_session_summary
-WHERE id = 1
+WHERE character_id=?1
 "#;
 
 const UPSERT_CHAT_SESSION_SUMMARY_SQL: &str = r#"
-INSERT INTO chat_session_summary (id, session_id, summary_text, covered_turn_seq, updated_at_ms)
-VALUES (1, ?1, ?2, ?3, ?4)
-ON CONFLICT(id) DO UPDATE SET
+INSERT INTO chat_session_summary (character_id, session_id, summary_text, covered_turn_seq, updated_at_ms)
+VALUES (?5, ?1, ?2, ?3, ?4)
+ON CONFLICT(character_id) DO UPDATE SET
     session_id       = excluded.session_id,
     summary_text     = excluded.summary_text,
     covered_turn_seq = excluded.covered_turn_seq,

@@ -13,11 +13,14 @@ mod voice;
 mod tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::StaticData;
-use crate::dto::{AppConfig, AppHealth, ListModelsRequest, ListModelsResponse, LlmTestResult};
+use crate::dto::{
+    AppConfig, AppHealth, ListModelsRequest, ListModelsResponse, LlmTestResult,
+    DEFAULT_CHARACTER_ID,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::jp::lookup::LookupCache;
 use crate::llm::{client, memory_extract, session_summary::ChatHistory};
@@ -62,6 +65,7 @@ pub struct CoreService {
     pattern_daily: Mutex<PatternDaily>,
     lookup_cache: RwLock<Option<Arc<dyn LookupCache>>>,
     history: RwLock<ChatHistory>,
+    screen_turn_listener: OnceLock<Box<dyn Fn() + Send + Sync>>,
     memory_extraction: Arc<AtomicBool>,
     memory_revision: AtomicU64,
     memory_write: Mutex<memory_extract::MemoryWriteState>,
@@ -75,11 +79,17 @@ impl CoreService {
         tokenizer: Arc<dyn Tokenizer>,
         store: Arc<dyn StudyStore>,
     ) -> Self {
-        let history = ChatHistory::new(
-            store.get_chat_session_summary().unwrap_or_default(),
+        let origin = config.llm.receiver_origin();
+        let history = ChatHistory::load(
+            store.as_ref(),
+            DEFAULT_CHARACTER_ID,
             config.auto_extract_memory,
-            config.llm.receiver_origin(),
-        );
+            origin.clone(),
+            now_ms(),
+        )
+        .unwrap_or_else(|_| {
+            ChatHistory::empty(DEFAULT_CHARACTER_ID, config.auto_extract_memory, origin)
+        });
         Self {
             config: RwLock::new(config),
             tts: RwLock::new(tts),
@@ -91,6 +101,7 @@ impl CoreService {
             pattern_daily: Mutex::new(PatternDaily::default()),
             lookup_cache: RwLock::new(None),
             history: RwLock::new(history),
+            screen_turn_listener: OnceLock::new(),
             memory_extraction: Arc::new(AtomicBool::new(false)),
             memory_revision: AtomicU64::new(0),
             memory_write: Mutex::new(memory_extract::MemoryWriteState::default()),
@@ -155,7 +166,7 @@ impl CoreService {
         }
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
         if guard.llm.receiver_origin() != next.llm.receiver_origin() {
-            history.switch_origin(next.llm.receiver_origin(), next.auto_extract_memory, self.store.as_ref());
+            history.switch_origin(next.llm.receiver_origin(), next.auto_extract_memory);
         }
         if guard.auto_extract_memory != next.auto_extract_memory {
             history.recent_memory_users.set_auto_enabled(next.auto_extract_memory);

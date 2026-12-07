@@ -1600,20 +1600,86 @@ pub struct MemoryEpisode {
     pub created_at_ms: i64,
 }
 
+pub const DEFAULT_CHARACTER_ID: &str = "default";
+pub const RECENT_CHAT_CAPACITY: u32 = 50;
 pub const MAX_AUTO_EPISODES: u32 = 200;
+
+/// A character's editable World Info card. MemoryEpisode is also used by the V1 importer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCard {
+    #[serde(flatten)]
+    pub episode: MemoryEpisode,
+    pub character_id: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCardInput {
+    pub id: Option<String>,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum RecentChatSource {
+    Chat,
+    Practice,
+    ScreenPeek,
+    Private,
+}
+
+impl RecentChatSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Practice => "practice",
+            Self::ScreenPeek => "screen_peek",
+            Self::Private => "private",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct RecentChatTurn {
+    pub id: String,
+    pub character_id: String,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub turn_seq: u64,
+    pub source: RecentChatSource,
+    pub scene_title: Option<String>,
+    pub user_text: String,
+    pub reply_ja: String,
+    pub reply_zh: String,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
+    pub created_at_ms: i64,
+    // Raw turns are only eligible for context at the receiver that saw them originally.
+    #[serde(skip)]
+    pub(crate) receiver_origin: Option<String>,
+    #[serde(skip)]
+    pub(crate) screen_context: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEpisodePage {
-    pub items: Vec<MemoryEpisode>,
+    pub items: Vec<MemoryCard>,
     pub total: u32,
     pub capacity_limit: u32,
     pub at_capacity: bool,
 }
 
 impl MemoryEpisodePage {
-    pub(crate) fn new(items: Vec<MemoryEpisode>, total: u32) -> Self {
+    pub(crate) fn new(items: Vec<MemoryCard>, total: u32) -> Self {
         Self {
             items,
             total,
@@ -1623,12 +1689,16 @@ impl MemoryEpisodePage {
     }
 }
 
-/// Summary of completed chat turns for resuming a conversation after restart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Compressed context for the current continuous conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
 pub struct ChatSessionSummary {
     pub session_id: String,
     pub summary_text: String,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
     pub covered_turn_seq: u64,
+    #[cfg_attr(feature = "specta", specta(type = f64))]
     pub updated_at_ms: i64,
 }
 

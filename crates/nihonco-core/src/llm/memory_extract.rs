@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use super::client::{LlmClient, Message};
-use crate::dto::{LlmConfig, MemoryEpisode, MemoryProfile};
+use crate::dto::{LlmConfig, MemoryEpisode, MemoryProfile, DEFAULT_CHARACTER_ID};
 use crate::error::{CoreError, CoreResult};
 use crate::traits::StudyStore;
 
@@ -25,7 +25,7 @@ const SYSTEM: &str = r#"你是 Nihonco 的长期记忆提取器。输入 JSON �
 profile 的 key 只能是 nickname（称呼本身）、nickname_reading（平假名）、level（用户明确设定的 JLPT 目标，N1 至 N5）、interests、goals、preferences、boundaries、notes。数组每条只写一个短事实；op 仅允许 add 或 update，数组 update 可提供 old 用于替换明确变更的旧事实。
 level 不记录已考过的等级或当前自评水平。普通事实 value 最多 80 字，nickname 和 nickname_reading 各最多 40 字。
 nickname_reading 只记录用户明确给出的称呼读音。用平假名输出，可保留 ゝ、ゞ、ー。若用户用片假名给出读音，先转写成平假名，例如 タナカ → たなか。没有明确读音时，省略该字段的更新，不要猜。
-episode 只能 add，summary 必须是非空的短摘要（≤40 字），tags 用短标签。不要记原话。
+episode 只能 add，summary 必须是非空的短摘要（≤40 字），tags 必须提供 2–6 个用户可能再次说到的简短中文或日文触发词，优先使用话题名、专有名词及常见说法，例如 ["猫","小白","ペット","ねこ"]。不要记原话。
 每条 patch 的 source_index 填入对应原话在输入数组中的下标，从 0 开始。
 只输出严格 JSON，无 Markdown、无解释；最多 2 条 patch，confidence ≥ 0.7；无信息输出 {"patches":[]}。
 {"patches":[{"source_index":0,"op":"add","type":"profile","key":"interests","value":"电影","confidence":0.9},{"source_index":1,"op":"add","type":"episode","data":{"summary":"和朋友看了电影","tags":["电影","映画"]},"confidence":0.8}]}"#;
@@ -56,7 +56,6 @@ pub struct MemoryWorkStatus {
     pub summary_privacy_revision: u64,
     pub generation: u64,
     pub prefix_summary_due: bool,
-    pub restart_summary_due: bool,
     pub auto_extract_epoch: u64,
     pub auto_extract_pending: usize,
     pub extraction_in_flight: bool,
@@ -208,6 +207,18 @@ impl RecentUsers {
             .take(WINDOW)
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn revise(&mut self, id: &str, text: Option<&str>) {
+        self.session_permit.revoke();
+        self.auto_permit.revoke();
+        if let Some(text) = text {
+            if let Some(turn) = self.turns.iter_mut().find(|turn| turn.id == id) {
+                turn.text = text.chars().take(300).collect();
+            }
+        } else {
+            self.turns.retain(|turn| turn.id != id);
+        }
     }
 
     pub(crate) fn consume(&mut self, ids: &[String]) {
@@ -427,7 +438,7 @@ fn validate(candidate: Candidate, source: &str) -> Option<Change> {
                 .filter_map(|tag| clean_text(tag, 40))
                 .collect();
             deduplicate(&mut data.tags);
-            data.tags.truncate(8);
+            data.tags.truncate(6);
             Some(Change::Episode {
                 data,
                 source_ids: episode_identities(source).collect(),
@@ -672,6 +683,16 @@ fn patch_profile(
     }
 }
 
+pub(crate) fn character_episode_id(character_id: &str, id: &str) -> String {
+    if character_id == DEFAULT_CHARACTER_ID {
+        return id.to_owned();
+    }
+    format!(
+        "{id}-{}",
+        hex::encode(Sha256::digest(character_id.as_bytes()))
+    )
+}
+
 pub(crate) fn extracted_episode_id(summary: &str) -> String {
     format!(
         "extract-{}",
@@ -846,6 +867,10 @@ impl MemoryWriteState {
         }
     }
 
+    pub(crate) fn clear_episode_edits(&mut self) {
+        self.deleted.clear();
+    }
+
     pub(crate) fn episode_deleted(&mut self, summary: &str, revision: u64) {
         for identity in episode_identities(summary) {
             self.deleted.insert(identity, revision);
@@ -876,8 +901,9 @@ fn episode_identities(summary: &str) -> impl Iterator<Item = [u8; 32]> {
 
 /// Rebase untouched fields on the current profile, then conditionally commit it and the
 /// accepted episodes in one transaction. Source revisions survive queueing and retries.
-pub(crate) fn apply(
+pub(crate) fn apply_for_character(
     store: &dyn StudyStore,
+    character_id: &str,
     snapshot_profile: &MemoryProfile,
     edits: &MemoryWriteState,
     patches: Vec<Patch>,
@@ -923,7 +949,7 @@ pub(crate) fn apply(
         (&original, &profile)
     });
     if profile.is_some() || !episodes.is_empty() {
-        store.commit_memory_extraction(profile, &episodes)?;
+        store.commit_character_memory_extraction(character_id, profile, &episodes)?;
     }
     Ok(())
 }

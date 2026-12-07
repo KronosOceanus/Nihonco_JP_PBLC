@@ -92,7 +92,7 @@ fn schema_is_created_with_wal_and_foreign_keys() {
     assert!(store.foreign_keys_enabled().expect("foreign keys pragma"));
     assert_eq!(
         store.applied_migration_versions().expect("migrations"),
-        vec![1, 2, 3]
+        vec![1, 2, 3, 4]
     );
 
     let tables = store.table_names().expect("table names");
@@ -103,6 +103,7 @@ fn schema_is_created_with_wal_and_foreign_keys() {
         "memory_profile",
         "memory_episodes",
         "chat_session_summary",
+        "recent_chat_turns",
         "enrich_cache",
         "conv_logs",
         "asr_logs",
@@ -137,7 +138,7 @@ fn migrations_are_idempotent_and_preserve_data() {
         );
         assert_eq!(
             store.applied_migration_versions().expect("migrations"),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
         );
         assert_eq!(store.count_words().expect("count"), 1);
         assert_eq!(
@@ -152,15 +153,15 @@ fn migrations_are_idempotent_and_preserve_data() {
 }
 
 #[test]
-fn v2_database_migrates_to_v3_and_backup_restores_session_summary() {
-    let dir = TempDir::new("storage-v2-v3-backup");
+fn v3_database_migrates_to_v4_without_losing_memory_or_study_progress() {
+    let dir = TempDir::new("storage-v3-v4-backup");
     let path = dir.join("nihonco.db");
     {
         let conn = Connection::open(&path).unwrap();
-        for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 2) {
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 3) {
             conn.execute_batch(migration.sql).unwrap();
         }
-        // Freeze the v2 history markers so the fixture detects changes to either migration.
+        // Freeze the v3 history markers so this fixture detects modifications to all three migrations.
         conn.execute_batch(
             r#"
             CREATE TABLE schema_migrations (
@@ -171,29 +172,31 @@ fn v2_database_migrates_to_v3_and_backup_restores_session_summary() {
             ) STRICT;
             INSERT INTO schema_migrations (version, name, checksum) VALUES
                 (1, 'initial_schema', 'cb52dd7217151e4e'),
-                (2, 'vocab_four_step_progress', 'df3671b5314910da');
-            PRAGMA user_version = 2;
+                (2, 'vocab_four_step_progress', 'df3671b5314910da'),
+                (3, 'chat_session_summary', 'ca1f01a19fa6bc1a');
+            PRAGMA user_version = 3;
             INSERT INTO memory_profile
                 (id, user_name, jlpt_target, interests_json, notes_json, updated_at_ms)
             VALUES (1, 'Kai', 'N2', '["料理"]', '["Likes cats"]', 100);
             INSERT INTO memory_episodes (id, summary, tags_json, created_at_ms)
             VALUES ('e1', 'Visited Kyoto', '["travel"]', 200);
+            INSERT INTO chat_session_summary VALUES (1, 'session-1', 'Agreed to meet at Kyoto Station', 14, 300);
+            INSERT INTO word_progress (word, reading, stage, streak, mastery_stage, read_ok, write_ok, listen_ok, speak_ok)
+            VALUES ('猫', 'ねこ', 'review', 8, 3, 11, 12, 13, 14);
+            INSERT INTO pattern_progress (id, pattern, example_jp, example_zh, streak, due_at_ms)
+            VALUES ('p1', '〜ながら', '歩きながら話す', '边走边聊', 7, 456);
             "#,
         )
         .unwrap();
     }
 
-    let migrated = SqliteStudyStore::open(&path).expect("upgrade to v3");
-    assert!(migrated.get_chat_session_summary().unwrap().is_none());
+    let migrated = SqliteStudyStore::open(&path).expect("upgrade to v4");
     let summary = ChatSessionSummary {
         session_id: "session-1".into(),
         summary_text: "Agreed to meet at Kyoto Station".into(),
         covered_turn_seq: 14,
         updated_at_ms: 300,
     };
-    assert!(migrated
-        .save_chat_session_summary_if_newer(&summary)
-        .unwrap());
     assert_eq!(
         migrated.get_chat_session_summary().unwrap(),
         Some(summary.clone())
@@ -211,8 +214,8 @@ fn v2_database_migrates_to_v3_and_backup_restores_session_summary() {
     assert_eq!(restored.get_chat_session_summary().unwrap(), Some(summary));
 
     for store in [&migrated, &restored] {
-        assert_eq!(store.schema_version().unwrap(), 3);
-        assert_eq!(store.applied_migration_versions().unwrap(), [1, 2, 3]);
+        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.applied_migration_versions().unwrap(), [1, 2, 3, 4]);
         let profile = store.get_memory_profile().unwrap();
         assert_eq!(profile.user_name.as_deref(), Some("Kai"));
         assert_eq!(profile.jlpt_target.as_deref(), Some("N2"));
@@ -225,6 +228,38 @@ fn v2_database_migrates_to_v3_and_backup_restores_session_summary() {
         assert_eq!(episodes[0].summary, "Visited Kyoto");
         assert_eq!(episodes[0].tags, ["travel"]);
         assert_eq!(episodes[0].created_at_ms, 200);
+        let cards = store.list_memory_episodes_page(10, 0).unwrap();
+        assert_eq!(cards.items[0].character_id, "default");
+        assert!(!cards.items[0].pinned);
+        assert!(store
+            .list_character_memory_cards("char_a", 10, 0)
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(store.get_character_summary("char_a").unwrap().is_none());
+        assert!(store
+            .list_recent_chat_turns("default", 50)
+            .unwrap()
+            .is_empty());
+        let words = store.list_words(10, 0).unwrap();
+        assert_eq!(words[0].word, "猫");
+        assert_eq!(words[0].reading, "ねこ");
+        assert_eq!(words[0].streak, 8);
+        assert_eq!(words[0].mastery_stage, 3);
+        assert_eq!(
+            (
+                words[0].read_ok,
+                words[0].write_ok,
+                words[0].listen_ok,
+                words[0].speak_ok
+            ),
+            (11, 12, 13, 14)
+        );
+        let patterns = store.list_patterns(10, 0).unwrap();
+        assert_eq!(patterns[0].pattern, "〜ながら");
+        assert_eq!(patterns[0].example_jp, "歩きながら話す");
+        assert_eq!(patterns[0].example_zh, "边走边聊");
+        assert_eq!((patterns[0].streak, patterns[0].due_at_ms), (7, 456));
     }
 }
 
@@ -342,7 +377,10 @@ fn concurrent_first_opens_apply_migration_once() {
                 scope.spawn(|| {
                     start.wait();
                     let store = SqliteStudyStore::open(&path).unwrap();
-                    assert_eq!(store.applied_migration_versions().unwrap(), vec![1, 2, 3]);
+                    assert_eq!(
+                        store.applied_migration_versions().unwrap(),
+                        vec![1, 2, 3, 4]
+                    );
                     assert_eq!(store.schema_version().unwrap(), latest_schema_version());
                     assert_eq!(store.journal_mode().unwrap(), "wal");
                 });
@@ -627,8 +665,14 @@ fn case_08_episode_dedup_retains_distinct_dates_and_respects_window() {
     ]).unwrap();
     let page = store.list_memory_episodes_page(10, 0).unwrap();
     assert_eq!(page.total, 6);
-    assert!(page.items.iter().any(|episode| episode.id == "legacy-trip"));
-    assert!(!page.items.iter().any(|episode| episode.summary == "星期六跟小林去京都玩"));
+    assert!(page
+        .items
+        .iter()
+        .any(|card| card.episode.id == "legacy-trip"));
+    assert!(!page
+        .items
+        .iter()
+        .any(|card| card.episode.summary == "星期六跟小林去京都玩"));
 }
 
 #[test]
@@ -647,8 +691,11 @@ fn case_08_episode_capacity_preserves_over_limit_rows_and_resumes_below_limit() 
         assert_eq!(page.total, total);
         assert_eq!(page.capacity_limit, limit);
         assert!(page.at_capacity);
-        assert_ne!(page.items[0].id, new.id);
-        assert!(store.delete_memory_episode(&format!("legacy-{}", total - 1)).unwrap().is_some());
+        assert_ne!(page.items[0].episode.id, new.id);
+        assert!(store
+            .delete_memory_episode(&format!("legacy-{}", total - 1))
+            .unwrap()
+            .is_some());
         total -= 1;
         assert_eq!(store.list_memory_episodes_page(0, 0).unwrap().total, total);
     }
@@ -658,7 +705,7 @@ fn case_08_episode_capacity_preserves_over_limit_rows_and_resumes_below_limit() 
     let page = store.list_memory_episodes_page(1, 0).unwrap();
     assert_eq!(page.total, limit);
     assert!(page.at_capacity);
-    assert_eq!(page.items[0].id, new.id);
+    assert_eq!(page.items[0].episode.id, new.id);
 }
 
 #[test]

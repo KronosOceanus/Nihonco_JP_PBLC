@@ -101,7 +101,7 @@ fn clip(turn: &SummaryTurn, max_chars: usize) -> SummaryTurn {
     let clipped = |text: &str| bounded(text, max_chars).to_owned();
     SummaryTurn {
         user: clipped(&turn.user),
-        practice_scene: turn.practice_scene,
+        practice_scene: turn.practice_scene.clone(),
         reply_ja: turn.reply_ja.as_deref().map(clipped),
         reply_zh: turn.reply_zh.as_deref().map(clipped),
     }

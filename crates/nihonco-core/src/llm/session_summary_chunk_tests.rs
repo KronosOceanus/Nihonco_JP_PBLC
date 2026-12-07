@@ -1,8 +1,25 @@
 use super::*;
 use crate::storage::SqliteStudyStore;
 
-fn chat(history: &mut ChatHistory, text: &str) {
-    history.push_turn(TurnSource::Chat, text, "はい。", "好的。", false);
+fn chat(history: &mut ChatHistory, store: &dyn StudyStore, text: &str, reply: &str) {
+    history
+        .push_turn(
+            RecentChatTurn {
+                id: format!("turn-{}", history.next_seq),
+                character_id: history.character_id.clone(),
+                turn_seq: history.next_seq,
+                source: RecentChatSource::Chat,
+                scene_title: None,
+                user_text: text.into(),
+                reply_ja: reply.into(),
+                reply_zh: reply.into(),
+                created_at_ms: 42,
+                receiver_origin: None,
+                screen_context: false,
+            },
+            store,
+        )
+        .unwrap();
 }
 
 fn apply(
@@ -24,74 +41,15 @@ fn apply(
 }
 
 #[test]
-fn durable_summary_ahead_of_prefix_stays_out_of_live_context() {
-    let store = SqliteStudyStore::open_in_memory().unwrap();
-    let mut h = ChatHistory::new(None, false, None);
-    for n in 1..=10 {
-        chat(&mut h, &format!("月曜日の話{n}"));
-    }
-    let restart = h.snapshot(SessionSummaryKind::Restart, &Default::default()).unwrap();
-    assert!(apply(&mut h, &store, restart, "第十輪までの確定事項。"));
-    let prefix = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
-    assert!(prefix.chunk.previous.is_none());
-    assert_eq!(prefix.coverage.covered_turn_seq, 4);
-    assert!(apply(&mut h, &store, prefix, "第四輪までの話。"));
-    assert!(!h.prompt_context().0.unwrap().contains("第十輪"));
-    assert_eq!(h.prompt_context().1.len(), RECENT_TURNS);
-    for _ in 11..=16 {
-        chat(&mut h, "新しい発言。");
-    }
-    // The allowed prefix now ends exactly at the durable row. Promote it locally.
-    let adopt = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
-    assert_eq!(adopt.batch_size(), 0);
-    assert_eq!(adopt.coverage.covered_turn_seq, 10);
-    assert!(
-        h.apply(adopt.generate().unwrap(), &store, 43)
-            .unwrap()
-    );
-    assert!(h.prompt_context().0.unwrap().contains("第十輪"));
-    assert_eq!(h.prompt_context().1.len(), RECENT_TURNS);
-}
-
-#[test]
-fn stale_live_candidate_cannot_advance_disk_past_an_intervening_restart_save() {
-    let store = SqliteStudyStore::open_in_memory().unwrap();
-    let mut h = ChatHistory::new(None, false, None);
-    chat(&mut h, "最初の合意。");
-    let restart = h.snapshot(SessionSummaryKind::Restart, &Default::default()).unwrap();
-    for _ in 2..=10 {
-        chat(&mut h, "後の話題。");
-    }
-    let stale_prefix = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
-    assert_eq!(stale_prefix.coverage.covered_turn_seq, 4);
-    assert!(apply(&mut h, &store, restart, "保管した固有の合意。"));
-    assert!(!apply(&mut h, &store, stale_prefix, "古い候補。"));
-    assert_eq!(
-        store
-            .get_chat_session_summary()
-            .unwrap()
-            .unwrap()
-            .covered_turn_seq,
-        1
-    );
-    let fresh = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
-    assert_eq!(
-        fresh.chunk.previous.as_deref(),
-        Some("保管した固有の合意。")
-    );
-    assert_eq!(fresh.chunk.turns.len(), 3);
-}
-
-#[test]
 fn partial_oversize_prefix_finishes_its_original_target_below_trigger() {
-    let mut h = ChatHistory::new(None, false, None);
+    let mut h = ChatHistory::empty("default", false, None);
     let store = SqliteStudyStore::open_in_memory().unwrap();
     let big = "🦅\u{0000}\\\"".repeat(1300);
-    h.push_turn(TurnSource::Chat, &big, &big, &big, false);
-    for n in 2..=10 {
-        chat(&mut h, &format!("続き{n}"));
+    chat(&mut h, &store, &big, &big);
+    for n in 2..=16 {
+        chat(&mut h, &store, &format!("続き{n}"), "はい。");
     }
-    let first = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
+    let first = h.snapshot(&Default::default()).unwrap();
     let input = first.chunk.to_json();
     assert!(input.chars().count() <= HISTORY_CHARS);
     assert!(input.chars().count() > HISTORY_CHARS - 30);
@@ -102,12 +60,12 @@ fn partial_oversize_prefix_finishes_its_original_target_below_trigger() {
     assert!(sent.user.len() < big.len());
     assert_eq!(first.coverage.covered_turn_seq, 1);
     assert!(apply(&mut h, &store, first, "早期の話題。"));
-    let rest = h.snapshot(SessionSummaryKind::Prefix, &Default::default()).unwrap();
+    let rest = h.snapshot(&Default::default()).unwrap();
     assert_eq!(rest.chunk.turns.len(), 3);
     assert_eq!(rest.coverage.covered_turn_seq, 4);
     assert!(apply(&mut h, &store, rest, "第4輪までの話題。"));
-    assert!(!h.summary_due(SessionSummaryKind::Prefix));
-    assert_eq!(h.prompt_context().1.len(), RECENT_TURNS);
+    assert!(!h.summary_due());
+    assert_eq!(h.prompt_context().1.len(), HISTORY_TURNS);
 }
 
 #[test]
@@ -133,4 +91,27 @@ fn exact_json_scalar_boundary_includes_previous_and_array_separators() {
     let (fits, c) = body(format!("{fill}鳥"));
     assert!(!fits);
     assert_eq!(c.turns.len(), 1);
+}
+
+
+#[test]
+fn inactivity_resets_at_six_hours_inclusively() {
+    let store = SqliteStudyStore::open_in_memory().unwrap();
+    let mut history = ChatHistory::empty("char_a", false, None);
+    chat(&mut history, &store, "日曜日の話。", "いいね。");
+    let row = ChatSessionSummary {
+        session_id: history.session_id.clone(),
+        summary_text: "日曜日の相談。".into(),
+        covered_turn_seq: 1,
+        updated_at_ms: 42,
+    };
+    store.save_character_summary("char_a", &row).unwrap();
+    history.summary = Some(row);
+    history.begin_conversation(42 + NEW_SESSION_MS - 1, &store).unwrap();
+    assert!(history.active_context().is_some());
+    assert!(history.time_anchor().is_none());
+    history.begin_conversation(42 + NEW_SESSION_MS, &store).unwrap();
+    assert!(history.active_context().is_none());
+    assert!(store.get_character_summary("char_a").unwrap().is_none());
+    assert!(history.time_anchor().unwrap().contains("约 6 小时"));
 }

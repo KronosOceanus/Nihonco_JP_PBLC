@@ -93,6 +93,11 @@ export const commands = {
 	listProviderModels: (req: ListModelsRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ListModelsResponse_Serialize>("list_provider_models", { req }, options),
 	clearChatHistory: (options?: InvokeOptions) => __TAURI_INVOKE<string>("clear_chat_history", undefined, options),
 	getChatGeneration: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_chat_generation", undefined, options),
+	listRecentChatTurns: (limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<RecentChatTurn_Serialize[]>("list_recent_chat_turns", { limit }, options),
+	updateRecentChatTurnUserText: (turnId: string, newUserText: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("update_recent_chat_turn_user_text", { turnId, newUserText }, options),
+	deleteRecentChatTurn: (turnId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_recent_chat_turn", { turnId }, options),
+	getChatSessionSummary: (options?: InvokeOptions) => __TAURI_INVOKE<ChatSessionSummary | null>("get_chat_session_summary", undefined, options),
+	upsertMemoryEpisode: (episode: MemoryCardInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("upsert_memory_episode", { episode }, options),
 	getVocabDailyBatch: (drillMode: VocabDrillMode | null, noSpeakingMode: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("get_vocab_daily_batch", { drillMode, noSpeakingMode }, options),
 	submitVocabAnswer: (req: VocabAnswerRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<VocabAnswerResult_Serialize>("submit_vocab_answer", { req }, options),
 	advanceVocabDay: (drillMode: VocabDrillMode | null, noSpeakingMode: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<VocabDailyBatch_Serialize>("advance_vocab_day", { drillMode, noSpeakingMode }, options),
@@ -575,6 +580,14 @@ export type CacheClearSummaryDto = {
 	freedBytes: number | null,
 };
 
+/**  Compressed context for the current continuous conversation. */
+export type ChatSessionSummary = {
+	sessionId: string,
+	summaryText: string,
+	coveredTurnSeq: number | null,
+	updatedAtMs: number | null,
+};
+
 export type ChatTurnRequest = ChatTurnRequest_Serialize | ChatTurnRequest_Deserialize;
 
 export type ChatTurnRequest_Deserialize = {
@@ -904,6 +917,28 @@ export type LookupResult_Serialize = {
 	inWordbook: boolean,
 };
 
+/**  A character's editable World Info card. MemoryEpisode is also used by the V1 importer. */
+export type MemoryCard = {
+	characterId: string,
+	pinned: boolean,
+} & MemoryEpisode;
+
+export type MemoryCardInput = MemoryCardInput_Serialize | MemoryCardInput_Deserialize;
+
+export type MemoryCardInput_Deserialize = {
+	id?: string | null,
+	summary: string,
+	tags: string[],
+	pinned: boolean,
+};
+
+export type MemoryCardInput_Serialize = {
+	id: string | null,
+	summary: string,
+	tags: string[],
+	pinned: boolean,
+};
+
 export type MemoryEpisode = {
 	id: string,
 	summary: string,
@@ -912,7 +947,7 @@ export type MemoryEpisode = {
 };
 
 export type MemoryEpisodePage = {
-	items: MemoryEpisode[],
+	items: MemoryCard[],
 	total: number,
 	capacityLimit: number,
 	atCapacity: boolean,
@@ -1203,6 +1238,34 @@ export type ProviderModelKind = "chat" | "vision" | "tts" | "asr";
 export type ReasoningEffort = "auto" | "none" | "low" | "medium" | "high";
 
 export type ReazonModelVariant = "int8" | "fp32";
+
+export type RecentChatSource = "chat" | "practice" | "screen_peek" | "private";
+
+export type RecentChatTurn = RecentChatTurn_Serialize | RecentChatTurn_Deserialize;
+
+export type RecentChatTurn_Deserialize = {
+	id: string,
+	characterId: string,
+	turnSeq: number | null,
+	source: RecentChatSource,
+	sceneTitle?: string | null,
+	userText: string,
+	replyJa: string,
+	replyZh: string,
+	createdAtMs: number | null,
+};
+
+export type RecentChatTurn_Serialize = {
+	id: string,
+	characterId: string,
+	turnSeq: number | null,
+	source: RecentChatSource,
+	sceneTitle: string | null,
+	userText: string,
+	replyJa: string,
+	replyZh: string,
+	createdAtMs: number | null,
+};
 
 export type RubySpan = RubySpan_Serialize | RubySpan_Deserialize;
 

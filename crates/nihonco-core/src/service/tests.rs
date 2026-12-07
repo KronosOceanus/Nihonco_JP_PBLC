@@ -21,7 +21,8 @@ fn a_turn_started_before_clear_cannot_restore_old_history() {
     svc.history
         .write()
         .unwrap()
-        .record(admission, "古い会話", &response, false);
+        .record(admission, "古い会話", &response, false, svc.store.as_ref())
+        .unwrap();
     let history = svc.history.read().unwrap();
     assert!(history.prompt_context().1.is_empty());
     assert!(
@@ -215,4 +216,219 @@ fn mock_core_service_smoke() {
     let probe = svc.test_llm_connection().expect("returns a diagnostic");
     assert!(!probe.ok);
     assert!(probe.message.contains("API Key 未配置"));
+}
+
+fn memory_service(store: Arc<SqliteStudyStore>) -> CoreService {
+    CoreService::new(
+        AppConfig::default(),
+        Arc::new(MockTtsEngine),
+        Arc::new(MockAsrEngine),
+        Arc::new(MockTokenizer),
+        store,
+    )
+}
+
+#[test]
+fn recent_transcript_rolls_at_fifty_and_restores_twelve_with_edits_and_deletes() {
+    let dir = TempDir::new("recent-chat-edit");
+    let path = dir.join("nihonco.db");
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    let now = super::now_ms();
+    let ids: Vec<_> = (1..=55)
+        .map(|seq| service.record_test_chat(&format!("原文 {seq}"), now, false))
+        .collect();
+    let rows = service.list_recent_chat_turns(Some(100)).unwrap();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows.first().unwrap().id, ids[54]);
+    assert_eq!(rows.last().unwrap().id, ids[5]);
+    assert_eq!(rows.first().unwrap().turn_seq, 55);
+    drop(service);
+
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    let context = || {
+        service
+            .history
+            .read()
+            .unwrap()
+            .prompt_context()
+            .1
+            .into_iter()
+            .map(|turn| turn.user)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        context(),
+        (44..=55)
+            .map(|seq| format!("原文 {seq}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(service
+        .update_recent_chat_turn_user_text(&ids[52], "修正した発言")
+        .unwrap());
+    assert!(service.delete_recent_chat_turn(&ids[51]).unwrap());
+    assert!(!service.delete_recent_chat_turn(&ids[51]).unwrap());
+    assert!(!service
+        .update_recent_chat_turn_user_text(&ids[0], "已淘汰")
+        .unwrap());
+    let expected = context();
+    assert_eq!(expected.len(), 12);
+    assert!(expected
+        .windows(4)
+        .any(|inputs| inputs == ["原文 51", "修正した発言", "原文 54", "原文 55"]));
+    assert!(!expected
+        .iter()
+        .any(|text| text == "原文 52" || text == "原文 53"));
+    let rows = service.list_recent_chat_turns(None).unwrap();
+    assert_eq!(rows.len(), 49);
+    assert!(rows
+        .iter()
+        .any(|turn| turn.id == ids[52] && turn.user_text == "修正した発言"));
+    drop(service);
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    let reopened: Vec<_> = service
+        .history
+        .read()
+        .unwrap()
+        .prompt_context()
+        .1
+        .into_iter()
+        .map(|turn| turn.user)
+        .collect();
+    assert_eq!(reopened, expected);
+}
+
+#[test]
+fn characters_have_isolated_transcripts_summaries_and_cards_with_one_shared_profile() {
+    use crate::dto::{ChatSessionSummary, MemoryCardInput, MemoryEpisode};
+    use crate::traits::StudyStore;
+
+    let store = Arc::new(SqliteStudyStore::open_in_memory().unwrap());
+    let service = memory_service(store.clone());
+    let now = super::now_ms();
+    let summary_a = ChatSessionSummary {
+        session_id: "session-a".into(),
+        summary_text: "A の会話".into(),
+        covered_turn_seq: 1,
+        updated_at_ms: now,
+    };
+    let summary_b = ChatSessionSummary {
+        session_id: "session-b".into(),
+        summary_text: "B の会話".into(),
+        ..summary_a.clone()
+    };
+    service.set_character("char_a").unwrap();
+    let turn_a = service.record_test_chat("A の発言", now, false);
+    store.save_character_summary("char_a", &summary_a).unwrap();
+    let card_a = service
+        .upsert_memory_episode(MemoryCardInput {
+            id: None,
+            summary: "A のカード".into(),
+            tags: vec!["猫".into()],
+            pinned: true,
+        })
+        .unwrap();
+    let mut profile = service.get_memory_profile().unwrap();
+    profile.user_name = Some("共有の名前".into());
+    service.save_memory_profile(&profile).unwrap();
+
+    service.set_character("char_b").unwrap();
+    assert!(service.list_recent_chat_turns(None).unwrap().is_empty());
+    assert!(service
+        .history
+        .read()
+        .unwrap()
+        .prompt_context()
+        .1
+        .is_empty());
+    assert!(service.get_chat_session_summary().unwrap().is_none());
+    assert!(service
+        .list_memory_episodes_page(10, 0)
+        .unwrap()
+        .items
+        .is_empty());
+    assert_eq!(
+        service.get_memory_profile().unwrap().user_name,
+        profile.user_name
+    );
+    assert!(!service.delete_recent_chat_turn(&turn_a).unwrap());
+    assert!(!service
+        .update_recent_chat_turn_user_text(&turn_a, "変更")
+        .unwrap());
+    assert!(!service.delete_memory_episode(&card_a).unwrap());
+    assert!(service
+        .upsert_memory_episode(MemoryCardInput {
+            id: Some(card_a.clone()),
+            summary: "変更".into(),
+            tags: vec![],
+            pinned: false,
+        })
+        .is_err());
+
+    let turn_b = service.record_test_chat("B の発言", now, true);
+    store.save_character_summary("char_b", &summary_b).unwrap();
+    let extracted = MemoryEpisode {
+        id: crate::llm::memory_extract::extracted_episode_id("同じ記憶"),
+        summary: "同じ記憶".into(),
+        tags: vec!["旅行".into(), "旅游".into()],
+        created_at_ms: now,
+    };
+    for role in ["char_a", "char_b"] {
+        store
+            .commit_character_memory_extraction(role, None, std::slice::from_ref(&extracted))
+            .unwrap();
+        store
+            .commit_character_memory_extraction(role, None, std::slice::from_ref(&extracted))
+            .unwrap();
+    }
+    let rows_b = service.list_recent_chat_turns(None).unwrap();
+    assert_eq!(rows_b[0].id, turn_b);
+    assert_eq!(rows_b[0].turn_seq, 1);
+    assert_eq!(rows_b[0].scene_title.as_deref(), Some("咖啡店"));
+    assert_eq!(service.get_chat_session_summary().unwrap(), Some(summary_b));
+    let cards_b = service.list_memory_episodes_page(10, 0).unwrap();
+    assert_eq!(cards_b.total, 1);
+
+    service.set_character("char_a").unwrap();
+    assert_eq!(service.list_recent_chat_turns(None).unwrap()[0].id, turn_a);
+    assert_eq!(service.get_chat_session_summary().unwrap(), Some(summary_a));
+    let cards_a = service.list_memory_episodes_page(10, 0).unwrap();
+    assert_eq!(cards_a.total, 2);
+    let original = cards_a
+        .items
+        .iter()
+        .find(|card| card.episode.id == card_a)
+        .unwrap();
+    assert!(original.pinned);
+    let original_time = original.episode.created_at_ms;
+    service
+        .upsert_memory_episode(MemoryCardInput {
+            id: Some(card_a.clone()),
+            summary: "A の更新".into(),
+            tags: vec![" ねこ ".into()],
+            pinned: false,
+        })
+        .unwrap();
+    let cards_a = service.list_memory_episodes_page(10, 0).unwrap();
+    let edited = cards_a
+        .items
+        .iter()
+        .find(|card| card.episode.id == card_a)
+        .unwrap();
+    assert_eq!(edited.episode.summary, "A の更新");
+    assert_eq!(edited.episode.tags, ["ねこ"]);
+    assert_eq!(edited.episode.created_at_ms, original_time);
+    assert!(!edited.pinned);
+    service.clear_chat_history().unwrap();
+    assert!(service.get_chat_session_summary().unwrap().is_none());
+    assert!(service.list_recent_chat_turns(None).unwrap().is_empty());
+    assert_eq!(service.list_memory_episodes_page(10, 0).unwrap().total, 2);
+    assert_eq!(
+        service.get_memory_profile().unwrap().user_name,
+        profile.user_name
+    );
+
+    service.set_character("char_b").unwrap();
+    assert_eq!(service.list_recent_chat_turns(None).unwrap()[0].id, turn_b);
+    assert!(service.get_chat_session_summary().unwrap().is_some());
+    assert_eq!(service.list_memory_episodes_page(10, 0).unwrap().total, 1);
 }

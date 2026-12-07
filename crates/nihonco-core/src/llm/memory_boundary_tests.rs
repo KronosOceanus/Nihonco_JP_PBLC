@@ -22,7 +22,7 @@ fn say(core: &CoreService, text: &str) -> CoreResult<()> {
 }
 
 fn summary(core: &CoreService) -> crate::SessionSummarySnapshot {
-    core.snapshot_session_summary(SessionSummaryKind::Restart)
+    core.snapshot_session_summary(SessionSummaryKind::Prefix)
         .unwrap()
 }
 
@@ -70,6 +70,7 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
                 core.memory_work_status().unwrap().auto_extract_pending,
                 if auto { 4 } else { 0 }
             );
+            core.fill_test_chat_window();
             let saved = summary(&core).generate().unwrap();
             let MemoryExtractionStart::Ready(batch) =
                 core.snapshot_memory_extraction(kind).unwrap()
@@ -85,8 +86,9 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
             };
             assert!(core.apply_session_summary(saved).unwrap());
             say(&core, "旧站行程仍待安排。").unwrap();
+            core.fill_test_chat_window();
             let pending = core.memory_work_status().unwrap();
-            assert!(pending.restart_summary_due);
+            assert!(pending.prefix_summary_due);
             assert_eq!(pending.auto_extract_pending, if auto { 5 } else { 0 });
             let late = summary(&core);
             let stale_result = summary(&core).generate().unwrap();
@@ -119,10 +121,10 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
                 ));
             }
             assert!(core
-                .snapshot_session_summary(SessionSummaryKind::Restart)
+                .snapshot_session_summary(SessionSummaryKind::Prefix)
                 .is_none());
             let status = core.memory_work_status().unwrap();
-            assert!(!status.prefix_summary_due && !status.restart_summary_due);
+            assert!(!status.prefix_summary_due);
             assert_eq!(status.auto_extract_pending, 0);
             target.set_nonblocking(true).unwrap();
             assert_eq!(
@@ -135,7 +137,6 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
                 vec![
                     Reply::completion("はい。"),
                     Reply::completion("はい。"),
-                    Reply::completion(r#"{"summary":"新的行程安排。"}"#),
                     Reply::completion(r#"{"patches":[]}"#),
                 ],
             );
@@ -145,8 +146,8 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
             let restarted = service(&cfg, Arc::new(SqliteStudyStore::open(&path).unwrap()));
             say(&restarted, "新しい相談です。").unwrap();
             assert!(restarted
-                .apply_session_summary(summary(&restarted).generate().unwrap())
-                .unwrap());
+                .snapshot_session_summary(SessionSummaryKind::Prefix)
+                .is_none());
             let MemoryExtractionStart::Ready(fresh) =
                 restarted.snapshot_memory_extraction(kind).unwrap()
             else {
@@ -156,14 +157,14 @@ fn receiver_switch_isolates_idle_summaries_and_extraction_backlogs() {
                 .apply_memory_extraction(fresh.generate().unwrap())
                 .unwrap());
             let probe = probe.join().unwrap();
-            assert_eq!(probe.len(), 4);
+            assert_eq!(probe.len(), 3);
             assert!(probe
                 .iter()
                 .all(|(_, req)| !req["messages"].to_string().contains("旧站")));
             for (_, req) in &probe[2..] {
                 assert!(req["messages"].to_string().contains("新しい相談"));
             }
-            println!("{old}->cloud-b auto={auto} auto-pending={} same-site summary=2 extraction=1 revoked old/new sends=0/0 idle summary/extraction=0/0 new-site live+restart chat=2 summary/extraction=1/1 old markers=0", pending.auto_extract_pending);
+            println!("{old}->cloud-b auto={auto} auto-pending={} same-site summary=2 extraction=1 revoked old/new sends=0/0 idle summary/extraction=0/0 new-site live+restart chat=2 summary/extraction=0/1 old markers=0", pending.auto_extract_pending);
         }
     }
 }
@@ -199,6 +200,7 @@ fn late_privacy_disclosure_survives_database_reopen_and_write_errors() {
         let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
         let core = service(&cfg, store.clone());
         say(&core, "相談したい予定がある。").unwrap();
+        core.fill_test_chat_window();
         assert!(core
             .apply_session_summary(summary(&core).generate().unwrap())
             .unwrap());
@@ -215,6 +217,7 @@ fn late_privacy_disclosure_survives_database_reopen_and_write_errors() {
         let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
         let core = service(&cfg, store.clone());
         say(&core, "続きを相談しよう。").unwrap();
+        core.fill_test_chat_window();
         let late = summary(&core).generate().unwrap();
         if case.ends_with("denied") {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -235,13 +238,14 @@ fn late_privacy_disclosure_survives_database_reopen_and_write_errors() {
         let reopened = Arc::new(SqliteStudyStore::open(&path).unwrap());
         let core = service(&cfg, reopened.clone());
         assert!(core
-            .snapshot_session_summary(SessionSummaryKind::Restart)
+            .snapshot_session_summary(SessionSummaryKind::Prefix)
             .is_none());
         assert_eq!(
             reopened.verify_summary_revocation_flushed().is_err(),
             blocked
         );
         say(&core, "次の旅を相談しよう。").unwrap();
+        core.fill_test_chat_window();
         let _ = summary(&core).generate().unwrap();
         core.extract_memory_from_recent().unwrap();
         let sent = server.join().unwrap();
@@ -253,7 +257,7 @@ fn late_privacy_disclosure_survives_database_reopen_and_write_errors() {
             .filter(|m| {
                 m["content"]
                     .as_str()
-                    .is_some_and(|s| s.starts_with("【只读续聊摘要】"))
+                    .is_some_and(|s| s.starts_with("【本次会话摘要】"))
             })
             .count();
         assert_eq!(active, usize::from(!hit));

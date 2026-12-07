@@ -143,6 +143,43 @@ CREATE TABLE IF NOT EXISTS chat_session_summary (
 ) STRICT;
 "#;
 
+/// Version 4: original turns and character-scoped conversation memory.
+const CHARACTER_MEMORY_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS recent_chat_turns (
+    id            TEXT    NOT NULL PRIMARY KEY,
+    character_id  TEXT    NOT NULL DEFAULT 'default',
+    turn_seq      INTEGER NOT NULL,
+    source        TEXT    NOT NULL DEFAULT 'chat',
+    scene_title   TEXT,
+    user_text     TEXT    NOT NULL DEFAULT '',
+    reply_ja      TEXT    NOT NULL DEFAULT '',
+    reply_zh      TEXT    NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    receiver_origin TEXT,
+    screen_context INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_recent_chat_turns_char_seq
+    ON recent_chat_turns (character_id, turn_seq DESC);
+
+ALTER TABLE memory_episodes ADD COLUMN character_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE memory_episodes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_memory_episodes_char_created
+    ON memory_episodes (character_id, created_at_ms DESC, id DESC);
+
+ALTER TABLE chat_session_summary RENAME TO chat_session_summary_v3;
+CREATE TABLE chat_session_summary (
+    character_id     TEXT    NOT NULL PRIMARY KEY,
+    session_id       TEXT    NOT NULL DEFAULT '',
+    summary_text     TEXT    NOT NULL DEFAULT '',
+    covered_turn_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT INTO chat_session_summary (character_id, session_id, summary_text, covered_turn_seq, updated_at_ms)
+    SELECT 'default', session_id, summary_text, covered_turn_seq, updated_at_ms
+    FROM chat_session_summary_v3;
+DROP TABLE chat_session_summary_v3;
+"#;
+
 pub(crate) struct Migration {
     pub(crate) version: u32,
     pub(crate) name: &'static str,
@@ -165,10 +202,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "chat_session_summary",
         sql: CHAT_SESSION_SUMMARY_MIGRATION,
     },
+    Migration {
+        version: 4,
+        name: "character_memory",
+        sql: CHARACTER_MEMORY_MIGRATION,
+    },
 ];
 
 /// Highest schema version known to this build.
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 3;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// Returns the highest schema version this build can migrate to.
 pub fn latest_schema_version() -> u32 {

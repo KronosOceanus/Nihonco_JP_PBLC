@@ -1,6 +1,6 @@
 use nihonco_core::dto::{
-    ChatTurnRequest, ChatTurnResponse, ListModelsRequest, ListModelsResponse, LlmTestResult,
-    LookupResult, TtsConfig, TtsProviderMode,
+    ChatSessionSummary, ChatTurnRequest, ChatTurnResponse, ListModelsRequest, ListModelsResponse,
+    LlmTestResult, LookupResult, MemoryCardInput, RecentChatTurn, TtsConfig, TtsProviderMode,
 };
 use nihonco_core::{ApiError, CoreError, CoreResult, CoreService};
 use tauri::async_runtime::spawn_blocking;
@@ -148,6 +148,62 @@ pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
     app.emit("chat-history-cleared", &generation)
         .map_err(|_| CoreError::Storage("对话已清空，但窗口通知失败".into()))?;
     Ok(generation)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_recent_chat_turns(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<RecentChatTurn>, ApiError> {
+    let core = state.core.clone();
+    chat_worker(move || core.list_recent_chat_turns(limit)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn update_recent_chat_turn_user_text(
+    app: AppHandle,
+    turn_id: String,
+    new_user_text: String,
+) -> Result<bool, ApiError> {
+    database_worker(app, move |state| {
+        let changed = state
+            .core
+            .update_recent_chat_turn_user_text(&turn_id, &new_user_text)?;
+        state.memory_scheduler.notify();
+        Ok(changed)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_recent_chat_turn(app: AppHandle, turn_id: String) -> Result<bool, ApiError> {
+    database_worker(app, move |state| {
+        let changed = state.core.delete_recent_chat_turn(&turn_id)?;
+        state.memory_scheduler.notify();
+        Ok(changed)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_chat_session_summary(
+    state: State<'_, AppState>,
+) -> Result<Option<ChatSessionSummary>, ApiError> {
+    let core = state.core.clone();
+    chat_worker(move || core.get_chat_session_summary()).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_memory_episode(
+    app: AppHandle,
+    episode: MemoryCardInput,
+) -> Result<String, ApiError> {
+    database_worker(app, move |state| state.core.upsert_memory_episode(episode)).await
 }
 
 #[tauri::command]

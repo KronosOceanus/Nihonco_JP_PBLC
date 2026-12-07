@@ -1,7 +1,7 @@
 use crate::dto::{
-    AsrBackendInfo, AsrOptions, AsrResult, ChatSessionSummary, LogEntry, MemoryEpisode,
-    MemoryEpisodePage, MemoryProfile, PatternEntry, RubySpan, SpeakerInfo, Token, TtsRequest,
-    WordProgress,
+    AsrBackendInfo, AsrOptions, AsrResult, ChatSessionSummary, LogEntry, MemoryCard, MemoryEpisode,
+    MemoryEpisodePage, MemoryProfile, PatternEntry, RecentChatTurn, RubySpan, SpeakerInfo, Token,
+    TtsRequest, WordProgress, DEFAULT_CHARACTER_ID,
 };
 use crate::error::CoreResult;
 
@@ -114,23 +114,87 @@ pub trait StudyStore: Send + Sync {
         profile: &MemoryProfile,
         expected_updated_at_ms: i64,
     ) -> CoreResult<bool>;
-    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>>;
-    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage>;
+    fn list_memory_episodes(&self, limit: u32) -> CoreResult<Vec<MemoryEpisode>> {
+        Ok(self
+            .list_memory_episodes_page(limit, 0)?
+            .items
+            .into_iter()
+            .map(|card| card.episode)
+            .collect())
+    }
+    fn list_memory_episodes_page(&self, limit: u32, offset: u32) -> CoreResult<MemoryEpisodePage> {
+        self.list_character_memory_cards(DEFAULT_CHARACTER_ID, limit, offset)
+    }
+    fn list_character_memory_cards(
+        &self,
+        character_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> CoreResult<MemoryEpisodePage>;
     fn append_memory_episode(&self, episode: &MemoryEpisode) -> CoreResult<()>;
-    /// Apply extraction changes together or roll them all back. A profile update is
-    /// conditional on its original value still matching; episodes are deduplicated and capped.
+    fn upsert_memory_card(&self, card: &MemoryCard, create: bool) -> CoreResult<bool>;
+    /// Apply profile and cards together. Deduplication and capacity are per character.
     fn commit_memory_extraction(
         &self,
         profile: Option<(&MemoryProfile, &MemoryProfile)>,
         episodes: &[MemoryEpisode],
+    ) -> CoreResult<()> {
+        self.commit_character_memory_extraction(DEFAULT_CHARACTER_ID, profile, episodes)
+    }
+    fn commit_character_memory_extraction(
+        &self,
+        character_id: &str,
+        profile: Option<(&MemoryProfile, &MemoryProfile)>,
+        episodes: &[MemoryEpisode],
     ) -> CoreResult<()>;
-    /// Delete by stable ID and return the deleted summary for extraction race protection.
-    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>>;
-    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>>;
-    /// Atomically save a new session or advance the current session's covered turn sequence.
-    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool>;
-    fn invalidate_chat_session_summary(&self, row: &ChatSessionSummary) -> CoreResult<()>;
-    fn clear_chat_session_summary(&self) -> CoreResult<()>;
+    fn delete_memory_episode(&self, id: &str) -> CoreResult<Option<String>> {
+        self.delete_character_memory_card(DEFAULT_CHARACTER_ID, id)
+    }
+    /// Delete by stable ID and return the summary for extraction race protection.
+    fn delete_character_memory_card(
+        &self,
+        character_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<String>>;
+    fn get_chat_session_summary(&self) -> CoreResult<Option<ChatSessionSummary>> {
+        self.get_character_summary(DEFAULT_CHARACTER_ID)
+    }
+    fn get_character_summary(&self, character_id: &str) -> CoreResult<Option<ChatSessionSummary>>;
+    fn save_chat_session_summary_if_newer(&self, summary: &ChatSessionSummary) -> CoreResult<bool> {
+        self.save_character_summary(DEFAULT_CHARACTER_ID, summary)
+    }
+    /// Atomically save a new session or advance the current session's coverage.
+    fn save_character_summary(
+        &self,
+        character_id: &str,
+        summary: &ChatSessionSummary,
+    ) -> CoreResult<bool>;
+    fn invalidate_character_summary(
+        &self,
+        character_id: &str,
+        row: &ChatSessionSummary,
+    ) -> CoreResult<()>;
+    fn clear_chat_session_summary(&self) -> CoreResult<()> {
+        self.clear_character_summary(DEFAULT_CHARACTER_ID)
+    }
+    fn clear_character_summary(&self, character_id: &str) -> CoreResult<()>;
+    fn list_recent_chat_turns(
+        &self,
+        character_id: &str,
+        limit: u32,
+    ) -> CoreResult<Vec<RecentChatTurn>>;
+    /// Insert and prune the character's oldest rows in the same transaction.
+    fn append_recent_chat_turn(&self, turn: &RecentChatTurn) -> CoreResult<u64>;
+    /// Edit/delete by ID and invalidate any summary that covers the affected turn.
+    fn update_recent_chat_turn(
+        &self,
+        character_id: &str,
+        turn_id: &str,
+        user_text: &str,
+        private: bool,
+    ) -> CoreResult<bool>;
+    fn delete_recent_chat_turn(&self, character_id: &str, turn_id: &str) -> CoreResult<bool>;
+    fn clear_character_chat(&self, character_id: &str) -> CoreResult<()>;
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>>;
     fn append_log(&self, entry: &LogEntry) -> CoreResult<()>;
 }

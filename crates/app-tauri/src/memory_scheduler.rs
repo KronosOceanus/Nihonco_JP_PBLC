@@ -65,7 +65,6 @@ impl Drop for ForegroundChat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Prefix,
-    Restart,
     AutoExtract,
 }
 
@@ -73,7 +72,6 @@ impl Job {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix => "prefix_summary",
-            Self::Restart => "restart_summary",
             Self::AutoExtract => "auto_extract",
         }
     }
@@ -109,7 +107,7 @@ struct JobState {
 
 #[derive(Default)]
 struct Schedule {
-    jobs: [JobState; 3],
+    jobs: [JobState; 2],
     version: Option<(u64, u64)>,
     summary_privacy_revision: u64,
     sequence: u64,
@@ -132,7 +130,6 @@ impl Schedule {
         }
         if self.summary_privacy_revision != status.summary_privacy_revision {
             self.jobs[Job::Prefix as usize] = JobState::default();
-            self.jobs[Job::Restart as usize] = JobState::default();
             self.summary_privacy_revision = status.summary_privacy_revision;
         }
         self.version = Some(version);
@@ -155,7 +152,6 @@ impl Schedule {
                 Job::AutoExtract,
                 (auto >= AUTO_BATCH_THRESHOLD).then_some(now),
             ),
-            (Job::Restart, status.restart_summary_due.then_some(idle_at)),
             (
                 Job::AutoExtract,
                 (0 < auto && auto < AUTO_BATCH_THRESHOLD).then_some(idle_at),
@@ -232,6 +228,14 @@ impl Drop for ExtractionLeader<'_> {
 
 impl MemoryScheduler {
     pub(crate) fn start(self: &Arc<Self>, app: AppHandle) {
+        let weak = Arc::downgrade(self);
+        app.state::<AppState>()
+            .core
+            .on_screen_turn_recorded(move || {
+                if let Some(scheduler) = weak.upgrade() {
+                    scheduler.notify();
+                }
+            });
         let scheduler = self.clone();
         tauri::async_runtime::spawn(async move { scheduler.run(app).await });
     }
@@ -320,7 +324,7 @@ impl MemoryScheduler {
             };
             let started = Instant::now();
             let result = match job {
-                Job::Prefix | Job::Restart => self.summarize(&app, job, idle).await,
+                Job::Prefix => self.summarize(&app, idle).await,
                 Job::AutoExtract => self.extract(&app, ExtractionRequest::Auto(idle)).await,
             };
             if *self.stopped.borrow() {
@@ -344,22 +348,13 @@ impl MemoryScheduler {
         }
     }
 
-    async fn summarize(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        job: Job,
-        idle: IdleInterval,
-    ) -> ExtractionResult {
+    async fn summarize(self: &Arc<Self>, app: &AppHandle, idle: IdleInterval) -> ExtractionResult {
         let core = app.state::<AppState>().core.clone();
         let scheduler = self.clone();
-        let kind = if job == Job::Prefix {
-            SessionSummaryKind::Prefix
-        } else {
-            SessionSummaryKind::Restart
-        };
         let Some(update) = self
             .network_worker(move || {
-                let Some(snapshot) = core.snapshot_session_summary(kind) else {
+                let Some(snapshot) = core.snapshot_session_summary(SessionSummaryKind::Prefix)
+                else {
                     return Ok(None);
                 };
                 if core.memory_work_status()?.generation != idle.generation
@@ -368,7 +363,7 @@ impl MemoryScheduler {
                     return Ok(None);
                 }
                 tracing::debug!(
-                    job = job.label(),
+                    job = Job::Prefix.label(),
                     batch_size = snapshot.batch_size(),
                     "background memory request"
                 );
