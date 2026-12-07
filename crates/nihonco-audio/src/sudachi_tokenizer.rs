@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use nihonco_core::dto::{RubySpan, Token};
 use nihonco_core::jp::reading_assist::katakana_to_hiragana;
-use nihonco_core::jp::ruby_align::split_pieces;
+use nihonco_core::jp::ruby_align::align_tokens_to_ruby;
 use nihonco_core::traits::Tokenizer;
 use nihonco_core::{CoreError, CoreResult};
 use suiko_sudachi::analysis::stateless_tokenizer::StatelessTokenizer;
@@ -13,8 +13,8 @@ use suiko_sudachi::dic::dictionary::JapaneseDictionary;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SudachiSplitMode {
-    A,
     #[default]
+    A,
     B,
 }
 
@@ -103,11 +103,11 @@ impl Tokenizer for SudachiTokenizer {
     }
 
     fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>> {
-        let mut out = Vec::new();
-        for token in self.tokenize(text)? {
-            out.extend(split_pieces(&token.surface, &token.reading_kana));
+        if text.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let tokens = self.tokenize(text)?;
+        Ok(align_tokens_to_ruby(&tokens))
     }
 }
 
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_b() {
-        assert_eq!(SudachiSplitMode::default(), SudachiSplitMode::B);
+    fn mode_defaults_to_a() {
+        assert_eq!(SudachiSplitMode::default(), SudachiSplitMode::A);
     }
 }

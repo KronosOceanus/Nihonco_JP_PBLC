@@ -62,14 +62,14 @@ impl AivisRuntime {
             release = download_release(&network, mode) => release?,
         };
 
-        install_release(
+        install_release_with_urls(
             root,
             self.proof_store()?,
             release,
             &client,
             |name| {
                 let url = format!("{RELEASES}/download/{name}");
-                github_url(mirror_prefix(&network, mode), &url)
+                mirror_urls(&network, mode, &url)
             },
             cancel,
             &progress,
@@ -78,12 +78,34 @@ impl AivisRuntime {
     }
 }
 
+#[cfg(test)]
 async fn install_release(
     root: &Path,
     store: &Path,
     release: PortableRelease,
     client: &Client,
     url_for: impl Fn(&str) -> String,
+    cancel: watch::Receiver<bool>,
+    progress: &impl Fn(AivisDownloadProgress),
+) -> CoreResult<PathBuf> {
+    install_release_with_urls(
+        root,
+        store,
+        release,
+        client,
+        |name| vec![url_for(name)],
+        cancel,
+        progress,
+    )
+    .await
+}
+
+async fn install_release_with_urls(
+    root: &Path,
+    store: &Path,
+    release: PortableRelease,
+    client: &Client,
+    urls_for: impl Fn(&str) -> Vec<String>,
     mut cancel: watch::Receiver<bool>,
     progress: &impl Fn(AivisDownloadProgress),
 ) -> CoreResult<PathBuf> {
@@ -104,7 +126,7 @@ async fn install_release(
     let size = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(download_error("AivisSpeech 下载已取消")),
-        result = download_parts(client, &url_for, &release, &archive_path, progress, &transfer_cancel) => result?,
+        result = download_parts(client, &urls_for, &release, &archive_path, progress, &transfer_cancel) => result?,
     };
     progress(AivisDownloadProgress::new(
         AivisDownloadPhase::Extracting,
@@ -457,22 +479,29 @@ async fn download_release(
         })?);
     }
     let client = client.build().map_err(github_connection_error)?;
-    let release = resolve_release(
-        &client,
-        RELEASE_API,
-        RELEASES,
-        mirror_prefix(network, mode),
-        mode,
-    )
-    .await?;
+    let mirrors = mirror_prefixes(network, mode);
+    let release =
+        resolve_release_with_mirrors(&client, RELEASE_API, RELEASES, &mirrors, mode).await?;
     Ok((release, client))
 }
 
+#[cfg(test)]
 async fn resolve_release(
     client: &Client,
     api_url: &str,
     releases: &str,
     mirror: Option<&str>,
+    mode: AivisDownloadMode,
+) -> CoreResult<PortableRelease> {
+    let mirrors: Vec<&str> = mirror.into_iter().collect();
+    resolve_release_with_mirrors(client, api_url, releases, &mirrors, mode).await
+}
+
+async fn resolve_release_with_mirrors(
+    client: &Client,
+    api_url: &str,
+    releases: &str,
+    mirrors: &[&str],
     mode: AivisDownloadMode,
 ) -> CoreResult<PortableRelease> {
     if let Ok(bytes) = github_bytes(client, api_url, mode).await {
@@ -487,23 +516,48 @@ async fn resolve_release(
 
     // The public REST API shares an unauthenticated rate limit across a proxy's users.
     let latest = format!("{releases}/latest");
-    let (tag, mirrored_latest) = match (page_tag(client, &latest, releases, mode).await, mirror) {
-        (Err(_), Some(mirror)) => (
-            page_tag(client, &github_url(Some(mirror), &latest), releases, mode).await?,
-            true,
-        ),
-        (result, _) => (result?, false),
+    let (tag, winning_mirror) = match page_tag(client, &latest, releases, mode).await {
+        Ok(tag) => (tag, None),
+        Err(direct_err) => {
+            let mut found = None;
+            let mut last_err = direct_err;
+            for &mirror in mirrors {
+                match page_tag(client, &github_url(Some(mirror), &latest), releases, mode).await {
+                    Ok(tag) => {
+                        found = Some((tag, Some(mirror)));
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            match found {
+                Some(hit) => hit,
+                None => return Err(last_err),
+            }
+        }
     };
     let expanded = format!("{releases}/expanded_assets/{tag}");
-    let mirror_expanded = mirror.map(|prefix| github_url(Some(prefix), &expanded));
-    let (first, fallback) = match (mirrored_latest, mirror_expanded.as_deref()) {
-        (true, Some(mirror)) => (mirror, Some(expanded.as_str())),
-        (_, mirror) => (expanded.as_str(), mirror),
-    };
-    match (page_release(client, first, &tag, mode).await, fallback) {
-        (Err(_), Some(fallback)) => page_release(client, fallback, &tag, mode).await,
-        (result, _) => result,
+    let mut candidates = Vec::new();
+    if let Some(mirror) = winning_mirror {
+        candidates.push(github_url(Some(mirror), &expanded));
+        candidates.push(expanded.clone());
+    } else {
+        candidates.push(expanded.clone());
     }
+    for &mirror in mirrors {
+        let candidate = github_url(Some(mirror), &expanded);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    let mut last_err = None;
+    for candidate in candidates {
+        match page_release(client, &candidate, &tag, mode).await {
+            Ok(release) => return Ok(release),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| download_error("无法获取 AivisSpeech Release 资源列表")))
 }
 
 async fn page_tag(
@@ -577,11 +631,40 @@ async fn github_page(client: &Client, url: &str, mode: AivisDownloadMode) -> Cor
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn mirror_prefix(network: &NetworkConfig, mode: AivisDownloadMode) -> Option<&str> {
+fn mirror_prefixes(network: &NetworkConfig, mode: AivisDownloadMode) -> Vec<&str> {
     match mode {
-        AivisDownloadMode::Official => None,
-        AivisDownloadMode::Compatible => network.github_proxy_prefix.as_deref(),
+        AivisDownloadMode::Official => Vec::new(),
+        AivisDownloadMode::Compatible => {
+            let mut out = Vec::new();
+            if let Some(custom) = network
+                .github_proxy_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                out.push(custom);
+            }
+            if network.use_builtin_github_mirrors {
+                for &mirror in nihonco_core::assets::BUILTIN_GITHUB_MIRRORS {
+                    if !out.contains(&mirror) {
+                        out.push(mirror);
+                    }
+                }
+            }
+            out
+        }
     }
+}
+
+fn mirror_urls(network: &NetworkConfig, mode: AivisDownloadMode, url: &str) -> Vec<String> {
+    let mut urls: Vec<String> = mirror_prefixes(network, mode)
+        .into_iter()
+        .map(|prefix| github_url(Some(prefix), url))
+        .collect();
+    if !urls.iter().any(|candidate| candidate == url) {
+        urls.push(url.to_owned());
+    }
+    urls
 }
 
 fn github_url(mirror: Option<&str>, url: &str) -> String {
@@ -593,7 +676,7 @@ fn github_url(mirror: Option<&str>, url: &str) -> String {
 
 async fn download_parts(
     client: &Client,
-    url_for: &impl Fn(&str) -> String,
+    urls_for: &impl Fn(&str) -> Vec<String>,
     release: &PortableRelease,
     archive_path: &Path,
     progress: &impl Fn(AivisDownloadProgress),
@@ -617,57 +700,79 @@ async fn download_parts(
             return Err(download_error("AivisSpeech 下载已取消"));
         }
         let source = format!("{}/{}", release.tag, part.name);
-        let url = url_for(&source);
-        let mut delays = GITHUB_BACKOFF.into_iter();
-        let (received, part_total) = loop {
-            let attempt = async {
-                let mut response = client.get(&url).send().await?.error_for_status()?;
-                // Restart only this part after an interrupted response.
-                file.set_len(downloaded).await?;
-                file.seek(io::SeekFrom::Start(downloaded)).await?;
-                let expected = part.size.or_else(|| response.content_length());
-                let part_total =
-                    total.or_else(|| (release.parts.len() == 1).then_some(expected).flatten());
-                let mut hasher = part.digest.as_ref().map(|_| Sha256::new());
-                let mut received = 0;
-                while let Some(chunk) = response.chunk().await? {
-                    file.write_all(&chunk).await?;
-                    if let Some(hasher) = &mut hasher {
-                        hasher.update(&chunk);
+        let candidates = urls_for(&source);
+        let mut last_err = None;
+        let mut part_result = None;
+        for url in &candidates {
+            let mut delays = GITHUB_BACKOFF.into_iter();
+            let attempt_res: CoreResult<(u64, Option<u64>)> = loop {
+                let attempt = async {
+                    let mut response = client.get(url).send().await?.error_for_status()?;
+                    // Restart only this part after an interrupted response.
+                    file.set_len(downloaded).await?;
+                    file.seek(io::SeekFrom::Start(downloaded)).await?;
+                    let expected = part.size.or_else(|| response.content_length());
+                    let part_total =
+                        total.or_else(|| (release.parts.len() == 1).then_some(expected).flatten());
+                    let mut hasher = part.digest.as_ref().map(|_| Sha256::new());
+                    let mut received = 0;
+                    while let Some(chunk) = response.chunk().await? {
+                        file.write_all(&chunk).await?;
+                        if let Some(hasher) = &mut hasher {
+                            hasher.update(&chunk);
+                        }
+                        received += chunk.len() as u64;
+                        if last_update.elapsed() >= Duration::from_millis(200) {
+                            progress(AivisDownloadProgress::new(
+                                AivisDownloadPhase::Downloading,
+                                downloaded + received,
+                                part_total,
+                            ));
+                            last_update = Instant::now();
+                        }
                     }
-                    received += chunk.len() as u64;
-                    if last_update.elapsed() >= Duration::from_millis(200) {
-                        progress(AivisDownloadProgress::new(
-                            AivisDownloadPhase::Downloading,
-                            downloaded + received,
-                            part_total,
-                        ));
-                        last_update = Instant::now();
-                    }
-                }
-                if received == 0 || expected.is_some_and(|size| size != received) {
-                    return Err(GithubError::Local(download_error(format!(
-                        "AivisSpeech 文件传输不完整：{}",
-                        part.name
-                    ))));
-                }
-                if let Some((expected, hasher)) = part.digest.as_ref().zip(hasher) {
-                    let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-                    if !expected.eq_ignore_ascii_case(&digest) {
+                    if received == 0 || expected.is_some_and(|size| size != received) {
                         return Err(GithubError::Local(download_error(format!(
-                            "AivisSpeech 文件校验失败：{}",
+                            "AivisSpeech 文件传输不完整：{}",
                             part.name
                         ))));
                     }
+                    if let Some((expected, hasher)) = part.digest.as_ref().zip(hasher) {
+                        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+                        if !expected.eq_ignore_ascii_case(&digest) {
+                            return Err(GithubError::Local(download_error(format!(
+                                "AivisSpeech 文件校验失败：{}",
+                                part.name
+                            ))));
+                        }
+                    }
+                    Ok((received, part_total))
                 }
-                Ok((received, part_total))
+                .await;
+                match attempt {
+                    Ok(value) => break Ok(value),
+                    Err(GithubError::Local(error)) => break Err(error),
+                    Err(GithubError::Network(error)) => {
+                        if let Err(err) = retry_github_error(error, &mut delays).await {
+                            break Err(err);
+                        }
+                    }
+                }
+            };
+            match attempt_res {
+                Ok(value) => {
+                    part_result = Some(value);
+                    break;
+                }
+                Err(err) => {
+                    check_cancelled(cancel)?;
+                    last_err = Some(err);
+                }
             }
-            .await;
-            match attempt {
-                Ok(value) => break value,
-                Err(GithubError::Local(error)) => return Err(error),
-                Err(GithubError::Network(error)) => retry_github_error(error, &mut delays).await?,
-            }
+        }
+        let (received, part_total) = match part_result {
+            Some(value) => value,
+            None => return Err(last_err.unwrap_or_else(|| download_error("AivisSpeech 下载失败"))),
         };
         downloaded += received;
         progress(AivisDownloadProgress::new(

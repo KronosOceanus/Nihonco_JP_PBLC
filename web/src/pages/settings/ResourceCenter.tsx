@@ -276,16 +276,18 @@ export function ResourceCenter({ resources, dragging, dropBusy, dropReport, aivi
     <ResourceGroup id="resources-dictionary" title="日语注音词典">
       <fieldset disabled={switchingDictionary} className="space-y-2 rounded-lg border border-slate-200 p-3">
         <legend className="font-medium">注音分词引擎</legend>
-        <label className="inline-flex w-fit justify-self-start items-center gap-2">
-          <input type="radio" name="jp-dictionary-engine" value="ipadic" checked={dictionaryEngine === "ipadic"}
-            onChange={() => void selectDictionary("ipadic")} />
-          轻量 IPADIC（默认）
-        </label>
-        <label className="inline-flex w-fit justify-self-start items-center gap-2">
-          <input type="radio" name="jp-dictionary-engine" value="sudachiCore" checked={dictionaryEngine === "sudachiCore"}
-            onChange={() => void selectDictionary("sudachiCore")} />
-          现代 SudachiDict Core（推荐）
-        </label>
+        <div className="grid gap-2">
+          <label className="inline-flex w-fit justify-self-start items-center gap-2">
+            <input type="radio" name="jp-dictionary-engine" value="ipadic" checked={dictionaryEngine === "ipadic"}
+              onChange={() => void selectDictionary("ipadic")} />
+            轻量 IPADIC（默认 · 口语读音稳、约 10 MB）
+          </label>
+          <label className="inline-flex w-fit justify-self-start items-center gap-2">
+            <input type="radio" name="jp-dictionary-engine" value="sudachiCore" checked={dictionaryEngine === "sudachiCore"}
+              onChange={() => void selectDictionary("sudachiCore")} />
+            现代 SudachiDict Core（现代新词更全 · 约 77 MB）
+          </label>
+        </div>
         <p className="text-slate-600">词典从外置磁盘 mmap 加载，不会编入程序。未安装所选词典时会回退至已安装的 IPADIC。</p>
         {dictionaryStatus && <p role="status" className="text-slate-700">{dictionaryStatus}</p>}
       </fieldset>

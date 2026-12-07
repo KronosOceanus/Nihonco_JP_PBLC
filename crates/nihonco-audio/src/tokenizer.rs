@@ -103,11 +103,7 @@ impl Tokenizer for LinderaTokenizer {
             return Ok(Vec::new());
         }
         let tokens = self.tokenize(text)?;
-        let mut raw_spans = Vec::with_capacity(tokens.len());
-        for tok in &tokens {
-            align_token_ruby_dp(&tok.surface, &tok.reading_kana, &mut raw_spans);
-        }
-        Ok(merge_plain_spans(raw_spans))
+        Ok(nihonco_core::jp::ruby_align::align_tokens_to_ruby(&tokens))
     }
 
     fn reading_risk(&self, surface: &str) -> SurfaceReadingRisk {
@@ -163,30 +159,12 @@ fn is_kana(c: char) -> bool {
     (0x3041..=0x3096).contains(&cp) || (0x30A1..=0x30F6).contains(&cp) || c == 'ー'
 }
 
-/// Aligns okurigana and prefix/interior kana against a token's hiragana reading so that
-/// `<ruby>` tags attach strictly to kanji runs (e.g., `食べる` -> `食[た]` + `べる`,
-/// `お買い物` -> `お` + `買[か]` + `い` + `物[もの]`, `今日` -> `今日[きょう]`).
+#[cfg(test)]
 fn align_token_ruby_dp(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
     out.extend(nihonco_core::jp::ruby_align::split_pieces(
         surface,
         reading_hira,
     ));
-}
-
-fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
-    let mut merged: Vec<RubySpan> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if span.reading.is_none() {
-            if let Some(last) = merged.last_mut() {
-                if last.reading.is_none() {
-                    last.text.push_str(&span.text);
-                    continue;
-                }
-            }
-        }
-        merged.push(span);
-    }
-    merged
 }
 
 #[cfg(test)]

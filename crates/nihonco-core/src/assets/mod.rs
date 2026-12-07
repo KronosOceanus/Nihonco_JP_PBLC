@@ -589,7 +589,14 @@ fn reject_symlink(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn github_candidates(
+/// Live-verified public GitHub release mirrors (all downloads are strictly SHA-256 verified).
+pub const BUILTIN_GITHUB_MIRRORS: &[&str] = &[
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://wget.la/",
+];
+
+pub fn github_candidates(
     source: &str,
     custom: Option<&str>,
     builtins: bool,
@@ -607,7 +614,7 @@ fn github_candidates(
         prefixes.push(prefix.trim());
     }
     if builtins {
-        prefixes.push("https://gh-proxy.com/");
+        prefixes.extend_from_slice(BUILTIN_GITHUB_MIRRORS);
     }
     for prefix in prefixes {
         let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
