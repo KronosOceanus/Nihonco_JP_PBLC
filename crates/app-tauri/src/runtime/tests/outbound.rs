@@ -43,7 +43,7 @@ fn provider_origin_requests() {
         let tts = open_cloud_tts(&cfg.tts, &cfg.llm).and_then(|engine| engine.synthesize(&req));
         assert_eq!(tts.is_ok(), allowed, "{:?}", tts.err());
         let preview =
-            crate::commands::audio::preview_cloud_tts(&cfg.tts, &cfg.llm, "テスト".into());
+            crate::commands::audio::preview_cloud_tts(&core, &cfg.tts, &cfg.llm, "テスト".into());
         assert_eq!(preview.is_ok(), allowed, "{:?}", preview.err());
         for kind in [
             ProviderModelKind::Vision,

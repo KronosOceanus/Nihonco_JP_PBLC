@@ -5,6 +5,8 @@ use crate::dto::{
     SpeakerInfo, TtsConfig, TtsProviderMode, TtsRequest, TtsResolveRequest, VoiceRouteRule,
 };
 
+pub const STEADY_CHAT_INSTRUCTION: &str = "自然な声で、文末まで同じテンポで、はっきり話してください。";
+
 pub(crate) fn best_rule<'a>(
     cfg: &'a TtsConfig,
     req: &TtsResolveRequest,
@@ -56,17 +58,25 @@ pub(crate) fn resolve_tts_request(
         }
     }
 
-    let base_emotion_hint = rule
-        .and_then(|rule| non_empty(rule.emotion_hint.as_deref()))
-        .map(str::to_owned)
-        .or_else(|| {
-            if cfg.mode == TtsProviderMode::CloudAi {
-                Some(cloud_instruction(req))
-            } else {
-                non_empty(req.expression.as_deref()).map(str::to_owned)
-            }
-        });
-    let emotion_hint = match non_empty(req.instruction_override.as_deref()) {
+    let instruction_override = non_empty(req.instruction_override.as_deref());
+    let steady_chat = cfg.mode == TtsProviderMode::CloudAi
+        && cfg.cloud_steady_pace_enabled
+        && instruction_override.is_none()
+        && non_empty(req.mode.as_deref()).is_none_or(|mode| mode.eq_ignore_ascii_case("chat"));
+    let base_emotion_hint = if steady_chat {
+        Some(STEADY_CHAT_INSTRUCTION.into())
+    } else {
+        rule.and_then(|rule| non_empty(rule.emotion_hint.as_deref()))
+            .map(str::to_owned)
+            .or_else(|| {
+                if cfg.mode == TtsProviderMode::CloudAi {
+                    Some(cloud_instruction(req))
+                } else {
+                    non_empty(req.expression.as_deref()).map(str::to_owned)
+                }
+            })
+    };
+    let emotion_hint = match instruction_override {
         Some(override_inst) => match base_emotion_hint {
             Some(base) if cfg.mode == TtsProviderMode::CloudAi => {
                 Some(format!("{base} {override_inst}"))
@@ -255,6 +265,19 @@ mod tests {
 
     fn resolve(cfg: &TtsConfig, req: &TtsResolveRequest, speakers: &[SpeakerInfo]) -> TtsRequest {
         resolve_tts_request(cfg, req, best_rule(cfg, req), speakers)
+    }
+
+    #[test]
+    fn steady_chat_replaces_excited_direction_and_respects_instruction_override() {
+        let mut req = request(Some("excited"));
+        req.mode = Some("chat".into());
+        let mut cfg = TtsConfig { mode: TtsProviderMode::CloudAi, ..TtsConfig::default() };
+        let ordinary = resolve(&cfg, &req, &[]).emotion_hint.unwrap();
+        assert!(ordinary.contains("energetic"));
+        cfg.cloud_steady_pace_enabled = true;
+        assert_eq!(resolve(&cfg, &req, &[]).emotion_hint.as_deref(), Some(STEADY_CHAT_INSTRUCTION));
+        req.instruction_override = Some("Use a storyteller voice.".into());
+        assert_eq!(resolve(&cfg, &req, &[]).emotion_hint, Some(format!("{ordinary} Use a storyteller voice.")));
     }
 
     fn speakers() -> Vec<SpeakerInfo> {

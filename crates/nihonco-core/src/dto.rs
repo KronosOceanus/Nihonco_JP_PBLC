@@ -473,6 +473,18 @@ pub struct TtsConfig {
     pub cloud_voice_labels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub cloud_split_sentences: bool,
+    #[serde(default)]
+    pub cloud_steady_pace_enabled: bool,
+    #[serde(default = "default_cloud_steady_pace_target")]
+    pub cloud_steady_pace_target_mora_per_sec: f32,
+    #[serde(default)]
+    pub cloud_max_speed_scale: Option<f32>,
+    #[serde(default = "default_true")]
+    pub cloud_clone_reference_japanese: bool,
+}
+
+fn default_cloud_steady_pace_target() -> f32 {
+    6.8
 }
 
 impl Default for TtsConfig {
@@ -500,6 +512,10 @@ impl Default for TtsConfig {
             cloud_voice: None,
             cloud_voice_labels: std::collections::BTreeMap::new(),
             cloud_split_sentences: false,
+            cloud_steady_pace_enabled: false,
+            cloud_steady_pace_target_mora_per_sec: default_cloud_steady_pace_target(),
+            cloud_max_speed_scale: None,
+            cloud_clone_reference_japanese: true,
         }
     }
 }

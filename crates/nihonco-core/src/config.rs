@@ -574,6 +574,12 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     validate_range_f32("tts.pitchScale", cfg.tts.pitch_scale, TTS_PITCH_SCALE_RANGE)?;
     validate_range_f32("tts.cloudPitchScale", cfg.tts.cloud_pitch_scale, (0.5, 2.0))?;
     validate_range_f32(
+        "tts.cloudSteadyPaceTargetMoraPerSec",
+        cfg.tts.cloud_steady_pace_target_mora_per_sec,
+        (5.0, 8.5),
+    )?;
+    validate_optional_range_f32("tts.cloudMaxSpeedScale", cfg.tts.cloud_max_speed_scale, (0.5, 1.5))?;
+    validate_range_f32(
         "tts.intonationScale",
         cfg.tts.intonation_scale,
         TTS_INTONATION_SCALE_RANGE,
@@ -1292,6 +1298,10 @@ mod tests {
         assert_eq!(cfg.tts.speed_scale, 1.25);
         assert!(cfg.tts.auto_emotion_style);
         assert!(!cfg.tts.cloud_split_sentences);
+        assert!(!cfg.tts.cloud_steady_pace_enabled);
+        assert_eq!(cfg.tts.cloud_steady_pace_target_mora_per_sec, 6.8);
+        assert_eq!(cfg.tts.cloud_max_speed_scale, None);
+        assert!(cfg.tts.cloud_clone_reference_japanese);
         assert!(cfg.tts.voice_rules.is_empty());
         assert!(cfg.tts.cloud_base_url.is_none() && cfg.tts.cloud_model.is_none());
         assert!(cfg.tts.cloud_api_key.is_none() && cfg.tts.cloud_voice.is_none());

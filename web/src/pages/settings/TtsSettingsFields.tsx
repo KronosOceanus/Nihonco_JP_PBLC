@@ -304,6 +304,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   });
   const notDownloadedCount = packsToDownload.reduce((count, { voices }) => count + voices.length, 0);
   const checkingBuiltinCatalog = loading || (!speakers.length && !speakerStatus);
+  const paceTarget = tts.cloudSteadyPaceTargetMoraPerSec ?? 6.8;
 
   return (
     <>
@@ -323,6 +324,26 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           分句加速首字开口
         </label>
         <p className="text-xs text-slate-600">开启后按句号分段提前合成，首字开口更快。若声音复刻在短句上出现语速飘忽，可取消勾选改为整段合成。</p>
+        <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
+          <input type="checkbox" checked={tts.cloudSteadyPaceEnabled}
+            onChange={(event) => onChange({ cloudSteadyPaceEnabled: event.target.checked })} />
+          跟读稳速模式（实验）
+        </label>
+        <p className="text-xs text-slate-600">仅在检测到句子或句尾明显偏快时温和保调减速，正常语速原样直出。</p>
+        {tts.cloudSteadyPaceEnabled && <div className="grid gap-3 sm:grid-cols-2">
+          <label className="grid gap-1">
+            目标跟读语速（{paceTarget.toFixed(1)} 拍/秒，默认 6.8）
+            <input type="range" min={5} max={8.5} step={0.1} value={paceTarget}
+              onChange={(event) => onChange({ cloudSteadyPaceTargetMoraPerSec: event.target.valueAsNumber })} />
+          </label>
+          <label className="grid gap-1">
+            云端请求语速上限（留空不限）
+            <input className={fieldStyle} type="number" min={0.5} max={1.5} step="any"
+              value={tts.cloudMaxSpeedScale ?? ""}
+              onChange={(event) => onChange({ cloudMaxSpeedScale: Number.isNaN(event.target.valueAsNumber)
+                ? null : event.target.valueAsNumber })} />
+          </label>
+        </div>}
       </div>}
       {external && (
         <>
@@ -501,7 +522,8 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               {showKey ? "隐藏" : "显示"}密钥
             </button>
           </div>
-          {cloning ? <VoiceClonePanel tts={cloudTts} llm={llm} onChange={changeCloudVoice} /> : (
+          {cloning ? <VoiceClonePanel tts={cloudTts} llm={llm} onChange={changeCloudVoice}
+            onReferenceLanguageChange={(cloudCloneReferenceJapanese) => onChange({ cloudCloneReferenceJapanese })} /> : (
             <>
               <DetectModels state={models} />
               <ProviderModelField label="云端语音模型" placeholder="点击上方「检测可用模型」或手动输入" value={tts.cloudModel ?? ""}

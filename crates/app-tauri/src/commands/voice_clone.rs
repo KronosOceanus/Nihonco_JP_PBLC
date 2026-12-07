@@ -23,6 +23,7 @@ pub async fn create_cloned_voice(
     path: String,
     preferred_name: String,
     target_model: Option<String>,
+    reference_japanese: Option<bool>,
 ) -> Result<ClonedVoiceDto, ApiError> {
     voice_clone_worker(move || {
         let kana_hint = app
@@ -47,10 +48,11 @@ pub async fn create_cloned_voice(
             kana_hint.as_deref(),
             target_model.as_deref(),
         )?;
-        voice_clone_client(&app, cloud_base_url, cloud_api_key)?.create(
+        voice_clone_client(&app, cloud_base_url, cloud_api_key)?.create_with_reference_language(
             Path::new(&path),
             &prefix,
             target_model.as_deref(),
+            reference_japanese.unwrap_or(false),
         )
     })
     .await

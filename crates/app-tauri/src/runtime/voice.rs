@@ -102,7 +102,7 @@ impl AppState {
         let persist = req.use_cache || frequent_reply(req.text.trim());
         if !persist && preview.is_none() {
             drop(config_guard);
-            return nihonco_core::CoreService::synthesize_on(engine.as_ref(), req);
+            return self.core.synthesize_on(engine.as_ref(), req);
         }
         let cache_key = voice_key(&cfg, engine_id, req, epoch);
         if let Some(preview) = preview {
@@ -110,7 +110,7 @@ impl AppState {
         }
         if !persist {
             drop(config_guard);
-            let result = nihonco_core::CoreService::synthesize_on(engine.as_ref(), req)?;
+            let result = self.core.synthesize_on(engine.as_ref(), req)?;
             if let Some(preview) = preview {
                 preview.check(self.voice_epoch())?;
             }
@@ -142,7 +142,7 @@ impl AppState {
         }
 
         drop(config_guard);
-        let synthesized = nihonco_core::CoreService::synthesize_on(engine.as_ref(), req)?;
+        let synthesized = self.core.synthesize_on(engine.as_ref(), req)?;
         let _config_guard = self.config_write.lock().map_err(config_lock_error)?;
         if let Some(preview) = preview {
             preview.check(self.voice_epoch())?;
@@ -223,6 +223,17 @@ impl AppState {
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
         let current = &previous.tts;
         let switching_mode = current.mode != next.mode;
+        let cloud_connection_changed = switching_mode
+            || current.cloud_base_url != next.cloud_base_url
+            || current.cloud_api_key != next.cloud_api_key
+            || current.cloud_model != next.cloud_model
+            || current.cloud_voice != next.cloud_voice
+            || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
+                != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref());
+        let cloud_pace_changed = current.cloud_steady_pace_enabled != next.cloud_steady_pace_enabled
+            || (next.cloud_steady_pace_enabled
+                && (quantized_pace_target(current) != quantized_pace_target(next)
+                    || current.cloud_max_speed_scale != next.cloud_max_speed_scale));
         let engine: Arc<dyn TtsEngine> = match next.mode {
             TtsProviderMode::ExternalHttp
                 if switching_mode || current.external_url != next.external_url =>
@@ -231,15 +242,7 @@ impl AppState {
                     next.external_url.as_deref().unwrap_or_default(),
                 )?)
             }
-            TtsProviderMode::CloudAi
-                if switching_mode
-                    || current.cloud_base_url != next.cloud_base_url
-                    || current.cloud_api_key != next.cloud_api_key
-                    || current.cloud_model != next.cloud_model
-                    || current.cloud_voice != next.cloud_voice
-                    || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
-                        != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
-            {
+            TtsProviderMode::CloudAi if cloud_connection_changed || cloud_pace_changed => {
                 match open_cloud_tts(next, llm) {
                     Ok(engine) => Arc::new(engine),
                     Err(error @ CoreError::Config(_))
@@ -282,7 +285,7 @@ impl AppState {
         };
         next.speaker_id = match (next.mode, engine.engine_id()) {
             (TtsProviderMode::VoicevoxBuiltin, "mock-tts") => TtsConfig::default().speaker_id,
-            (TtsProviderMode::CloudAi, _) => 0,
+            (TtsProviderMode::CloudAi, _) => if cloud_connection_changed { 0 } else { next.speaker_id },
             (TtsProviderMode::ExternalHttp, _)
                 if aivis_runtime::auto_start(next)
                     || (onboarding_profile == Some(OnboardingProfile::Heavy)
@@ -571,12 +574,16 @@ pub fn open_cloud_tts(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<CloudAiTts
     let (base_url, api_key) = llm.provider_connection(
         tts.cloud_base_url.as_deref(), tts.cloud_api_key.as_deref(),
     );
-    CloudAiTtsEngine::new(CloudAiTtsConfig::new(
-        base_url,
-        api_key,
-        tts.cloud_model.clone(),
-        tts.cloud_voice.clone(),
-    ))
+    let mut cloud = CloudAiTtsConfig::new(base_url, api_key, tts.cloud_model.clone(), tts.cloud_voice.clone());
+    if tts.cloud_steady_pace_enabled {
+        cloud.steady_pace_target = Some(quantized_pace_target(tts) / 10.0);
+        cloud.max_speed_scale = tts.cloud_max_speed_scale;
+    }
+    CloudAiTtsEngine::new(cloud)
+}
+
+fn quantized_pace_target(tts: &TtsConfig) -> f32 {
+    (tts.cloud_steady_pace_target_mora_per_sec * 10.0).round()
 }
 
 pub(super) fn open_tts(
@@ -789,6 +796,17 @@ pub(super) fn tts_cache_key(
             .to_le_bytes(),
     );
     if cfg.mode == TtsProviderMode::CloudAi {
+        feed(b"cloud-steady-pace-1");
+        feed(&[u8::from(cfg.cloud_steady_pace_enabled)]);
+        feed(&quantized_pace_target(cfg).to_bits().to_le_bytes());
+        if let Some(cap) = cfg.cloud_max_speed_scale {
+            feed(&cap.to_bits().to_le_bytes());
+        } else {
+            feed(&[]);
+        }
+        if cfg.cloud_steady_pace_enabled {
+            feed(&serde_json::to_vec(&req.expected_ruby).expect("serializable ruby identity"));
+        }
         feed(
             &req.cloud_pitch_scale
                 .unwrap_or(cfg.cloud_pitch_scale)

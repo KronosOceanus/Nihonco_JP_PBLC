@@ -363,6 +363,11 @@ impl AppState {
                     current.tts.cloud_model = next.tts.cloud_model;
                     current.tts.cloud_voice = next.tts.cloud_voice;
                     current.tts.cloud_split_sentences = next.tts.cloud_split_sentences;
+                    current.tts.cloud_steady_pace_enabled = next.tts.cloud_steady_pace_enabled;
+                    current.tts.cloud_steady_pace_target_mora_per_sec =
+                        next.tts.cloud_steady_pace_target_mora_per_sec;
+                    current.tts.cloud_max_speed_scale = next.tts.cloud_max_speed_scale;
+                    current.tts.cloud_clone_reference_japanese = next.tts.cloud_clone_reference_japanese;
                     current.asr.provider_mode = next.asr.provider_mode;
                     current.asr.reazon_variant = next.asr.reazon_variant;
                     current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
@@ -810,6 +815,34 @@ mod external_probe_revision_tests {
         assert_eq!(saved.auto_extract_memory, memory_setting);
         assert_eq!(saved.tts.mode, TtsProviderMode::VoicevoxBuiltin);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cloud_cache_isolates_pace_and_uses_quantized_target() {
+    let mut cfg = TtsConfig::default();
+    let mut req: TtsRequest = serde_json::from_value(serde_json::json!({"text":"日本語", "speakerId":0})).unwrap();
+    let key = |cfg: &TtsConfig, req: &TtsRequest| tts_cache_key(cfg, "http://127.0.0.1/v1", "fixture", req);
+    let local = key(&cfg, &req);
+    cfg.cloud_steady_pace_enabled = true;
+    assert_eq!(key(&cfg, &req), local);
+    cfg.mode = TtsProviderMode::CloudAi;
+    let enabled = key(&cfg, &req);
+    cfg.cloud_steady_pace_enabled = false;
+    assert_ne!(key(&cfg, &req), enabled);
+    cfg.cloud_steady_pace_enabled = true;
+    cfg.cloud_steady_pace_target_mora_per_sec = 6.82;
+    assert_eq!(key(&cfg, &req), enabled);
+    cfg.cloud_steady_pace_target_mora_per_sec = 7.0;
+    assert_ne!(key(&cfg, &req), enabled);
+    cfg.cloud_steady_pace_target_mora_per_sec = 6.8;
+    cfg.cloud_max_speed_scale = Some(0.9);
+    assert_ne!(key(&cfg, &req), enabled);
+    cfg.cloud_max_speed_scale = None;
+    req.expected_ruby = Some(vec![nihonco_core::dto::RubySpan {
+        text: "日本語".into(), reading: Some("にほんご".into()),
+    }]);
+    assert_ne!(key(&cfg, &req), enabled);
 }
 
 #[cfg(test)]

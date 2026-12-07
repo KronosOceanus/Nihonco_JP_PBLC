@@ -41,6 +41,7 @@ type VoiceClonePanelProps = {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   onChange: (patch: Partial<Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice" | "cloudVoiceLabels">>) => void;
+  onReferenceLanguageChange: (japanese: boolean) => void;
 };
 
 function formatPlaybackTime(seconds: number) {
@@ -48,7 +49,7 @@ function formatPlaybackTime(seconds: number) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
+export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange }: VoiceClonePanelProps) {
   const idPrefix = useId();
   const [sample, setSample] = useState<VoiceCloneSampleDto>();
   const [displayNameInput, setDisplayNameInput] = useState("");
@@ -291,7 +292,10 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     const label = displayNameInput.trim();
     if (connectionError || !sample || !validDisplayName || !targetModel) return;
     return run("正在上传录音并复刻音色…", async (isCurrent) => {
-      const voice = await commands.createClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, sample.path, label, targetModel);
+      const voice = await commands.createClonedVoice(
+        effectiveUrl, tts.cloudApiKey ?? null, sample.path, label, targetModel,
+        qwenAudioEnrollment && tts.cloudCloneReferenceJapanese,
+      );
       if (isCurrent()) {
         const nextLabels = { ...labels, [voice.voiceId]: label };
         await persistLabels(nextLabels);
@@ -468,6 +472,12 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
             sample.durationSecs == null ? null : `${sample.durationSecs.toFixed(1)} 秒`].filter(Boolean).join(" · ") : "WAV / MP3 / M4A，最大 7 MiB"}
         </span>
       </div>
+      <p className="text-xs text-slate-600">推荐录制 10–20 秒同一人的日语完整句。全程语速平稳，尾句从容，避免过长空白与削波。百炼默认重点取前 10 秒。</p>
+      {qwenAudioEnrollment && <label className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2">
+        <input type="checkbox" checked={tts.cloudCloneReferenceJapanese} disabled={localDisabled}
+          onChange={(event) => onReferenceLanguageChange(event.target.checked)} />
+        参考音频为日语（附带 ja 语言提示）
+      </label>}
 
       {sample && !capturePhase && <div className="grid gap-2 rounded-lg border border-slate-200 px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">

@@ -90,6 +90,16 @@ impl VoiceCloneClient {
         preferred_name: &str,
         target_model: Option<&str>,
     ) -> CoreResult<ClonedVoiceDto> {
+        self.create_with_reference_language(path, preferred_name, target_model, false)
+    }
+
+    pub fn create_with_reference_language(
+        &self,
+        path: &Path,
+        preferred_name: &str,
+        target_model: Option<&str>,
+        reference_japanese: bool,
+    ) -> CoreResult<ClonedVoiceDto> {
         let target_model = Enrollment::resolve_target(target_model);
         let enrollment = Enrollment::for_target(target_model);
         let (max_len, allow_underscore, name_error) = match enrollment {
@@ -113,7 +123,7 @@ impl VoiceCloneClient {
         validate_sample_magic(mime, &bytes)?;
 
         let audio = audio_data_uri(mime, &bytes);
-        let input = match enrollment {
+        let mut input = match enrollment {
             Enrollment::QwenAudio => json!({
                 "action": "create_voice", "target_model": target_model,
                 "prefix": preferred_name, "audio": audio,
@@ -123,6 +133,9 @@ impl VoiceCloneClient {
                 "preferred_name": preferred_name, "audio": { "data": audio },
             }),
         };
+        if reference_japanese && matches!(enrollment, Enrollment::QwenAudio) {
+            input["language_hints"] = json!(["ja"]);
+        }
         let response = self.request(enrollment, input)?;
         let mut voice = parse_voice(&response["output"])
             .ok_or_else(|| CoreError::Tts("百炼未返回复刻音色 ID".into()))?;
@@ -745,6 +758,20 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn japanese_reference_hint_is_sent_only_for_supported_enrollment() {
+        let sample = Sample::new("wav", WAV_HEADER);
+        for (model, expected) in [
+            (DEFAULT_TARGET_MODEL, Some(json!(["ja"]))),
+            ("cosyvoice-v3-flash", Some(json!(["ja"]))),
+            ("qwen3-tts-vc-other", None),
+        ] {
+            let (client, request) = mock_server("200 OK", json!({"output":{"voice":"voice-a"}}));
+            client.create_with_reference_language(&sample.0, "fixture", Some(model), true).unwrap();
+            assert_eq!(request.join().unwrap()["input"].get("language_hints"), expected.as_ref());
+        }
     }
 
     #[test]

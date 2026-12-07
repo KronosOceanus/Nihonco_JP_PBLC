@@ -79,7 +79,7 @@ pub async fn preview_tts(
             .to_string();
         match tts.mode {
             TtsProviderMode::CloudAi => {
-                preview_cloud_tts(&tts, &state.core.get_config()?.llm, text)
+                preview_cloud_tts(&state.core, &tts, &state.core.get_config()?.llm, text)
             }
             TtsProviderMode::ExternalHttp => {
                 let url = tts.external_url.as_deref().unwrap_or_default();
@@ -128,12 +128,13 @@ pub async fn preview_tts(
 }
 
 pub(crate) fn preview_cloud_tts(
+    core: &nihonco_core::CoreService,
     tts: &TtsConfig,
     llm: &nihonco_core::dto::LlmConfig,
     text: String,
 ) -> CoreResult<String> {
     let engine = crate::runtime::open_cloud_tts(tts, llm)?;
-    let wav = engine.synthesize(&TtsRequest {
+    let synthesis = core.synthesize_on(&engine, &TtsRequest {
         text,
         speaker_id: 0,
         speed_scale: Some(tts.speed_scale),
@@ -141,12 +142,16 @@ pub(crate) fn preview_cloud_tts(
         pitch_scale: None,
         intonation_scale: None,
         volume_scale: None,
-        emotion_hint: Some("Speak Japanese in a warm, cheerful, conversational tone.".into()),
+        emotion_hint: Some(if tts.cloud_steady_pace_enabled {
+            nihonco_core::voice_director::STEADY_CHAT_INSTRUCTION
+        } else {
+            "Speak Japanese in a warm, cheerful, conversational tone."
+        }.into()),
         voice_override: tts.cloud_voice.clone(),
         expected_ruby: None,
         use_cache: false,
     })?;
-    Ok(encode_base64(&wav))
+    Ok(synthesis.wav_base64)
 }
 
 #[tauri::command]
