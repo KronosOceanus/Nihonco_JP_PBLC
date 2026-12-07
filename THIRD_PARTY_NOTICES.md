@@ -27,6 +27,7 @@ Nihonco V2 源代码适用 [PolyForm Noncommercial License 1.0.0](LICENSE)。项
 | [Silero VAD](https://github.com/snakers4/silero-vad/blob/master/LICENSE) | MIT。 |
 | [icefall-ja-phoneme-kws-cv25](https://huggingface.co/mitsu-h/icefall-ja-phoneme-kws-cv25/blob/main/THIRD_PARTY_NOTICES.md) | 日语 KWS 权重及运行配置为 Apache-2.0。Common Voice 训练语料有独立条款。 |
 | [WenetSpeech KWS 3.3M](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/) | 中文 KWS。发布者的 [ModelScope 模型卡](https://www.modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01) 标注 Apache-2.0。[WenetSpeech 训练语料](https://wenet-e2e.github.io/WenetSpeech/#license)有独立条款与原始音频版权。 |
+| [hayamimi-punct-ja-4class](https://huggingface.co/oboroge0/hayamimi-punct-ja-4class) | ReazonSpeech 的可选日语标点模型。权重为 MIT，底座 [ModernBERT-ja-30m](https://huggingface.co/sbintuitions/modernbert-ja-30m) 为 MIT。模型训练使用 [FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) 的日语子集 jpn_Jpan，数据许可为 ODC-By 1.0。 |
 | [AivisSpeech Engine](https://github.com/Aivis-Project/AivisSpeech-Engine) | LGPL-3.0。AIVMX 声线、引擎用到的 BERT 模型及其他依赖适用各自条款。 |
 | [NVIDIA CUDA 12.8](https://docs.nvidia.com/cuda/archive/12.8.0/eula/index.html) 与 [NVIDIA cuDNN 9](https://docs.nvidia.com/cudnn/latest/reference/eula/) | NVIDIA 专有 EULA/SLA。可选 CUDA 加速组件通过资源中心另行获取。 |
 | [Live2D Cubism Core](https://www.live2d.com/sdk/) | Cubism SDK Proprietary Software License。由用户从官方 SDK 获取并导入。 |

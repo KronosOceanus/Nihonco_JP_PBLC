@@ -9,7 +9,7 @@ mod manifest;
 pub use cuda::*;
 pub use manifest::{
     asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
-    KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
+    KWS_ZH_DIR, REAZON_MODEL_DIR, REAZON_PUNCT_ID, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
 };
 
 use crate::dto::{
@@ -165,6 +165,10 @@ fn regular_nonempty_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
 }
 
+pub fn reazon_punct_filenames() -> [&'static str; 6] {
+    manifest::PUNCT_FILES.map(|(name, _, _)| name)
+}
+
 pub fn reazon_model_filenames(variant: ReazonModelVariant) -> [&'static str; 4] {
     manifest::reazon_files(variant).map(|(name, _, _)| name)
 }
@@ -246,6 +250,10 @@ pub fn scan_definitions(
             } else if item.id == KWS_JA {
                 let path = root.join(KWS_JA);
                 let installed = kws_ja_installed(&path);
+                Some((path, installed))
+            } else if item.kind == AssetKind::ReazonPunctModel {
+                let path = root.join(REAZON_PUNCT_ID);
+                let installed = validate_reazon_punct(&path, &AtomicBool::new(false)).is_ok();
                 Some((path, installed))
             } else if item.kind == AssetKind::ReazonSpeechModel {
                 reazon_variant(&item.id).map(|variant| {
@@ -333,6 +341,60 @@ where
 
 pub use download_multifile_model as download_reazon_model;
 
+fn bundle_member(
+    definition: &AssetDefinition,
+    (name, bytes, digest): (&str, u64, &str),
+    prefer_hf_mirror: bool,
+) -> AssetDefinition {
+    let mut member = definition.clone();
+    member.manifest.local_path = Some(name.into());
+    member.manifest.size_bytes = bytes;
+    member.manifest.sha256 = digest.into();
+    let path = match definition.manifest.id.as_str() {
+        KWS_JA => {
+            let prefix = if matches!(name, "LICENSE" | "THIRD_PARTY_NOTICES.md") {
+                ""
+            } else {
+                "sherpa-onnx/"
+            };
+            format!("mitsu-h/icefall-ja-phoneme-kws-cv25/resolve/{}/{prefix}{name}", manifest::KWS_JA_REV)
+        }
+        REAZON_PUNCT_ID if name == "LICENSE" => {
+            format!("sbintuitions/modernbert-ja-30m/resolve/{}/LICENSE", manifest::PUNCT_BASE_REV)
+        }
+        REAZON_PUNCT_ID => {
+            let prefix = match name {
+                "punct_4class.int8.onnx" => "quantized_ort/",
+                "README.md" => "",
+                _ => "hf/",
+            };
+            format!("oboroge0/hayamimi-punct-ja-4class/resolve/{}/{prefix}{name}", manifest::PUNCT_REV)
+        }
+        _ => format!("{}/resolve/main/{name}", manifest::REAZON_HF_REPO),
+    };
+    member.sources = ["https://hf-mirror.com", "https://huggingface.co"]
+        .map(|host| format!("{host}/{path}"))
+        .to_vec();
+    if !prefer_hf_mirror {
+        member.sources.reverse();
+    }
+    member
+}
+
+pub fn validate_reazon_punct(dir: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err(asset_error("标点增强模型未安装"));
+    }
+    let definition = manifest::reazon_punct_definition();
+    for file in manifest::PUNCT_FILES {
+        let member = bundle_member(&definition, file, true);
+        let path = dir.join(file.0);
+        reject_symlink(&path)?;
+        validate_file(&path, &member, true, cancelled)?;
+    }
+    Ok(())
+}
+
 pub fn download_multifile_model(
     definition: &AssetDefinition,
     options: &DownloadOptions,
@@ -345,6 +407,7 @@ pub fn download_multifile_model(
     let members = match variant {
         Some(v) => manifest::reazon_files(v).to_vec(),
         None if id == KWS_JA => manifest::JA_FILES.to_vec(),
+        None if id == REAZON_PUNCT_ID => manifest::PUNCT_FILES.to_vec(),
         None => return Err(asset_error("未知多文件模型")),
     };
     let root = &options.destination_dir;
@@ -354,7 +417,11 @@ pub fn download_multifile_model(
         check_cancelled(cancelled)?;
         let installed = variant.map_or_else(|| root.join(id), |v| reazon_model_dir(root, v));
         if variant.map_or_else(
-            || kws_ja_installed(&installed),
+            || if id == REAZON_PUNCT_ID {
+                validate_reazon_punct(&installed, cancelled).is_ok()
+            } else {
+                kws_ja_installed(&installed)
+            },
             |v| reazon_model_files(&installed, v).is_ok(),
         ) {
             return Ok(installed);
@@ -377,26 +444,10 @@ pub fn download_multifile_model(
             destination_dir: files.clone(),
             ..options.clone()
         };
-        let definitions = members.into_iter().map(|(name, bytes, digest)| {
-            let mut member = definition.clone();
-            member.manifest.local_path = Some(name.into());
-            member.manifest.size_bytes = bytes;
-            member.manifest.sha256 = digest.into();
-            member.sources = ["https://hf-mirror.com", "https://huggingface.co"]
-                .map(|host| {
-                    if id == KWS_JA {
-                        let prefix = if matches!(name, "LICENSE" | "THIRD_PARTY_NOTICES.md") { "" } else { "sherpa-onnx/" };
-                        format!("{host}/mitsu-h/icefall-ja-phoneme-kws-cv25/resolve/{}/{prefix}{name}", manifest::KWS_JA_REV)
-                    } else {
-                        format!("{host}/{}/resolve/main/{name}", manifest::REAZON_HF_REPO)
-                    }
-                })
-                .to_vec();
-            if !prefer_hf_mirror {
-                member.sources.reverse();
-            }
-            member
-        }).collect::<Vec<_>>();
+        let definitions: Vec<_> = members
+            .into_iter()
+            .map(|file| bundle_member(definition, file, prefer_hf_mirror))
+            .collect();
         for (index, member) in definitions.iter().enumerate() {
             let path = target_path(&files, member)?;
             downloaded[index] = [&path, &suffixed(&path, ".part")]

@@ -13,6 +13,7 @@ pub mod asr_cloud;
 pub mod asr_reazon;
 pub mod asr_whisper;
 mod pause_syntax;
+mod reazon_punct;
 pub mod barge_in;
 mod dashscope_sse;
 pub mod endpoint;

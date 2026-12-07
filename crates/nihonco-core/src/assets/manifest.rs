@@ -103,6 +103,37 @@ pub(super) fn reazon_definition(variant: ReazonModelVariant) -> AssetDefinition 
     }
 }
 
+pub const REAZON_PUNCT_ID: &str = "reazon-punct-ja";
+pub(super) const PUNCT_BASE_REV: &str = "8cb03f54cb9e30e72459e5f1cedc6d89c7d8dcb5";
+pub(super) const PUNCT_REV: &str = "226c5d4a461ed368264881fc3e6637cbeb68055e";
+// The model card declares the fine-tuned weights' MIT license and credits FineWeb-2.
+// LICENSE comes from the pinned ModernBERT base model and covers its inherited assets.
+pub(super) const PUNCT_FILES: [ModelFile; 6] = [
+    ("punct_4class.int8.onnx", 37_174_608, "8295f79d0e6c9b2ea8dd2276813a6e5fe121799aaf9a80def45456f28be41461"),
+    ("tokenizer.json", 6_718_593, "368d21a3ac020cf7795d4ebe1c7b66ab661fbded97c007250a828253905a803c"),
+    ("tokenizer_config.json", 693, "5eece038f6d7730b1ed9e7ede7cf69ef162d26234aaed247ec9553881814704d"),
+    ("config.json", 1_927, "3d1e627d05af93b1917c70a394cea39fa7f36be701d5ec3e43771f58af0eec86"),
+    ("README.md", 3_125, "1f5a8c8a0afb34da33c06963d6bba1bd7b398870092732055005446558fa13f1"),
+    ("LICENSE", 1_070, "284353c80e0d52c06e97af62fd40e4dd1d253fa28f5d1e756121ea1d5d441509"),
+];
+pub(super) fn reazon_punct_definition() -> AssetDefinition {
+    AssetDefinition {
+        manifest: AssetManifestItem {
+            id: REAZON_PUNCT_ID.into(),
+            kind: AssetKind::ReazonPunctModel,
+            name: "日语标点增强模型（INT8）".into(),
+            version: PUNCT_REV.into(),
+            size_bytes: PUNCT_FILES.iter().map(|file| file.1).sum(),
+            sha256: "8e1d98532b4b490c7377d70c6a2f1c05678588433fe15f487b079143c54ff408".into(),
+            terms_url: Some("https://huggingface.co/oboroge0/hayamimi-punct-ja-4class".into()),
+            requires_terms_accept: false,
+            status: AssetStatus::NotInstalled,
+            local_path: Some(REAZON_PUNCT_ID.into()),
+        },
+        sources: Vec::new(),
+    }
+}
+
 pub const KWS_JA: &str = "kws-ja-phoneme";
 pub const KWS_ZH: &str = "kws-zh-wenetspeech";
 pub const KWS_ZH_DIR: &str = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01";
@@ -234,6 +265,9 @@ pub fn asr_asset_definitions() -> Vec<AssetDefinition> {
         ],
     });
     definitions.extend(kws_definitions());
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        definitions.push(reazon_punct_definition());
+    }
     definitions
 }
 

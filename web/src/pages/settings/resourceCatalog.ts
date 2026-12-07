@@ -56,6 +56,13 @@ export const ASSET_META: Record<string, AssetUiMeta> = {
     supportsLocalImport: true,
     openDirSubdir: null,
   },
+  "reazon-punct-ja": {
+    shortName: "日语标点增强模型",
+    badge: { label: "可选", tone: "neutral" },
+    summary: "增强句中停顿自动补读点（约 44 MB），不装也能正常识别",
+    supportsLocalImport: false,
+    openDirSubdir: null,
+  },
   "reazonspeech-ja-fp32": {
     shortName: "ReazonSpeech 全量 FP32",
     badge: { label: "进阶", tone: "neutral" },
@@ -159,6 +166,7 @@ export const ANCHOR_ANCESTORS: Record<string, readonly ResourceRouteKey[]> = {
   "sherpa-onnx-win-x64": ["asr-reazon"],
   "reazonspeech-ja-int8": ["asr-reazon"],
   "silero-vad": ["asr-reazon"],
+  "reazon-punct-ja": ["asr-reazon"],
   "reazonspeech-ja-fp32": ["asr-reazon", "asr-reazon-fp32"],
   "whisper-ggml-small-q5_1": ["asr-whisper"],
   "whisper-ggml-large-v3-turbo-q5_0": ["asr-whisper"],

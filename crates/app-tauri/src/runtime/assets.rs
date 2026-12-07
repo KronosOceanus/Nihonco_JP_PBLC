@@ -166,7 +166,7 @@ impl AppState {
                 for wheel in assets::CUDA_WHEELS {
                     remove(staging.join(format!("{}.part", wheel.filename)))?;
                 }
-            } else if asset.id == assets::KWS_JA {
+            } else if asset.id == assets::KWS_JA || asset.kind == AssetKind::ReazonPunctModel {
                 let files = dir.join(format!("{}.download", asset.id)).join("files");
                 if checked_managed_removal(&self.user_data, &files)? {
                     for entry in fs::read_dir(files)? {
@@ -227,6 +227,7 @@ impl AppState {
             AssetKind::KwsModel
             | AssetKind::WhisperModel
             | AssetKind::ReazonSpeechModel
+            | AssetKind::ReazonPunctModel
             | AssetKind::SherpaOnnxRuntime
             | AssetKind::SileroVadModel => self.user_data.join("models"),
             AssetKind::VoicevoxVvm => user_vvm_dir(&self.user_data),
@@ -485,6 +486,13 @@ impl AppState {
                 self.aivis.release_cuda_pack(&cfg.tts, || {
                     super::cuda_pack::remove(&self.user_data, &root)
                 })?;
+            }
+            AssetKind::ReazonPunctModel => {
+                for path in [root.join(name), root.join(format!("{name}.download"))] {
+                    if managed_file(&path)? {
+                        remove_resource_path(&path)?;
+                    }
+                }
             }
             AssetKind::KwsModel => {
                 let path = root.join(if asset.id == assets::KWS_JA {
