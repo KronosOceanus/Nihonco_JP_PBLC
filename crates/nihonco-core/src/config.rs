@@ -1688,7 +1688,7 @@ mod tests {
             vec!["Password", "Nihonco", "NIHONCO", "微信"]
         );
         assert_eq!(v1.pet_ui.bubble.auto_hide_secs, 30);
-        assert_eq!(v1.pet_ui.bubble.touch_auto_hide_secs, 10);
+        assert_eq!(v1.pet_ui.bubble.touch_auto_hide_secs, 2);
         assert_eq!(v1.pet_ui.touch_cooldown_secs, 2);
         assert_eq!(
             v1.pet_ui.jp_reading_assist_mode,

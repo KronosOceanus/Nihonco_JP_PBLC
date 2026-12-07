@@ -294,20 +294,20 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
             允许左键选中文字，按 Ctrl+C 复制
           </label>
         </div>
-        <label className="grid content-start gap-1">
-          普通对话 / 看屏气泡自动消失时间（秒）
-          <input className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
+        <div className="grid content-start gap-1">
+          <label htmlFor="bubble-auto-hide" className="w-fit justify-self-start">普通对话 / 看屏气泡自动消失时间（秒）</label>
+          <input id="bubble-auto-hide" className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
             value={timingEdits.autoHideSecs ?? bubble.autoHideSecs}
             onChange={(event) => changeTiming("autoHideSecs", event.target.value)} />
           <span className="text-slate-600">默认 30 秒。0 = 永不自动消失；鼠标悬停、选字、查词或朗读时自动暂停，结束后重新倒计时。</span>
-        </label>
-        <label className="grid content-start gap-1">
-          摸头 / 轻点气泡自动消失时间（秒）
-          <input className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
+        </div>
+        <div className="grid content-start gap-1">
+          <label htmlFor="bubble-touch-auto-hide" className="w-fit justify-self-start">摸头 / 轻点气泡自动消失时间（秒）</label>
+          <input id="bubble-touch-auto-hide" className={`${fieldStyle} w-24`} type="number" min={0} max={600} step={1} required
             value={timingEdits.touchAutoHideSecs ?? bubble.touchAutoHideSecs}
             onChange={(event) => changeTiming("touchAutoHideSecs", event.target.value)} />
-          <span className="text-slate-600">默认 10 秒。0 = 永不自动消失。</span>
-        </label>
+          <span className="text-slate-600">默认 2 秒（说完话后开始倒计时）。0 = 永不自动消失。</span>
+        </div>
       </fieldset>
       <div className="space-y-2">
         <label className="grid max-w-xs gap-1">

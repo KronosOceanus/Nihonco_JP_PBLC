@@ -294,6 +294,8 @@ impl CoreService {
             response.echo_ruby = reading_assist::sanitize_laugh_ruby(ruby);
         }
         let baseline_ruby = tokenizer.furigana(&response.reply_jp)?;
+        let mut raw_full_ruby: Option<Vec<crate::dto::RubySpan>> = None;
+        let mut light_cloud_hints: Vec<reading_assist::ReadingHint> = Vec::new();
         match reading_assist_mode {
             JpReadingAssistMode::Off => {
                 response.ruby = baseline_ruby;
@@ -309,6 +311,7 @@ impl CoreService {
                     assist.speech_ja.as_deref(),
                     &cfg.persona,
                 );
+                light_cloud_hints = assist.reading_hints;
             }
             JpReadingAssistMode::Full => {
                 if let Some(parsed_ruby) = assist
@@ -316,13 +319,15 @@ impl CoreService {
                     .as_deref()
                     .and_then(|ann| reading_assist::parse_inline_ruby(ann, &response.reply_jp))
                 {
-                    let full_ruby =
-                        reading_assist::backfill_missing_kanji_ruby(parsed_ruby, &baseline_ruby);
+                    let full_ruby = reading_assist::backfill_missing_kanji_ruby(
+                        parsed_ruby.clone(),
+                        &baseline_ruby,
+                    );
                     let mut diff_hints =
                         reading_assist::diff_ruby_hints(&baseline_ruby, &full_ruby);
-                    for hint in assist.reading_hints {
+                    for hint in &assist.reading_hints {
                         if !diff_hints.iter().any(|h| h.surface == hint.surface) {
-                            diff_hints.push(hint);
+                            diff_hints.push(hint.clone());
                         }
                     }
                     response.ruby = full_ruby;
@@ -330,8 +335,10 @@ impl CoreService {
                         &response.reply_jp,
                         &diff_hints,
                         assist.speech_ja.as_deref(),
-                    &cfg.persona,
+                        &cfg.persona,
                     );
+                    raw_full_ruby = Some(parsed_ruby);
+                    light_cloud_hints = assist.reading_hints;
                 } else {
                     response.ruby = reading_assist::apply_reading_hints_to_ruby(
                         baseline_ruby,
@@ -341,18 +348,23 @@ impl CoreService {
                         &response.reply_jp,
                         &assist.reading_hints,
                         assist.speech_ja.as_deref(),
-                    &cfg.persona,
+                        &cfg.persona,
                     );
+                    light_cloud_hints = assist.reading_hints;
                 }
             }
         }
         response.ruby = reading_assist::sanitize_laugh_ruby(response.ruby);
         if cfg.tts.mode == TtsProviderMode::CloudAi {
-            response.speech_text = reading_assist::build_cloud_speech_text_for_persona(
+            response.speech_text = reading_assist::build_cloud_speech_text_with_evidence(
                 &response.reply_jp,
                 &response.ruby,
                 tokenizer.as_ref(),
                 &cfg.persona,
+                reading_assist::CloudReadingEvidence {
+                    light_hints: &light_cloud_hints,
+                    explicit_full_ruby: raw_full_ruby.as_deref(),
+                },
             );
         }
         if let Some(card) = &mut response.correction {

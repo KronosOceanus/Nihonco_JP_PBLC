@@ -315,7 +315,13 @@ export function AivisSpeechPanel({ config, externalUrl, speakerId, cudaPackStatu
         <span className="text-slate-600">开启后打开桌宠会自动启动引擎，关闭桌宠或切回其他配音时自动停止。</span>
       </label>
     </div>
-    <p className="break-all text-slate-600">{config.engineDir || "请在资源中心下载便携版或选择已解压的引擎目录。"}</p>
+    <div className="flex flex-wrap items-center gap-2 text-slate-600">
+      <span className="break-all">{config.engineDir || "请在资源中心下载便携版或选择已解压的引擎目录。"}</span>
+      {!config.engineDir && (
+        <button type="button" className="w-fit font-medium text-teal-800 underline"
+          onClick={() => navigate("aivis-resources")}>前往资源中心</button>
+      )}
+    </div>
     <CudaSettings config={config} status={status} packStatus={cudaPackStatus} disabled={!!operation} onChange={onChange} />
     <div id={aivisModelDropId}
       className={`grid justify-items-start gap-2 rounded-lg border-2 border-dashed p-4 ${dragging

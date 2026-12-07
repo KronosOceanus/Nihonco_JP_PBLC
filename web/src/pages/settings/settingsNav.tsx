@@ -49,6 +49,19 @@ export function useSettingsNav() {
   return useContext(SettingsNavContext);
 }
 
+/** Maps a missing-resource error/notice to the most specific Resource Center anchor ID. */
+export function resourceTargetForMessage(message: string, fallback = "resources"): string {
+  const lower = message.toLowerCase();
+  if (lower.includes("open jtalk") || lower.includes("openjtalk")) return "open-jtalk-dict";
+  if (lower.includes("sherpa")) return "sherpa-onnx-win-x64";
+  if (lower.includes("silero")) return "silero-vad";
+  if (lower.includes("aivis")) return "aivis-resources";
+  if (lower.includes("whisper") || lower.includes("reazon") || lower.includes("唤醒")) return "resources-asr";
+  if (lower.includes("voicevox") || lower.includes("语音包") || lower.includes("vvm")) return "resources-tts";
+  if (lower.includes("lindera") || lower.includes("词典")) return "resources-dictionary";
+  return fallback;
+}
+
 const focusableSelector = "[tabindex], a[href], button, input, select, textarea, summary";
 
 export function revealTarget(element: HTMLElement, focus?: HTMLElement | null) {

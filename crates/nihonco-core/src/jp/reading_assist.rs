@@ -210,43 +210,69 @@ pub fn build_full_speech_text_for_persona(
     build_speech_text(reply_jp, hints, speech_ja, false, persona)
 }
 
+/// Explicit per-turn reading evidence passed to Cloud AI TTS speech planning.
+///
+/// Everyday Japanese stays in original kanji so black-box cloud TTS preserves word boundaries,
+/// pitch accent, and particle (`は`/`へ`) parsing. Only configured persona names and verified
+/// per-position reading evidence trigger selective kana rewrites.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CloudReadingEvidence<'a> {
+    /// Explicit Light-mode `{surface, reading}` hints emitted by the LLM for this turn.
+    pub light_hints: &'a [ReadingHint],
+    /// Raw model-authored ruby spans in Full mode BEFORE Lindera backfill, if present.
+    pub explicit_full_ruby: Option<&'a [RubySpan]>,
+}
+
+/// Curated polyphonic / person-name surfaces where an explicit same-reading annotation from the
+/// LLM still warrants spelling in kana for black-box Cloud AI TTS.
+fn is_high_risk_cloud_surface(surface: &str) -> bool {
+    matches!(
+        surface,
+        "日和" | "人気" | "辛い" | "開く" | "生物" | "日本" | "行く" | "栞" | "葵" | "湊"
+    )
+}
+
 /// Build position-aligned Japanese speech text tailored for black-box Cloud AI TTS.
 ///
-/// Unlike local VOICEVOX / AivisSpeech (which expose `/audio_query` mora inspection),
-/// cloud engines receive text directly. Rather than converting every kanji to pure kana
-/// (which strips word boundaries) or relying on a static rare-word list, this planner
-/// queries the already-loaded morphological dictionary (`Tokenizer::reading_risk`) per
-/// full token and rewrites ONLY positions where:
-/// 1. the dictionary flags ambiguity (polyphonic `>= 2` readings, out-of-vocabulary unknown
-///    kanji, or single-kanji person-name surfaces such as `栞`), OR
-/// 2. the verified context-disambiguated `ruby` for that exact position differs from the
-///    tokenizer's baseline reading.
+/// Ordinary sentences keep original kanji (`ようには見えない`, `箱の中に入ってるよ`,
+/// `今日の天気の話？`, `花はどこに飾ろうか`). Rewrites occur ONLY for:
+/// 1. Configured persona names (`normalize_speech_text_for_persona`), OR
+/// 2. Verified per-position reading overrides (`ruby` differs from tokenizer baseline and is not
+///    an ambiguous multi-occurrence Light hint), OR
+/// 3. Explicitly annotated high-risk polyphonic/name surfaces from the same LLM turn.
 ///
-/// Everyday single-reading words (`今度`, `名前`, `可愛い`, `駅`, `学校`) remain kanji to
-/// preserve natural word boundaries and pitch accent. When no dictionary is loaded
-/// (`dictionary_available == false`), only explicit context overrides are applied, never
-/// mass-converting the sentence to kana.
+/// Whenever a kanji token is rewritten and its reading begins with `は`/`へ`, its kanji span is
+/// rendered in katakana (`ハナシ`) to avoid particle misparsing while preserving okurigana.
 pub fn build_cloud_speech_text_for_persona(
     reply_jp: &str,
     ruby: &[RubySpan],
     tokenizer: &dyn Tokenizer,
     persona: &PersonaConfig,
 ) -> String {
-    let rewritten = plan_cloud_speech_text(reply_jp, ruby, tokenizer, persona);
-    normalize_speech_text_for_persona(rewritten.as_deref().unwrap_or(reply_jp), persona)
+    build_cloud_speech_text_with_evidence(
+        reply_jp,
+        ruby,
+        tokenizer,
+        persona,
+        CloudReadingEvidence::default(),
+    )
 }
 
-fn plan_cloud_speech_text(
+pub fn build_cloud_speech_text_with_evidence(
     reply_jp: &str,
     ruby: &[RubySpan],
     tokenizer: &dyn Tokenizer,
     persona: &PersonaConfig,
-) -> Option<String> {
-    if reply_jp.is_empty() || ruby.is_empty() {
-        return None;
-    }
-    // Align ruby spans onto `reply_jp`, tolerating whitespace omitted by morphological tokenizers
-    // (e.g. Lindera IPADIC skips ASCII spaces such as the space between sentences or follow-ups).
+    evidence: CloudReadingEvidence<'_>,
+) -> String {
+    let rewritten = plan_cloud_speech_text(reply_jp, ruby, tokenizer, persona, evidence);
+    normalize_speech_text_for_persona(rewritten.as_deref().unwrap_or(reply_jp), persona)
+}
+
+fn align_ruby_bounds<'a>(
+    reply_jp: &str,
+    ruby: &'a [RubySpan],
+) -> Option<Vec<(usize, usize, &'a RubySpan)>> {
     let mut span_bounds = Vec::with_capacity(ruby.len());
     let mut offset = 0usize;
     for span in ruby {
@@ -269,6 +295,23 @@ fn plan_cloud_speech_text(
     if !reply_jp[offset..].trim().is_empty() {
         return None;
     }
+    Some(span_bounds)
+}
+
+fn plan_cloud_speech_text(
+    reply_jp: &str,
+    ruby: &[RubySpan],
+    tokenizer: &dyn Tokenizer,
+    persona: &PersonaConfig,
+    evidence: CloudReadingEvidence<'_>,
+) -> Option<String> {
+    if reply_jp.is_empty() || ruby.is_empty() {
+        return None;
+    }
+    let span_bounds = align_ruby_bounds(reply_jp, ruby)?;
+    let raw_full_bounds = evidence
+        .explicit_full_ruby
+        .and_then(|spans| align_ruby_bounds(reply_jp, spans));
 
     let tokens = tokenizer.tokenize(reply_jp).ok()?;
     let mut token_bounds = Vec::with_capacity(tokens.len());
@@ -364,13 +407,33 @@ fn plan_cloud_speech_text(
             continue;
         }
 
-        let risk = tokenizer.reading_risk(&tok.surface);
         let baseline_hira = katakana_to_hiragana(&tok.reading_kana);
         let context_override = !baseline_hira.is_empty()
             && !baseline_hira.chars().any(is_kanji)
             && katakana_to_hiragana(&token_kana) != baseline_hira;
 
-        if risk.should_spell_in_kana(&tok.surface) || context_override {
+        let light_hint_matches = evidence
+            .light_hints
+            .iter()
+            .any(|h| h.surface == tok.surface);
+        let unique_in_reply =
+            light_hint_matches && reply_jp.matches(tok.surface.as_str()).count() == 1;
+        let ambiguous_light =
+            raw_full_bounds.is_none() && light_hint_matches && !unique_in_reply;
+        let explicit_full_annotated = raw_full_bounds.as_deref().is_some_and(|raw| {
+            raw.iter().any(|&(rs, re, rspan)| {
+                rs >= tok_start
+                    && re <= tok_end
+                    && rspan
+                        .reading
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+            })
+        });
+        let explicit_same_reading_high_risk = (unique_in_reply || explicit_full_annotated)
+            && is_high_risk_cloud_surface(&tok.surface);
+
+        if !ambiguous_light && (context_override || explicit_same_reading_high_risk) {
             // Rewriting a kanji whose reading begins with `は` or `へ` (e.g. `話 → はなし`,
             // `花 → はな`, `部屋 → へや`) into hiragana makes Japanese TTS parse `のはなし`
             // as particle `は(わ)` + `なし` (`わなし`). Render such kanji spans in katakana
@@ -1484,9 +1547,11 @@ mod cloud_speech_tests {
     }
 
     #[test]
-    fn rewrites_polyphonic_positions_independently_and_keeps_unambiguous_kanji() {
+    fn rewrites_only_explicit_positions_and_keeps_everyday_kanji_intact() {
         let reply = "人気の店も夜は人気がない。";
-        let ruby = parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", reply).unwrap();
+        let full_raw = parse_inline_ruby("人気[にんき]の店も夜は人気[ひとけ]がない。", reply).unwrap();
+        let display_ruby =
+            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", reply).unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("人気", "にんき"),
@@ -1509,15 +1574,48 @@ mod cloud_speech_tests {
                 },
             )],
         };
+        // Full mode explicit per-position annotations rewrite both targeted positions while
+        // keeping Lindera-backfilled `店` and `夜` in kanji.
         assert_eq!(
-            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &PersonaConfig::default()),
+            build_cloud_speech_text_with_evidence(
+                reply,
+                &display_ruby,
+                &tokenizer,
+                &PersonaConfig::default(),
+                CloudReadingEvidence {
+                    light_hints: &[],
+                    explicit_full_ruby: Some(&full_raw),
+                },
+            ),
             "にんきの店も夜はひとけがない。"
+        );
+
+        // Light mode with an unanchored hint on a surface that occurs twice must NOT rewrite
+        // either occurrence into the wrong reading.
+        let light_hints = vec![ReadingHint::new("人気", "ひとけ").unwrap()];
+        let light_ruby = apply_reading_hints_to_ruby(
+            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[にんき]がない。", reply).unwrap(),
+            &light_hints,
+        );
+        assert_eq!(
+            build_cloud_speech_text_with_evidence(
+                reply,
+                &light_ruby,
+                &tokenizer,
+                &PersonaConfig::default(),
+                CloudReadingEvidence {
+                    light_hints: &light_hints,
+                    explicit_full_ruby: None,
+                },
+            ),
+            reply
         );
     }
 
     #[test]
-    fn persona_replacement_preserves_neighboring_cloud_disambiguation_and_okurigana() {
+    fn persona_replacement_preserves_neighboring_explicit_disambiguation_and_okurigana() {
         let reply = "星、今日は日和が開くね。";
+        let full_raw = parse_inline_ruby("星[ほし]、今日は日和[ひより]が開[あ]くね。", reply).unwrap();
         let ruby = parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
@@ -1531,24 +1629,7 @@ mod cloud_speech_tests {
                 tok("ね", "ね"),
                 tok("。", "。"),
             ],
-            risks: vec![
-                (
-                    "日和",
-                    SurfaceReadingRisk {
-                        dictionary_available: true,
-                        distinct_readings: 2,
-                        has_person_name: false,
-                    },
-                ),
-                (
-                    "開く",
-                    SurfaceReadingRisk {
-                        dictionary_available: true,
-                        distinct_readings: 2,
-                        has_person_name: false,
-                    },
-                ),
-            ],
+            risks: vec![],
         };
         let persona = PersonaConfig {
             name: "星".into(),
@@ -1556,15 +1637,25 @@ mod cloud_speech_tests {
             ..PersonaConfig::default()
         };
         assert_eq!(
-            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &persona),
+            build_cloud_speech_text_with_evidence(
+                reply,
+                &ruby,
+                &tokenizer,
+                &persona,
+                CloudReadingEvidence {
+                    light_hints: &[],
+                    explicit_full_ruby: Some(&full_raw),
+                },
+            ),
             "せい、今日はひよりがあくね。"
         );
     }
 
     #[test]
-    fn ha_and_he_initial_cloud_rewrites_use_katakana_to_prevent_particle_misreads() {
+    fn ha_and_he_initial_cloud_rewrites_use_katakana_only_when_explicitly_overridden() {
         let reply = "それとも今日の天気の話？";
-        let ruby = parse_inline_ruby("それとも今日[きょう]の天気[てんき]の話[はなし]？", reply).unwrap();
+        let baseline_ruby =
+            parse_inline_ruby("それとも今日[きょう]の天気[てんき]の話[はなし]？", reply).unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("それとも", "それとも"),
@@ -1575,28 +1666,46 @@ mod cloud_speech_tests {
                 tok("話", "はなし"),
                 tok("？", "？"),
             ],
-            risks: vec![
-                (
-                    "今日",
-                    SurfaceReadingRisk {
-                        dictionary_available: true,
-                        distinct_readings: 2,
-                        has_person_name: false,
-                    },
-                ),
-                (
-                    "話",
-                    SurfaceReadingRisk {
-                        dictionary_available: true,
-                        distinct_readings: 2,
-                        has_person_name: false,
-                    },
-                ),
+            risks: vec![(
+                "話",
+                SurfaceReadingRisk {
+                    dictionary_available: true,
+                    distinct_readings: 3,
+                    has_person_name: false,
+                },
+            )],
+        };
+        // Without explicit context override, ordinary sentence keeps original kanji.
+        assert_eq!(
+            build_cloud_speech_text_for_persona(
+                reply,
+                &baseline_ruby,
+                &tokenizer,
+                &PersonaConfig::default()
+            ),
+            reply
+        );
+        // When a context override rewrites a ha/he-initial token, katakana still protects it.
+        let override_tok = ScriptedTokenizer {
+            tokens: vec![
+                tok("それとも", "それとも"),
+                tok("今日", "きょう"),
+                tok("の", "の"),
+                tok("天気", "てんき"),
+                tok("の", "の"),
+                tok("話", "わ"),
+                tok("？", "？"),
             ],
+            risks: vec![],
         };
         assert_eq!(
-            build_cloud_speech_text_for_persona(reply, &ruby, &tokenizer, &PersonaConfig::default()),
-            "それともきょうの天気のハナシ？"
+            build_cloud_speech_text_for_persona(
+                reply,
+                &baseline_ruby,
+                &override_tok,
+                &PersonaConfig::default()
+            ),
+            "それとも今日の天気のハナシ？"
         );
     }
 

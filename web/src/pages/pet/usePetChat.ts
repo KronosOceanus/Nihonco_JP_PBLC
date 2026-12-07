@@ -146,7 +146,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     if (kind !== "chat" && kind !== "screenPeek" && kind !== "touch") return;
     if (bubbleInteracting || audioPlaying || touchTtsBusy || stage !== "idle" || peeking) return;
     const secs = kind === "touch"
-      ? (config?.petUi.bubble.touchAutoHideSecs ?? 10)
+      ? (config?.petUi.bubble.touchAutoHideSecs ?? 2)
       : (config?.petUi.bubble.autoHideSecs ?? 30);
     if (secs <= 0) return;
     const timer = window.setTimeout(() => {

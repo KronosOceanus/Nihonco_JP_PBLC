@@ -7,6 +7,7 @@ import { errorMessage } from "../../errors";
 import { aivisDefaultUrl, AivisSpeechPanel } from "./AivisSpeechPanel";
 import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
+import { resourceTargetForMessage, useSettingsNav } from "./settingsNav";
 import { AssetDownloadControls, type useVoiceAssets } from "./VoiceAssets";
 import { cloneConnectionError, hasClonedVoice, VoiceClonePanel } from "./VoiceClonePanel";
 
@@ -17,37 +18,16 @@ const routingProsody = [
 ] as const;
 const prosody = [...routingProsody, { key: "volumeScale", label: "音量", min: 0, max: 2 }] as const;
 
-const cloudVoices = ["coral", "nova", "shimmer", "sage", "alloy", "ballad", "verse", "ash", "echo", "onyx", "fable"];
 type CloudVoiceMode = "preset" | "clone";
-type CloudVoiceDraft = Pick<TtsConfig_Serialize, "cloudBaseUrl" | "cloudApiKey" | "cloudModel" | "cloudVoice">;
+type CloudVoiceDraft = Pick<TtsConfig_Serialize, "cloudBaseUrl" | "cloudApiKey" | "cloudModel" | "cloudVoice" | "cloudVoiceLabels">;
 const cloudVoiceModes = [
-  { id: "preset", label: "预设音色（龙安灵心 / Qwen-TTS / OpenAI 兼容）" },
+  { id: "preset", label: "预设音色（自定义模型 / OpenAI 兼容）" },
   { id: "clone", label: "百炼声音复刻（克隆专属声线）" },
 ] as const;
 const cloudProsody = [
   routingProsody[0],
   { key: "cloudPitchScale", label: "音高", min: 0.5, max: 2 },
 ] as const;
-
-const qwenTtsVoices = [
-  { id: "Cherry", label: "芊悦 · 阳光亲切" },
-  { id: "Serena", label: "苏瑶 · 温柔女声" },
-  { id: "Chelsie", label: "千雪 · 二次元女友" },
-  { id: "Momo", label: "茉兔 · 活泼撒娇" },
-  { id: "Vivian", label: "十三 · 个性女声" },
-  { id: "Moon", label: "月白 · 率性男声" },
-  { id: "Ethan", label: "晨煦 · 阳光男声" },
-];
-
-const qwenAudioVoices = [
-  { id: "longanlingxin", label: "龙安灵心 · 温柔知心" },
-  { id: "longanlufeng", label: "龙安鲁风 · 明亮开朗" },
-];
-
-const cosyVoiceJaVoices = [
-  { id: "loongtomoka_v2", label: "Tomoka · 日语女声" },
-  { id: "loongtomoya_v2", label: "Tomoya · 日语男声" },
-];
 const officialSamplesPage = "https://voicevox.hiroshiba.jp/";
 
 type SamplePlayback = {
@@ -84,6 +64,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   onApplyAivisVoice: (patch: Pick<TtsConfig_Serialize, "mode" | "externalUrl" | "speakerId">) => Promise<void>;
   packStatus: string;
 }) {
+  const navigate = useSettingsNav();
   const [speakers, setSpeakers] = useState<SpeakerInfo[]>([]);
   const [speakerStatus, setSpeakerStatus] = useState("");
   const [loading, setLoading] = useState(false);
@@ -110,24 +91,18 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const cloudBaseUrl = cloudTts.cloudBaseUrl?.trim() || llm.baseUrl;
   const cloudApiKey = providerDraftKey(llm, cloudTts.cloudBaseUrl, cloudTts.cloudApiKey);
   const clonePreviewBlocked = cloning && (!cloudTts.cloudVoice || !!cloneConnectionError(cloudBaseUrl, cloudApiKey));
-  const cloudModel = tts.cloudModel?.trim().toLowerCase() ?? "";
-  const qwenAudio = cloudModel.startsWith("qwen-audio-3.");
-  const cosyVoice = cloudModel.startsWith("cosyvoice");
-  const showQwenVoices = qwenAudio || cosyVoice || /^(qwen3-tts|qwen-tts)/i.test(cloudModel) ||
-    (!cloudModel && /aliyuncs\.com/i.test(cloudBaseUrl));
-  const qwenVoices = qwenAudio ? qwenAudioVoices : cosyVoice ? cosyVoiceJaVoices : qwenTtsVoices;
   const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloning ? "" : cloudBaseUrl,
     cloning ? "" : cloudTts.cloudApiKey ?? "", llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }), llm);
 
   function changeCloudVoiceMode(mode: CloudVoiceMode) {
     if (mode === cloudVoiceMode) return;
-    const { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice } = cloudTts;
-    cloudVoiceDrafts.current[cloudVoiceMode] = { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice };
+    const { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice, cloudVoiceLabels } = cloudTts;
+    cloudVoiceDrafts.current[cloudVoiceMode] = { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice, cloudVoiceLabels };
     const next = cloudVoiceDrafts.current[mode] ?? {
       cloudBaseUrl: mode === "clone" ? cloudBaseUrl : null,
       cloudApiKey: mode === "clone" ? cloudApiKey : null,
-      cloudModel: null, cloudVoice: null,
+      cloudModel: null, cloudVoice: null, cloudVoiceLabels,
     };
     if (mode === "clone" && !next.cloudVoice) {
       setUnselectedClone(next);
@@ -145,6 +120,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
       const next = { ...unselectedClone, ...patch };
       if (!next.cloudVoice) {
         setUnselectedClone(next);
+        if (patch.cloudVoiceLabels) onChange({ cloudVoiceLabels: patch.cloudVoiceLabels });
         return;
       }
       setUnselectedClone(undefined);
@@ -414,11 +390,19 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               {character?.styles.map(({ id, name }) => <option key={id} value={id}>{styleLabel(character.name, name)}</option>)}
             </select>
           </label>
-          {speakerStatus && <p role="status" className="text-red-800 sm:col-span-2">{speakerStatus}</p>}
+          {speakerStatus && <div role="status" className="flex flex-wrap items-center gap-2 text-red-800 sm:col-span-2">
+            <span>{speakerStatus}</span>
+            {(speakerStatus.includes("资源中心") || /open\s*jtalk|语音包/i.test(speakerStatus)) && (
+              <button type="button" className="w-fit font-medium text-teal-800 underline"
+                onClick={() => navigate(resourceTargetForMessage(speakerStatus, "resources-tts"))}>前往资源中心</button>
+            )}
+          </div>}
           {!checkingBuiltinCatalog && !character && (
-            <p role="status" className="text-amber-900 sm:col-span-2">
-              当前设置的风格（ID {tts.speakerId}）暂不可用。请选择可用角色，或下载对应语音包后重试。
-            </p>
+            <div role="status" className="flex flex-wrap items-center gap-2 text-amber-900 sm:col-span-2">
+              <span>当前设置的风格（ID {tts.speakerId}）暂不可用。请选择可用角色，或下载对应语音包后重试。</span>
+              <button type="button" className="w-fit font-medium text-teal-800 underline"
+                onClick={() => navigate("resources-tts")}>前往资源中心</button>
+            </div>
           )}
           <div className="grid gap-2 sm:col-span-2">
             <div className="flex flex-wrap gap-2">
@@ -517,24 +501,13 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           {cloning ? <VoiceClonePanel tts={cloudTts} llm={llm} onChange={changeCloudVoice} /> : (
             <>
               <DetectModels state={models} />
-              <ProviderModelField label="云端语音模型" placeholder="gpt-4o-mini-tts" value={tts.cloudModel ?? ""}
+              <ProviderModelField label="云端语音模型" placeholder="点击上方「检测可用模型」或手动输入" value={tts.cloudModel ?? ""}
                 state={models} onChange={(cloudModel) => onChange({ cloudModel })} />
-              <label className="grid gap-1">
-                音色（可自定义）
-                <input className={fieldStyle} list="cloud-tts-voices" placeholder={showQwenVoices ? (qwenAudio ? "longanlingxin" : "Cherry") : "coral"} spellCheck={false}
+              <div className="grid gap-1">
+                <label htmlFor="cloud-tts-voice-input" className="w-fit justify-self-start">音色（可自定义）</label>
+                <input id="cloud-tts-voice-input" className={fieldStyle} placeholder="输入该模型支持的音色名" spellCheck={false}
                   value={tts.cloudVoice ?? ""} onChange={(event) => onChange({ cloudVoice: event.target.value })} />
-              </label>
-              <datalist id="cloud-tts-voices">{(showQwenVoices ? qwenVoices.map(({ id }) => id) : cloudVoices).map((voice) => <option key={voice} value={voice} />)}</datalist>
-              {showQwenVoices && <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-                <span className="text-slate-600">
-                  {qwenAudio ? "百炼 Qwen-Audio 可用音色" : cosyVoice ? "百炼 CosyVoice 日语音色" : "百炼 Qwen-TTS 日语音色"}
-                </span>
-                {qwenVoices.map(({ id, label }) => <button key={id} type="button" className={fieldStyle} title={id} aria-pressed={tts.cloudVoice === id}
-                  onClick={() => onChange({ cloudVoice: id, ...(!cloudModel ? { cloudModel: "qwen3-tts-flash" } : {}) })}>{label}</button>)}
-                {qwenAudio && <p className="w-full text-xs text-slate-600">
-                  龙安系列主要标注普通话和英语，日语场景建议优先切换为 qwen3-tts-flash 系列音色。
-                </p>}
-              </div>}
+              </div>
             </>
           )}
         </div>
@@ -552,6 +525,10 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
         <button type="button" className={`${fieldStyle} disabled:opacity-40`}
           disabled={previewing || clonePreviewBlocked || sample?.phase === "loading" || sample?.phase === "playing" || (builtin && !character)} onClick={() => void preview()}>试听当前声线</button>
         <span role="status">{previewStatus}</span>
+        {previewStatus.includes("资源中心") && (
+          <button type="button" className="w-fit font-medium text-teal-800 underline"
+            onClick={() => navigate(resourceTargetForMessage(previewStatus, "resources-tts"))}>前往资源中心</button>
+        )}
       </div>
       {builtin && (
         <>

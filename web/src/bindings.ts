@@ -1391,6 +1391,7 @@ export type TtsConfig_Deserialize = {
 	cloudApiKey?: string | null,
 	cloudModel?: string | null,
 	cloudVoice?: string | null,
+	cloudVoiceLabels?: { [key in string]: string },
 	cloudSplitSentences?: boolean,
 };
 
@@ -1414,6 +1415,7 @@ export type TtsConfig_Serialize = {
 	cloudApiKey: string | null,
 	cloudModel: string | null,
 	cloudVoice: string | null,
+	cloudVoiceLabels: { [key in string]: string },
 	cloudSplitSentences: boolean,
 };
 

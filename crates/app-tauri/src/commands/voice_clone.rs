@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use nihonco_audio::loopback::SystemAudioCapture;
-use nihonco_audio::voice_clone::{inspect_sample, VoiceCloneClient};
+use nihonco_audio::voice_clone::{derive_voice_prefix, inspect_sample, VoiceCloneClient};
 use nihonco_core::dto::{ClonedVoiceDto, VoiceCloneSampleDto};
 use nihonco_core::{ApiError, CoreError, CoreResult};
 use tauri::{async_runtime::spawn_blocking, AppHandle, Manager};
@@ -25,9 +25,31 @@ pub async fn create_cloned_voice(
     target_model: Option<String>,
 ) -> Result<ClonedVoiceDto, ApiError> {
     voice_clone_worker(move || {
+        let kana_hint = app
+            .state::<AppState>()
+            .core
+            .tokenize(&preferred_name)
+            .ok()
+            .map(|tokens| {
+                tokens
+                    .into_iter()
+                    .map(|t| {
+                        if t.reading_kana.trim().is_empty() {
+                            t.surface
+                        } else {
+                            t.reading_kana
+                        }
+                    })
+                    .collect::<String>()
+            });
+        let prefix = derive_voice_prefix(
+            &preferred_name,
+            kana_hint.as_deref(),
+            target_model.as_deref(),
+        )?;
         voice_clone_client(&app, cloud_base_url, cloud_api_key)?.create(
             Path::new(&path),
-            &preferred_name,
+            &prefix,
             target_model.as_deref(),
         )
     })

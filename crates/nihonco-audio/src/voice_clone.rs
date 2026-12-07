@@ -210,6 +210,155 @@ impl VoiceCloneClient {
     }
 }
 
+/// Derives a valid DashScope ASCII enrollment prefix (`<= 10` alphanumeric for Qwen-Audio/CosyVoice,
+/// `<= 16` alphanumeric/underscore for Qwen3) from an arbitrary user display name (Chinese, kana,
+/// kanji, or ASCII). Uses an optional tokenizer `kana_hint` to romanize Japanese names like `日和`
+/// -> `hiyori`, falling back to a deterministic short hash prefix (`vxxxxxxx`) for non-Latin names.
+pub fn derive_voice_prefix(
+    display_name: &str,
+    kana_hint: Option<&str>,
+    target_model: Option<&str>,
+) -> CoreResult<String> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput("请填写音色名称".into()));
+    }
+    let enrollment = Enrollment::for_target(Enrollment::resolve_target(target_model));
+    let (max_len, allow_underscore) = match enrollment {
+        Enrollment::QwenAudio => (10usize, false),
+        Enrollment::Qwen3 => (16usize, true),
+    };
+    let is_ok_byte =
+        |b: u8| b.is_ascii_alphanumeric() || (allow_underscore && b == b'_');
+    if trimmed.bytes().all(is_ok_byte) {
+        return Ok(trimmed.chars().take(max_len).collect());
+    }
+    let source = kana_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let romanized = kana_and_ascii_to_prefix(source, allow_underscore);
+    let prefix: String = romanized.chars().take(max_len).collect();
+    if !prefix.is_empty() {
+        return Ok(prefix);
+    }
+    // Pure Chinese / symbol display name: deterministic 8-char ASCII prefix (`v` + 7 hex chars).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in trimmed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("v{:07x}", hash & 0x0fff_ffff))
+}
+
+fn kana_and_ascii_to_prefix(input: &str, allow_underscore: bool) -> String {
+    let hira: Vec<char> = input
+        .chars()
+        .map(|c| {
+            if ('ァ'..='ヶ').contains(&c) {
+                char::from_u32(c as u32 - 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut geminate = false;
+    while i < hira.len() {
+        let c = hira[i];
+        if c.is_ascii_alphanumeric() {
+            geminate = false;
+            out.push(c.to_ascii_lowercase());
+            i += 1;
+            continue;
+        }
+        if allow_underscore && c == '_' {
+            geminate = false;
+            out.push('_');
+            i += 1;
+            continue;
+        }
+        if c == 'っ' {
+            geminate = true;
+            i += 1;
+            continue;
+        }
+        if c == 'ー' {
+            if let Some(last) = out.chars().last().filter(|ch| "aeiou".contains(*ch)) {
+                out.push(last);
+            }
+            i += 1;
+            continue;
+        }
+        let pair = (i + 1 < hira.len()).then(|| digraph_romaji(c, hira[i + 1])).flatten();
+        if let Some(rom) = pair {
+            if geminate {
+                if let Some(first) = rom.chars().next() {
+                    out.push(first);
+                }
+                geminate = false;
+            }
+            out.push_str(rom);
+            i += 2;
+            continue;
+        }
+        if let Some(rom) = kana_romaji(c) {
+            if geminate {
+                if let Some(first) = rom.chars().next() {
+                    out.push(first);
+                }
+                geminate = false;
+            }
+            out.push_str(rom);
+        } else {
+            geminate = false;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn digraph_romaji(a: char, b: char) -> Option<&'static str> {
+    Some(match (a, b) {
+        ('き', 'ゃ') => "kya", ('き', 'ゅ') => "kyu", ('き', 'ょ') => "kyo",
+        ('ぎ', 'ゃ') => "gya", ('ぎ', 'ゅ') => "gyu", ('ぎ', 'ょ') => "gyo",
+        ('し', 'ゃ') => "sha", ('し', 'ゅ') => "shu", ('し', 'ょ') => "sho",
+        ('じ', 'ゃ') => "ja",  ('じ', 'ゅ') => "ju",  ('じ', 'ょ') => "jo",
+        ('ち', 'ゃ') => "cha", ('ち', 'ゅ') => "chu", ('ち', 'ょ') => "cho",
+        ('に', 'ゃ') => "nya", ('に', 'ゅ') => "nyu", ('に', 'ょ') => "nyo",
+        ('ひ', 'ゃ') => "hya", ('ひ', 'ゅ') => "hyu", ('ひ', 'ょ') => "hyo",
+        ('び', 'ゃ') => "bya", ('び', 'ゅ') => "byu", ('び', 'ょ') => "byo",
+        ('ぴ', 'ゃ') => "pya", ('ぴ', 'ゅ') => "pyu", ('ぴ', 'ょ') => "pyo",
+        ('み', 'ゃ') => "mya", ('み', 'ゅ') => "myu", ('み', 'ょ') => "myo",
+        ('り', 'ゃ') => "rya", ('り', 'ゅ') => "ryu", ('り', 'ょ') => "ryo",
+        ('ふ', 'ぁ') => "fa",  ('ふ', 'ぃ') => "fi",  ('ふ', 'ぇ') => "fe", ('ふ', 'ぉ') => "fo",
+        _ => return None,
+    })
+}
+
+fn kana_romaji(c: char) -> Option<&'static str> {
+    Some(match c {
+        'あ' | 'ぁ' => "a", 'い' | 'ぃ' => "i", 'う' | 'ぅ' => "u", 'え' | 'ぇ' => "e", 'お' | 'ぉ' => "o",
+        'か' => "ka", 'き' => "ki", 'く' => "ku", 'け' => "ke", 'こ' => "ko",
+        'が' => "ga", 'ぎ' => "gi", 'ぐ' => "gu", 'げ' => "ge", 'ご' => "go",
+        'さ' => "sa", 'し' => "shi", 'す' => "su", 'せ' => "se", 'そ' => "so",
+        'ざ' => "za", 'じ' => "ji", 'ず' => "zu", 'ぜ' => "ze", 'ぞ' => "zo",
+        'た' => "ta", 'ち' => "chi", 'つ' => "tsu", 'て' => "te", 'と' => "to",
+        'だ' => "da", 'ぢ' => "ji", 'づ' => "zu", 'で' => "de", 'ど' => "do",
+        'な' => "na", 'に' => "ni", 'ぬ' => "nu", 'ね' => "ne", 'の' => "no",
+        'は' => "ha", 'ひ' => "hi", 'ふ' => "fu", 'へ' => "he", 'ほ' => "ho",
+        'ば' => "ba", 'び' => "bi", 'ぶ' => "bu", 'べ' => "be", 'ぼ' => "bo",
+        'ぱ' => "pa", 'ぴ' => "pi", 'ぷ' => "pu", 'ぺ' => "pe", 'ぽ' => "po",
+        'ま' => "ma", 'み' => "mi", 'む' => "mu", 'め' => "me", 'も' => "mo",
+        'や' | 'ゃ' => "ya", 'ゆ' | 'ゅ' => "yu", 'よ' | 'ょ' => "yo",
+        'ら' => "ra", 'り' => "ri", 'る' => "ru", 'れ' => "re", 'ろ' => "ro",
+        'わ' | 'ゎ' => "wa", 'を' => "wo", 'ん' => "n",
+        'ゔ' => "vu",
+        _ => return None,
+    })
+}
+
 pub fn inspect_sample(path: &Path) -> CoreResult<VoiceCloneSampleDto> {
     let (file, mime, size_bytes) = open_sample(path)?;
     let mut header = Vec::new();
@@ -831,5 +980,26 @@ mod tests {
         ] {
             assert!(VoiceCloneClient::new(url, API_KEY).is_err());
         }
+    }
+
+    #[test]
+    fn derives_valid_short_ascii_prefix_from_kana_kanji_and_chinese_display_names() {
+        assert_eq!(derive_voice_prefix("Test123", None, None).unwrap(), "Test123");
+        assert_eq!(
+            derive_voice_prefix("ひより", None, None).unwrap(),
+            "hiyori"
+        );
+        assert_eq!(
+            derive_voice_prefix("日和", Some("ひより"), None).unwrap(),
+            "hiyori"
+        );
+        let long = derive_voice_prefix("にほんこちゃん", None, None).unwrap();
+        assert_eq!(long, "nihonkocha");
+        assert!(long.len() <= 10 && long.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+        let zh = derive_voice_prefix("温柔小樱", None, None).unwrap();
+        assert!(zh.starts_with('v') && zh.len() <= 10 && zh.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(zh, derive_voice_prefix("温柔小樱", None, None).unwrap());
+        assert!(derive_voice_prefix("   ", None, None).is_err());
     }
 }

@@ -445,18 +445,62 @@ mod tests {
             assert!(risk.dictionary_available && risk.distinct_readings == 1, "{safe}: {risk:?}");
             assert!(!risk.should_spell_in_kana(safe), "{safe}: {risk:?}");
         }
-        // End-to-end Astra Route 1 on the user's real screenshot sentence!
-        let sentence = "しおり？ 今度は栞？ 日和としおり、なんか名前みたいで可愛いね。";
-        let ruby = tok.furigana(sentence).unwrap();
-        let cloud = nihonco_core::jp::reading_assist::build_cloud_speech_text_for_persona(
-            sentence,
-            &ruby,
-            &tok,
-            &nihonco_core::dto::PersonaConfig::default(),
+        // Ordinary everyday Japanese must keep original kanji (zero over-rewrite on 見え/箱/花/話/辛い).
+        for everyday in [
+            "ん? 別に沈んでるようには見えないよ。普通にのんびりしてる感じ。",
+            "「べつに沈んでるようには見えない」だよ。はい、言ったよ。",
+            "私にはわからない",
+            "今日の天気の話？",
+            "箱の中に入ってるよ。",
+            "花はどこに飾ろうか。",
+            "そこから海は見える？",
+            "このカレーは辛いよ。",
+        ] {
+            let ruby = tok.furigana(everyday).unwrap();
+            let cloud = nihonco_core::jp::reading_assist::build_cloud_speech_text_for_persona(
+                everyday,
+                &ruby,
+                &tok,
+                &nihonco_core::dto::PersonaConfig::default(),
+            );
+            assert_eq!(cloud, everyday, "everyday sentence over-rewritten: {everyday}");
+        }
+        // Explicit LLM Light hint (`辛い → からい`) still overrides baseline (`つらい`) cleanly.
+        let curry = "このカレーは辛いよ。";
+        let hint = nihonco_core::jp::reading_assist::ReadingHint::new("辛い", "からい").unwrap();
+        let curry_ruby = nihonco_core::jp::reading_assist::apply_reading_hints_to_ruby(
+            tok.furigana(curry).unwrap(),
+            std::slice::from_ref(&hint),
         );
         assert_eq!(
-            cloud,
-            "しおり？ 今度はしおり？ ひよりとしおり、なんか名前みたいで可愛いね。"
+            nihonco_core::jp::reading_assist::build_cloud_speech_text_with_evidence(
+                curry,
+                &curry_ruby,
+                &tok,
+                &nihonco_core::dto::PersonaConfig::default(),
+                nihonco_core::jp::reading_assist::CloudReadingEvidence {
+                    light_hints: &[hint],
+                    explicit_full_ruby: None,
+                },
+            ),
+            "このカレーはからいよ。"
+        );
+        // Configured persona names (`日和` -> `ひより`) are still normalized cleanly.
+        let persona = nihonco_core::dto::PersonaConfig {
+            name: "日和".into(),
+            reading_kana: "ひより".into(),
+            ..Default::default()
+        };
+        let greet = "わたしは日和だよ。";
+        let greet_ruby = tok.furigana(greet).unwrap();
+        assert_eq!(
+            nihonco_core::jp::reading_assist::build_cloud_speech_text_for_persona(
+                greet,
+                &greet_ruby,
+                &tok,
+                &persona,
+            ),
+            "わたしはひよりだよ。"
         );
     }
 }

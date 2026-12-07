@@ -281,6 +281,8 @@ pub struct TtsConfig {
     #[serde(default)]
     pub cloud_voice: Option<String>,
     #[serde(default)]
+    pub cloud_voice_labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub cloud_split_sentences: bool,
 }
 
@@ -307,6 +309,7 @@ impl Default for TtsConfig {
             cloud_api_key: None,
             cloud_model: None,
             cloud_voice: None,
+            cloud_voice_labels: std::collections::BTreeMap::new(),
             cloud_split_sentences: false,
         }
     }
@@ -592,7 +595,7 @@ fn default_bubble_auto_hide_secs() -> u32 {
 }
 
 fn default_bubble_touch_auto_hide_secs() -> u32 {
-    10
+    2
 }
 
 fn default_touch_cooldown_secs() -> u32 {

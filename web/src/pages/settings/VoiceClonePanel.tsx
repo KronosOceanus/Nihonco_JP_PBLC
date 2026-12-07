@@ -1,5 +1,5 @@
 import { providerDraftKey } from "./providerDraftKey";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { commands, type ClonedVoiceDto, type LlmConfig_Serialize, type TtsConfig_Serialize, type VoiceCloneSampleDto } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle, primaryButton } from "./PathPicker";
@@ -40,7 +40,7 @@ type Recording = { id?: number; startedAt?: number; finishing?: boolean };
 type VoiceClonePanelProps = {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
-  onChange: (patch: Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice">) => void;
+  onChange: (patch: Partial<Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice" | "cloudVoiceLabels">>) => void;
 };
 
 function formatPlaybackTime(seconds: number) {
@@ -49,23 +49,25 @@ function formatPlaybackTime(seconds: number) {
 }
 
 export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
+  const idPrefix = useId();
   const [sample, setSample] = useState<VoiceCloneSampleDto>();
-  const [preferredName, setPreferredName] = useState("");
+  const [displayNameInput, setDisplayNameInput] = useState("");
   const initialTarget = tts.cloudModel?.trim() || defaultTargetModel;
   const [modelOption, setModelOption] = useState(() => targetModels.some(([id]) => id === initialTarget) ? initialTarget : "custom");
   const [customModel, setCustomModel] = useState(() => modelOption === "custom" ? initialTarget : "");
   const targetModel = modelOption === "custom" ? customModel.trim() : modelOption;
   const qwenAudioEnrollment = /^(qwen-audio-|cosyvoice)/i.test(targetModel);
-  const maxPrefixLen = qwenAudioEnrollment ? 10 : 16;
-  const prefixPlaceholder = qwenAudioEnrollment ? "此处必填，仅支持字母和数字" : "此处必填，仅支持字母、数字和下划线";
-  const prefixRuleHint = qwenAudioEnrollment ? "1–10 个英文字母或数字" : "1–16 个英文字母、数字或下划线";
-  const [prefixOverflow, setPrefixOverflow] = useState(false);
-  const validPrefix = (qwenAudioEnrollment ? /^[A-Za-z0-9]{1,10}$/ : /^[A-Za-z0-9_]{1,16}$/).test(preferredName);
+  const validDisplayName = displayNameInput.trim().length > 0 && displayNameInput.trim().length <= 40;
   const [voices, setVoices] = useState<ClonedVoiceDto[]>();
+  const [selectedVoiceId, setSelectedVoiceId] = useState(() => tts.cloudVoice?.trim() ?? "");
+  const [loadingVoices, setLoadingVoices] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<string>();
+  const [renamingId, setRenamingId] = useState<string>();
+  const [renameDraft, setRenameDraft] = useState("");
   const operation = useRef<symbol | null>(null);
+  const listRevision = useRef(0);
   const player = useRef<HTMLAudioElement | null>(null);
   const referencePlayer = useRef<HTMLAudioElement>(null);
   const [referencePlaying, setReferencePlaying] = useState(false);
@@ -81,24 +83,80 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
   const connectionError = cloneConnectionError(effectiveUrl, effectiveKey);
   const localDisabled = busy || !!capturePhase;
   const disabled = localDisabled || !!connectionError;
+  const labels = tts.cloudVoiceLabels ?? {};
+  const activeVoiceId = tts.cloudVoice?.trim() ?? "";
+
+  const displayNameOf = useCallback((voice: Pick<ClonedVoiceDto, "voiceId" | "preferredName">) => {
+    const saved = labels[voice.voiceId]?.trim();
+    return saved || voice.preferredName?.trim() || voice.voiceId;
+  }, [labels]);
+
+  const fetchVoices = useCallback(async (showStatus: boolean) => {
+    if (connectionError) return;
+    const rev = ++listRevision.current;
+    setLoadingVoices(true);
+    if (showStatus) setStatus("正在读取复刻音色…");
+    try {
+      const list = await commands.listClonedVoices(effectiveUrl, tts.cloudApiKey ?? null, targetModel || null);
+      if (rev !== listRevision.current) return;
+      setVoices(list);
+      setConfirmDelete(undefined);
+      setSelectedVoiceId((current) => {
+        if (current && list.some((v) => v.voiceId === current)) return current;
+        if (activeVoiceId && list.some((v) => v.voiceId === activeVoiceId)) return activeVoiceId;
+        return list[0]?.voiceId ?? activeVoiceId;
+      });
+      if (showStatus) setStatus("");
+    } catch (failure) {
+      if (rev === listRevision.current) setStatus(errorMessage(failure));
+    } finally {
+      if (rev === listRevision.current) setLoadingVoices(false);
+    }
+  }, [connectionError, effectiveUrl, tts.cloudApiKey, targetModel, activeVoiceId]);
 
   useEffect(() => {
+    listRevision.current++;
     setVoices(undefined);
     setConfirmDelete(undefined);
+    setRenamingId(undefined);
     setStatus("");
     setBusy(false);
-    return () => {
+    setLoadingVoices(false);
+    if (connectionError) return () => {
       operation.current = null;
       player.current?.pause();
       player.current = null;
     };
-  }, [effectiveUrl, effectiveKey, qwenAudioEnrollment]);
+    const timer = window.setTimeout(() => {
+      void fetchVoices(false);
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      listRevision.current++;
+      operation.current = null;
+      player.current?.pause();
+      player.current = null;
+    };
+  }, [effectiveUrl, effectiveKey, qwenAudioEnrollment, connectionError, fetchVoices]);
 
   useEffect(() => () => {
     const recording = capture.current;
     capture.current = null;
     if (recording?.id !== undefined) void commands.cancelSystemAudioCapture(recording.id).catch(() => undefined);
   }, []);
+
+  async function persistLabels(nextLabels: Record<string, string>) {
+    onChange({ cloudVoiceLabels: nextLabels });
+    try {
+      const config = await commands.getConfig();
+      await commands.updateConfig({
+        ...config,
+        tts: { ...config.tts, cloudVoiceLabels: nextLabels },
+      }, "tts");
+    } catch {
+      // Draft already holds the updated label; user can still apply via voice settings.
+    }
+  }
 
   function resetReferencePlayer() {
     const audio = referencePlayer.current;
@@ -229,25 +287,18 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
     });
   }
 
-  function refresh() {
-    if (connectionError) return;
-    return run("正在读取复刻音色…", async (isCurrent) => {
-      const list = await commands.listClonedVoices(effectiveUrl, tts.cloudApiKey ?? null, targetModel || null);
-      if (isCurrent()) {
-        setVoices(list);
-        setConfirmDelete(undefined);
-        setStatus("");
-      }
-    });
-  }
-
   function create() {
-    if (connectionError || !sample || !validPrefix || !targetModel) return;
+    const label = displayNameInput.trim();
+    if (connectionError || !sample || !validDisplayName || !targetModel) return;
     return run("正在上传录音并复刻音色…", async (isCurrent) => {
-      const voice = await commands.createClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, sample.path, preferredName, targetModel);
+      const voice = await commands.createClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, sample.path, label, targetModel);
       if (isCurrent()) {
+        const nextLabels = { ...labels, [voice.voiceId]: label };
+        await persistLabels(nextLabels);
         setVoices((current) => [voice, ...(current ?? []).filter(({ voiceId }) => voiceId !== voice.voiceId)]);
-        setStatus(`已创建音色 ${voice.voiceId}`);
+        setSelectedVoiceId(voice.voiceId);
+        setDisplayNameInput("");
+        setStatus(`已创建音色「${label}」`);
       }
     });
   }
@@ -276,159 +327,279 @@ export function VoiceClonePanel({ tts, llm, onChange }: VoiceClonePanelProps) {
 
   function apply(voice: ClonedVoiceDto) {
     if (connectionError || !voice.targetModel) return;
-    const patch = { cloudModel: voice.targetModel, cloudVoice: voice.voiceId };
+    const patch = { cloudModel: voice.targetModel, cloudVoice: voice.voiceId, cloudVoiceLabels: labels };
     return run("正在将音色应用到桌宠…", async (isCurrent) => {
       const config = await commands.getConfig();
       if (!isCurrent()) return;
       await commands.updateConfig({ ...config, tts: { ...tts, ...patch } }, "tts");
       if (isCurrent()) {
         onChange(patch);
-        setStatus(`已应用音色 ${voice.voiceId}`);
+        setStatus(`已应用声线「${displayNameOf(voice)}」`);
       }
     });
   }
 
-  function remove({ voiceId, targetModel }: ClonedVoiceDto) {
+  function remove(voice: ClonedVoiceDto) {
     if (connectionError) return;
     setConfirmDelete(undefined);
+    const name = displayNameOf(voice);
     return run("正在删除音色…", async (isCurrent) => {
-      await commands.deleteClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, voiceId, targetModel ?? null);
+      await commands.deleteClonedVoice(effectiveUrl, tts.cloudApiKey ?? null, voice.voiceId, voice.targetModel ?? null);
       if (isCurrent()) {
-        setVoices((current) => current?.filter((voice) => voice.voiceId !== voiceId));
-        setStatus(`已删除音色 ${voiceId}`);
+        const nextList = (voices ?? []).filter((item) => item.voiceId !== voice.voiceId);
+        setVoices(nextList);
+        if (labels[voice.voiceId] !== undefined) {
+          const nextLabels = { ...labels };
+          delete nextLabels[voice.voiceId];
+          await persistLabels(nextLabels);
+        }
+        setSelectedVoiceId((current) => {
+          if (current !== voice.voiceId) return current;
+          return nextList.find((v) => v.voiceId === activeVoiceId)?.voiceId ?? nextList[0]?.voiceId ?? "";
+        });
+        setStatus(`已删除音色「${name}」`);
       }
     });
   }
+
+  async function saveRename(voiceId: string) {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed.length > 40) return;
+    const nextLabels = { ...labels, [voiceId]: trimmed };
+    setRenamingId(undefined);
+    setRenameDraft("");
+    await persistLabels(nextLabels);
+    setStatus(`已将显示名更新为「${trimmed}」`);
+  }
+
+  const allVoices: ClonedVoiceDto[] = (() => {
+    const list = voices ?? [];
+    if (activeVoiceId && !list.some((v) => v.voiceId === activeVoiceId)) {
+      return [{
+        voiceId: activeVoiceId,
+        targetModel: tts.cloudModel ?? null,
+        createdAt: null,
+        preferredName: null,
+        status: null,
+      }, ...list];
+    }
+    return list;
+  })();
+
+  const selectedVoice = allVoices.find((v) => v.voiceId === selectedVoiceId)
+    ?? allVoices.find((v) => v.voiceId === activeVoiceId)
+    ?? allVoices[0];
+  const isSelectedActive = !!selectedVoice && selectedVoice.voiceId === activeVoiceId &&
+    (!selectedVoice.targetModel || selectedVoice.targetModel === tts.cloudModel);
 
   return (
     <section className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:col-span-2" aria-label="百炼声音复刻">
-        {connectionError && <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-2 font-medium text-red-900 break-words">{connectionError}</p>}
-        {tts.cloudVoice && <p className="break-all text-slate-700">当前复刻声线 {tts.cloudVoice} · {tts.cloudModel}</p>}
-        <div className="flex flex-wrap items-center gap-2">
-          <BrowseButton disabled={localDisabled}
-            options={{ title: "选择参考录音", filters: [{ name: "参考音频", extensions: ["wav", "mp3", "m4a"] }] }}
-            onSelect={inspect} onError={setStatus}>选择参考音频…</BrowseButton>
-          {!capturePhase && <button type="button" className={buttonStyle} disabled={busy} onClick={() => void startRecording()}>
-            🎧 录制电脑声音（5–20秒）
-          </button>}
-          {capturePhase === "starting" && <span role="status">正在打开默认播放设备…</span>}
-          {capturePhase === "recording" && <>
-            <span>已录制 {elapsed} 秒 / {maxRecordingSecs} 秒</span>
-            <button type="button" className={buttonStyle} onClick={() => void finishRecording(false)}>停止录制</button>
-            <button type="button" className={buttonStyle} onClick={() => void finishRecording(true)}>取消</button>
-          </>}
-          {capturePhase === "finishing" && <span role="status">正在结束录制…</span>}
-          <span className="min-w-0 break-all text-slate-600">
-            {sample ? [sample.fileName, `${(sample.sizeBytes / 1024).toFixed(1)} KiB`,
-              sample.durationSecs == null ? null : `${sample.durationSecs.toFixed(1)} 秒`].filter(Boolean).join(" · ") : "WAV / MP3 / M4A，最大 7 MiB"}
-          </span>
-        </div>
-        {sample && !capturePhase && <div className="grid gap-2 rounded-lg border border-slate-200 px-3 py-2">
+      {connectionError && <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-2 font-medium text-red-900 break-words">{connectionError}</p>}
+
+      {!connectionError && (
+        <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
           <div className="flex flex-wrap items-center gap-2">
-            {sample.previewDataUri && <>
-              <audio ref={referencePlayer} preload="metadata" src={sample.previewDataUri}
-                onDurationChange={(event) => {
-                  const duration = event.currentTarget.duration;
-                  setReferenceDuration(Number.isFinite(duration) ? duration : 0);
-                }}
-                onTimeUpdate={(event) => setReferenceTime(event.currentTarget.currentTime)}
-                onPlay={() => setReferencePlaying(true)}
-                onPause={() => setReferencePlaying(false)}
-                onEnded={() => setReferencePlaying(false)} />
-              <button type="button" className={buttonStyle} disabled={localDisabled}
-                onClick={() => void toggleReferencePlayback()}>{referencePlaying ? "暂停" : "播放"}</button>
-              <input type="range" className="min-w-20 flex-1 accent-teal-700"
-                aria-label="参考音频播放进度" min={0} max={referenceDuration || 1} step={0.01}
-                value={Math.min(referenceTime, referenceDuration)} disabled={!referenceDuration || localDisabled}
+            <label htmlFor={`${idPrefix}-active-voice`} className="w-fit font-medium text-slate-800">
+              当前复刻声线
+            </label>
+            {allVoices.length > 0 ? (
+              <select id={`${idPrefix}-active-voice`} className={`${fieldStyle} min-w-40 max-w-full flex-1 bg-white`}
+                value={selectedVoice?.voiceId ?? ""} disabled={localDisabled}
                 onChange={(event) => {
-                  const audio = referencePlayer.current;
-                  if (audio) {
-                    audio.currentTime = event.currentTarget.valueAsNumber;
-                    setReferenceTime(audio.currentTime);
-                  }
-                }} />
-              <span className="tabular-nums text-slate-600">
-                {formatPlaybackTime(referenceTime)} / {formatPlaybackTime(referenceDuration || sample.durationSecs || 0)}
+                  setSelectedVoiceId(event.target.value);
+                  setConfirmDelete(undefined);
+                }}>
+                {allVoices.map((voice) => (
+                  <option key={voice.voiceId} value={voice.voiceId}>
+                    {displayNameOf(voice)}{voice.voiceId === activeVoiceId ? "（当前使用）" : ""}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-slate-600">
+                {loadingVoices ? "正在读取已复刻声线…" : "暂无已复刻声线"}
               </span>
-            </>}
-            <button type="button" className={`${buttonStyle} ml-auto`} disabled={localDisabled}
-              onClick={() => setConfirmClear(true)}>清除</button>
+            )}
+            <button type="button" className={`${buttonStyle} text-xs`}
+              disabled={disabled || loadingVoices} onClick={() => void fetchVoices(true)}>
+              {loadingVoices ? "读取中…" : "刷新"}
+            </button>
           </div>
-          {confirmClear && <div className="flex flex-wrap items-center gap-2">
-            <span>确认清除这段参考音频？</span>
-            <button type="button" className={`${buttonStyle} text-red-800`} disabled={localDisabled}
-              onClick={clearReference}>确认清除</button>
-            <button type="button" className={buttonStyle} onClick={() => setConfirmClear(false)}>取消</button>
-          </div>}
-        </div>}
-        <div className="grid gap-2 sm:grid-cols-2">
-          <label className="grid gap-1">
-            音色前缀
-            <input className={fieldStyle} value={preferredName} spellCheck={false}
-              placeholder={prefixPlaceholder} disabled={localDisabled}
+          {selectedVoice && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={buttonStyle} disabled={disabled || !selectedVoice.targetModel}
+                onClick={() => void preview(selectedVoice)}>日语试听</button>
+              <button type="button" className={isSelectedActive ? buttonStyle : primaryButton}
+                disabled={disabled || !selectedVoice.targetModel || isSelectedActive}
+                onClick={() => void apply(selectedVoice)}>
+                {isSelectedActive ? "已设为当前声线" : "设为当前声线"}
+              </button>
+              <button type="button" className={`${buttonStyle} text-red-800`} disabled={disabled}
+                onClick={() => setConfirmDelete(`top:${selectedVoice.voiceId}`)}>删除</button>
+            </div>
+          )}
+          {selectedVoice && confirmDelete === `top:${selectedVoice.voiceId}` && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span>{activeVoiceId === selectedVoice.voiceId ? "删除当前声线后，需重新选择桌宠声线。" : `确认永久删除「${displayNameOf(selectedVoice)}」？`}</span>
+              <button type="button" className={`${buttonStyle} text-red-800`} disabled={disabled}
+                onClick={() => void remove(selectedVoice)}>确认删除</button>
+              <button type="button" className={buttonStyle} onClick={() => setConfirmDelete(undefined)}>取消</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <BrowseButton disabled={localDisabled}
+          options={{ title: "选择参考录音", filters: [{ name: "参考音频", extensions: ["wav", "mp3", "m4a"] }] }}
+          onSelect={inspect} onError={setStatus}>选择参考音频…</BrowseButton>
+        {!capturePhase && <button type="button" className={buttonStyle} disabled={busy} onClick={() => void startRecording()}>
+          🎧 录制电脑声音（5–20秒）
+        </button>}
+        {capturePhase === "starting" && <span role="status">正在打开默认播放设备…</span>}
+        {capturePhase === "recording" && <>
+          <span>已录制 {elapsed} 秒 / {maxRecordingSecs} 秒</span>
+          <button type="button" className={buttonStyle} onClick={() => void finishRecording(false)}>停止录制</button>
+          <button type="button" className={buttonStyle} onClick={() => void finishRecording(true)}>取消</button>
+        </>}
+        {capturePhase === "finishing" && <span role="status">正在结束录制…</span>}
+        <span className="min-w-0 break-all text-slate-600">
+          {sample ? [sample.fileName, `${(sample.sizeBytes / 1024).toFixed(1)} KiB`,
+            sample.durationSecs == null ? null : `${sample.durationSecs.toFixed(1)} 秒`].filter(Boolean).join(" · ") : "WAV / MP3 / M4A，最大 7 MiB"}
+        </span>
+      </div>
+
+      {sample && !capturePhase && <div className="grid gap-2 rounded-lg border border-slate-200 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {sample.previewDataUri && <>
+            <audio ref={referencePlayer} preload="metadata" src={sample.previewDataUri}
+              onDurationChange={(event) => {
+                const duration = event.currentTarget.duration;
+                setReferenceDuration(Number.isFinite(duration) ? duration : 0);
+              }}
+              onTimeUpdate={(event) => setReferenceTime(event.currentTarget.currentTime)}
+              onPlay={() => setReferencePlaying(true)}
+              onPause={() => setReferencePlaying(false)}
+              onEnded={() => setReferencePlaying(false)} />
+            <button type="button" className={buttonStyle} disabled={localDisabled}
+              onClick={() => void toggleReferencePlayback()}>{referencePlaying ? "暂停" : "播放"}</button>
+            <input type="range" className="min-w-20 flex-1 accent-teal-700"
+              aria-label="参考音频播放进度" min={0} max={referenceDuration || 1} step={0.01}
+              value={Math.min(referenceTime, referenceDuration)} disabled={!referenceDuration || localDisabled}
               onChange={(event) => {
-                const raw = event.target.value;
-                if (raw.length > maxPrefixLen) {
-                  setPrefixOverflow(true);
-                  setPreferredName(raw.slice(0, maxPrefixLen));
-                } else {
-                  setPrefixOverflow(false);
-                  setPreferredName(raw);
+                const audio = referencePlayer.current;
+                if (audio) {
+                  audio.currentTime = event.currentTarget.valueAsNumber;
+                  setReferenceTime(audio.currentTime);
                 }
               }} />
-            {(prefixOverflow || preferredName.length > maxPrefixLen) && (
-              <span className="text-xs text-red-800">已超出最大长度（最多 {maxPrefixLen} 个字符）。</span>
-            )}
-            {preferredName && preferredName.length <= maxPrefixLen && !validPrefix && (
-              <span className="text-xs text-red-800">仅支持 {prefixRuleHint}。</span>
-            )}
-          </label>
-          <label className="grid gap-1">
-            目标模型
-            <select className={fieldStyle} value={modelOption} disabled={localDisabled}
-              onChange={(event) => setModelOption(event.target.value)}>
-              {targetModels.map(([id, label]) => <option key={id} value={id}>{id}（{label}）</option>)}
-              <option value="custom">自定义模型…</option>
-            </select>
-            {modelOption === "custom" && <input className={fieldStyle} value={customModel} spellCheck={false} disabled={localDisabled}
-              aria-label="自定义目标模型 ID" placeholder="输入目标模型 ID" onChange={(event) => setCustomModel(event.target.value)} />}
-          </label>
+            <span className="tabular-nums text-slate-600">
+              {formatPlaybackTime(referenceTime)} / {formatPlaybackTime(referenceDuration || sample.durationSecs || 0)}
+            </span>
+          </>}
+          <button type="button" className={`${buttonStyle} ml-auto`} disabled={localDisabled}
+            onClick={() => setConfirmClear(true)}>清除</button>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className={primaryButton} onClick={() => void create()}
-            disabled={disabled || !sample || !validPrefix || !targetModel}>开始复刻</button>
-          <button type="button" className={buttonStyle} disabled={disabled} onClick={() => void refresh()}>刷新音色列表</button>
+        {confirmClear && <div className="flex flex-wrap items-center gap-2">
+          <span>确认清除这段参考音频？</span>
+          <button type="button" className={`${buttonStyle} text-red-800`} disabled={localDisabled}
+            onClick={clearReference}>确认清除</button>
+          <button type="button" className={buttonStyle} onClick={() => setConfirmClear(false)}>取消</button>
+        </div>}
+      </div>}
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid content-start gap-1">
+          <label htmlFor={`${idPrefix}-voice-name`} className="w-fit justify-self-start">音色名称（显示名）</label>
+          <input id={`${idPrefix}-voice-name`} className={fieldStyle} value={displayNameInput} maxLength={40}
+            placeholder="例如：日和 / ひより / 温柔女声" disabled={localDisabled}
+            onChange={(event) => setDisplayNameInput(event.target.value)} />
+          <span className="text-xs text-slate-600">支持中文、日文假名或英文，后台自动转为 10 位以内字母前缀。</span>
         </div>
-        {status && <p role="status" className="break-all">{status}</p>}
-        {!connectionError && voices?.length === 0 && <p className="text-slate-600">暂无复刻音色。</p>}
-        {!connectionError && !!voices?.length && (
-          <ul className="grid gap-2" aria-label="已复刻音色">
-            {voices.map((voice) => (
-              <li key={voice.voiceId} className="grid gap-1 rounded border border-slate-200 p-2">
-                <span className="break-all font-medium">{voice.preferredName || voice.voiceId}</span>
-                <span className="break-all text-xs text-slate-600">
-                  {[voice.preferredName && voice.voiceId, voice.targetModel || "百炼未返回目标模型", voice.createdAt, voice.status].filter(Boolean).join(" · ")}
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  <button type="button" className={buttonStyle} disabled={disabled || !voice.targetModel}
-                    onClick={() => void preview(voice)}>日语试听</button>
-                  <button type="button" className={buttonStyle} disabled={disabled || !voice.targetModel}
-                    onClick={() => void apply(voice)}>设为当前声线</button>
-                  <button type="button" className={`${buttonStyle} text-red-800`} disabled={disabled}
-                    onClick={() => setConfirmDelete(voice.voiceId)}>删除</button>
-                </div>
-                {confirmDelete === voice.voiceId && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span>{tts.cloudVoice === voice.voiceId ? "删除当前音色后，需重新选择桌宠声线。" : "确认永久删除此音色？"}</span>
+        <div className="grid content-start gap-1">
+          <label htmlFor={`${idPrefix}-target-model`} className="w-fit justify-self-start">目标模型</label>
+          <select id={`${idPrefix}-target-model`} className={fieldStyle} value={modelOption} disabled={localDisabled}
+            onChange={(event) => setModelOption(event.target.value)}>
+            {targetModels.map(([id, label]) => <option key={id} value={id}>{id}（{label}）</option>)}
+            <option value="custom">自定义模型…</option>
+          </select>
+          {modelOption === "custom" && <input className={fieldStyle} value={customModel} spellCheck={false} disabled={localDisabled}
+            aria-label="自定义目标模型 ID" placeholder="输入目标模型 ID" onChange={(event) => setCustomModel(event.target.value)} />}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={primaryButton} onClick={() => void create()}
+          disabled={disabled || !sample || !validDisplayName || !targetModel}>开始复刻</button>
+        {status && <span role="status" className="break-all text-slate-700">{status}</span>}
+      </div>
+
+      {!connectionError && !!voices?.length && (
+        <details className="rounded-lg border border-slate-200 p-2.5">
+          <summary className="w-fit cursor-pointer font-medium text-slate-800">
+            详细信息（共 {voices.length} 个复刻声线）
+          </summary>
+          <ul className="mt-2 grid gap-2" aria-label="复刻声线详细信息">
+            {voices.map((voice) => {
+              const name = displayNameOf(voice);
+              const editing = renamingId === voice.voiceId;
+              return (
+                <li key={voice.voiceId} className="grid gap-1 rounded border border-slate-200 p-2">
+                  {editing ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input className={`${fieldStyle} min-w-36 flex-1`} value={renameDraft} maxLength={40}
+                        aria-label="修改显示名" placeholder="输入新的显示名"
+                        onChange={(event) => setRenameDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void saveRename(voice.voiceId);
+                          } else if (event.key === "Escape") {
+                            setRenamingId(undefined);
+                          }
+                        }} />
+                      <button type="button" className={buttonStyle} disabled={!renameDraft.trim()}
+                        onClick={() => void saveRename(voice.voiceId)}>保存名称</button>
+                      <button type="button" className={buttonStyle} onClick={() => setRenamingId(undefined)}>取消</button>
+                    </div>
+                  ) : (
+                    <span className="break-all font-medium">
+                      {name}{voice.voiceId === activeVoiceId ? "（当前使用）" : ""}
+                    </span>
+                  )}
+                  <span className="break-all text-xs text-slate-600">
+                    真实 ID：{voice.voiceId}
+                    {voice.targetModel ? ` · ${voice.targetModel}` : " · 百炼未返回目标模型"}
+                    {voice.createdAt ? ` · ${voice.createdAt}` : ""}
+                    {voice.status ? ` · ${voice.status}` : ""}
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className={buttonStyle} disabled={disabled || !voice.targetModel}
+                      onClick={() => void preview(voice)}>日语试听</button>
+                    {!editing && (
+                      <button type="button" className={buttonStyle} disabled={localDisabled}
+                        onClick={() => {
+                          setRenamingId(voice.voiceId);
+                          setRenameDraft(name);
+                        }}>改名</button>
+                    )}
                     <button type="button" className={`${buttonStyle} text-red-800`} disabled={disabled}
-                      onClick={() => void remove(voice)}>确认删除</button>
-                    <button type="button" className={buttonStyle} onClick={() => setConfirmDelete(undefined)}>取消</button>
+                      onClick={() => setConfirmDelete(`detail:${voice.voiceId}`)}>删除</button>
                   </div>
-                )}
-              </li>
-            ))}
+                  {confirmDelete === `detail:${voice.voiceId}` && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>{activeVoiceId === voice.voiceId ? "删除当前声线后，需重新选择桌宠声线。" : `确认永久删除「${name}」？`}</span>
+                      <button type="button" className={`${buttonStyle} text-red-800`} disabled={disabled}
+                        onClick={() => void remove(voice)}>确认删除</button>
+                      <button type="button" className={buttonStyle} onClick={() => setConfirmDelete(undefined)}>取消</button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
-        )}
+        </details>
+      )}
     </section>
   );
 }

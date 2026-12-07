@@ -37,7 +37,7 @@ import { StudyProgress } from "./StudyProgress";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { useVoiceAssets } from "./VoiceAssets";
 import {
-  PageHeader, SettingsNavProvider, SubTabs, revealTarget, settingsPages,
+  PageHeader, SettingsNavProvider, SubTabs, resourceTargetForMessage, revealTarget, settingsPages,
   type SettingsNavigate, type SettingsPageId,
 } from "./settingsNav";
 
@@ -708,7 +708,7 @@ export function SettingsPage() {
                 {config && <VoiceSessionSettings config={config} busy={saving} onSave={async (voiceSession, report) => {
                   await saveConfig({ ...config, voiceSession }, "voiceSession", report);
                 }} />}
-                {config && <WakeWordSettings config={config.wakeWord} busy={saving} resources={() => navigate("resources")}
+                {config && <WakeWordSettings config={config.wakeWord} busy={saving} resources={() => navigate("resources-asr")}
                   save={async (wakeWord, report) => { await saveConfig({ ...config, wakeWord }, "wakeWord", report); }} />}
                 {config && <VoiceCommandsSettings config={config} busy={saving} active={page === "voice" && subtabs.voice === "handsfree"} hideRevision={hideRevision}
                   onSave={(voiceCommands, report) => saveConfig({ ...config, voiceCommands }, "voiceCommands", report)} />}
@@ -759,7 +759,13 @@ export function SettingsPage() {
                     <div className="min-w-0">
                       <p aria-live="polite" className="font-medium text-amber-950">{voiceDirty && "有未保存的语音设置修改"}</p>
                       {!voiceDirty && <p className="text-slate-600">配音合成与语音识别的设置会一并应用。</p>}
-                      <p role="status" className="text-slate-700">{voiceStatus}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p role="status" className="text-slate-700">{voiceStatus}</p>
+                        {voiceStatus.includes("资源中心") && (
+                          <button type="button" className="w-fit font-medium text-teal-800 underline"
+                            onClick={() => navigate(resourceTargetForMessage(voiceStatus))}>前往资源中心</button>
+                        )}
+                      </div>
                     </div>
                     <button type="submit" className={voiceDirty ? `${primaryButton} ring-2 ring-amber-400` : primaryButton}
                       disabled={!config || saving}>
