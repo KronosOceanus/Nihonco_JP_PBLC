@@ -5,22 +5,27 @@
 //! model disk/RAM overhead.
 
 use std::borrow::Cow;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
 use nihonco_core::error::{CoreError, CoreResult};
 use nihonco_core::jp::reading_assist::ruby_for_excerpt;
-use nihonco_core::traits::TtsEngine;
+use nihonco_core::traits::{Tokenizer, TtsEngine};
+use nihonco_core::voice_director::STEADY_CHAT_INSTRUCTION;
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use serde::Serialize;
 use url::Url;
 
+use crate::dashscope_sse::{self, Timestamps};
+use crate::pace_text::Phrases;
+use crate::steady_pace;
 use crate::voice_clone::{clone_origin, is_cloned_voice};
-use crate::wav::{decode_wav, postprocess_tts_wav};
+use crate::wav::{decode_wav, encode_wav_pcm16, finalize_tts_pcm, postprocess_tts_wav, sample_peak};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SSE_BYTES: u64 = MAX_RESPONSE_BYTES * 2;
 const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const DEFAULT_CLOUD_MODEL: &str = "gpt-4o-mini-tts";
 const DEFAULT_CLOUD_VOICE: &str = "coral";
@@ -72,6 +77,8 @@ pub struct CloudAiTtsConfig {
     pub voice: String,
     pub timeout: Duration,
     pub postprocess_wav: bool,
+    pub steady_pace_target: Option<f32>,
+    pub max_speed_scale: Option<f32>,
 }
 
 impl CloudAiTtsConfig {
@@ -96,6 +103,8 @@ impl CloudAiTtsConfig {
             voice,
             timeout: Duration::from_secs(30),
             postprocess_wav: true,
+            steady_pace_target: None,
+            max_speed_scale: None,
         }
     }
 }
@@ -108,6 +117,8 @@ pub struct CloudAiTtsEngine {
     dashscope_mode: bool,
     cloned_voice: bool,
     postprocess_wav: bool,
+    steady_pace_target: Option<f32>,
+    max_speed_scale: Option<f32>,
     client: Client,
     audio_download: Client,
 }
@@ -148,6 +159,8 @@ struct DashScopeSpeechInput<'a> {
     pitch: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instruction: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word_timestamp_enabled: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -228,6 +241,8 @@ impl CloudAiTtsEngine {
             dashscope_mode,
             cloned_voice,
             postprocess_wav: config.postprocess_wav,
+            steady_pace_target: config.steady_pace_target.filter(|p| (5.0..=8.5).contains(p)),
+            max_speed_scale: config.max_speed_scale.filter(|p| (0.5..=1.5).contains(p)),
             client,
             audio_download,
         })
@@ -325,85 +340,109 @@ impl CloudAiTtsEngine {
 
     fn synthesize_dashscope(
         &self,
-        text: &str,
-        voice: &str,
-        instruction: Option<&str>,
-        rate: Option<f32>,
-        pitch: Option<f32>,
-    ) -> CoreResult<Vec<u8>> {
-        let payload = dashscope_speech_request(&self.model, text, voice, instruction, rate, pitch);
-        let body = serde_json::to_vec(&payload)
+        mut payload: DashScopeSpeechRequest<'_>,
+    ) -> CoreResult<(Vec<u8>, Option<Timestamps>)> {
+        let url = self.speech_url();
+        if self.steady_pace_target.is_some() && url.ends_with("/SpeechSynthesizer")
+            && supports_word_timestamps(&self.model)
+        {
+            payload.input.word_timestamp_enabled = Some(true);
+            if let Ok(audio) = self.send_dashscope(&url, &payload).and_then(|resp| self.read_dashscope_stream(resp)) {
+                return Ok(audio);
+            }
+            payload.input.word_timestamp_enabled = None;
+        }
+        self.read_dashscope_json(self.send_dashscope(&url, &payload)?)
+            .map(|wav| (wav, None))
+    }
+
+    fn send_dashscope(&self, url: &str, payload: &DashScopeSpeechRequest<'_>) -> CoreResult<Response> {
+        let body = serde_json::to_vec(payload)
             .map_err(|e| CoreError::Tts(format!("序列化百炼语音请求失败：{e}")))?;
-
-        let resp = self
-            .client
-            .post(self.speech_url())
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
+        let mut request = self.client.post(url).bearer_auth(&self.api_key)
+            .header("Content-Type", "application/json").body(body);
+        if payload.input.word_timestamp_enabled == Some(true) {
+            request = request.header("X-DashScope-SSE", "enable");
+        }
+        let resp = request.send()
             .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
-
         let status = resp.status();
         if !status.is_success() {
             let detail = read_error_detail(resp, &self.api_key);
-            return Err(CoreError::Tts(format_http_status_error(
-                status,
-                detail.as_deref(),
-            )));
+            return Err(CoreError::Tts(format_http_status_error(status, detail.as_deref())));
         }
+        Ok(resp)
+    }
 
+    fn read_dashscope_stream(&self, resp: Response) -> CoreResult<(Vec<u8>, Option<Timestamps>)> {
+        let mut reader = BufReader::new(resp.take(MAX_SSE_BYTES + 1));
+        let prefix = reader.fill_buf()?;
+        let has_bom = prefix.starts_with(&[0xef, 0xbb, 0xbf]);
+        let prefix = if has_bom { &prefix[3..] } else { prefix };
+        // Some gateways accept the request but return a complete ordinary JSON result.
+        if prefix.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+            if has_bom {
+                reader.consume(3);
+            }
+            let parsed = serde_json::from_reader(reader)
+                .map_err(|e| CoreError::Tts(format!("解析百炼语音响应失败：{e}")))?;
+            let wav = self.dashscope_json_audio(parsed)?;
+            if complete_stream_wav(&wav) {
+                return Ok((wav, None));
+            }
+        } else if let Some(stream) = dashscope_sse::parse(reader, MAX_RESPONSE_BYTES as usize) {
+            let wav = if complete_stream_wav(&stream.bytes) {
+                stream.bytes
+            } else if let Some(url) = stream.url {
+                self.download_dashscope_audio(&url)?
+            } else {
+                Vec::new()
+            };
+            if complete_stream_wav(&wav) {
+                return Ok((wav, stream.timestamps));
+            }
+        }
+        Err(CoreError::Tts("百炼流式响应未返回完整 WAV".into()))
+    }
+
+    fn read_dashscope_json(&self, resp: Response) -> CoreResult<Vec<u8>> {
         let mut json_bytes = Vec::new();
         resp.take(MAX_RESPONSE_BYTES + 1)
             .read_to_end(&mut json_bytes)
             .map_err(|e| CoreError::Tts(format!("读取百炼语音响应失败：{e}")))?;
-        let parsed: DashScopeSpeechResponse = serde_json::from_slice(&json_bytes)
+        let parsed = serde_json::from_slice(&json_bytes)
             .map_err(|e| CoreError::Tts(format!("解析百炼语音响应失败：{e}")))?;
+        self.dashscope_json_audio(parsed)
+    }
+
+    fn dashscope_json_audio(&self, parsed: DashScopeSpeechResponse) -> CoreResult<Vec<u8>> {
         let audio = parsed
             .output
             .and_then(|o| o.audio)
             .ok_or_else(|| CoreError::Tts("百炼语音服务未返回音频对象".into()))?;
 
-        if let Some(url) = audio
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let audio_resp = self
-                .audio_download
-                .get(url)
-                .send()
-                .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
-            let audio_status = audio_resp.status();
-            if !audio_status.is_success() {
-                let detail = read_error_detail(audio_resp, &self.api_key);
-                return Err(CoreError::Tts(format_http_status_error(
-                    audio_status,
-                    detail.as_deref(),
-                )));
-            }
-            let mut wav = Vec::new();
-            audio_resp
-                .take(MAX_RESPONSE_BYTES + 1)
-                .read_to_end(&mut wav)
-                .map_err(|e| CoreError::Tts(format!("下载百炼 WAV 音频失败：{e}")))?;
-            return Ok(wav);
+        if let Some(url) = audio.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return self.download_dashscope_audio(url);
         }
-
-        if let Some(b64) = audio
-            .data
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(b64) = audio.data.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return decode_base64_standard(b64)
                 .map_err(|e| CoreError::Tts(format!("解码百炼音频数据失败：{e}")));
         }
+        Err(CoreError::Tts("百炼语音服务未返回有效的音频地址或数据".into()))
+    }
 
-        Err(CoreError::Tts(
-            "百炼语音服务未返回有效的音频地址或数据".into(),
-        ))
+    fn download_dashscope_audio(&self, url: &str) -> CoreResult<Vec<u8>> {
+        let resp = self.audio_download.get(url).send()
+            .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let detail = read_error_detail(resp, &self.api_key);
+            return Err(CoreError::Tts(format_http_status_error(status, detail.as_deref())));
+        }
+        let mut wav = Vec::new();
+        resp.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut wav)
+            .map_err(|e| CoreError::Tts(format!("下载百炼 WAV 音频失败：{e}")))?;
+        Ok(wav)
     }
 }
 
@@ -430,24 +469,32 @@ impl TtsEngine for CloudAiTtsEngine {
     }
 
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>> {
+        self.synthesize_with_tokenizer(req, None)
+    }
+
+    fn synthesize_with_tokenizer(&self, req: &TtsRequest, tokenizer: Option<&dyn Tokenizer>) -> CoreResult<Vec<u8>> {
         let text = japanese_speech_text(req);
         if text.is_empty() {
             return Err(CoreError::InvalidInput("TTS text cannot be empty".into()));
         }
 
         let voice = self.resolve_voice(req);
-        let speed = cloud_scale(req.speed_scale);
+        let mut speed = cloud_scale(req.speed_scale);
+        if let Some(cap) = self.max_speed_scale {
+            speed = Some(speed.unwrap_or(1.0).min(cap));
+        }
         let pitch = cloud_scale(req.cloud_pitch_scale);
         let emotion_hint = req
             .emotion_hint
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let wav = if self.dashscope_mode {
-            self.synthesize_dashscope(&text, voice, emotion_hint, speed, pitch)?
+        let (wav, timestamps) = if self.dashscope_mode {
+            self.synthesize_dashscope(dashscope_speech_request(&self.model, &text, voice, emotion_hint, speed, pitch))?
         } else {
             let mut instructions = JAPANESE_INSTRUCTION.to_owned();
-            if let Some(hint) = emotion_hint {
+            if let Some(hint) = emotion_hint.filter(|hint| *hint != STEADY_CHAT_INSTRUCTION
+                || !matches!(self.model.as_str(), "tts-1" | "tts-1-hd")) {
                 instructions.push(' ');
                 instructions.push_str(hint);
             }
@@ -490,7 +537,7 @@ impl TtsEngine for CloudAiTtsEngine {
             resp.take(MAX_RESPONSE_BYTES + 1)
                 .read_to_end(&mut wav)
                 .map_err(|e| CoreError::Tts(format!("读取云端语音数据失败：{e}")))?;
-            wav
+            (wav, None)
         };
 
         if wav.len() as u64 > MAX_RESPONSE_BYTES {
@@ -502,6 +549,9 @@ impl TtsEngine for CloudAiTtsEngine {
             ));
         }
 
+        if let Some(target) = self.steady_pace_target {
+            return postprocess_steady_pace(&wav, &text, req, tokenizer, timestamps.as_ref(), target, self.postprocess_wav);
+        }
         if self.postprocess_wav {
             postprocess_tts_wav(&wav)
         } else {
@@ -513,6 +563,49 @@ impl TtsEngine for CloudAiTtsEngine {
     fn unload_idle(&self) -> CoreResult<()> {
         Ok(())
     }
+}
+
+fn postprocess_steady_pace(
+    wav: &[u8],
+    text: &str,
+    req: &TtsRequest,
+    tokenizer: Option<&dyn Tokenizer>,
+    timestamps: Option<&Timestamps>,
+    target: f32,
+    postprocess: bool,
+) -> CoreResult<Vec<u8>> {
+    let mut decoded = decode_wav(wav)?;
+    let plan = Phrases::new(text, req.expected_ruby.as_deref(), tokenizer, timestamps.is_some());
+    let ranges = timestamps.and_then(|times| {
+        times.phrase_samples(text, &plan.ranges, decoded.sample_rate, decoded.samples.len())
+    });
+    let stretched = steady_pace::apply(&decoded.samples, decoded.sample_rate, target,
+        &plan.mora, ranges.as_deref(), plan.allow_pause_split);
+    let reference_peak = stretched.as_ref().map(|_| sample_peak(&decoded.samples));
+    if let Some(stretched) = stretched {
+        decoded.samples = stretched;
+        if !postprocess {
+            return Ok(encode_wav_pcm16(&decoded.samples, decoded.sample_rate));
+        }
+    }
+    if postprocess {
+        // Keep the original gain so unedited phrases match ordinary postprocessing sample for sample.
+        Ok(finalize_tts_pcm(decoded, reference_peak))
+    } else {
+        Ok(wav.to_vec())
+    }
+}
+
+fn complete_stream_wav(wav: &[u8]) -> bool {
+    (44..=MAX_RESPONSE_BYTES as usize).contains(&wav.len())
+        && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE"
+        && (36..=wav.len() - 8).contains(&(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize))
+}
+
+fn supports_word_timestamps(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model == "qwen-audio-3.1-tts-flash" || model == "qwen-audio-3.0"
+        || model.starts_with("qwen-audio-3.0-") || is_cosyvoice(&model)
 }
 
 fn cloud_scale(value: Option<f32>) -> Option<f32> {
@@ -547,6 +640,18 @@ fn dashscope_speech_request<'a>(
     pitch: Option<f32>,
 ) -> DashScopeSpeechRequest<'a> {
     let qwen_tts = is_qwen_tts(model);
+    let mut instruction = instruction.filter(|s| !qwen_tts && !s.is_empty());
+    if is_cosyvoice(model) {
+        let lower = model.to_ascii_lowercase();
+        if (lower == "cosyvoice-v3-plus" && is_cloned_voice(model, voice))
+            || (instruction == Some(STEADY_CHAT_INSTRUCTION)
+                && !matches!(lower.as_str(), "cosyvoice-v3-flash" | "cosyvoice-v3.5-plus" | "cosyvoice-v3.5-flash"))
+        {
+            instruction = None;
+        } else {
+            instruction = instruction.map(truncate_cosyvoice_instruction);
+        }
+    }
     DashScopeSpeechRequest {
         model,
         input: DashScopeSpeechInput {
@@ -556,14 +661,24 @@ fn dashscope_speech_request<'a>(
             sample_rate: (!qwen_tts).then_some(24_000),
             language_type: qwen_tts.then_some("Japanese"),
             language_hints: (!qwen_tts).then_some(["ja"]),
-            instruction: (!qwen_tts)
-                .then_some(instruction)
-                .flatten()
-                .filter(|s| !s.is_empty()),
+            instruction,
             rate: rate.filter(|value| !qwen_tts || *value != 1.0),
             pitch: pitch.filter(|value| !qwen_tts || *value != 1.0),
+            word_timestamp_enabled: None,
         },
     }
+}
+
+fn truncate_cosyvoice_instruction(text: &str) -> &str {
+    let mut units = 0;
+    for (offset, ch) in text.char_indices() {
+        // Non-ASCII text uses the more conservative two-unit budget.
+        units += if ch.is_ascii() { 1 } else { 2 };
+        if units > 100 {
+            return text[..offset].trim_end();
+        }
+    }
+    text
 }
 
 fn japanese_speech_text(req: &TtsRequest) -> Cow<'_, str> {
@@ -750,6 +865,10 @@ fn format_http_status_error(status: StatusCode, detail: Option<&str>) -> String 
         },
     }
 }
+
+#[cfg(test)]
+#[path = "tts_cloud_pace_tests.rs"]
+mod pace_tests;
 
 #[cfg(test)]
 mod tests {

@@ -25,6 +25,11 @@ function voiceSignature(config: AppConfig_Serialize | null) {
     tts.cloudModel,
     tts.cloudVoice,
     tts.mode === "cloudAi" && tts.cloudSplitSentences,
+    tts.mode === "cloudAi" && [
+      tts.cloudSteadyPaceEnabled,
+      Math.round((tts.cloudSteadyPaceTargetMoraPerSec ?? 6.8) * 10),
+      tts.cloudMaxSpeedScale,
+    ],
     tts.speedScale,
     tts.pitchScale,
     tts.cloudPitchScale,

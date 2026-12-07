@@ -63,7 +63,7 @@ export const commands = {
 	 */
 	previewTts: (tts: TtsConfig_Deserialize, sampleText: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("preview_tts", { tts, sampleText }, options),
 	inspectVoiceCloneSample: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<VoiceCloneSampleDto_Serialize>("inspect_voice_clone_sample", { path }, options),
-	createClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, path: string, preferredName: string, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize>("create_cloned_voice", { cloudBaseUrl, cloudApiKey, path, preferredName, targetModel }, options),
+	createClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, path: string, preferredName: string, targetModel: string | null, referenceJapanese: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize>("create_cloned_voice", { cloudBaseUrl, cloudApiKey, path, preferredName, targetModel, referenceJapanese }, options),
 	listClonedVoices: (cloudBaseUrl: string | null, cloudApiKey: string | null, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ClonedVoiceDto_Serialize[]>("list_cloned_voices", { cloudBaseUrl, cloudApiKey, targetModel }, options),
 	deleteClonedVoice: (cloudBaseUrl: string | null, cloudApiKey: string | null, voiceId: string, targetModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_cloned_voice", { cloudBaseUrl, cloudApiKey, voiceId, targetModel }, options),
 	startSystemAudioCapture: (options?: InvokeOptions) => __TAURI_INVOKE<number>("start_system_audio_capture", undefined, options),
@@ -1679,6 +1679,10 @@ export type TtsConfig_Deserialize = {
 	cloudVoice?: string | null,
 	cloudVoiceLabels?: { [key in string]: string },
 	cloudSplitSentences?: boolean,
+	cloudSteadyPaceEnabled?: boolean,
+	cloudSteadyPaceTargetMoraPerSec?: number | null,
+	cloudMaxSpeedScale?: number | null,
+	cloudCloneReferenceJapanese?: boolean,
 };
 
 export type TtsConfig_Serialize = {
@@ -1703,6 +1707,10 @@ export type TtsConfig_Serialize = {
 	cloudVoice: string | null,
 	cloudVoiceLabels: { [key in string]: string },
 	cloudSplitSentences: boolean,
+	cloudSteadyPaceEnabled: boolean,
+	cloudSteadyPaceTargetMoraPerSec: number | null,
+	cloudMaxSpeedScale: number | null,
+	cloudCloneReferenceJapanese: boolean,
 };
 
 export type TtsProviderMode = "voicevoxBuiltin" | "externalHttp" | "cloudAi";

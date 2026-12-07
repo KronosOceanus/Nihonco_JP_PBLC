@@ -149,10 +149,16 @@ pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
 /// Peak-normalizes samples to `target_peak` (e.g. `0.95`).
 /// Signals below `min_peak` (`1e-4`) are treated as silence and left untouched to avoid boosting noise.
 pub fn peak_normalize(samples: &mut [f32], target_peak: f32) {
+    let peak = sample_peak(samples);
+    normalize_with_peak(samples, target_peak, peak);
+}
+
+pub(crate) fn sample_peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()))
+}
+
+fn normalize_with_peak(samples: &mut [f32], target_peak: f32, max_abs: f32) {
     let target = target_peak.clamp(0.01, 0.999);
-    let max_abs = samples
-        .iter()
-        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     if max_abs < 1e-4 {
         return;
     }
@@ -331,11 +337,18 @@ pub fn apply_asymmetric_edge_fade(
 /// 2. Peak-normalizes to `0.92`.
 /// 3. Applies 10ms anti-pop fade-in and smooth 45ms raised-cosine tail fade-out (sample 05 clean ending).
 pub fn postprocess_tts_wav(wav_bytes: &[u8]) -> CoreResult<Vec<u8>> {
-    let mut decoded = decode_wav(wav_bytes)?;
+    Ok(finalize_tts_pcm(decode_wav(wav_bytes)?, None))
+}
+
+pub(crate) fn finalize_tts_pcm(mut decoded: DecodedAudio, reference_peak: Option<f32>) -> Vec<u8> {
     trim_trailing_breath_noise(&mut decoded.samples, decoded.sample_rate, 0.015, 25.0, 120.0);
-    peak_normalize(&mut decoded.samples, 0.92);
+    if let Some(peak) = reference_peak {
+        normalize_with_peak(&mut decoded.samples, 0.92, peak);
+    } else {
+        peak_normalize(&mut decoded.samples, 0.92);
+    }
     apply_asymmetric_edge_fade(&mut decoded.samples, decoded.sample_rate, 10.0, 45.0);
-    Ok(encode_wav_pcm16(&decoded.samples, decoded.sample_rate))
+    encode_wav_pcm16(&decoded.samples, decoded.sample_rate)
 }
 
 #[cfg(test)]

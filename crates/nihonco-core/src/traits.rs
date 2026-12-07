@@ -19,6 +19,14 @@ pub trait TtsEngine: Send + Sync {
     }
     /// Synthesize speech and return a valid PCM16 WAV byte stream.
     fn synthesize(&self, req: &TtsRequest) -> CoreResult<Vec<u8>>;
+    /// Provides an already loaded tokenizer to engines that can use reading evidence.
+    fn synthesize_with_tokenizer(
+        &self,
+        req: &TtsRequest,
+        _tokenizer: Option<&dyn Tokenizer>,
+    ) -> CoreResult<Vec<u8>> {
+        self.synthesize(req)
+    }
     /// Unload idle voice models (e.g. `.vvm` files) to reclaim RAM.
     fn unload_idle(&self) -> CoreResult<()>;
 }

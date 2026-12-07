@@ -5,6 +5,7 @@
 pub mod example_check;
 pub mod lang_guard;
 pub mod lookup;
+pub mod mora;
 pub mod reading_assist;
 pub mod ruby_align;
 pub mod speech_text;

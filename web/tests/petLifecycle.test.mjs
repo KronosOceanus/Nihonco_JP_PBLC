@@ -121,6 +121,26 @@ test('replay uses the saved effective mode, body ruby and matching cached audio'
   assert.deepEqual(audio, [response.speechText, response.speechText]);
 });
 
+test('replay refreshes cloud audio when steady pace settings change', async t => {
+  const response = { speechText: '明日はお休みです。', ruby: [] };
+  const { mock, voice, state, runtime, audio } = fixture(t, { reply: { effectiveMode: 'chat', response } });
+  runtime.config.tts = { ...runtime.config.tts, mode: 'cloudAi', cloudSteadyPaceEnabled: false,
+    cloudSteadyPaceTargetMoraPerSec: 6.8, cloudMaxSpeedScale: null };
+  let synthesized = 0;
+  mock('synthesizeTts', async () => ({ wavBase64: `pass ${++synthesized}`, engineId: 'cloud-ai-tts' }));
+  await voice.replayCurrentBubble();
+  const previousKey = state.lastBubbleAudioRef.current.key;
+  runtime.config.tts = { ...runtime.config.tts, cloudSteadyPaceEnabled: true };
+  await voice.replayCurrentBubble();
+  assert.notEqual(state.lastBubbleAudioRef.current.key, previousKey);
+  await voice.replayCurrentBubble();
+  runtime.config.tts = { ...runtime.config.tts, cloudSteadyPaceTargetMoraPerSec: 7.2 };
+  await voice.replayCurrentBubble();
+  runtime.config.tts = { ...runtime.config.tts, cloudMaxSpeedScale: 0.9 };
+  await voice.replayCurrentBubble();
+  assert.deepEqual(audio, ['pass 1', 'pass 2', 'pass 2', 'pass 3', 'pass 4']);
+});
+
 for (const interrupt of ['idle', 'mic', 'text', 'unmount']) {
   test(`cold HTTP greeting with ${interrupt} before the engine becomes ready`, async t => {
     const { mock, voice, runtime, config, recording, chat, audio, writes } = fixture(t, { input: '新しい話' });

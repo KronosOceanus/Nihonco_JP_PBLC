@@ -1181,6 +1181,27 @@ fn cloud_sentence_splitting_persists_through_all_voice_scopes() {
 }
 
 #[test]
+fn cloud_pace_and_clone_language_persist_through_voice_scopes() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    for (index, scope) in ["tts", "voice", "onboardingVoice"].into_iter().enumerate() {
+        let mut cfg = state.core.get_config().unwrap();
+        cfg.tts.cloud_steady_pace_enabled = index != 1;
+        cfg.tts.cloud_steady_pace_target_mora_per_sec = 6.0 + index as f32;
+        cfg.tts.cloud_max_speed_scale = (index != 2).then_some(0.9);
+        cfg.tts.cloud_clone_reference_japanese = index == 1;
+        let saved = state.update_config(cfg, Some(scope)).unwrap();
+        let persisted = config::load(&state.config_path).unwrap();
+        for tts in [saved.tts, persisted.tts] {
+            assert_eq!(tts.cloud_steady_pace_enabled, index != 1, "{scope}");
+            assert_eq!(tts.cloud_steady_pace_target_mora_per_sec, 6.0 + index as f32, "{scope}");
+            assert_eq!(tts.cloud_max_speed_scale, (index != 2).then_some(0.9), "{scope}");
+            assert_eq!(tts.cloud_clone_reference_japanese, index == 1, "{scope}");
+        }
+    }
+}
+
+#[test]
 fn wake_reply_synthesizes_once_and_reuses_cache_for_cloud_tts() {
     let dir = TestDir::new();
     let state = app_state(&dir.0);

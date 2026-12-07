@@ -121,12 +121,17 @@ impl CoreService {
     }
 
     pub fn synthesize_tts(&self, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
-        Self::synthesize_on(self.tts_engine()?.as_ref(), req)
+        self.synthesize_on(self.tts_engine()?.as_ref(), req)
     }
 
-    pub fn synthesize_on(tts: &dyn TtsEngine, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
+    pub fn synthesize_on(&self, tts: &dyn TtsEngine, req: &TtsRequest) -> CoreResult<TtsSynthesisResponse> {
         let started = Instant::now();
-        let wav = tts.synthesize(req)?;
+        let wav = if tts.engine_id() == "cloud-ai-tts" {
+            let tokenizer = self.tokenizer.read().ok().map(|active| active.clone());
+            tts.synthesize_with_tokenizer(req, tokenizer.as_deref())?
+        } else {
+            tts.synthesize(req)?
+        };
         let elapsed_ms = started.elapsed().as_millis() as u32;
         let (sample_rate, duration_ms) = inspect_wav_header(&wav);
         let wav_base64 = base64::engine::general_purpose::STANDARD.encode(&wav);
