@@ -245,6 +245,8 @@ export type AppConfig_Deserialize = {
 	onboarding?: OnboardingConfig_Deserialize,
 	activeCharacterId?: string,
 	characters?: CharacterProfile_Deserialize[],
+	/**  Global default bubble color palette restored when switching to a character without an override. */
+	globalBubbleTheme?: CharacterBubbleThemeOverride_Deserialize | null,
 };
 
 export type AppConfig_Serialize = {
@@ -270,6 +272,8 @@ export type AppConfig_Serialize = {
 	onboarding: OnboardingConfig_Serialize,
 	activeCharacterId: string,
 	characters: CharacterProfile_Serialize[],
+	/**  Global default bubble color palette restored when switching to a character without an override. */
+	globalBubbleTheme: CharacterBubbleThemeOverride_Serialize | null,
 };
 
 export type AppHealth = AppHealth_Serialize | AppHealth_Deserialize;
@@ -724,6 +728,7 @@ export type CharacterTtsBinding_Deserialize = {
 	mode?: TtsProviderMode,
 	speakerId?: number,
 	vvmFile?: string,
+	externalUrl?: string | null,
 	cloudModel?: string | null,
 	cloudVoice?: string | null,
 	speedScale?: number | null,
@@ -739,6 +744,7 @@ export type CharacterTtsBinding_Serialize = {
 	mode: TtsProviderMode,
 	speakerId: number,
 	vvmFile: string,
+	externalUrl: string | null,
 	cloudModel: string | null,
 	cloudVoice: string | null,
 	speedScale: number | null,

@@ -129,6 +129,12 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                         .switch_character(&character_id)
                         .map_err(io::Error::other)
                         .map_err(tauri::Error::from)
+                        .and_then(|_| {
+                            let generation =
+                                app.state::<AppState>().core.chat_generation().to_string();
+                            app.emit("chat-history-cleared", generation)
+                        })
+                        .and_then(|_| window::notify_pet_ui_config(&app))
                         .and_then(|_| app.emit_to("pet", window::PET_CONFIG_UPDATED, ()))
                         .and_then(|_| app.emit_to("settings", window::PET_CONFIG_UPDATED, ()))
                         .and_then(|_| refresh_tray_menu(&app));

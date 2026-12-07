@@ -162,8 +162,9 @@ function CropDialog({ draft, bubble, disabled, onClose, onSave }: {
       }
       await onSave(draft.key, {
         imageId: asset.id,
-        focusX,
-        focusY,
+        // The exported asset is already cropped to the framed region, so keep it centered.
+        focusX: 50,
+        focusY: 50,
         scrimOpacity: scrim,
       }, blur);
       onClose();

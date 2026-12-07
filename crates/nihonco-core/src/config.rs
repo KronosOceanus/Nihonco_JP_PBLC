@@ -255,6 +255,12 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
         cfg.characters = vec![crate::dto::CharacterProfile::from_config(&cfg)];
         cfg.active_character_id = crate::dto::DEFAULT_CHARACTER_ID.to_owned();
     }
+    if !has_characters && cfg.global_bubble_theme.is_none() {
+        let migrated = crate::dto::CharacterBubbleThemeOverride::from(&cfg.pet_ui.bubble);
+        if migrated != crate::dto::CharacterBubbleThemeOverride::default() {
+            cfg.global_bubble_theme = Some(migrated);
+        }
+    }
     if !has_onboarding
         && (!cfg.llm.api_key.trim().is_empty()
             || cfg
@@ -342,6 +348,7 @@ pub fn normalize(cfg: &mut AppConfig) {
         normalize_optional_string(&mut character.greeting_zh);
         normalize_optional_string(&mut character.user_nickname_override);
         normalize_optional_string(&mut character.avatar.live2d_model_path);
+        normalize_optional_string(&mut character.tts.external_url);
         character.wake.wake_words =
             normalize_list(character.wake.wake_words.iter().map(String::as_str));
         character.wake.wake_replies =
@@ -352,6 +359,12 @@ pub fn normalize(cfg: &mut AppConfig) {
             normalize_optional_hex_color(&mut theme.custom_example_color);
             normalize_optional_hex_color(&mut theme.custom_zh_color);
         }
+    }
+    if let Some(theme) = &mut cfg.global_bubble_theme {
+        normalize_optional_hex_color(&mut theme.custom_bg_color);
+        normalize_optional_hex_color(&mut theme.custom_jp_color);
+        normalize_optional_hex_color(&mut theme.custom_example_color);
+        normalize_optional_hex_color(&mut theme.custom_zh_color);
     }
 
     trim_in_place(&mut cfg.llm.base_url);
@@ -1132,15 +1145,16 @@ mod tests {
         assert_eq!(character.tts.speed_scale, 1.3);
         assert_eq!(character.avatar.scale, 1.4);
         assert_eq!(character.avatar.offset_y, 0.2);
+        assert!(character.bubble_theme.is_none());
         assert_eq!(
-            character
-                .bubble_theme
+            cfg.global_bubble_theme
                 .as_ref()
                 .unwrap()
                 .custom_bg_color
                 .as_deref(),
             Some("#102030")
         );
+        assert_eq!(cfg.pet_ui.bubble.custom_bg_color.as_deref(), Some("#102030"));
         assert!(cfg.wake_word.enabled);
         assert_eq!(cfg.tts.speaker_id, 17);
         assert_eq!(cfg.avatar.scale, 1.4);

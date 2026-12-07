@@ -248,7 +248,10 @@ impl AppState {
             .unwrap_or_default()
             .as_millis();
         profile.id = format!("character-{stamp}");
-        profile.persona.name = format!("{} 复制", profile.persona.name);
+        profile.persona.name = duplicate_character_name(&profile.persona.name);
+        if profile.persona.reading_kana.trim().is_empty() {
+            profile.persona.reading_kana = "にほんこ".to_owned();
+        }
         self.upsert_character(profile)
     }
 
@@ -282,8 +285,13 @@ impl AppState {
                 .ok_or_else(|| CoreError::InvalidInput("角色不存在".into()))?;
             let active_id = cfg.active_character_id.clone();
             let old_snapshot = cfg.clone();
+            let mut update_global_theme = false;
             if let Some(old) = cfg.characters.iter_mut().find(|item| item.id == active_id) {
+                update_global_theme = old.bubble_theme.is_none();
                 sync_character_from_config(old, &old_snapshot);
+            }
+            if update_global_theme {
+                cfg.global_bubble_theme = Some((&old_snapshot.pet_ui.bubble).into());
             }
             let target = cfg.characters[index].clone();
             apply_character_profile(cfg, &target);
@@ -417,6 +425,7 @@ impl AppState {
                 }
                 Some("petUi") => {
                     current.pet_ui = next.pet_ui;
+                    sync_global_bubble_theme_if_inherited(current);
                     Ok(())
                 }
                 Some(scope) => Err(CoreError::InvalidInput(format!(
@@ -450,6 +459,7 @@ impl AppState {
             }) {
                 current.pet_ui.bubble.font_size_px = px;
             }
+            sync_global_bubble_theme_if_inherited(current);
             Ok(())
         })
     }
@@ -573,11 +583,38 @@ fn merge_pet_ui(current: &mut serde_json::Value, patch: serde_json::Value) {
     }
 }
 
+fn duplicate_character_name(original: &str) -> String {
+    const SUFFIX: &str = " 复制";
+    let max_prefix = config::PERSONA_NAME_MAX_CHARS.saturating_sub(SUFFIX.chars().count());
+    let prefix: String = original.trim().chars().take(max_prefix).collect();
+    format!("{prefix}{SUFFIX}")
+}
+
+fn sync_global_bubble_theme_if_inherited(cfg: &mut AppConfig) {
+    let active_inherits = cfg
+        .characters
+        .iter()
+        .find(|item| item.id == cfg.active_character_id)
+        .is_none_or(|item| item.bubble_theme.is_none());
+    if active_inherits {
+        cfg.global_bubble_theme = Some((&cfg.pet_ui.bubble).into());
+    }
+}
+
 fn apply_character_profile(cfg: &mut AppConfig, profile: &CharacterProfile) {
     cfg.persona = profile.persona.clone();
     cfg.tts.mode = profile.tts.mode;
     cfg.tts.speaker_id = profile.tts.speaker_id;
     cfg.tts.vvm_file.clone_from(&profile.tts.vvm_file);
+    if let Some(url) = profile
+        .tts
+        .external_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        cfg.tts.external_url = Some(url.to_owned());
+    }
     cfg.tts.cloud_model.clone_from(&profile.tts.cloud_model);
     cfg.tts.cloud_voice.clone_from(&profile.tts.cloud_voice);
     cfg.tts.speed_scale = profile.tts.speed_scale;
@@ -593,25 +630,18 @@ fn apply_character_profile(cfg: &mut AppConfig, profile: &CharacterProfile) {
         .clone_from(&profile.avatar.live2d_model_path);
     cfg.avatar.scale = profile.avatar.scale;
     cfg.avatar.offset_y = profile.avatar.offset_y;
+    let theme = profile
+        .bubble_theme
+        .clone()
+        .or_else(|| cfg.global_bubble_theme.clone())
+        .unwrap_or_default();
     let bubble = &mut cfg.pet_ui.bubble;
-    if let Some(theme) = &profile.bubble_theme {
-        bubble.theme_preset = theme.theme_preset;
-        bubble.text_contrast = theme.text_contrast;
-        bubble.custom_bg_color.clone_from(&theme.custom_bg_color);
-        bubble.custom_jp_color.clone_from(&theme.custom_jp_color);
-        bubble
-            .custom_example_color
-            .clone_from(&theme.custom_example_color);
-        bubble.custom_zh_color.clone_from(&theme.custom_zh_color);
-    } else {
-        let defaults = nihonco_core::dto::BubbleConfig::default();
-        bubble.theme_preset = defaults.theme_preset;
-        bubble.text_contrast = defaults.text_contrast;
-        bubble.custom_bg_color = defaults.custom_bg_color;
-        bubble.custom_jp_color = defaults.custom_jp_color;
-        bubble.custom_example_color = defaults.custom_example_color;
-        bubble.custom_zh_color = defaults.custom_zh_color;
-    }
+    bubble.theme_preset = theme.theme_preset;
+    bubble.text_contrast = theme.text_contrast;
+    bubble.custom_bg_color = theme.custom_bg_color;
+    bubble.custom_jp_color = theme.custom_jp_color;
+    bubble.custom_example_color = theme.custom_example_color;
+    bubble.custom_zh_color = theme.custom_zh_color;
 }
 
 fn sync_character_from_config(profile: &mut CharacterProfile, cfg: &AppConfig) {
@@ -619,6 +649,15 @@ fn sync_character_from_config(profile: &mut CharacterProfile, cfg: &AppConfig) {
     profile.tts.mode = cfg.tts.mode;
     profile.tts.speaker_id = cfg.tts.speaker_id;
     profile.tts.vvm_file.clone_from(&cfg.tts.vvm_file);
+    if cfg.tts.mode == TtsProviderMode::ExternalHttp || profile.tts.external_url.is_some() {
+        profile.tts.external_url = cfg
+            .tts
+            .external_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+    }
     profile.tts.cloud_model.clone_from(&cfg.tts.cloud_model);
     profile.tts.cloud_voice.clone_from(&cfg.tts.cloud_voice);
     profile.tts.speed_scale = cfg.tts.speed_scale;
@@ -635,7 +674,9 @@ fn sync_character_from_config(profile: &mut CharacterProfile, cfg: &AppConfig) {
         .clone_from(&cfg.avatar.live2d_model_path);
     profile.avatar.scale = cfg.avatar.scale;
     profile.avatar.offset_y = cfg.avatar.offset_y;
-    profile.bubble_theme = Some((&cfg.pet_ui.bubble).into());
+    if profile.bubble_theme.is_some() {
+        profile.bubble_theme = Some((&cfg.pet_ui.bubble).into());
+    }
 }
 
 fn open_directory_in_explorer(dir: &Path) -> CoreResult<()> {
@@ -837,4 +878,57 @@ fn touch_cache_keys_distinguish_voices_and_live_engines() {
             ..cfg
         })
     );
+}
+
+#[cfg(test)]
+#[test]
+fn character_switch_preserves_global_theme_background_slots_and_truncates_duplicate_names() {
+    use nihonco_core::dto::{BubbleThemePreset, CharacterBubbleThemeOverride};
+
+    let mut cfg = AppConfig::default();
+    cfg.pet_ui.bubble.theme_preset = BubbleThemePreset::NightInk;
+    cfg.pet_ui.bubble.shared_background.image_id = Some("bg-123-abcdef123456.webp".into());
+    cfg.pet_ui.bubble.frosted_glass_blur_px = 14;
+    cfg.global_bubble_theme = Some((&cfg.pet_ui.bubble).into());
+
+    let mut char_b = CharacterProfile {
+        id: "char_b".into(),
+        bubble_theme: Some(CharacterBubbleThemeOverride {
+            theme_preset: BubbleThemePreset::MatchaPaper,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    char_b.persona.name = "ひより".into();
+    cfg.characters.push(char_b.clone());
+
+    // Simulate switching default (None) -> char_b (MatchaPaper) -> default (None).
+    let old_snapshot = cfg.clone();
+    let old = cfg.characters.iter_mut().find(|c| c.id == "default").unwrap();
+    let inherited = old.bubble_theme.is_none();
+    sync_character_from_config(old, &old_snapshot);
+    assert!(old.bubble_theme.is_none(), "inherited character must stay None");
+    if inherited {
+        cfg.global_bubble_theme = Some((&old_snapshot.pet_ui.bubble).into());
+    }
+    apply_character_profile(&mut cfg, &char_b);
+    assert_eq!(cfg.pet_ui.bubble.theme_preset, BubbleThemePreset::MatchaPaper);
+    assert_eq!(
+        cfg.pet_ui.bubble.shared_background.image_id.as_deref(),
+        Some("bg-123-abcdef123456.webp")
+    );
+    assert_eq!(cfg.pet_ui.bubble.frosted_glass_blur_px, 14);
+
+    let default_char = cfg.characters[0].clone();
+    apply_character_profile(&mut cfg, &default_char);
+    assert_eq!(cfg.pet_ui.bubble.theme_preset, BubbleThemePreset::NightInk);
+    assert_eq!(
+        cfg.pet_ui.bubble.shared_background.image_id.as_deref(),
+        Some("bg-123-abcdef123456.webp")
+    );
+
+    let long_name = "あ".repeat(config::PERSONA_NAME_MAX_CHARS);
+    let duplicated = duplicate_character_name(&long_name);
+    assert!(duplicated.chars().count() <= config::PERSONA_NAME_MAX_CHARS);
+    assert!(duplicated.ends_with(" 复制"));
 }

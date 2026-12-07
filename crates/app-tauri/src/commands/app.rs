@@ -59,6 +59,7 @@ pub async fn switch_character(app: AppHandle, character_id: String) -> Result<Ap
             app.state::<AppState>().core.chat_generation().to_string(),
         )
         .map_err(window_error)?;
+        window::notify_pet_ui_config(&app).map_err(window_error)?;
         app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
             .map_err(window_error)?;
         app.emit_to("settings", window::PET_CONFIG_UPDATED, ())
@@ -78,7 +79,10 @@ pub async fn upsert_character(
 ) -> Result<nihonco_core::dto::CharacterProfile, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
         let saved = app.state::<AppState>().upsert_character(profile)?;
+        window::notify_pet_ui_config(&app).map_err(window_error)?;
         app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
+            .map_err(window_error)?;
+        app.emit_to("settings", window::PET_CONFIG_UPDATED, ())
             .map_err(window_error)?;
         crate::tray::refresh_tray_menu(&app).map_err(window_error)?;
         Ok(saved)

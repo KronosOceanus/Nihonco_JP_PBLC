@@ -110,6 +110,9 @@ pub struct AppConfig {
     pub active_character_id: String,
     #[serde(default)]
     pub characters: Vec<CharacterProfile>,
+    /// Global default bubble color palette restored when switching to a character without an override.
+    #[serde(default)]
+    pub global_bubble_theme: Option<CharacterBubbleThemeOverride>,
 }
 
 impl Default for AppConfig {
@@ -136,6 +139,7 @@ impl Default for AppConfig {
             onboarding: OnboardingConfig::default(),
             active_character_id: DEFAULT_CHARACTER_ID.to_owned(),
             characters: vec![CharacterProfile::default()],
+            global_bubble_theme: None,
         }
     }
 }
@@ -184,6 +188,7 @@ pub struct CharacterTtsBinding {
     pub mode: TtsProviderMode,
     pub speaker_id: u32,
     pub vvm_file: String,
+    pub external_url: Option<String>,
     pub cloud_model: Option<String>,
     pub cloud_voice: Option<String>,
     pub speed_scale: f32,
@@ -202,6 +207,7 @@ impl Default for CharacterTtsBinding {
             mode: tts.mode,
             speaker_id: tts.speaker_id,
             vvm_file: tts.vvm_file,
+            external_url: None,
             cloud_model: tts.cloud_model,
             cloud_voice: tts.cloud_voice,
             speed_scale: tts.speed_scale,
@@ -279,6 +285,9 @@ impl CharacterProfile {
                 mode: cfg.tts.mode,
                 speaker_id: cfg.tts.speaker_id,
                 vvm_file: cfg.tts.vvm_file.clone(),
+                external_url: (cfg.tts.mode == TtsProviderMode::ExternalHttp)
+                    .then(|| cfg.tts.external_url.clone())
+                    .flatten(),
                 cloud_model: cfg.tts.cloud_model.clone(),
                 cloud_voice: cfg.tts.cloud_voice.clone(),
                 speed_scale: cfg.tts.speed_scale,
@@ -295,7 +304,7 @@ impl CharacterProfile {
                 scale: cfg.avatar.scale,
                 offset_y: cfg.avatar.offset_y,
             },
-            bubble_theme: Some(CharacterBubbleThemeOverride::from(&cfg.pet_ui.bubble)),
+            bubble_theme: None,
             ..Self::default()
         }
     }
