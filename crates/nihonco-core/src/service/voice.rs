@@ -10,12 +10,39 @@ use crate::dto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::jp::{lang_guard::looks_chinese, reading_assist};
+use crate::pause_comma::{self, SegmentPauses};
 use crate::traits::{AsrEngine, AsrInputEvidence, Tokenizer, TtsEngine};
 use crate::voice_director;
 
 pub(super) struct AsrRoute {
     pub(super) version: u64,
     pub(super) engine: Arc<dyn AsrEngine>,
+}
+
+#[derive(Default)]
+pub struct ChatPauseCommas(Vec<usize>);
+
+impl ChatPauseCommas {
+    /// Render against an exact retained suffix of the original or trimmed transcript.
+    pub fn render(&self, baseline: &str, retained: &str) -> Option<String> {
+        let origin = if let Some(prefix) = baseline.strip_suffix(retained) {
+            prefix.len()
+        } else {
+            let prefix = baseline.trim().strip_suffix(retained)?;
+            baseline.len() - baseline.trim_start().len() + prefix.len()
+        };
+        let end = origin + retained.len();
+        let mut offsets = self.0.iter().rev().filter(|&&byte| origin < byte && byte < end);
+        let first = *offsets.next()? - origin;
+        let mut rendered = retained.to_owned();
+        for byte in std::iter::once(first).chain(offsets.map(|&byte| byte - origin)) {
+            if !retained.is_char_boundary(byte) {
+                return None;
+            }
+            rendered.insert(byte, '、');
+        }
+        Some(rendered)
+    }
 }
 
 impl CoreService {
@@ -185,6 +212,28 @@ impl CoreService {
         evidence: AsrInputEvidence,
         recorded_version: Option<u64>,
     ) -> CoreResult<AsrResult> {
+        self.transcribe_pcm(pcm_16k, opts, evidence, recorded_version, false)
+            .map(|(result, _)| result)
+    }
+
+    pub fn transcribe_chat_pcm_on_route(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+        recorded_version: Option<u64>,
+    ) -> CoreResult<(AsrResult, ChatPauseCommas)> {
+        self.transcribe_pcm(pcm_16k, opts, evidence, recorded_version, true)
+    }
+
+    fn transcribe_pcm(
+        &self,
+        pcm_16k: &[f32],
+        opts: &AsrOptions,
+        evidence: AsrInputEvidence,
+        recorded_version: Option<u64>,
+        ordinary_chat: bool,
+    ) -> CoreResult<(AsrResult, ChatPauseCommas)> {
         let mut effective_opts = opts.clone();
         match effective_opts.study_mode {
             AsrStudyMode::JpKana => {
@@ -197,16 +246,24 @@ impl CoreService {
             AsrStudyMode::None => {}
         }
 
-        let mut result = {
+        let ja_chat_text = effective_opts.study_mode == AsrStudyMode::None
+            && effective_opts.language.eq_ignore_ascii_case("ja");
+        let collect_pauses = ordinary_chat
+            && ja_chat_text
+            && !effective_opts.translate
+            && self.config.read().is_ok_and(|cfg| cfg.asr.reazon_pause_comma);
+        let (mut result, pauses) = {
             let route = self.asr.read().map_err(|e| CoreError::Asr(e.to_string()))?;
             if recorded_version.is_some_and(|version| version != route.version) {
                 return Err(CoreError::InvalidInput(
                     "识别服务已更改，本段录音已丢弃，请重新录音。".into(),
                 ));
             }
-            route
-                .engine
-                .transcribe_segment(pcm_16k, &effective_opts, evidence)?
+            if collect_pauses {
+                route.engine.transcribe_with_pauses(pcm_16k, &effective_opts, evidence)?
+            } else {
+                (route.engine.transcribe_segment(pcm_16k, &effective_opts, evidence)?, Vec::new())
+            }
         };
 
         if effective_opts.study_mode == AsrStudyMode::JpKana {
@@ -242,12 +299,16 @@ impl CoreService {
                     }
                 }
             }
-        } else if effective_opts.study_mode == AsrStudyMode::None
-            && effective_opts.language.eq_ignore_ascii_case("ja")
-        {
-            punctuate_ja_asr_result(&mut result);
+        } else if ja_chat_text {
+            let tokenizer = if pauses.is_empty() {
+                None
+            } else {
+                self.tokenizer.read().ok().map(|guard| guard.clone())
+            };
+            let commas = punctuate_ja_asr_result(&mut result, &pauses, tokenizer.as_deref());
+            return Ok((result, commas));
         }
-        Ok(result)
+        Ok((result, ChatPauseCommas::default()))
     }
 
     pub fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>> {
@@ -281,18 +342,24 @@ fn inspect_wav_header(wav: &[u8]) -> (u32, u32) {
     }
 }
 
-fn punctuate_ja_asr_result(result: &mut AsrResult) {
+fn punctuate_ja_asr_result(
+    result: &mut AsrResult,
+    pauses: &[SegmentPauses],
+    tokenizer: Option<&dyn Tokenizer>,
+) -> ChatPauseCommas {
     let mut joined = String::with_capacity(result.text.len() + result.segments.len() * 3);
     let mut remaining = result.text.as_str();
     let mut prev_end_ms: Option<u32> = None;
-    for seg in &result.segments {
+    let mut commas = Vec::new();
+    let mut pauses = pauses.iter().peekable();
+    for (index, seg) in result.segments.iter().enumerate() {
         let piece = seg.text.trim();
         if piece.is_empty() {
             continue;
         }
         let Some(after_piece) = remaining.trim_start().strip_prefix(piece) else {
             // Only insert punctuation where the segments align to the original transcript.
-            return;
+            return ChatPauseCommas::default();
         };
         if let Some(prev_end) = prev_end_ms {
             let gap_ms = seg.start_ms.saturating_sub(prev_end);
@@ -305,6 +372,13 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
             }
         }
         let consumed = remaining.len() - after_piece.len();
+        if let Some(evidence) = pauses.next_if(|pause| pause.segment == index) {
+            if let Some(tokenizer) = tokenizer {
+                let start = joined.len() + consumed - piece.len();
+                let syntax = tokenizer.pause_comma_boundaries(piece);
+                commas.extend(pause_comma::select(evidence, &syntax).into_iter().map(|byte| start + byte));
+            }
+        }
         joined.push_str(&remaining[..consumed]);
         if !ends_asr_punctuation(piece) {
             if let Some(mark) = ja_asr_terminal_mark(piece, seg.intonation.as_ref()) {
@@ -317,7 +391,9 @@ fn punctuate_ja_asr_result(result: &mut AsrResult) {
     if prev_end_ms.is_some() && remaining.trim().is_empty() {
         joined.push_str(remaining);
         result.text = joined;
+        return ChatPauseCommas(commas);
     }
+    ChatPauseCommas::default()
 }
 
 fn ends_asr_punctuation(text: &str) -> bool {
@@ -401,10 +477,158 @@ fn decode_wav_or_pcm16_to_f32(raw: &[u8]) -> CoreResult<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
-    use super::punctuate_ja_asr_result;
-    use crate::dto::{AsrIntonationHint, AsrResult, AsrSegment};
-    use crate::service::MockAsrEngine;
-    use crate::traits::AsrEngine;
+    use super::*;
+    use crate::commands::{match_voice_command, VoiceCommandAction, VoiceCommandBinding, VoiceCommandsConfig};
+    use crate::dto::AsrSegment;
+    use crate::pause_comma::{SyntaxBoundary, SyntaxStrength, TimedBoundary};
+    use crate::service::{MockAsrEngine, MockTokenizer};
+    use crate::wake::{strip_wake_prefix_with_tokens, WakePrefixOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CLAUSE: &str = "雨だから";
+    const BODY: &str = "雨だから音楽を止める";
+    const WAKE: &str = "ひより、";
+
+    struct PauseEngine(AtomicUsize);
+
+    impl AsrEngine for PauseEngine {
+        fn active_backend(&self) -> crate::dto::AsrBackendInfo {
+            MockAsrEngine.active_backend()
+        }
+
+        fn transcribe(&self, _: &[f32], _: &AsrOptions) -> CoreResult<AsrResult> {
+            Ok(AsrResult {
+                text: format!(" {WAKE}{BODY}"),
+                segments: vec![AsrSegment {
+                    text: format!("{WAKE}{BODY}"),
+                    start_ms: 0, end_ms: 1200, intonation: None,
+                }],
+                backend: self.active_backend(),
+                elapsed_ms: 0,
+            })
+        }
+
+        fn transcribe_with_pauses(
+            &self, pcm: &[f32], options: &AsrOptions, _: AsrInputEvidence,
+        ) -> CoreResult<(AsrResult, Vec<SegmentPauses>)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok((self.transcribe(pcm, options)?, vec![SegmentPauses {
+                segment: 0,
+                anchors: vec![TimedBoundary { byte: WAKE.len() + CLAUSE.len(), sample: 8_000 }],
+                valleys: std::iter::once(5_440..10_560).collect(),
+            }]))
+        }
+    }
+
+    struct PauseDictionary;
+
+    impl Tokenizer for PauseDictionary {
+        fn tokenize(&self, text: &str) -> CoreResult<Vec<Token>> {
+            MockTokenizer.tokenize(text)
+        }
+
+        fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>> {
+            MockTokenizer.furigana(text)
+        }
+
+        fn pause_comma_boundaries(&self, text: &str) -> Vec<SyntaxBoundary> {
+            text.find(CLAUSE).map(|start| SyntaxBoundary {
+                byte: start + CLAUSE.len(), morpheme: 4, strength: SyntaxStrength::Connective,
+            }).into_iter().collect()
+        }
+    }
+
+    #[test]
+    fn chat_pause_commas_preserve_the_service_baseline_and_wake_remainder() {
+        let core = CoreService::with_mocks();
+        let engine = Arc::new(PauseEngine(AtomicUsize::new(0)));
+        core.set_asr_engine(engine.clone()).unwrap();
+        let mut config = core.get_config().unwrap();
+        let route = Some(core.asr_route_version().unwrap());
+        let opts = AsrOptions::default();
+        let endpointed = AsrInputEvidence::Endpointed { speech_ms: 400 };
+
+        let (off, commas) = core.transcribe_chat_pcm_on_route(&[], &opts, endpointed, route).unwrap();
+        assert!(commas.render(&off.text, &off.text).is_none());
+        assert_eq!(engine.0.load(Ordering::Relaxed), 0);
+        config.asr.reazon_pause_comma = true;
+        core.update_config(config).unwrap();
+        let (with_mock, commas) = core.transcribe_chat_pcm_on_route(&[], &opts, endpointed, route).unwrap();
+        assert!(commas.render(&with_mock.text, &with_mock.text).is_none());
+        core.set_tokenizer(Arc::new(PauseDictionary)).unwrap();
+        let (on, commas) = core.transcribe_chat_pcm_on_route(&[], &opts, endpointed, route).unwrap();
+        assert_eq!(serde_json::to_value(&off).unwrap(), serde_json::to_value(&on).unwrap());
+        let mut rendered = commas.render(&on.text, &on.text).unwrap();
+        let offset = " ".len() + WAKE.len() + CLAUSE.len();
+        assert_eq!(&rendered[offset..offset + '、'.len_utf8()], "、");
+        rendered.remove(offset);
+        assert_eq!(rendered.as_bytes(), off.text.as_bytes());
+
+        let WakePrefixOutcome::Remainder(clean) = strip_wake_prefix_with_tokens(&on.text, &["ひより".into()], &[Token {
+            surface: "ひより".into(), base_form: "ひより".into(), reading_kana: "ひより".into(), pos: "名詞".into(),
+        }]) else {
+            panic!("wake prefix should strip from the original text");
+        };
+        assert_eq!(clean, BODY);
+        assert_eq!(commas.render(&on.text, &clean).as_deref(), Some("雨だから、音楽を止める"));
+        assert!(commas.render(&on.text, "雨だから音楽をとめる").is_none());
+        let bindings = VoiceCommandsConfig {
+            bindings: vec![VoiceCommandBinding {
+                aliases: vec![BODY.into()], fast_path: true, action: VoiceCommandAction::MediaPause,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for fast in [false, true] {
+            assert!(match_voice_command(&bindings, &clean, fast).is_some());
+            assert!(match_voice_command(&bindings, &format!("{clean}？"), fast).is_none());
+        }
+
+        // Direct recognition powers standalone wake verification. The default
+        // service entry also powers fast probes and sentence study.
+        assert_eq!(engine.transcribe(&[], &opts).unwrap().text, off.text);
+        for evidence in [AsrInputEvidence::RawPtt, endpointed] {
+            assert_eq!(core.transcribe_pcm_on_route(&[], &opts, evidence, route).unwrap().text, off.text);
+        }
+        for study_mode in [AsrStudyMode::JpKana, AsrStudyMode::ZhMeaning] {
+            let study = AsrOptions { study_mode, ..opts.clone() };
+            let baseline = core.transcribe_pcm_on_route(&[], &study, endpointed, route).unwrap();
+            let (on, commas) = core.transcribe_chat_pcm_on_route(&[], &study, endpointed, route).unwrap();
+            assert_eq!(on.text, baseline.text);
+            assert!(commas.render(&on.text, &on.text).is_none());
+        }
+        assert_eq!(engine.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn commas_keep_segment_formatting_raw_bytes_and_existing_punctuation() {
+        let text = format!("  「そうですか」と聞いた。 {WAKE}{BODY}  最後ですか ");
+        let mut result = AsrResult {
+            text,
+            segments: vec![
+                AsrSegment { text: "「そうですか」と聞いた。".into(), start_ms: 0, end_ms: 300, intonation: None },
+                AsrSegment { text: format!("{WAKE}{BODY}"), start_ms: 700, end_ms: 2100, intonation: Some(AsrIntonationHint::Emphatic) },
+                AsrSegment { text: "最後ですか".into(), start_ms: 2800, end_ms: 3200, intonation: Some(AsrIntonationHint::Rising) },
+            ],
+            backend: MockAsrEngine.active_backend(),
+            elapsed_ms: 0,
+        };
+        let mut baseline = result.clone();
+        punctuate_ja_asr_result(&mut baseline, &[], None);
+        let pauses = [SegmentPauses {
+            segment: 1,
+            anchors: vec![TimedBoundary { byte: WAKE.len() + CLAUSE.len(), sample: 17_000 }],
+            valleys: std::iter::once(14_000..20_000).collect(),
+        }];
+        let edits = punctuate_ja_asr_result(&mut result, &pauses, Some(&PauseDictionary));
+        let mut rendered = edits.render(&result.text, &result.text).unwrap();
+        assert_eq!(rendered, "  「そうですか」と聞いた。 ひより、雨だから、音楽を止める。  最後ですか？ ");
+        for (i, &byte) in edits.0.iter().enumerate().rev() {
+            rendered.remove(byte + i * '、'.len_utf8());
+        }
+        assert_eq!(rendered.as_bytes(), baseline.text.as_bytes());
+        assert_eq!(serde_json::to_value(result).unwrap(), serde_json::to_value(baseline).unwrap());
+    }
 
     #[test]
     fn punctuates_japanese_asr_segments_by_pause_gap() {
@@ -433,7 +657,7 @@ mod tests {
                 },
             ],
         };
-        punctuate_ja_asr_result(&mut res);
+        punctuate_ja_asr_result(&mut res, &[], None);
         assert_eq!(res.text, "おはよう、今日は暑いね。また明日");
     }
 
@@ -463,7 +687,7 @@ mod tests {
                     intonation,
                 }],
             };
-            punctuate_ja_asr_result(&mut result);
+            punctuate_ja_asr_result(&mut result, &[], None);
             assert_eq!(result.text, expected);
         }
     }
@@ -496,7 +720,7 @@ mod tests {
                 },
             ],
         };
-        punctuate_ja_asr_result(&mut result);
+        punctuate_ja_asr_result(&mut result, &[], None);
         assert_eq!(
             result.text,
             "昨日、 学校に行きます。それから、図書館に寄りました。"
@@ -506,7 +730,7 @@ mod tests {
         assert_eq!(result.text, original);
 
         result.segments[1].text = "学校に行きました".into();
-        punctuate_ja_asr_result(&mut result);
+        punctuate_ja_asr_result(&mut result, &[], None);
         assert_eq!(result.text, original);
     }
 }

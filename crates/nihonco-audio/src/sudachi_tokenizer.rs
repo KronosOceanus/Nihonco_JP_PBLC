@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use nihonco_core::dto::{RubySpan, Token};
 use nihonco_core::jp::reading_assist::katakana_to_hiragana;
 use nihonco_core::jp::ruby_align::align_tokens_to_ruby;
+use nihonco_core::pause_comma::SyntaxBoundary;
 use nihonco_core::traits::Tokenizer;
+
+use crate::pause_syntax::{self, Morpheme};
 use nihonco_core::{CoreError, CoreResult};
 use suiko_sudachi::analysis::stateless_tokenizer::StatelessTokenizer;
 use suiko_sudachi::analysis::{Mode, Tokenize};
@@ -100,6 +103,29 @@ impl Tokenizer for SudachiTokenizer {
             });
         }
         Ok(out)
+    }
+
+    fn pause_comma_boundaries(&self, text: &str) -> Vec<SyntaxBoundary> {
+        let tokenizer = StatelessTokenizer::new(&self.dictionary);
+        let Ok(list) = tokenizer.tokenize(text, self.mode.into(), false) else {
+            return Vec::new();
+        };
+        let mut end = 0;
+        let mut syntax = Vec::with_capacity(list.len());
+        for token in list.iter() {
+            let span = token.begin()..token.end();
+            if span.is_empty() || span.start != end || text.get(span.clone()) != Some(&*token.surface()) {
+                return Vec::new();
+            }
+            end = span.end;
+            let pos: Vec<_> = token.part_of_speech().iter().map(String::as_str).collect();
+            let role = pause_syntax::role(&pos, token.is_oov());
+            syntax.push(Morpheme { span, role });
+        }
+        if end != text.len() {
+            return Vec::new();
+        }
+        pause_syntax::boundaries(text, &syntax)
     }
 
     fn furigana(&self, text: &str) -> CoreResult<Vec<RubySpan>> {

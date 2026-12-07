@@ -580,6 +580,8 @@ pub struct AsrConfig {
     pub reazon_variant: ReazonModelVariant,
     #[serde(default = "default_true")]
     pub reazon_vad_enabled: bool,
+    #[serde(default)]
+    pub reazon_pause_comma: bool,
     pub backend_preference: AsrBackendPreference,
     pub model_id: String,
     pub language: String,
@@ -597,6 +599,7 @@ impl Default for AsrConfig {
             provider_mode: AsrProviderMode::default(),
             reazon_variant: ReazonModelVariant::default(),
             reazon_vad_enabled: true,
+            reazon_pause_comma: false,
             backend_preference: AsrBackendPreference::Auto,
             model_id: crate::assets::WHISPER_SMALL_MODEL_ID.into(),
             language: "ja".to_string(),
@@ -695,6 +698,8 @@ pub struct MicStatusDto {
 #[serde(rename_all = "camelCase")]
 pub struct MicTranscribeResult {
     pub asr: AsrResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_text: Option<String>,
     pub duration_ms: u32,
     pub mic_status: MicStatusDto,
 }

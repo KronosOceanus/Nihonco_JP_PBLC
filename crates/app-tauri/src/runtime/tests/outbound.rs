@@ -196,7 +196,7 @@ fn recording_route_requests() {
         let submit = || {
             state
                 .recording
-                .submit(&state.core, "pet", AsrOptions::default(), || {
+                .submit(&state.core, "pet", AsrOptions::default(), false, || {
                     Ok((
                         CapturedAudio {
                             pcm_16k: vec![0.125; 320],

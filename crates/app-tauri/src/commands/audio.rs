@@ -250,19 +250,25 @@ impl MicSegment {
         core: &nihonco_core::CoreService,
         owner: &str,
         options: AsrOptions,
+        ordinary_chat: bool,
         stop: impl FnOnce() -> CoreResult<(CapturedAudio, MicStatusDto)>,
     ) -> CoreResult<MicTranscribeResult> {
         let ((captured, status), version) = self.end(Some(owner), stop)?;
         let version =
             version.ok_or_else(|| CoreError::InvalidInput("录音已取消，请重新录音。".into()))?;
-        let asr = core.transcribe_pcm_on_route(
-            &captured.pcm_16k,
-            &options,
-            nihonco_core::traits::AsrInputEvidence::RawPtt,
-            Some(version),
-        )?;
+        let evidence = nihonco_core::traits::AsrInputEvidence::RawPtt;
+        let (asr, chat_text) = if ordinary_chat {
+            let (asr, commas) = core.transcribe_chat_pcm_on_route(
+                &captured.pcm_16k, &options, evidence, Some(version),
+            )?;
+            let chat_text = commas.render(&asr.text, &asr.text);
+            (asr, chat_text)
+        } else {
+            (core.transcribe_pcm_on_route(&captured.pcm_16k, &options, evidence, Some(version))?, None)
+        };
         Ok(MicTranscribeResult {
             asr,
+            chat_text,
             duration_ms: captured.duration_ms,
             mic_status: status,
         })
@@ -291,6 +297,7 @@ pub async fn start_mic_recording(window: tauri::WebviewWindow) -> Result<MicStat
 pub async fn stop_mic_and_transcribe(
     window: tauri::WebviewWindow,
     options: AsrOptions,
+    ordinary_chat: Option<bool>,
 ) -> Result<MicTranscribeResult, ApiError> {
     audio_worker(move || {
         let state = window.state::<AppState>();
@@ -299,7 +306,7 @@ pub async fn stop_mic_and_transcribe(
         nihonco_audio::asr_cloud::with_capture_permit(permit, || {
             state
                 .recording
-                .submit(&state.core, window.label(), options, || {
+                .submit(&state.core, window.label(), options, ordinary_chat.unwrap_or_default(), || {
                     let (audio, status) = state.mic.stop_recording()?;
                     let dto = mic_status_dto(status, false, session.mute_seq);
                     drop(session);

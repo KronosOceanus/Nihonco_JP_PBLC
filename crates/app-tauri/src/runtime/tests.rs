@@ -682,6 +682,28 @@ fn asset_download_blocks_terms_then_cancels_and_resumes() {
 }
 
 #[test]
+fn reazon_pause_comma_defaults_off_and_round_trips_through_voice_save() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let previous = state.core.get_config().unwrap();
+    let mut json = serde_json::to_value(previous).unwrap();
+    json["asr"].as_object_mut().unwrap().remove("reazonPauseComma");
+    let mut legacy: nihonco_core::dto::AppConfig = serde_json::from_value(json).unwrap();
+    assert!(!legacy.asr.reazon_pause_comma);
+    let route = state.core.asr_route_version().unwrap();
+
+    legacy.asr.reazon_pause_comma = true;
+    let mut saved = state.update_config(legacy, Some("voice")).unwrap();
+    assert!(saved.asr.reazon_pause_comma);
+    assert!(config::load(&state.config_path).unwrap().asr.reazon_pause_comma);
+    assert_eq!(state.core.asr_route_version().unwrap(), route);
+
+    saved.asr.reazon_pause_comma = false;
+    state.update_config(saved, Some("voice")).unwrap();
+    assert!(!config::load(&state.config_path).unwrap().asr.reazon_pause_comma);
+}
+
+#[test]
 fn onboarding_saves_heavy_voice_and_selection_together_before_aivis_is_installed() {
     use nihonco_core::dto::OnboardingStatus;
 

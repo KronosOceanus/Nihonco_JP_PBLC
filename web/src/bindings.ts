@@ -82,7 +82,7 @@ export const commands = {
 	pushTtsReferenceEnvelope: (playbackId: PlaybackId, framesDbfs: (number | null)[], options?: InvokeOptions) => __TAURI_INVOKE<null>("push_tts_reference_envelope", { playbackId, framesDbfs }, options),
 	getMicStatus: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("get_mic_status", undefined, options),
 	startMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("start_mic_recording", undefined, options),
-	stopMicAndTranscribe: (options: AsrOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options }, _options),
+	stopMicAndTranscribe: (options: AsrOptions_Deserialize, ordinaryChat: boolean | null, _options?: InvokeOptions) => __TAURI_INVOKE<MicTranscribeResult_Serialize>("stop_mic_and_transcribe", { options, ordinaryChat }, _options),
 	cancelMicRecording: (options?: InvokeOptions) => __TAURI_INVOKE<MicStatusDto_Serialize>("cancel_mic_recording", undefined, options),
 	tokenizeJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<Token[]>("tokenize_jp", { text }, options),
 	furiganaJp: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<RubySpan_Serialize[]>("furigana_jp", { text }, options),
@@ -324,6 +324,7 @@ export type AsrConfig_Deserialize = {
 	providerMode?: AsrProviderMode,
 	reazonVariant?: ReazonModelVariant,
 	reazonVadEnabled?: boolean,
+	reazonPauseComma?: boolean,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -336,6 +337,7 @@ export type AsrConfig_Serialize = {
 	providerMode: AsrProviderMode,
 	reazonVariant: ReazonModelVariant,
 	reazonVadEnabled: boolean,
+	reazonPauseComma: boolean,
 	backendPreference: AsrBackendPreference,
 	modelId: string,
 	language: string,
@@ -1220,6 +1222,7 @@ export type MicTranscribeResult = MicTranscribeResult_Serialize | MicTranscribeR
 /**  Result of stopping native OS microphone capture and running ASR in-process. */
 export type MicTranscribeResult_Deserialize = {
 	asr: AsrResult_Deserialize,
+	chatText?: string | null,
 	durationMs: number,
 	micStatus: MicStatusDto_Deserialize,
 };
@@ -1227,6 +1230,7 @@ export type MicTranscribeResult_Deserialize = {
 /**  Result of stopping native OS microphone capture and running ASR in-process. */
 export type MicTranscribeResult_Serialize = {
 	asr: AsrResult_Serialize,
+	chatText?: string,
 	durationMs: number,
 	micStatus: MicStatusDto_Serialize,
 };

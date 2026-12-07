@@ -354,7 +354,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
             language,
             translate: false,
             studyMode: studyModeOption,
-          })),
+          }, !turn.studyVoiceMode)),
           timeout,
           "语音转写超时，请稍后重试或检查语音识别设置",
         );
@@ -374,17 +374,19 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       }
       if (!trimmed) throw new Error("没有识别到内容，请再试一次");
       setAsrElapsedMs(asr.elapsedMs);
-      prepareTurnBubble(turn, asr.text);
       const binding = await commands.matchVoiceCommand(trimmed);
       if (!isCurrent(runtime, turn) || capture.current.muted) return;
       if (binding) {
+        prepareTurnBubble(turn, asr.text);
         setPetExpression(runtime, "neutral");
         endTurn(runtime);
         await executeVoiceCommand(binding, trimmed);
         return;
       }
+      const chatText = recording.chatText ?? asr.text;
+      prepareTurnBubble(turn, chatText);
       if (!config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
-      await respond(runtime, turn, asr.text, recording.durationMs);
+      await respond(runtime, turn, chatText, recording.durationMs);
     });
   }
 

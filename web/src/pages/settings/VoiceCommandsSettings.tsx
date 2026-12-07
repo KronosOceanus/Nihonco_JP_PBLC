@@ -111,7 +111,7 @@ export function VoiceCommandsSettings({ config, busy, active, hideRevision, onSa
     current.stopping = true;
     setWaiting(true);
     try {
-      const result = await commands.stopMicAndTranscribe({ language: config.asr.language, translate: false, studyMode: "none" });
+      const result = await commands.stopMicAndTranscribe({ language: config.asr.language, translate: false, studyMode: "none" }, null);
       if (recording.current !== current) return;
       const text = result.asr.text.trim();
       setTranscribed({ id, text });

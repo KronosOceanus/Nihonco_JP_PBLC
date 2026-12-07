@@ -366,6 +366,7 @@ impl AppState {
                     current.asr.provider_mode = next.asr.provider_mode;
                     current.asr.reazon_variant = next.asr.reazon_variant;
                     current.asr.reazon_vad_enabled = next.asr.reazon_vad_enabled;
+                    current.asr.reazon_pause_comma = next.asr.reazon_pause_comma;
                     current.asr.backend_preference = next.asr.backend_preference;
                     current.asr.model_id = next.asr.model_id;
                     current.asr.language = next.asr.language;
