@@ -333,16 +333,17 @@ function stageName(stage: number) {
   return skill ? `第${stage}阶·${skillLabels[skill]}` : `第${stage}阶`;
 }
 
-function VocabFeedbackCard({ feedback }: { feedback: VocabFeedback }) {
+function VocabFeedbackCard({ feedback, retry = false }: { feedback: VocabFeedback; retry?: boolean }) {
   const { result, queuedConsolidation } = feedback;
   const { word, reading, glossZh } = result.updated;
+  const regressed = result.nextStage < result.previousStage;
   return (
-    <div className="pet-study-feedback" role="status">
-      <p>{result.feedbackZh}</p>
+    <div className="pet-study-feedback" role="status" data-result={retry ? "retry" : result.correct ? "ok" : "bad"}>
+      <p className="pet-study-feedback-text">{result.feedbackZh}</p>
       {result.showReviewCard && <div className="pet-study-review" role="group" aria-label="复盘卡">
-        <p><strong lang="ja">{word}</strong> <span lang="ja">{reading}</span></p>
+        <p className="pet-study-review-word"><strong lang="ja">{word}</strong> <span lang="ja">{reading}</span></p>
         <p className="pet-translation">{glossZh}</p>
-        <p className="pet-study-muted">{result.nextStage < result.previousStage
+        <p className="pet-study-muted pet-study-stage-change" data-trend={regressed ? "down" : "keep"}>{regressed
           ? `阶段回退 · ${stageName(result.previousStage)} → ${stageName(result.nextStage)}`
           : `阶段保持 · ${stageName(result.nextStage)}`}</p>
       </div>}
@@ -426,7 +427,7 @@ function StudyVoiceControls({ props, mode, label, disabled, actions }: {
   }
 
   return <>
-    <div className="pet-study-actions">
+    <div className="pet-study-actions pet-study-dock pet-study-voice">
       <button type="button" className={recording ? "pet-study-stop" : "pet-study-primary"}
         title={props.hardMuted ? "已彻底闭麦（麦克风已断开）" : undefined}
         disabled={props.hardMuted || processing || (!recording && disabled)}
@@ -440,7 +441,7 @@ function StudyVoiceControls({ props, mode, label, disabled, actions }: {
       </button>
       {recording ? <button type="button" onClick={cancel}>取消</button> : actions}
     </div>
-    {status && <p role="status">{status}</p>}
+    {status && <p className="pet-study-voice-status" role="status">{status}</p>}
   </>;
 }
 
@@ -462,19 +463,14 @@ function VocabStudyCard(props: StudyCardProps) {
 
   const visibleFeedback = feedback ?? answerRetry;
   const reading = word?.reading && word.reading !== word.word ? word.reading : undefined;
-  const skip = <button type="button" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>;
+  const skip = <button type="button" className="pet-study-skip" disabled={busy} onClick={() => void study.submit("skip")}>跳过</button>;
   return <>
     <div className="pet-study-actions pet-study-toolbar">
-      {batch && <p className="pet-card-label">
-        今日进度 {batch.completedCount} / {batch.totalTarget}
-        {activeModeSkill && ` · 本项 ${batch.skillCompletedCount} / ${batch.skillTarget}`}
-        {batch.dayRound > 1 && ` · 第${batch.dayRound}天`}
-      </p>}
       <select aria-label="专项模式" value={study.drillMode} disabled={busy || study.loading}
         onChange={(event) => study.changeDrillMode(event.target.value as VocabDrillMode)}>
         {Object.entries(drillModes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
       </select>
-      <label className="inline-flex items-center gap-1 cursor-pointer">
+      <label className="inline-flex w-fit items-center gap-1 cursor-pointer">
         <input type="checkbox" checked={noSpeakingMode} disabled={busy || !batch}
           onChange={(event) => void study.changeNoSpeakingMode(event.target.checked)} />
         免开口模式
@@ -488,6 +484,7 @@ function VocabStudyCard(props: StudyCardProps) {
           return (
             <button key={slot.word} type="button"
               className={active ? "pet-study-pill-active" : undefined}
+              data-done={slot.readDone ? "true" : undefined}
               disabled={busy}
               aria-pressed={active}
               title={`${slot.word}（${slot.reading}）— ${slot.glossZh}`}
@@ -500,50 +497,52 @@ function VocabStudyCard(props: StudyCardProps) {
     )}
 
     {word && skill ? <>
-      <div className="pet-study-actions">
+      <div className="pet-study-actions pet-study-meta">
         <span className="pet-study-badge">{skillLabels[skill]}练习 · {stageName(word.masteryStage)}</span>
         {word.isConsolidation && <strong className="pet-study-queue-note">轮末巩固（仅巩固不升阶）</strong>}
       </div>
-      {skill === "read" && <div className="pet-study-read-prompt">
-        <button type="button" className="pet-study-word-trigger" lang="ja" title="点击朗读日语"
-          disabled={busy || speaking}
-          onClick={() => speak(word.word, {
+      <div className="pet-study-stage" data-skill={skill} data-feedback={visibleFeedback ? "true" : undefined}>
+        {skill === "read" && <div className="pet-study-read-prompt">
+          <button type="button" className="pet-study-word-trigger" lang="ja" title="点击朗读日语"
+            disabled={busy || speaking}
+            onClick={() => speak(word.word, {
+              mode: "vocab",
+              expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+            })}>
+            <strong>{word.word}</strong>{reading && <span>（{reading}）</span>}
+          </button>
+          <p className="pet-translation">{word.glossZh}</p>
+        </div>}
+        {skill === "write" && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
+        {skill === "write" && usedHint && <p className="pet-study-muted pet-study-hint" lang="ja">{word.reading}</p>}
+        {skill === "speak" && (
+          <p className={visibleFeedback ? "pet-translation" : "pet-translation pet-study-speak-prompt"} lang="zh">
+            {word.glossZh}
+          </p>
+        )}
+        {skill === "listen" && word.posHint && <p className="pet-study-muted pet-study-hint-tag">提示 · {word.posHint}</p>}
+        {skill === "listen" && <div className="pet-study-actions pet-study-audio">
+          <button type="button" className="pet-study-play" disabled={busy || speaking} onClick={() => speak(word.word, {
             mode: "vocab",
             expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
-          })}>
-          <strong>{word.word}</strong>{reading && <span>（{reading}）</span>}
-        </button>
-        <p className="pet-translation">{word.glossZh}</p>
-      </div>}
-      {skill === "write" && <strong className="pet-study-word" lang="ja">{word.word}</strong>}
-      {skill === "write" && usedHint && <p className="pet-study-muted" lang="ja">{word.reading}</p>}
-      {skill === "speak" && (
-        <p className={visibleFeedback ? "pet-translation" : "pet-translation pet-study-speak-prompt"} lang="zh">
-          {word.glossZh}
-        </p>
-      )}
-      {skill === "listen" && word.posHint && <p className="pet-study-muted">提示 · {word.posHint}</p>}
-      {skill === "listen" && <div className="pet-study-actions">
-        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
-          mode: "vocab",
-          expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
-        })}>播放题目</button>
-        <button type="button" disabled={busy || speaking} onClick={() => speak(word.word, {
-          mode: "vocab",
-          speedScale: 0.75,
-          expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
-        })}>0.75× 慢速重播</button>
-      </div>}
-      {visibleFeedback && <VocabFeedbackCard feedback={visibleFeedback} />}
-      {feedback ? <div className="pet-study-actions">
+          })}>播放题目</button>
+          <button type="button" className="pet-study-slow" disabled={busy || speaking} onClick={() => speak(word.word, {
+            mode: "vocab",
+            speedScale: 0.75,
+            expectedRuby: reading ? [{ text: word.word, reading }] : undefined,
+          })}>0.75× 慢速重播</button>
+        </div>}
+      </div>
+      {visibleFeedback && <VocabFeedbackCard feedback={visibleFeedback} retry={!feedback} />}
+      {feedback ? <div className="pet-study-actions pet-study-dock">
         {skill === "listen" && !feedback.result.correct && feedback.submitted && (
           <button type="button" disabled={busy} onClick={() => void study.submit("accept")}>意思相近，算我答对</button>
         )}
-        <button type="button" disabled={busy} onClick={study.next}>下一题</button>
+        <button type="button" className="pet-study-primary" disabled={busy} onClick={study.next}>下一题</button>
       </div> : <>
         {canUseVoice && <StudyVoiceControls props={props} mode="jpKana"
           label={skill === "read" ? "语音跟读" : "语音说出日语"} disabled={busy || speaking} actions={skip} />}
-        {canType && <form className="pet-study-actions" onSubmit={(event) => {
+        {canType && <form className="pet-study-actions pet-study-dock pet-study-answer-row" onSubmit={(event) => {
           event.preventDefault();
           if (!busy) void study.submit("answer");
         }}>
@@ -562,7 +561,8 @@ function VocabStudyCard(props: StudyCardProps) {
         </form>}
       </>}
     </> : batch && (
-      <div className="pet-study-feedback" role="status">
+      <div className="pet-study-feedback" role="status"
+        data-variant={batch.canAdvanceDay ? "done" : activeModeSkill ? "cap" : "empty"}>
         {batch.canAdvanceDay ? <>
           <p><strong>今日全部 {batch.completedCount} / {batch.totalTarget} 已完成！</strong></p>
           <p className="pet-study-muted">今日 5 个单词的听说读写已全部达标，可以推进到下一天继续学习 5 个新词。</p>
@@ -581,7 +581,7 @@ function VocabStudyCard(props: StudyCardProps) {
           </p>
           {remainingSkills.length > 0 && <div className="pet-study-actions">
             {remainingSkills.map((nextSkill) => (
-              <button key={nextSkill} type="button" disabled={busy}
+              <button key={nextSkill} type="button" className="pet-study-skill-switch" data-skill={nextSkill} disabled={busy}
                 onClick={() => study.changeDrillMode(skillToDrillMode[nextSkill])}>
                 切到「{skillLabels[nextSkill]}」
               </button>
@@ -600,24 +600,28 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
   const feedback = study.feedback?.mode === "pattern" ? study.feedback.result : undefined;
   const corrected = feedback?.correctedJp;
   return <>
-    <div className="pet-study-actions">
-      <strong><span lang="ja">{label?.[1] ?? pattern.pattern}</span>{label && <span className="pet-study-pattern-note" lang="zh">{label[2]}</span>}</strong>
-      <button type="button" disabled={blocked || speaking}
-        onClick={() => speak(pattern.patternSpeechText || pattern.pattern, {
-          mode: "pattern",
-          instructionOverride: `Pronounce the Japanese grammar pattern "${pattern.pattern}" clearly (example: ${pattern.exampleJp}). ` +
-            "Read topic particle は as wa, direction particle へ as e, and object particle を as o.",
-        })}>朗读句型</button>
+    <div className="pet-study-stage" data-skill="pattern" data-feedback={feedback ? "true" : undefined}>
+      <div className="pet-study-actions pet-study-pattern-head">
+        <strong className="pet-study-pattern-main"><span lang="ja">{label?.[1] ?? pattern.pattern}</span>{label && <span className="pet-study-pattern-note" lang="zh">{label[2]}</span>}</strong>
+        <button type="button" className="pet-study-speak-btn" disabled={blocked || speaking}
+          onClick={() => speak(pattern.patternSpeechText || pattern.pattern, {
+            mode: "pattern",
+            instructionOverride: `Pronounce the Japanese grammar pattern "${pattern.pattern}" clearly (example: ${pattern.exampleJp}). ` +
+              "Read topic particle は as wa, direction particle へ as e, and object particle を as o.",
+          })}>朗读句型</button>
+      </div>
+      <p className="pet-translation pet-study-pattern-gloss">{pattern.jlptLevel} · {pattern.glossZh}</p>
+      {(pattern.exampleJp.trim() || pattern.exampleZh) && <div className="pet-study-example-block">
+        {pattern.exampleJp.trim() && <div className="pet-study-actions pet-study-example-row">
+          <p className="pet-study-example"><JapaneseText text={pattern.exampleJp} ruby={pattern.exampleRuby} showFurigana={furigana ?? true} /></p>
+          <button type="button" className="pet-study-speak-btn" disabled={blocked || speaking}
+            onClick={() => speak(pattern.exampleJp, { mode: "pattern", expectedRuby: pattern.exampleRuby })}>朗读例句</button>
+        </div>}
+        {pattern.exampleZh && <p className="pet-translation">{pattern.exampleZh}</p>}
+      </div>}
     </div>
-    <p className="pet-translation">{pattern.jlptLevel} · {pattern.glossZh}</p>
-    {pattern.exampleJp.trim() && <div className="pet-study-actions">
-      <p className="pet-study-example"><JapaneseText text={pattern.exampleJp} ruby={pattern.exampleRuby} showFurigana={furigana ?? true} /></p>
-      <button type="button" disabled={blocked || speaking}
-        onClick={() => speak(pattern.exampleJp, { mode: "pattern", expectedRuby: pattern.exampleRuby })}>朗读例句</button>
-    </div>}
-    {pattern.exampleZh && <p className="pet-translation">{pattern.exampleZh}</p>}
     {!feedback && <StudyVoiceControls props={props} mode="jpSentence" label="语音造句" disabled={busy || speaking}
-      actions={<form className="pet-study-actions" onSubmit={(event) => {
+      actions={<form className="pet-study-actions pet-study-answer-row" onSubmit={(event) => {
         event.preventDefault();
         if (!busy) void study.submit("answer");
       }}>
@@ -626,13 +630,13 @@ function PatternStudyCard(props: StudyCardProps & { pattern: PatternEntry }) {
         <button type="submit" disabled={busy || !study.answer.trim()}>提交</button>
       </form>} />}
     {feedback && <div className="pet-study-feedback">
-      <div role="status">
-        <p><strong>{feedback.passed ? "通过" : "未通过"}</strong> · {feedback.feedbackZh}</p>
-        {corrected && <p lang="ja">{corrected}</p>}
+      <div role="status" data-passed={feedback.passed ? "true" : "false"}>
+        <p className="pet-study-verdict"><strong>{feedback.passed ? "通过" : "未通过"}</strong> · {feedback.feedbackZh}</p>
+        {corrected && <p className="pet-study-corrected" lang="ja">{corrected}</p>}
       </div>
-      <div className="pet-study-actions">
-        {corrected && <button type="button" disabled={blocked || speaking} onClick={() => speak(corrected)}>朗读修改句</button>}
-        <button type="button" disabled={blocked} onClick={study.next}>下一题</button>
+      <div className="pet-study-actions pet-study-dock">
+        {corrected && <button type="button" className="pet-study-speak-btn" disabled={blocked || speaking} onClick={() => speak(corrected)}>朗读修改句</button>}
+        <button type="button" className="pet-study-primary" disabled={blocked} onClick={study.next}>下一题</button>
       </div>
     </div>}
   </>;
@@ -684,15 +688,29 @@ export function DailyStudyCard(props: StudyCardProps) {
     return () => observer.disconnect();
   }, []);
 
+  const vocabBatch = study.vocabBatch;
+  const progressBatch = mode === "vocab" ? vocabBatch : mode === "pattern" ? batch : undefined;
+  const activeModeSkill = drillModeSkill[study.drillMode];
+
   return (
-    <section ref={cardRef} className="pet-study" style={themeStyle} aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
+    <section ref={cardRef} className="pet-study" style={themeStyle}
+      data-mode={mode}
+      data-skill={pattern ? "pattern" : mode === "vocab" ? study.word?.activeSkill : undefined}
+      aria-label={mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}>
       <div ref={contentRef} className="pet-study-content">
         <div className="pet-study-header">
           <span className="pet-study-header-spacer" aria-hidden="true" />
-          <p className="pet-card-label pet-study-title">
-            {mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}
-            {mode === "pattern" && batch ? ` · 今日进度 ${batch.completedCount} / ${batch.totalTarget}` : ""}
-          </p>
+          <div className="pet-study-heading">
+            <p className="pet-card-label pet-study-title">
+              {mode === "vocab" ? "单词练习" : mode === "pattern" ? "句型练习" : "每日练习"}
+              {mode === "pattern" && batch ? ` · 今日进度 ${batch.completedCount} / ${batch.totalTarget}` : ""}
+            </p>
+            {mode === "vocab" && vocabBatch && <p className="pet-card-label pet-study-progress">
+              今日进度 {vocabBatch.completedCount} / {vocabBatch.totalTarget}
+              {activeModeSkill && ` · 本项 ${vocabBatch.skillCompletedCount} / ${vocabBatch.skillTarget}`}
+              {vocabBatch.dayRound > 1 && ` · 第${vocabBatch.dayRound}天`}
+            </p>}
+          </div>
           {onClose ? (
             <button
               type="button"
@@ -702,6 +720,8 @@ export function DailyStudyCard(props: StudyCardProps) {
               onClick={onClose}
             >×</button>
           ) : <span className="pet-study-header-spacer" aria-hidden="true" />}
+          {progressBatch && progressBatch.totalTarget > 0 && <span className="pet-study-progressbar" aria-hidden="true"
+            style={{ "--p": Math.min(1, progressBatch.completedCount / progressBatch.totalTarget) } as CSSProperties} />}
         </div>
         {mode === "vocab" && <VocabStudyCard key={study.cardKey} {...props} />}
         {pattern && <PatternStudyCard key={pattern.id} {...props} pattern={pattern} />}

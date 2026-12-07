@@ -7,7 +7,7 @@ import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
 import { commands, type AivisStatus_Serialize, type PetMenuConfig_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { resolveBubbleThemeVars } from "../../theme/bubbleTheme";
+import { resolveBubbleThemeVars, resolveBubbleToneVars } from "../../theme/bubbleTheme";
 import { CHAT_CLEARED_EVENT, ChatGeneration } from "./chatGeneration";
 import { DailyStudyCard } from "./DailyStudy";
 import { clamp, computeBalancedMenuRows } from "./dialogLayout";
@@ -382,7 +382,10 @@ export function PetPage() {
   const canSubmit = canStartTurn && !!input.trim();
   const grammarActive = mode === "explain" || config?.companionMode === "studyOnly";
   const studyThemeStyle = useMemo(
-    () => resolveBubbleThemeVars(config?.petUi.bubble ?? {}) as CSSProperties,
+    () => ({
+      ...resolveBubbleThemeVars(config?.petUi.bubble ?? {}),
+      ...resolveBubbleToneVars(config?.petUi.bubble ?? {}),
+    }) as CSSProperties,
     [config?.petUi.bubble],
   );
 
@@ -476,7 +479,7 @@ export function PetPage() {
         title={hardMuted ? "已彻底闭麦，点击解除" : "彻底闭麦"} onClick={() => void recording.toggleMute()}>
         {hardMuted ? "⊘ 解除闭麦" : "闭麦"}
       </button>}
-      {continuous ? <button type="button" data-pet-control className="pet-record" data-recording="true"
+      {continuous ? <button type="button" data-pet-control className="pet-record" data-recording="true" data-continuous="true"
         onClick={() => void recording.toggleContinuous()}>结束对话 · {activePhase}</button> : <>
           <button
             type="button"
@@ -502,10 +505,10 @@ export function PetPage() {
           >
             {studyMode ? "语音输入" : recordLabel}
           </button>
-        {continuousButton && <button type="button" data-pet-control disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
+        {continuousButton && <button type="button" data-pet-control className="pet-continuous" disabled={hardMuted || !ready || micWarmingUp || !!studyMode || peeking || stage !== "idle" || clearing || sceneBusy}
           title={recording.wakeIndicator} onClick={() => void recording.toggleContinuous()}>连续对话</button>}</>}
           {!studyMode && (stage === "starting" || stage === "recording") && (
-            <button type="button" data-pet-control aria-label="取消语音输入"
+            <button type="button" data-pet-control className="pet-cancel" aria-label="取消语音输入"
               onClick={() => void finishRecording("cancel")}>取消</button>
           )}
         </div>
@@ -635,10 +638,10 @@ export function PetPage() {
           <label className="pet-furigana">
             <input type="checkbox" checked={furigana} onChange={(event) => setFurigana(event.target.checked)} /> 振假名
           </label>
-          <button type="button" disabled={!ready || clearing} onClick={() => void clearHistory()}>清空上下文</button>
+          <button type="button" className="pet-chat-clear" disabled={!ready || clearing} onClick={() => void clearHistory()}>清空上下文</button>
           <input autoFocus aria-label="对话输入" placeholder="日语或中文"
             value={input} onChange={(event) => setInput(event.target.value)} />
-          <button type="submit" disabled={!canSubmit}>发送</button>
+          <button type="submit" className="pet-chat-send" disabled={!canSubmit}>发送</button>
         </form>
       )}
       <div

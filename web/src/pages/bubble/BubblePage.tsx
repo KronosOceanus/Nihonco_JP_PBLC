@@ -2,7 +2,7 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { commands, type BubbleConfig_Serialize, type BubbleGeometryDto, type LookupResult_Serialize } from "../../bindings";
 import { errorMessage } from "../../errors";
-import { resolveBubbleThemeVars, type BubbleTheme } from "../../theme/bubbleTheme";
+import { resolveBubbleThemeVars, resolveBubbleToneVars, type BubbleTheme } from "../../theme/bubbleTheme";
 import { ChatGeneration, CHAT_CLEARED_EVENT } from "../pet/chatGeneration";
 import { JapaneseText } from "../pet/JapaneseText";
 import {
@@ -319,14 +319,14 @@ function BubbleMessage({ content, lookup, speak }: {
     {kind === "chat" && visibleCorrection && <aside className="bubble-card bubble-correction" aria-label="语法纠错">
       <strong>语法纠错</strong>
       <p className="bubble-original" lang="ja">{visibleCorrection.original}</p>
-      <p className="bubble-japanese"><span aria-hidden="true">→ </span>
+      <p className="bubble-japanese"><span className="bubble-arrow" aria-hidden="true">→ </span>
         <JapaneseText text={visibleCorrection.corrected} ruby={visibleCorrection.ruby} showFurigana onLookup={lookup} />
       </p>
-      <p>{visibleCorrection.explanationZh}</p>
+      <p className="bubble-note">{visibleCorrection.explanationZh}</p>
     </aside>}
     {kind === "chat" && !visibleCorrection && explanation && <aside className="bubble-card bubble-explanation" aria-label="用法讲解">
       <strong>用法讲解</strong>
-      <p>{explanation}</p>
+      <p className="bubble-note">{explanation}</p>
     </aside>}
     {kind === "screenPeek" && !!vocabPicks?.length && <ul className="bubble-vocab" aria-label="画面词卡">
       {vocabPicks.map((word, index) => <li className="bubble-card bubble-word-card" key={`${word.jp}-${index}`}>
@@ -334,7 +334,7 @@ function BubbleMessage({ content, lookup, speak }: {
           <p lang="ja"><strong>{word.jp}</strong> {word.reading}</p>
           <div className="bubble-actions">
             <button type="button" aria-label={`查词 ${word.jp}`} onClick={() => lookup(word.jp)}>查词</button>
-            <button type="button" aria-label={`朗读 ${word.jp}`} onClick={() => speak(word.jp)}>朗读</button>
+            <button type="button" className="bubble-speak" aria-label={`朗读 ${word.jp}`} onClick={() => speak(word.jp)}>朗读</button>
           </div>
         </div>
         <p className="bubble-meaning">{word.zh}</p>
@@ -662,7 +662,7 @@ export function BubblePage() {
 
   return <main ref={panel} className="bubble-window" data-kind={renderedContent.kind} data-selectable={appearance.allowTextSelect}
     data-compact={compact ? "true" : "false"} data-theme={appearance.themePreset ?? "warmPaper"}
-    style={{ ...resolveBubbleThemeVars(appearance), "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
+    style={{ ...resolveBubbleThemeVars(appearance), ...resolveBubbleToneVars(appearance), "--bubble-opacity": appearance.opacity ?? defaultAppearance.opacity,
       fontSize: appearance.fontSizePx } as CSSProperties}
     onPointerDownCapture={trackPress} onPointerMoveCapture={trackPress} onPointerUpCapture={trackPress} onPointerCancelCapture={trackPress}
     onClickCapture={guardLookupClick} onContextMenu={(event) => event.preventDefault()}>
@@ -683,7 +683,7 @@ export function BubblePage() {
         <div className="bubble-card-heading">
           <strong lang="ja">{lookup.result?.baseForm || lookup.query}</strong>
           <div className="bubble-actions">
-            <button type="button" onClick={() => speak(lookup.result?.baseForm || lookup.query)}>朗读</button>
+            <button type="button" className="bubble-speak" onClick={() => speak(lookup.result?.baseForm || lookup.query)}>朗读</button>
             {lookup.result && <button type="button" disabled={lookup.enriching} onClick={() => void enrichWord()}>
               {lookup.enriching ? "生成中…" : "AI 例句"}
             </button>}
@@ -700,7 +700,7 @@ export function BubblePage() {
             {lookup.result.examples.map((example, index) => <div className="bubble-example" key={`${example.jp}-${index}`}>
               <div className="bubble-card-heading">
                 <p className="bubble-example-japanese"><JapaneseText text={example.jp} ruby={example.ruby} showFurigana /></p>
-                <button type="button" aria-label="朗读例句" onClick={() => speak(example.jp)}>朗读</button>
+                <button type="button" className="bubble-speak" aria-label="朗读例句" onClick={() => speak(example.jp)}>朗读</button>
               </div>
               <p className="bubble-translation">{example.zh}</p>
             </div>)}
