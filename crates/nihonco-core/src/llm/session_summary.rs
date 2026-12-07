@@ -348,17 +348,29 @@ impl ChatHistory {
     }
 
     pub(crate) fn backfill(&mut self, recent: Vec<RecentChatTurn>) {
-        if self.turns.len() >= HISTORY_TURNS || self.turns.is_empty() {
+        if self.turns.len() >= HISTORY_TURNS {
             return;
         }
-        let oldest = self.turns.front().expect("history is nonempty").turn_seq;
+        let was_empty = self.turns.is_empty();
+        let oldest = self.turns.front().map(|turn| turn.turn_seq);
         for turn in recent
             .into_iter()
-            .filter(|turn| turn.turn_seq < oldest)
+            .filter(|turn| oldest.is_none_or(|seq| turn.turn_seq < seq))
             .take_while(|turn| turn.receiver_origin == self.origin)
             .take(HISTORY_TURNS - self.turns.len())
         {
             self.turns.push_front(turn);
+        }
+        if was_empty {
+            self.session_start_seq = self.turns.front().map_or(self.next_seq, |turn| turn.turn_seq);
+            self.gap = None;
+            for (previous, turn) in self.turns.iter().zip(self.turns.iter().skip(1)) {
+                let elapsed = turn.created_at_ms.saturating_sub(previous.created_at_ms);
+                if elapsed >= NEW_SESSION_MS {
+                    self.session_start_seq = turn.turn_seq;
+                    self.gap = Some((elapsed, turn.turn_seq));
+                }
+            }
         }
     }
 

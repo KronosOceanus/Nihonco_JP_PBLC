@@ -149,11 +149,23 @@ pub fn numeral_reading(n: u32) -> Option<String> {
     Some(out)
 }
 
-/// Computes the exact reading for `number + counter` (1..=99).
+/// Computes the exact reading for `number + counter` (0..=99).
 /// Intentionally returns `None` for `日` (date vs duration ambiguity must stay with tokenizer).
 pub fn counter_reading(num: u32, counter: &str) -> Option<String> {
-    if num == 0 || num > 99 || counter == "日" {
+    if num > 99 || counter == "日" {
         return None;
+    }
+    if num == 0 {
+        return match counter {
+            "時" => Some("れいじ".to_owned()),
+            "分" => Some("れいふん".to_owned()),
+            "秒" => Some("れいびょう".to_owned()),
+            "円" => Some("ぜろえん".to_owned()),
+            "人" => Some("ぜろにん".to_owned()),
+            "回" => Some("ぜろかい".to_owned()),
+            "個" => Some("ぜろこ".to_owned()),
+            _ => None,
+        };
     }
     // Single-kanji / kana counters with special or irregular sound changes (euphony/rendaku).
     let exact: Option<&'static str> = match (counter, num) {
@@ -207,7 +219,12 @@ pub fn counter_reading(num: u32, counter: &str) -> Option<String> {
             Some(format!("{}にん", numeral_reading(num)?))
         }
         "月" if num <= 12 => Some(format!("{}がつ", numeral_reading(num)?)),
-        "時" if num <= 24 => Some(format!("{}じ", numeral_reading(num)?)),
+        "時" if num <= 24 => {
+            if ones == 4 {
+                return Some(format!("{tens_prefix}よじ"));
+            }
+            Some(format!("{}じ", numeral_reading(num)?))
+        }
         "分" => {
             if ones == 0 {
                 let head = if tens == 1 {
@@ -411,7 +428,9 @@ pub fn align_tokens_to_ruby(tokens: &[Token]) -> Vec<RubySpan> {
         }
         // 2. Fix single-token combined `digits + counter` (e.g. Sudachi Mode B emitting `2人` or `3本`)
         //    and bare Arabic numerals (`33` -> `さんじゅうさん`, instead of `サンサン` or unannotated).
-        if let Some((num_part, counter_part)) = split_leading_number_counter(&cur.surface) {
+        //    Only override when the leading numeral is Arabic/fullwidth digits so lexical kanji words
+        //    like `十分` (じゅうぶん) or `一分` (いちぶ) keep the tokenizer's dictionary reading.
+        if let Some((num_part, counter_part)) = split_leading_digit_counter(&cur.surface) {
             if let Some(num) = parse_number_token(num_part) {
                 if let Some(reading) = counter_reading(num, counter_part) {
                     if is_valid_reading(&reading) {
@@ -422,7 +441,7 @@ pub fn align_tokens_to_ruby(tokens: &[Token]) -> Vec<RubySpan> {
                 }
             }
         }
-        if is_pure_ascii_or_fullwidth_digits(&cur.surface) {
+        if is_pure_ascii_or_fullwidth_digits(&cur.surface) && !has_leading_zero(&cur.surface) {
             if let Some(num) = parse_number_token(&cur.surface) {
                 if let Some(reading) = numeral_reading(num) {
                     raw.push(RubySpan {
@@ -440,13 +459,15 @@ pub fn align_tokens_to_ruby(tokens: &[Token]) -> Vec<RubySpan> {
     merge_plain_spans(raw)
 }
 
-fn split_leading_number_counter(surface: &str) -> Option<(&str, &str)> {
+fn has_leading_zero(surface: &str) -> bool {
+    let mut chars = surface.chars();
+    matches!(chars.next(), Some('0' | '０')) && chars.next().is_some()
+}
+
+fn split_leading_digit_counter(surface: &str) -> Option<(&str, &str)> {
     let mut split_idx = 0;
     for (idx, ch) in surface.char_indices() {
-        if ch.is_ascii_digit()
-            || ('０'..='９').contains(&ch)
-            || matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')
-        {
+        if ch.is_ascii_digit() || ('０'..='９').contains(&ch) {
             split_idx = idx + ch.len_utf8();
         } else {
             break;
@@ -514,7 +535,13 @@ pub fn split_pieces(surface: &str, reading: &str) -> Vec<RubySpan> {
         let (a, b, kind) = runs[ix];
         let result = match kind {
             Class::Kanji => {
-                let min = (b - a).max(1);
+                // Digits can read shorter than their character count (e.g. `09時` -> `くじ`,
+                // `1000` -> `せん`), whereas each CJK kanji consumes at least one kana.
+                let non_digit_kanji = s[a..b]
+                    .iter()
+                    .filter(|&&c| !c.is_ascii_digit() && !('０'..='９').contains(&c))
+                    .count();
+                let min = non_digit_kanji.max(1);
                 let max = (8 * (b - a)).min(r.len().saturating_sub(ri));
                 (min..=max)
                     .filter(|&n| r[ri..ri + n].iter().all(|&c| is_reading_kana(c)))
@@ -624,5 +651,45 @@ mod tests {
         assert!(spans.iter().any(|s| s.text == "24歳" && s.reading.as_deref() == Some("にじゅうよんさい")));
         // 3日 must NOT be merged into a single forced reading.
         assert!(!spans.iter().any(|s| s.text == "3日"));
+    }
+
+    #[test]
+    fn preserves_lexical_kanji_words_and_edge_numerals() {
+        let tok = |surface: &str, reading: &str| Token {
+            surface: surface.into(),
+            base_form: surface.into(),
+            reading_kana: reading.into(),
+            pos: "名詞".into(),
+        };
+        let tokens = vec![
+            tok("十分", "じゅうぶん"),
+            tok("ある", "ある"),
+            tok("、", "、"),
+            tok("10分", "10ぶん"),
+            tok("、", "、"),
+            tok("0", "0"),
+            tok("時", "とき"),
+            tok("、", "、"),
+            tok("14", "14"),
+            tok("時", "じ"),
+            tok("、", "、"),
+            tok("24", "24"),
+            tok("時", "じ"),
+            tok("、", "、"),
+            tok("09", "09"),
+            tok("時", "じ"),
+            tok("、", "、"),
+            tok("090", "090"),
+        ];
+        let spans = align_tokens_to_ruby(&tokens);
+        assert!(check_ruby_invariants("十分ある、10分、0時、14時、24時、09時、090", &spans));
+        assert!(spans.iter().any(|s| s.text == "十分" && s.reading.as_deref() == Some("じゅうぶん")));
+        assert!(spans.iter().any(|s| s.text == "10分" && s.reading.as_deref() == Some("じゅっぷん")));
+        assert!(spans.iter().any(|s| s.text == "0時" && s.reading.as_deref() == Some("れいじ")));
+        assert!(spans.iter().any(|s| s.text == "14時" && s.reading.as_deref() == Some("じゅうよじ")));
+        assert!(spans.iter().any(|s| s.text == "24時" && s.reading.as_deref() == Some("にじゅうよじ")));
+        assert!(spans.iter().any(|s| s.text == "09時" && s.reading.as_deref() == Some("くじ")));
+        // Leading-zero code `090` must NOT be annotated as `きゅうじゅう`.
+        assert!(!spans.iter().any(|s| s.reading.as_deref() == Some("きゅうじゅう")));
     }
 }

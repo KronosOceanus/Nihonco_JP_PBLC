@@ -504,6 +504,15 @@ async fn resolve_release_with_mirrors(
     mirrors: &[&str],
     mode: AivisDownloadMode,
 ) -> CoreResult<PortableRelease> {
+    let latest = format!("{releases}/latest");
+    // In Compatible mode with configured/builtin mirrors, try mirrors first so mainland China
+    // users don't stall for 60-90s timing out on direct api.github.com / github.com first.
+    if mode == AivisDownloadMode::Compatible && !mirrors.is_empty() {
+        if let Some(release) = resolve_release_via_mirrors(client, &latest, releases, mirrors, mode).await {
+            return Ok(release);
+        }
+    }
+
     if let Ok(bytes) = github_bytes(client, api_url, mode).await {
         let release = (|| {
             let data: ReleaseResponse = serde_json::from_slice(&bytes)?;
@@ -515,7 +524,6 @@ async fn resolve_release_with_mirrors(
     }
 
     // The public REST API shares an unauthenticated rate limit across a proxy's users.
-    let latest = format!("{releases}/latest");
     let (tag, winning_mirror) = match page_tag(client, &latest, releases, mode).await {
         Ok(tag) => (tag, None),
         Err(direct_err) => {
@@ -558,6 +566,33 @@ async fn resolve_release_with_mirrors(
         }
     }
     Err(last_err.unwrap_or_else(|| download_error("无法获取 AivisSpeech Release 资源列表")))
+}
+
+async fn resolve_release_via_mirrors(
+    client: &Client,
+    latest: &str,
+    releases: &str,
+    mirrors: &[&str],
+    mode: AivisDownloadMode,
+) -> Option<PortableRelease> {
+    for &mirror in mirrors {
+        let Ok(tag) = page_tag(client, &github_url(Some(mirror), latest), releases, mode).await else {
+            continue;
+        };
+        let expanded = format!("{releases}/expanded_assets/{tag}");
+        if let Ok(release) = page_release(client, &github_url(Some(mirror), &expanded), &tag, mode).await {
+            return Some(release);
+        }
+        for &other in mirrors {
+            if other == mirror {
+                continue;
+            }
+            if let Ok(release) = page_release(client, &github_url(Some(other), &expanded), &tag, mode).await {
+                return Some(release);
+            }
+        }
+    }
+    None
 }
 
 async fn page_tag(
@@ -926,6 +961,80 @@ mod tests {
         assert!(engine_directory(root.path()).is_ok());
         sender.send_replace(true);
         assert!(extract_entry(root.path(), "another.exe", false, &mut &b"x"[..], &cancel).is_err());
+    }
+
+    #[tokio::test]
+    async fn compatible_mode_resolves_via_mirror_before_touching_direct_github() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+        let direct_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct_url = format!("http://{}", direct_listener.local_addr().unwrap());
+        direct_listener.set_nonblocking(true).unwrap();
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_url = format!("http://{}", mirror_listener.local_addr().unwrap());
+        let tag = "1.4.0";
+        let zip_name = format!("{PORTABLE_PREFIX}{tag}.zip");
+        let mirror_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = mirror_listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&stream).read_line(&mut req).unwrap();
+                let target = req.split_whitespace().nth(1).unwrap_or("");
+                let body = if target.ends_with("/latest") {
+                    format!("<include-fragment src=\"{REPOSITORY}/expanded_assets/{tag}\">")
+                } else {
+                    format!("<li><a href=\"{REPOSITORY}/download/{tag}/{zip_name}\"></a></li>")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let direct_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let direct_stop_srv = direct_stop.clone();
+        let direct_thread = std::thread::spawn(move || {
+            while !direct_stop_srv.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = direct_listener.accept() {
+                    direct_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    let _ = write!(stream, "HTTP/1.1 500 Err\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let release = resolve_release_with_mirrors(
+            &client,
+            &format!("{direct_url}/api"),
+            &format!("{direct_url}{REPOSITORY}"),
+            &[mirror_url.as_str()],
+            AivisDownloadMode::Compatible,
+        )
+        .await
+        .unwrap();
+        direct_stop.store(true, Ordering::Relaxed);
+        mirror_thread.join().unwrap();
+        direct_thread.join().unwrap();
+
+        assert_eq!(release.tag, tag);
+        assert!(release.zip);
+        assert_eq!(
+            direct_hits.load(Ordering::Relaxed),
+            0,
+            "Compatible mode must resolve via mirror without hitting direct GitHub first"
+        );
     }
 }
 

@@ -1040,7 +1040,7 @@ pub(super) fn open_selected_tokenizer(
 ) -> CoreResult<Arc<dyn Tokenizer>> {
     if selected == JpDictionaryEngine::SudachiCore {
         if let Some(directory) = managed_sudachi_dir(managed) {
-            match SudachiTokenizer::from_dir(directory, SudachiSplitMode::B) {
+            match SudachiTokenizer::from_dir(directory, SudachiSplitMode::default()) {
                 Ok(tokenizer) => return Ok(Arc::new(tokenizer)),
                 Err(error) => warn_mock("Sudachi tokenizer", &error),
             }
@@ -1139,7 +1139,7 @@ pub(super) fn install_sudachi_archive(
     fs::create_dir_all(root)?;
     let target = root.join(SUDACHI_DIR);
     if managed_sudachi_dir(root).is_some() {
-        return SudachiTokenizer::from_dir(target, SudachiSplitMode::B);
+        return SudachiTokenizer::from_dir(target, SudachiSplitMode::default());
     }
     let staging = tempfile::Builder::new()
         .prefix(".sudachi-core-")
@@ -1178,7 +1178,7 @@ pub(super) fn install_sudachi_archive(
             "Sudachi archive is missing system_core.dic".into(),
         ));
     }
-    let tokenizer = SudachiTokenizer::from_dir(staging.path(), SudachiSplitMode::B)?;
+    let tokenizer = SudachiTokenizer::from_dir(staging.path(), SudachiSplitMode::default())?;
     tokenizer.tokenize("日本語を勉強します。")?;
     check_ipadic_cancelled(cancelled)?;
     if fs::symlink_metadata(&target).is_ok() {
@@ -1186,7 +1186,7 @@ pub(super) fn install_sudachi_archive(
     }
     let staged = staging.keep();
     fs::rename(staged, &target)?;
-    SudachiTokenizer::from_dir(target, SudachiSplitMode::B)
+    SudachiTokenizer::from_dir(target, SudachiSplitMode::default())
 }
 
 fn ipadic_members<T>(entries: &[(T, PathBuf)]) -> CoreResult<Vec<(&T, &'static str)>> {

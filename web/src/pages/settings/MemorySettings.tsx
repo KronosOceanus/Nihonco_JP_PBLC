@@ -428,8 +428,10 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
                 {item.replyZh && <p className="whitespace-pre-wrap break-words text-slate-600">{item.replyZh}</p>}
                 {item.source === "private" && !item.userText && <p className="text-slate-600">私密内容已隐藏。</p>}
                 <div className="flex flex-wrap gap-2">
-                  {turnDraft?.id !== item.id && <button type="button" className={secondaryButton} disabled={busy}
-                    onClick={() => setTurnDraft({ id: item.id, text: item.userText })}>修改我说的话</button>}
+                  {turnDraft?.id !== item.id && (item.source !== "private" || Boolean(item.userText)) && (
+                    <button type="button" className={secondaryButton} disabled={busy}
+                      onClick={() => setTurnDraft({ id: item.id, text: item.userText })}>修改我说的话</button>
+                  )}
                   <button type="button" className={dangerButton} disabled={busy}
                     onClick={() => void reviseTurn(item.id)}>删除此条</button>
                 </div>

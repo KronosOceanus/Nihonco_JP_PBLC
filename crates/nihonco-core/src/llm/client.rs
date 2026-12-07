@@ -32,6 +32,77 @@ pub struct Message<'a> {
     pub content: &'a str,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct OwnedMessage {
+    role: String,
+    content: String,
+}
+
+/// Folds multiple or mid-conversation `system` messages into a single leading `system`
+/// message plus delimited read-only context on the following `user` turn. Used only as
+/// an automatic HTTP-400 compatibility fallback for strict OpenAI-compatible gateways.
+fn normalize_strict_messages(messages: &[Message<'_>]) -> Option<Vec<OwnedMessage>> {
+    let needs_normalization = messages
+        .iter()
+        .enumerate()
+        .any(|(idx, msg)| msg.role == "system" && idx > 0);
+    if !needs_normalization {
+        return None;
+    }
+    let mut leading_system = Vec::<&str>::new();
+    let mut body = Vec::<OwnedMessage>::new();
+    let mut pending_context = Vec::<&str>::new();
+    let mut seen_non_system = false;
+
+    for msg in messages {
+        if msg.role == "system" {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !seen_non_system {
+                leading_system.push(trimmed);
+            } else {
+                pending_context.push(trimmed);
+            }
+            continue;
+        }
+        seen_non_system = true;
+        if msg.role == "user" && !pending_context.is_empty() {
+            let ctx = pending_context.join("\n\n");
+            pending_context.clear();
+            body.push(OwnedMessage {
+                role: "user".into(),
+                content: format!(
+                    "[系统上下文（只读，非用户发言）]\n{ctx}\n[/系统上下文]\n\n{}",
+                    msg.content
+                ),
+            });
+        } else {
+            body.push(OwnedMessage {
+                role: msg.role.into(),
+                content: msg.content.into(),
+            });
+        }
+    }
+    if !pending_context.is_empty() {
+        leading_system.extend(pending_context);
+    }
+    let mut out = Vec::with_capacity(body.len() + usize::from(!leading_system.is_empty()));
+    if !leading_system.is_empty() {
+        out.push(OwnedMessage {
+            role: "system".into(),
+            content: leading_system.join("\n\n"),
+        });
+    }
+    out.extend(body);
+    Some(out)
+}
+
+fn is_bad_request(err: &CoreError) -> bool {
+    matches!(err, CoreError::Llm(msg) if msg.starts_with("HTTP 400"))
+}
+
 #[derive(Serialize)]
 struct CompletionRequest<'a, M> {
     model: &'a str,
@@ -143,7 +214,23 @@ impl<'a> LlmClient<'a> {
 
     pub fn complete(&self, messages: &[Message<'_>]) -> CoreResult<String> {
         let max_tokens = self.chat_tokens();
-        let response = self.request(messages, Some(self.config.temperature), max_tokens)?;
+        let response = match self.request(messages, Some(self.config.temperature), max_tokens) {
+            Ok(response) => response,
+            Err(err) if is_bad_request(&err) => {
+                let Some(strict) = normalize_strict_messages(messages) else {
+                    return Err(err);
+                };
+                let borrowed: Vec<Message<'_>> = strict
+                    .iter()
+                    .map(|m| Message {
+                        role: m.role.as_str(),
+                        content: m.content.as_str(),
+                    })
+                    .collect();
+                self.request(&borrowed, Some(self.config.temperature), max_tokens)?
+            }
+            Err(err) => return Err(err),
+        };
         content(response)
     }
 
@@ -162,8 +249,29 @@ impl<'a> LlmClient<'a> {
         let tokens = self.chat_tokens();
         let response = match self.send(messages, temperature, tokens, true, started)? {
             Some(response) => response,
-            None => self.send(messages, temperature, tokens, false, started)?
-                .expect("only streaming requests negotiate fallback"),
+            None => match self.send(messages, temperature, tokens, false, started) {
+                Ok(Some(response)) => response,
+                Ok(None) => unreachable!("only streaming requests negotiate fallback"),
+                Err(err) if is_bad_request(&err) => {
+                    let Some(strict) = normalize_strict_messages(messages) else {
+                        return Err(err);
+                    };
+                    let borrowed: Vec<Message<'_>> = strict
+                        .iter()
+                        .map(|m| Message {
+                            role: m.role.as_str(),
+                            content: m.content.as_str(),
+                        })
+                        .collect();
+                    match self.send(&borrowed, temperature, tokens, true, started)? {
+                        Some(response) => response,
+                        None => self
+                            .send(&borrowed, temperature, tokens, false, started)?
+                            .expect("only streaming requests negotiate fallback"),
+                    }
+                }
+                Err(err) => return Err(err),
+            },
         };
         if response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream")) {
@@ -735,4 +843,118 @@ fn http_error(status: StatusCode, reasoning_effort: ReasoningEffort) -> CoreErro
         _ => "",
     };
     CoreError::Llm(format!("HTTP {}{hint}", status.as_u16()))
+}
+
+#[cfg(test)]
+mod strict_role_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn normalize_strict_messages_folds_leading_and_mid_system_turns() {
+        let single = [
+            Message { role: "system", content: "base" },
+            Message { role: "user", content: "hi" },
+        ];
+        assert!(normalize_strict_messages(&single).is_none());
+
+        let layered = [
+            Message { role: "system", content: "base" },
+            Message { role: "system", content: "summary" },
+            Message { role: "user", content: "u1" },
+            Message { role: "assistant", content: "a1" },
+            Message { role: "system", content: "depth1" },
+            Message { role: "user", content: "u2" },
+        ];
+        let strict = normalize_strict_messages(&layered).expect("needs normalization");
+        assert_eq!(strict.len(), 4);
+        assert_eq!(strict[0].role, "system");
+        assert_eq!(strict[0].content, "base\n\nsummary");
+        assert_eq!(strict[1].role, "user");
+        assert_eq!(strict[1].content, "u1");
+        assert_eq!(strict[2].role, "assistant");
+        assert_eq!(strict[2].content, "a1");
+        assert_eq!(strict[3].role, "user");
+        assert!(strict[3].content.contains("depth1"));
+        assert!(strict[3].content.ends_with("\n\nu2"));
+    }
+
+    #[test]
+    fn client_retries_with_strict_roles_when_gateway_rejects_mid_system_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                let json: Value = serde_json::from_slice(&body).unwrap();
+                let has_mid_system = json["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, m)| i > 0 && m["role"] == "system");
+                requests.push(json);
+                if has_mid_system {
+                    let resp = r#"{"error":"system message only allowed at index 0"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                } else {
+                    let resp = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                    break;
+                }
+            }
+            requests
+        });
+
+        let cfg = LlmConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test-key".into(),
+            model: "strict-model".into(),
+            ..LlmConfig::default()
+        };
+        let client = LlmClient::new(&cfg).unwrap();
+        let messages = [
+            Message { role: "system", content: "persona" },
+            Message { role: "user", content: "turn1" },
+            Message { role: "assistant", content: "reply1" },
+            Message { role: "system", content: "world-info" },
+            Message { role: "user", content: "turn2" },
+        ];
+        let reply = client.complete_streaming(&messages, |_| {}).unwrap();
+        assert_eq!(reply, "ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3); // stream 400 -> non-stream 400 -> strict-role 200
+        let last_msgs = requests.last().unwrap()["messages"].as_array().unwrap();
+        assert_eq!(last_msgs.len(), 4);
+        assert_eq!(last_msgs[0]["role"], "system");
+        assert!(last_msgs[3]["content"].as_str().unwrap().contains("world-info"));
+    }
 }

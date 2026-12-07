@@ -298,6 +298,45 @@ fn recent_transcript_rolls_at_fifty_and_restores_twelve_with_edits_and_deletes()
 }
 
 #[test]
+fn deleting_all_loaded_turns_still_backfills_older_remaining_turns_immediately() {
+    let dir = TempDir::new("backfill-empty");
+    let path = dir.join("backfill-empty.db");
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    let base = super::now_ms() - 60_000;
+    let ids: Vec<_> = (1..=15)
+        .map(|seq| service.record_test_chat(&format!("原文 {seq}"), base + seq * 1_000, false))
+        .collect();
+    // Simulate a restart where only the latest 12 turns are loaded into memory.
+    drop(service);
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    // Delete all 12 loaded turns (4..=15) — memory must immediately backfill 1..=3.
+    for id in ids.iter().skip(3).rev() {
+        assert!(service.delete_recent_chat_turn(id).unwrap());
+    }
+    let live: Vec<_> = service
+        .history
+        .read()
+        .unwrap()
+        .prompt_context()
+        .1
+        .into_iter()
+        .map(|turn| turn.user)
+        .collect();
+    assert_eq!(live, vec!["原文 1", "原文 2", "原文 3"]);
+    // Also verify deleting all 12 turns at once when only 1 was loaded backfills cleanly.
+    let reopened: Vec<_> = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()))
+        .history
+        .read()
+        .unwrap()
+        .prompt_context()
+        .1
+        .into_iter()
+        .map(|turn| turn.user)
+        .collect();
+    assert_eq!(live, reopened);
+}
+
+#[test]
 fn characters_have_isolated_transcripts_summaries_and_cards_with_one_shared_profile() {
     use crate::dto::{ChatSessionSummary, MemoryCardInput, MemoryEpisode};
     use crate::traits::StudyStore;
