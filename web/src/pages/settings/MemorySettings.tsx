@@ -591,7 +591,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
 
       <section className={panel} aria-labelledby="session-summary-heading">
         <details>
-          <summary id="session-summary-heading" className="inline-flex w-fit justify-self-start cursor-pointer items-center gap-2 font-semibold">
+          <summary id="session-summary-heading" className="inline-flex w-fit justify-self-start list-none cursor-pointer items-center gap-2 font-semibold [&::-webkit-details-marker]:hidden">
             <span aria-hidden="true">▸</span> 会话摘要
           </summary>
           <div className="mt-3 space-y-2">
