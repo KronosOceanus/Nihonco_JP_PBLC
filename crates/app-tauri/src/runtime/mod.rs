@@ -227,6 +227,7 @@ impl AppState {
             }
             Ok(())
         })?;
+        self.reconcile_wake_standby()?;
         Ok(saved
             .characters
             .into_iter()
@@ -543,6 +544,7 @@ impl AppState {
             )?;
         }
         if asr_changed
+            || current.active_character_id != config.active_character_id
             || current.wake_word != config.wake_word
             || current.persona.reading_kana != config.persona.reading_kana
             || current.mic.mode != config.mic.mode

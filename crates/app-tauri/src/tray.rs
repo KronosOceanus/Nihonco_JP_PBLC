@@ -72,11 +72,7 @@ fn bottom_menu_label(collapsed: bool) -> &'static str {
     }
 }
 
-pub fn setup_tray(app: &App) -> tauri::Result<()> {
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing Nihonco icon"))?;
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let toggle = MenuItem::with_id(app, TOGGLE_PET, "显示/隐藏桌宠", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
     let config = app
@@ -98,10 +94,25 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, QUIT, "退出 Nihonco", true, None::<&str>)?;
     let mute = MenuItem::with_id(app, "hard-mute", "彻底闭麦／解除闭麦", true, None::<&str>)?;
-    let menu = Menu::with_items(
+    Menu::with_items(
         app,
         &[&toggle, &mute, &characters, &settings, &separator, &quit],
-    )?;
+    )
+}
+
+pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
+    let tray = app
+        .tray_by_id("nihonco")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Nihonco tray icon is not ready"))?;
+    tray.set_menu(Some(build_tray_menu(app)?))
+}
+
+pub fn setup_tray(app: &App) -> tauri::Result<()> {
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing Nihonco icon"))?;
+    let menu = build_tray_menu(app.handle())?;
 
     app.on_menu_event(|app, event| {
         let result = match event.id().as_ref() {
@@ -119,7 +130,8 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                         .map_err(io::Error::other)
                         .map_err(tauri::Error::from)
                         .and_then(|_| app.emit_to("pet", window::PET_CONFIG_UPDATED, ()))
-                        .and_then(|_| app.emit_to("settings", window::PET_CONFIG_UPDATED, ()));
+                        .and_then(|_| app.emit_to("settings", window::PET_CONFIG_UPDATED, ()))
+                        .and_then(|_| refresh_tray_menu(&app));
                     if let Err(error) = result {
                         eprintln!("Could not switch character: {error}");
                     }

@@ -63,6 +63,7 @@ pub async fn switch_character(app: AppHandle, character_id: String) -> Result<Ap
             .map_err(window_error)?;
         app.emit_to("settings", window::PET_CONFIG_UPDATED, ())
             .map_err(window_error)?;
+        crate::tray::refresh_tray_menu(&app).map_err(window_error)?;
         Ok(config)
     })
     .await
@@ -79,6 +80,7 @@ pub async fn upsert_character(
         let saved = app.state::<AppState>().upsert_character(profile)?;
         app.emit_to("pet", window::PET_CONFIG_UPDATED, ())
             .map_err(window_error)?;
+        crate::tray::refresh_tray_menu(&app).map_err(window_error)?;
         Ok(saved)
     })
     .await
@@ -92,7 +94,10 @@ pub async fn duplicate_character(
     character_id: String,
 ) -> Result<nihonco_core::dto::CharacterProfile, ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<AppState>().duplicate_character(&character_id)
+        let profile = app.state::<AppState>().duplicate_character(&character_id)?;
+        crate::tray::refresh_tray_menu(&app)
+            .map_err(|error| CoreError::Config(format!("refresh tray menu: {error}")))?;
+        Ok::<_, CoreError>(profile)
     })
     .await
     .map_err(|error| CoreError::Config(format!("character duplicate worker failed: {error}")))?
@@ -103,7 +108,9 @@ pub async fn duplicate_character(
 #[specta::specta]
 pub async fn delete_character(app: AppHandle, character_id: String) -> Result<(), ApiError> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<AppState>().delete_character(&character_id)
+        app.state::<AppState>().delete_character(&character_id)?;
+        crate::tray::refresh_tray_menu(&app)
+            .map_err(|error| CoreError::Config(format!("refresh tray menu: {error}")))
     })
     .await
     .map_err(|error| CoreError::Config(format!("character delete worker failed: {error}")))?

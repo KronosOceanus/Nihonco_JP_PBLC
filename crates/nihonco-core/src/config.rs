@@ -328,18 +328,24 @@ pub fn normalize(cfg: &mut AppConfig) {
         trim_in_place(&mut persona.name);
         trim_in_place(&mut persona.reading_kana);
         trim_in_place(&mut persona.first_person_ja);
-        persona.style_prompt.retain(|ch| ch == '\n' || !ch.is_control());
+        persona
+            .style_prompt
+            .retain(|ch| ch == '\n' || !ch.is_control());
         trim_in_place(&mut persona.style_prompt);
         if persona.reading_kana.is_empty() && is_pure_kana(&persona.name) {
             persona.reading_kana.clone_from(&persona.name);
         }
-        if persona.first_person_ja.is_empty() { persona.first_person_ja = "私".to_owned(); }
+        if persona.first_person_ja.is_empty() {
+            persona.first_person_ja = "私".to_owned();
+        }
         normalize_optional_string(&mut character.greeting_ja);
         normalize_optional_string(&mut character.greeting_zh);
         normalize_optional_string(&mut character.user_nickname_override);
         normalize_optional_string(&mut character.avatar.live2d_model_path);
-        character.wake.wake_words = normalize_list(character.wake.wake_words.iter().map(String::as_str));
-        character.wake.wake_replies = normalize_list(character.wake.wake_replies.iter().map(String::as_str));
+        character.wake.wake_words =
+            normalize_list(character.wake.wake_words.iter().map(String::as_str));
+        character.wake.wake_replies =
+            normalize_list(character.wake.wake_replies.iter().map(String::as_str));
         if let Some(theme) = &mut character.bubble_theme {
             normalize_optional_hex_color(&mut theme.custom_bg_color);
             normalize_optional_hex_color(&mut theme.custom_jp_color);
@@ -436,13 +442,22 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         }
         let persona = &character.persona;
         if !is_pure_kana(&persona.name) && !is_pure_kana(&persona.reading_kana) {
-            return Err(CoreError::Config(format!("角色 {} 的名字必须填写纯假名日语读音", character.id)));
+            return Err(CoreError::Config(format!(
+                "角色 {} 的名字必须填写纯假名日语读音",
+                character.id
+            )));
         }
         if !persona.reading_kana.is_empty() && !is_pure_kana(&persona.reading_kana) {
-            return Err(CoreError::Config(format!("角色 {} 的日语读音必须是纯假名", character.id)));
+            return Err(CoreError::Config(format!(
+                "角色 {} 的日语读音必须是纯假名",
+                character.id
+            )));
         }
         if persona.style_prompt.chars().count() > PERSONA_STYLE_MAX_CHARS {
-            return Err(CoreError::Config(format!("角色 {} 的性格描述最多 {} 字", character.id, PERSONA_STYLE_MAX_CHARS)));
+            return Err(CoreError::Config(format!(
+                "角色 {} 的性格描述最多 {} 字",
+                character.id, PERSONA_STYLE_MAX_CHARS
+            )));
         }
         if persona.name.trim().is_empty()
             || persona.name.chars().count() > PERSONA_NAME_MAX_CHARS
@@ -466,6 +481,11 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
         )?;
         if character.wake.wake_replies.len() > 16
             || character.wake.wake_words.len() > 32
+            || character
+                .wake
+                .wake_words
+                .iter()
+                .any(|word| !is_pure_kana(word) || word.chars().count() > 40)
             || character
                 .wake
                 .wake_replies
