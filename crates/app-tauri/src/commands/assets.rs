@@ -40,6 +40,7 @@ pub async fn download_asset(
             destination_dir: state.asset_destination(kind),
             http_proxy: network.http_proxy,
             github_proxy_prefix: network.github_proxy_prefix,
+            use_builtin_github_mirrors: network.use_builtin_github_mirrors,
             terms_accepted,
         };
         let download = state.begin_download(asset_id.clone())?;
@@ -58,7 +59,12 @@ pub async fn download_asset(
             }
         };
         if kind == AssetKind::CudaPack {
-            state.install_cuda_pack(&options, &download.cancelled, network.prefer_hf_mirror, progress)?;
+            state.install_cuda_pack(
+                &options,
+                &download.cancelled,
+                network.prefer_hf_mirror,
+                progress,
+            )?;
             return Ok(None);
         }
         if kind == AssetKind::ReazonSpeechModel || asset_id == assets::KWS_JA {

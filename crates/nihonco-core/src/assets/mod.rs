@@ -8,8 +8,8 @@ mod cuda;
 mod manifest;
 pub use cuda::*;
 pub use manifest::{
-    KWS_JA, KWS_ZH, KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR,
-    ZH_FILES, asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas,
+    asr_asset_definitions, builtin_asset_definitions, builtin_voice_personas, KWS_JA, KWS_ZH,
+    KWS_ZH_DIR, REAZON_MODEL_DIR, SHERPA_ONNX_VERSION, SHERPA_RUNTIME_DIR, ZH_FILES,
 };
 
 use crate::dto::{
@@ -40,6 +40,7 @@ pub struct DownloadOptions {
     pub http_proxy: Option<String>,
     /// For example `https://proxy.example/`, followed by the full GitHub URL.
     pub github_proxy_prefix: Option<String>,
+    pub use_builtin_github_mirrors: bool,
     pub terms_accepted: bool,
 }
 
@@ -49,6 +50,7 @@ impl DownloadOptions {
             destination_dir: destination_dir.into(),
             http_proxy: None,
             github_proxy_prefix: None,
+            use_builtin_github_mirrors: true,
             terms_accepted: false,
         }
     }
@@ -556,17 +558,20 @@ where
     let mut last_error = asset_error("asset has no download sources");
     for source in &definition.sources {
         check_cancelled(cancelled)?;
-        let attempt =
-            apply_github_proxy(source, options.github_proxy_prefix.as_deref()).and_then(|source| {
-                download_from_source(
-                    &client, &source, definition, &target, &part, cancelled, progress,
-                )
-            });
-        match attempt {
-            Ok(()) => return Ok(target),
-            Err(error) => {
-                check_cancelled(cancelled)?;
-                last_error = error;
+        for candidate in github_candidates(
+            source,
+            options.github_proxy_prefix.as_deref(),
+            options.use_builtin_github_mirrors,
+        )? {
+            let attempt = download_from_source(
+                &client, &candidate, definition, &target, &part, cancelled, progress,
+            );
+            match attempt {
+                Ok(()) => return Ok(target),
+                Err(error) => {
+                    check_cancelled(cancelled)?;
+                    last_error = error;
+                }
             }
         }
     }
@@ -584,21 +589,47 @@ fn reject_symlink(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> {
+fn github_candidates(
+    source: &str,
+    custom: Option<&str>,
+    builtins: bool,
+) -> CoreResult<Vec<String>> {
     let parsed = url::Url::parse(source).map_err(|e| asset_error(e.to_string()))?;
-    if matches!(
+    if !matches!(
         parsed.host_str(),
         Some("github.com" | "raw.githubusercontent.com")
     ) {
-        if let Some(prefix) = prefix.filter(|value| !value.is_empty()) {
-            let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
-            if !matches!(proxy.scheme(), "http" | "https") {
-                return Err(asset_error("GitHub proxy prefix requires HTTP(S)"));
-            }
-            return Ok(format!("{}/{source}", prefix.trim_end_matches('/')));
+        return Ok(vec![source.to_owned()]);
+    }
+    let mut candidates = Vec::new();
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = custom.filter(|v| !v.trim().is_empty()) {
+        prefixes.push(prefix.trim());
+    }
+    if builtins {
+        prefixes.push("https://gh-proxy.com/");
+    }
+    for prefix in prefixes {
+        let proxy = url::Url::parse(prefix).map_err(|e| asset_error(e.to_string()))?;
+        if !matches!(proxy.scheme(), "http" | "https") {
+            return Err(asset_error("GitHub proxy prefix requires HTTP(S)"));
+        }
+        let candidate = format!("{}/{source}", prefix.trim_end_matches('/'));
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
-    Ok(source.to_owned())
+    if !candidates.iter().any(|c| c == source) {
+        candidates.push(source.to_owned());
+    }
+    Ok(candidates)
+}
+
+fn apply_github_proxy(source: &str, prefix: Option<&str>) -> CoreResult<String> {
+    Ok(github_candidates(source, prefix, false)?
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| source.to_owned()))
 }
 
 fn build_client(
@@ -1077,6 +1108,30 @@ fn resume_reazon_model_and_publish_only_after_verification() {
 #[cfg(test)]
 mod sanitization_tests {
     use super::*;
+
+    #[test]
+    fn github_candidates_order_deduplicates_and_preserves_non_github() {
+        let got = github_candidates(
+            "https://github.com/a/b/archive.zip",
+            Some("https://custom/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(got[0], "https://custom/https://github.com/a/b/archive.zip");
+        assert!(got.iter().any(|v| v.starts_with("https://gh-proxy.com/")));
+        assert_eq!(got.last().unwrap(), "https://github.com/a/b/archive.zip");
+        assert_eq!(
+            github_candidates("https://huggingface.co/x", None, true).unwrap(),
+            vec!["https://huggingface.co/x"]
+        );
+    }
+
+    #[test]
+    fn github_candidates_support_raw_source_and_disabled_mirrors() {
+        let got =
+            github_candidates("https://raw.githubusercontent.com/a/b/main/x", None, false).unwrap();
+        assert_eq!(got, vec!["https://raw.githubusercontent.com/a/b/main/x"]);
+    }
 
     #[test]
     fn invalid_proxy_error_does_not_echo_credentials() {

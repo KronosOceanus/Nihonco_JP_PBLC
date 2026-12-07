@@ -419,6 +419,7 @@ impl AppState {
                 destination_dir: self.user_data.join("tts-cache").join("samples"),
                 http_proxy: network.http_proxy,
                 github_proxy_prefix: network.github_proxy_prefix,
+                use_builtin_github_mirrors: network.use_builtin_github_mirrors,
                 terms_accepted: false,
             },
             progress,

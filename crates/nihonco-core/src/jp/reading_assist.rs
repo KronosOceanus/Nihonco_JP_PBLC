@@ -342,7 +342,12 @@ fn plan_cloud_speech_text(
             pattern
                 .find_iter(reply_jp)
                 .filter(|m| {
-                    persona_name_match_has_boundary(reply_jp, m.start(), m.end(), persona.name.trim())
+                    persona_name_match_has_boundary(
+                        reply_jp,
+                        m.start(),
+                        m.end(),
+                        persona.name.trim(),
+                    )
                 })
                 .map(|m| (m.start(), m.end()))
                 .collect()
@@ -418,8 +423,7 @@ fn plan_cloud_speech_text(
             .any(|h| h.surface == tok.surface);
         let unique_in_reply =
             light_hint_matches && reply_jp.matches(tok.surface.as_str()).count() == 1;
-        let ambiguous_light =
-            raw_full_bounds.is_none() && light_hint_matches && !unique_in_reply;
+        let ambiguous_light = raw_full_bounds.is_none() && light_hint_matches && !unique_in_reply;
         let explicit_full_annotated = raw_full_bounds.as_deref().is_some_and(|raw| {
             raw.iter().any(|&(rs, re, rspan)| {
                 rs >= tok_start
@@ -776,65 +780,7 @@ fn split_trailing_ruby_target(pending: &str) -> (&str, &str) {
 
 /// Aligns prefix/suffix okurigana in `surface` against `reading_hira` so `<ruby>` attaches to kanji.
 fn align_surface_ruby(surface: &str, reading_hira: &str, out: &mut Vec<RubySpan>) {
-    if surface.is_empty() {
-        return;
-    }
-    if !surface.chars().any(is_kanji) || reading_hira.is_empty() || reading_hira == surface {
-        out.push(RubySpan {
-            text: surface.to_owned(),
-            reading: None,
-        });
-        return;
-    }
-
-    let surf_chars: Vec<char> = surface.chars().collect();
-    let read_chars: Vec<char> = reading_hira.chars().collect();
-
-    let mut p = 0usize;
-    while p < surf_chars.len()
-        && p < read_chars.len()
-        && !is_kanji(surf_chars[p])
-        && to_hira_char(surf_chars[p]) == read_chars[p]
-    {
-        p += 1;
-    }
-
-    let mut s_end = surf_chars.len();
-    let mut r_end = read_chars.len();
-    while s_end > p
-        && r_end > p
-        && !is_kanji(surf_chars[s_end - 1])
-        && to_hira_char(surf_chars[s_end - 1]) == read_chars[r_end - 1]
-    {
-        s_end -= 1;
-        r_end -= 1;
-    }
-
-    if p > 0 {
-        out.push(RubySpan {
-            text: surf_chars[..p].iter().collect(),
-            reading: None,
-        });
-    }
-    let core_text: String = surf_chars[p..s_end].iter().collect();
-    let core_read: String = read_chars[p..r_end].iter().collect();
-    if !core_text.is_empty() {
-        let reading = if !core_read.is_empty() && core_text.chars().any(is_kanji) {
-            Some(core_read)
-        } else {
-            None
-        };
-        out.push(RubySpan {
-            text: core_text,
-            reading,
-        });
-    }
-    if s_end < surf_chars.len() {
-        out.push(RubySpan {
-            text: surf_chars[s_end..].iter().collect(),
-            reading: None,
-        });
-    }
+    out.extend(super::ruby_align::split_pieces(surface, reading_hira));
 }
 
 fn merge_plain_spans(spans: Vec<RubySpan>) -> Vec<RubySpan> {
@@ -1327,16 +1273,12 @@ mod tests {
         let updated = apply_reading_hints_to_ruby(baseline, &hints);
         let joined: String = updated.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(joined, "この店は人気が高いし、開くのも早いよ。");
-        assert!(
-            updated
-                .iter()
-                .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき"))
-        );
-        assert!(
-            updated
-                .iter()
-                .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ"))
-        );
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "人気" && s.reading.as_deref() == Some("にんき")));
+        assert!(updated
+            .iter()
+            .any(|s| s.text == "開" && s.reading.as_deref() == Some("あ")));
 
         let speech = build_assisted_speech_text(
             "この店は人気が高いし、開くのも早いよ。",
@@ -1451,11 +1393,9 @@ fn strips_leaked_inline_ruby_and_backfills_missing_kanji_and_sanitizes_laugh() {
         },
     ];
     let merged = sanitize_laugh_ruby(backfill_missing_kanji_ruby(full, &baseline));
-    assert!(
-        merged
-            .iter()
-            .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの"))
-    );
+    assert!(merged
+        .iter()
+        .any(|s| s.text == "人気者" && s.reading.as_deref() == Some("にんきもの")));
     assert!(!merged.iter().any(|s| s.text == "笑" && s.reading.is_some()));
 }
 
@@ -1549,9 +1489,13 @@ mod cloud_speech_tests {
     #[test]
     fn rewrites_only_explicit_positions_and_keeps_everyday_kanji_intact() {
         let reply = "人気の店も夜は人気がない。";
-        let full_raw = parse_inline_ruby("人気[にんき]の店も夜は人気[ひとけ]がない。", reply).unwrap();
-        let display_ruby =
-            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。", reply).unwrap();
+        let full_raw =
+            parse_inline_ruby("人気[にんき]の店も夜は人気[ひとけ]がない。", reply).unwrap();
+        let display_ruby = parse_inline_ruby(
+            "人気[にんき]の店[みせ]も夜[よる]は人気[ひとけ]がない。",
+            reply,
+        )
+        .unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("人気", "にんき"),
@@ -1594,7 +1538,11 @@ mod cloud_speech_tests {
         // either occurrence into the wrong reading.
         let light_hints = vec![ReadingHint::new("人気", "ひとけ").unwrap()];
         let light_ruby = apply_reading_hints_to_ruby(
-            parse_inline_ruby("人気[にんき]の店[みせ]も夜[よる]は人気[にんき]がない。", reply).unwrap(),
+            parse_inline_ruby(
+                "人気[にんき]の店[みせ]も夜[よる]は人気[にんき]がない。",
+                reply,
+            )
+            .unwrap(),
             &light_hints,
         );
         assert_eq!(
@@ -1615,8 +1563,10 @@ mod cloud_speech_tests {
     #[test]
     fn persona_replacement_preserves_neighboring_explicit_disambiguation_and_okurigana() {
         let reply = "星、今日は日和が開くね。";
-        let full_raw = parse_inline_ruby("星[ほし]、今日は日和[ひより]が開[あ]くね。", reply).unwrap();
-        let ruby = parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
+        let full_raw =
+            parse_inline_ruby("星[ほし]、今日は日和[ひより]が開[あ]くね。", reply).unwrap();
+        let ruby =
+            parse_inline_ruby("星[ほし]、今日[きょう]は日和[ひより]が開[あ]くね。", reply).unwrap();
         let tokenizer = ScriptedTokenizer {
             tokens: vec![
                 tok("星", "ほし"),
@@ -1712,7 +1662,8 @@ mod cloud_speech_tests {
     #[test]
     fn missing_dictionary_never_mass_converts_kanji_for_cloud_tts() {
         let reply = "今日は可愛い名前だね。";
-        let ruby = parse_inline_ruby("今日[きょう]は可愛[かわい]い名前[なまえ]だね。", reply).unwrap();
+        let ruby =
+            parse_inline_ruby("今日[きょう]は可愛[かわい]い名前[なまえ]だね。", reply).unwrap();
         let mock = crate::service::MockTokenizer;
         assert_eq!(
             build_cloud_speech_text_for_persona(reply, &ruby, &mock, &PersonaConfig::default()),

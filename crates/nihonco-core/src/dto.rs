@@ -861,6 +861,8 @@ impl Default for ShortcutConfig {
 pub struct NetworkConfig {
     pub prefer_hf_mirror: bool,
     pub github_proxy_prefix: Option<String>,
+    #[serde(default = "default_true")]
+    pub use_builtin_github_mirrors: bool,
     pub http_proxy: Option<String>,
 }
 
@@ -869,6 +871,7 @@ impl Default for NetworkConfig {
         Self {
             prefer_hf_mirror: true,
             github_proxy_prefix: None,
+            use_builtin_github_mirrors: true,
             http_proxy: None,
         }
     }
