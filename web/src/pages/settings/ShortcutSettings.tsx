@@ -69,7 +69,7 @@ export function ShortcutSettings({ config, busy, onBusy, onConfig }: {
   const dirty = Boolean(config && draft && JSON.stringify(draft) !== JSON.stringify(config.shortcuts));
 
   return (
-    <section id="shortcuts" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
+    <section id="shortcuts" className="scroll-mt-20 rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 font-semibold">全局快捷键</h2>
       <form className="space-y-3 text-sm" onSubmit={(event) => void save(event)}>
         <fieldset className="grid gap-3 sm:grid-cols-3" disabled={!draft || busy}>

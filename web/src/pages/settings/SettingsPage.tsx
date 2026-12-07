@@ -838,6 +838,33 @@ export function SettingsPage() {
             </SettingsSection>
 
             <SettingsSection id="pet-ui" page={page}>
+              <nav
+                aria-label="外观与交互快捷导航"
+                className="sticky top-0 z-20 -mx-1 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 text-xs shadow-sm backdrop-blur-sm"
+              >
+                {([
+                  ["pet-ui-companion", "陪伴模式"],
+                  ["pet-ui-menu", "底部菜单"],
+                  ["pet-ui-bubble", "对话框外观与交互"],
+                  ["pet-ui-backgrounds", "自定义背景"],
+                  ["pet-ui-reading-assist", "AI 振假名纠偏"],
+                  ["shortcuts", "全局快捷键"],
+                ] as const).map(([targetId, label]) => (
+                  <button
+                    key={targetId}
+                    type="button"
+                    className="inline-flex w-fit cursor-pointer items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-medium text-slate-700 transition-colors hover:border-teal-300 hover:bg-teal-50 hover:text-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+                    onClick={() => {
+                      const target = document.getElementById(targetId);
+                      if (!target) return;
+                      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+                      target.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </nav>
               {config && <PetUiSettings config={config} active={page === "pet-ui"} busy={saving} hideRevision={hideRevision} save={saveConfig} onConfig={setConfig} />}
               <ShortcutSettings config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} />
             </SettingsSection>

@@ -238,18 +238,20 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
     }
   }
 
-  return <section id="pet-ui" className="scroll-mt-6 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
-    <h2 className="text-base font-semibold">桌宠互动</h2>
-    <label className="grid max-w-xs gap-1">
-      陪伴模式
-      <select className={fieldStyle} value={config.companionMode} disabled={disabled}
-        onChange={(event) => void save({ ...config, companionMode: event.target.value as CompanionMode }, "companionMode", setModeStatus)}>
-        <option value="balanced">默认混合</option>
-        <option value="chatOnly">纯聊天</option>
-        <option value="studyOnly">纯学习</option>
-      </select>
-    </label>
-    {modeStatus && <p role="status">{modeStatus}</p>}
+  return <section id="pet-ui" className="scroll-mt-20 space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    <div id="pet-ui-companion" className="scroll-mt-20 space-y-4">
+      <h2 className="text-base font-semibold">桌宠互动</h2>
+      <label className="grid max-w-xs gap-1">
+        陪伴模式
+        <select className={fieldStyle} value={config.companionMode} disabled={disabled}
+          onChange={(event) => void save({ ...config, companionMode: event.target.value as CompanionMode }, "companionMode", setModeStatus)}>
+          <option value="balanced">默认混合</option>
+          <option value="chatOnly">纯聊天</option>
+          <option value="studyOnly">纯学习</option>
+        </select>
+      </label>
+      {modeStatus && <p role="status">{modeStatus}</p>}
+    </div>
     <form className="grid gap-4" onSubmit={(event) => void saveAppearance(event)}>
       <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={touchEdit ?? config.petUi.touchInteractionEnabled} disabled={disabled}
@@ -272,7 +274,7 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
           onChange={(event) => changeTiming("touchCooldownSecs", event.target.value)} />
         <span className="text-slate-600">可设为 0–10 秒，默认 2 秒。语音合成与播放期间再点桌宠仅触发动作不打断，播完后再间隔此秒数即可触发下一句。</span>
       </label>
-      <fieldset disabled={disabled} className="grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+      <fieldset id="pet-ui-menu" disabled={disabled} className="scroll-mt-20 grid gap-2 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">底部菜单</legend>
         <p className="text-slate-600 sm:col-span-2">在桌宠上按鼠标中键可收起或展开。录音按钮会保留。</p>
         {(Object.keys(menuLabels) as (keyof typeof menuLabels)[]).map((key) => (
@@ -282,7 +284,7 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
           </label>
         ))}
       </fieldset>
-      <fieldset disabled={disabled} className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
+      <fieldset id="pet-ui-bubble" disabled={disabled} className="scroll-mt-20 grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
         <legend className="px-1 font-medium">对话框外观与交互</legend>
         {darkMode && (
           <p className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-950 sm:col-span-2">
@@ -377,7 +379,7 @@ export function PetUiSettings({ config, active, busy, hideRevision, save, onConf
           onBind={bindBackground}
         />
       </fieldset>
-      <div className="space-y-2">
+      <div id="pet-ui-reading-assist" className="scroll-mt-20 space-y-2">
         <label className="grid max-w-xs gap-1">
           AI 振假名与读音辅助
           <select className={fieldStyle} value={readingAssistEdit ?? config.petUi.jpReadingAssistMode} disabled={disabled}

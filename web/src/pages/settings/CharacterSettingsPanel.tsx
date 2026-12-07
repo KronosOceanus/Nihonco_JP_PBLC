@@ -45,9 +45,11 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
   const [selectedId, setSelectedId] = useState(config.activeCharacterId);
   const [tab, setTab] = useState<(typeof tabs)[number]["id"]>("persona");
   const [status, setStatus] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Character | null>(null);
   const active = config.characters.find((character) => character.id === config.activeCharacterId);
   const selected = config.characters.find((character) => character.id === selectedId) ?? active;
+  const confirmingDelete = Boolean(selected && confirmDeleteId === selected.id && config.characters.length > 1);
 
   useEffect(() => {
     setSelectedId(config.activeCharacterId);
@@ -83,9 +85,15 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
   }
   async function remove() {
     if (!selected || saving || config.characters.length <= 1) return;
-    if (!window.confirm(`删除「${selected.persona.name}」及其专属对话与记忆卡片？此操作不可撤销。`)) return;
     setSaving(true);
-    try { await commands.deleteCharacter(selected.id); await reload(); const fallback = config.characters.find((item) => item.id !== selected.id); if (fallback) setSelectedId(fallback.id); setStatus("角色及专属记忆已删除"); }
+    try {
+      await commands.deleteCharacter(selected.id);
+      await reload();
+      setConfirmDeleteId(null);
+      const fallback = config.characters.find((item) => item.id !== selected.id);
+      if (fallback) setSelectedId(fallback.id);
+      setStatus("角色及专属记忆已删除");
+    }
     catch (failure) { setStatus(errorMessage(failure)); }
     finally { setSaving(false); }
   }
@@ -117,9 +125,24 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
           finally { setSaving(false); }
         }}>＋ 新建角色</button>
         <button type="button" className={fieldStyle} disabled={saving || !selected} onClick={() => void duplicate()}>复制</button>
-        <button type="button" className={fieldStyle} disabled={saving || config.characters.length <= 1 || !selected} onClick={() => void remove()}>删除</button>
+        <button type="button" className={`${fieldStyle} border-red-300 text-red-800`} disabled={saving || config.characters.length <= 1 || !selected || confirmingDelete}
+          onClick={() => selected && setConfirmDeleteId(selected.id)}>删除</button>
         {selected && selected.id !== config.activeCharacterId && <button type="button" className={primaryButton} disabled={saving} onClick={() => void switchCharacter(selected.id)}>切换到此角色</button>}
       </div>
+      {confirmingDelete && selected && (
+        <div className="mt-3 space-y-2 rounded-lg border border-red-300 bg-red-50 p-3 text-red-950">
+          <p role="alert">
+            确定要删除角色「<strong>{selected.persona.name}</strong>」及其全部专属对话与记忆卡片吗？
+            {selected.id === config.activeCharacterId ? "该角色当前正在使用，删除后将自动切回其他角色。" : ""}
+            <strong>此操作不可撤销。</strong>
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={fieldStyle} disabled={saving} onClick={() => setConfirmDeleteId(null)}>取消</button>
+            <button type="button" className={`${fieldStyle} border-red-400 bg-red-700 font-medium text-white hover:bg-red-800 disabled:opacity-40`}
+              disabled={saving} onClick={() => void remove()}>确认删除</button>
+          </div>
+        </div>
+      )}
       <p role="status" className="mt-2 text-slate-700">{status}</p>
     </section>
     {draft && <>

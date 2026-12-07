@@ -353,7 +353,7 @@ export function BubbleBackgroundEditor({ bubble, active, hideRevision, disabled,
   }
 
   const locked = disabled || loading || !!draft;
-  return <div className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:col-span-2">
+  return <div id="pet-ui-backgrounds" className="scroll-mt-20 grid gap-3 rounded-lg border border-slate-200 p-3 sm:col-span-2">
     <h3 className="font-semibold">自定义背景与毛玻璃</h3>
     <label className={checkbox}>
       <input type="checkbox" checked={bubble.frostedGlassEnabled} disabled={disabled}
