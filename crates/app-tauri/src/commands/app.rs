@@ -259,8 +259,12 @@ pub fn show_pet_context_menu(app: AppHandle) -> Result<(), ApiError> {
 
 #[tauri::command]
 #[specta::specta]
-pub fn set_pet_toolbar_height(app: AppHandle, height: f64) -> Result<(), ApiError> {
-    window::set_pet_toolbar_height(&app, height).map_err(window_error)
+pub fn set_pet_toolbar_height(
+    app: AppHandle,
+    height: f64,
+    compact_base_height: Option<f64>,
+) -> Result<f64, ApiError> {
+    window::set_pet_toolbar_height(&app, height, compact_base_height).map_err(window_error)
 }
 
 #[tauri::command]

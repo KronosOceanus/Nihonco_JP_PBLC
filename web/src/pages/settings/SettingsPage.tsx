@@ -697,6 +697,9 @@ export function SettingsPage() {
                   <button type="button" className="text-sm font-medium text-teal-900 underline underline-offset-2"
                     onClick={openOnboarding}>重新打开新手引导</button>
                 </div>)}
+              <LlmSettingsPanel draft={llmDraft} saved={config?.llm} setDraft={setLlmDraft} disabled={!config || saving} models={chatModels}
+                apiKeyInput={apiKeyInput} showApiKey={showApiKey} setShowApiKey={setShowApiKey} status={llmStatus}
+                onSubmit={(event) => void saveLlm(event)} />
               {showPreparation && (
                 <section id="preparation" tabIndex={-1} aria-labelledby="preparation-heading"
                   className="scroll-mt-6 rounded-xl border border-teal-200 bg-teal-50 p-4 outline-none">
@@ -712,9 +715,6 @@ export function SettingsPage() {
                   </ol>
                 </section>
               )}
-              <LlmSettingsPanel draft={llmDraft} saved={config?.llm} setDraft={setLlmDraft} disabled={!config || saving} models={chatModels}
-                apiKeyInput={apiKeyInput} showApiKey={showApiKey} setShowApiKey={setShowApiKey} status={llmStatus}
-                onSubmit={(event) => void saveLlm(event)} />
             </SettingsSection>
 
             <SettingsSection id="voice" page={page}>

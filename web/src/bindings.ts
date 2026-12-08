@@ -37,7 +37,7 @@ export const commands = {
 	zoomPetWindow: (factor: number | null, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("zoom_pet_window", { factor }, options),
 	showPetContextMenu: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_pet_context_menu", undefined, options),
 	setBubbleVisible: (visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_visible", { visible }, options),
-	setPetToolbarHeight: (height: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_pet_toolbar_height", { height }, options),
+	setPetToolbarHeight: (height: number | null, compactBaseHeight: number | null, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("set_pet_toolbar_height", { height, compactBaseHeight }, options),
 	setBubbleGeometry: (width: number, height: number, offsetY: number | null, scale: number | null, recenter: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("set_bubble_geometry", { width, height, offsetY, scale, recenter }, options),
 	getBubbleGeometry: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("get_bubble_geometry", undefined, options),
 	beginBubbleDrag: (options?: InvokeOptions) => __TAURI_INVOKE<BubbleGeometryDto>("begin_bubble_drag", undefined, options),
@@ -1383,6 +1383,7 @@ export type PetMenuConfig = PetMenuConfig_Serialize | PetMenuConfig_Deserialize;
 
 export type PetMenuConfig_Deserialize = {
 	collapsed?: boolean,
+	compactOffsetY?: number | null,
 	showModeToggle?: boolean,
 	showSceneButton?: boolean,
 	showVocabButton?: boolean,
@@ -1396,6 +1397,7 @@ export type PetMenuConfig_Deserialize = {
 
 export type PetMenuConfig_Serialize = {
 	collapsed: boolean,
+	compactOffsetY: number | null,
 	showModeToggle: boolean,
 	showSceneButton: boolean,
 	showVocabButton: boolean,

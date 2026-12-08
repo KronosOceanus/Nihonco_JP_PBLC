@@ -10,6 +10,7 @@ import { errorMessage } from "../../errors";
 import { resolveBubbleThemeVars, resolveBubbleToneVars, resolveCardBackdrop, useBubbleBackgroundLibrary } from "../../theme/bubbleTheme";
 import { BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbleProtocol";
 import { CHAT_CLEARED_EVENT, ChatGeneration } from "./chatGeneration";
+import { CompactPetBar } from "./CompactPetBar";
 import { DailyStudyCard } from "./DailyStudy";
 import { clamp, computeBalancedMenuRows } from "./dialogLayout";
 import { cancelExpressionReset, micCommands, writePetUi, type ContinuousPhase, type Session, type Stage } from "./petSession";
@@ -17,6 +18,7 @@ import { useLive2dBridge } from "./useLive2dBridge";
 import { usePetChat } from "./usePetChat";
 import { usePetRecording } from "./usePetRecording";
 import { usePetState } from "./usePetState";
+import { usePetToolbar } from "./usePetToolbar";
 import { usePetTurns } from "./usePetTurns";
 import { usePetVoice } from "./usePetVoice";
 
@@ -63,12 +65,12 @@ export function PetPage() {
   } | null>(null);
   const studyLayoutSaveTimer = useRef<number | undefined>(undefined);
   const dialogEl = useRef<HTMLDivElement>(null);
-  const toolbar = useRef<HTMLDivElement>(null);
+  const compactDragActive = useRef(false);
   const state = usePetState();
   const turns = usePetTurns(state);
   const voice = usePetVoice(state, turns);
   const chat = usePetChat(state, turns, voice);
-  const bridge = useLive2dBridge(state);
+  const bridge = useLive2dBridge(state, compactDragActive);
   const recording = usePetRecording(state, turns, chat.respond, { ...chat, ...bridge }, voice.playWakeReply);
   const {
     host, session, autoPeek, speakFromBubble, replayFromBubble, triggerTouch, avatarGesture,
@@ -79,6 +81,18 @@ export function PetPage() {
     setTextOpen, menu, expanded, chatOnly, mode, showLlmSetup, setShowLlmSetup, scenes, activeScene,
     sceneBusy, studyMode, study, modeLocked, canStartTurn,
   } = state;
+  const compact = !!menu?.collapsed && !studyMode;
+  const { toolbar, offset: compactOffsetY, compactDrag } = usePetToolbar(compact, compact ? menu?.compactOffsetY ?? 0 : 0,
+    compactDragActive, async (offset) => {
+      const runtime = session.current;
+      if (!runtime?.alive) return;
+      try {
+        await writePetUi(runtime, { menu: { compactOffsetY: offset } });
+      } catch (failure) {
+        setError(errorMessage(failure));
+        throw failure;
+      }
+    });
 
   useEffect(() => {
     const stopPlayback = (event: KeyboardEvent) => {
@@ -98,19 +112,6 @@ export function PetPage() {
   const { startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd } = recording;
   const { scheduleDialog, setAvatarOffset, handleTouchReaction, onAvatarDown, onAvatarMove, onAvatarEnd, attachAvatar } = bridge;
 
-  useLayoutEffect(() => {
-    const menu = toolbar.current;
-    if (!menu) return;
-    let lastHeight = -1;
-    const observer = new ResizeObserver(() => {
-      const height = menu.getBoundingClientRect().height;
-      if (Math.abs(height - lastHeight) < 1) return;
-      lastHeight = height;
-      void commands.setPetToolbarHeight(height).catch(console.error);
-    });
-    observer.observe(menu);
-    return () => observer.disconnect();
-  }, []);
   useLayoutEffect(scheduleDialog, [config, resourceHint, state.aivisFailure, showLlmSetup, mode, study.word, study.pattern, study.feedback, scheduleDialog]);
 
   // One mount owns the native session. Long-lived listeners capture this session;
@@ -396,6 +397,8 @@ export function PetPage() {
   const { continuous, hardMuted, phase } = state;
   const { continuousButton, hardMuteButton } = petMicMenuVisibility(menu, continuous, hardMuted);
   const activePhase = continuousPhaseLabel(phase, stage, audioPlaying);
+  const compactPhase = phase === "listening" && activePhase === "聆听中" ? "聆听中（可以说了）" : activePhase;
+  const openSettings = () => void commands.openSettingsWindow(null).catch((failure) => setError(errorMessage(failure)));
   const lockHint = continuous ? "连续对话中，请先结束对话" : undefined;
   const scene = scenes.find(({ id }) => id === activeScene);
   const canSubmit = !continuous && canStartTurn && !!input.trim();
@@ -682,7 +685,27 @@ export function PetPage() {
           <button type="submit" className="pet-chat-send" disabled={!canSubmit} title={lockHint}>发送</button>
         </form>
       )}
-      <div
+      {compactDrag ? <div key="compact" ref={toolbar} className="pet-compact-bar" role="group" aria-label="桌宠简洁菜单" style={{
+        width: menuMaxWidth,
+        "--pet-compact-scale": Math.min(menuMaxWidth / 280, clamp(menuMaxWidth / 360, 0.72, 1.25)),
+        transform: "translateY(" + -compactOffsetY + "px)",
+      } as CSSProperties}>
+        <CompactPetBar input={input} setInput={setInput} inputDisabled={continuous || !canStartTurn}
+          canSubmit={canSubmit} onSubmit={(event) => void submitText(event)}
+          hardMuted={hardMuted} recording={!continuous && (stage === "starting" || stage === "recording")}
+          recordDisabled={continuous || !ready || micWarmingUp || clearing || sceneBusy || stage === "processing"}
+          recordLabel={hardMuted ? "已彻底闭麦，点击解除" : lockHint ?? recordLabel + " · 按住说话，Esc 取消"}
+          onRecordDown={onRecordDown} onRecordEnd={onRecordEnd} onRecordKey={() => {
+            if (stage === "starting" || stage === "recording") void finishRecording();
+            else void startRecording();
+          }} onUnmute={() => void recording.toggleMute()}
+          continuous={continuous}
+          continuousDisabled={hardMuted || !ready || micWarmingUp || peeking || stage !== "idle" || clearing || sceneBusy}
+          continuousLabel={continuous ? compactPhase + " · 点击结束连续对话" : "开启连续对话"}
+          onToggleContinuous={() => void recording.toggleContinuous()}
+          onSettings={() => { if (!compactDragActive.current) openSettings(); }} drag={compactDrag} />
+        </div> : <div
+        key="full"
         ref={toolbar}
         className="pet-toolbar"
         aria-label="桌宠菜单"
@@ -699,7 +722,7 @@ export function PetPage() {
           </div>
         )}
         {recordControls}
-      </div>
+      </div>}
     </main>
   );
 }

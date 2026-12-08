@@ -926,6 +926,8 @@ pub enum JpReadingAssistMode {
 pub struct PetMenuConfig {
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
+    pub compact_offset_y: f32,
     #[serde(default = "default_true")]
     pub show_mode_toggle: bool,
     #[serde(default)]
@@ -950,6 +952,7 @@ impl Default for PetMenuConfig {
     fn default() -> Self {
         Self {
             collapsed: false,
+            compact_offset_y: 0.0,
             show_mode_toggle: true,
             show_scene_button: false,
             show_vocab_button: true,
