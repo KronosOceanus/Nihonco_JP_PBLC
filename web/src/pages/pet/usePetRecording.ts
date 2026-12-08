@@ -114,11 +114,14 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     const shown = lastState.current;
     setPhase(shown?.sessionGen === hit.sessionGen ? shown.phase : "preparing");
     if (!hit.hasContinuation) {
-      const reply = wakeReplies[Math.floor(Math.random() * wakeReplies.length)];
-      state.setVoiceNotice(reply);
+      const customReplies = runtime.config?.characters?.find((character) =>
+        character.id === runtime.config?.activeCharacterId)?.wake.wakeReplies.map((reply) => reply.trim()).filter(Boolean);
+      const replies = customReplies?.length ? customReplies : wakeReplies;
+      const reply = replies[Math.floor(Math.random() * replies.length)];
       void (async () => {
         try {
           if (await commands.acceptWakeReply(hit.sessionGen)) {
+            state.setVoiceNotice(reply);
             try { await playWakeReply(runtime, reply, hit.sessionGen, hit.chimeEnabled); }
             finally { await commands.finishWakeReply(hit.sessionGen); }
           }

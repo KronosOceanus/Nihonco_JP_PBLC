@@ -335,6 +335,47 @@ fn deleting_all_loaded_turns_still_backfills_older_remaining_turns_immediately()
 }
 
 #[test]
+fn unreadable_target_cards_abort_switch_before_persisting() {
+    let dir = TempDir::new("invalid-character-cards");
+    let path = dir.join("nihonco.db");
+    let service = memory_service(Arc::new(SqliteStudyStore::open(&path).unwrap()));
+    service.record_test_chat("保持する会話", super::now_ms(), false);
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "INSERT INTO memory_episodes (id, tags_json, character_id) VALUES ('broken-card', 'invalid-json', 'target')",
+        [],
+    ).unwrap();
+    let mut next = service.get_config().unwrap();
+    let current = next.active_character_id.clone();
+    let generation = service.chat_generation();
+    next.active_character_id = "target".into();
+    let error = service.commit_config(next, None, None, |_| {
+        panic!("configuration must not be persisted after a card read error")
+    }).unwrap_err();
+    assert!(matches!(error, crate::CoreError::Storage(_)));
+    assert_eq!(service.get_config().unwrap().active_character_id, current);
+    assert_eq!(service.chat_generation(), generation);
+    assert_eq!(service.history.read().unwrap().prompt_context().1[0].user, "保持する会話");
+}
+
+#[test]
+fn unreadable_summary_does_not_discard_live_transcript_or_prevent_clear() {
+    let dir = TempDir::new("unclean-summary-marker");
+    let path = dir.join("nihonco.db");
+    let store = Arc::new(SqliteStudyStore::open(&path).unwrap());
+    let service = memory_service(store.clone());
+    service.record_test_chat("保持する会話", super::now_ms(), false);
+    drop(service);
+    std::fs::create_dir(dir.join("nihonco.db.summary-revoked")).unwrap();
+
+    let service = memory_service(store);
+    assert_eq!(service.history.read().unwrap().prompt_context().1[0].user, "保持する会話");
+    let generation = service.chat_generation();
+    assert_eq!(service.clear_chat_history().unwrap(), generation + 1);
+    assert!(service.history.read().unwrap().prompt_context().1.is_empty());
+    assert!(service.list_recent_chat_turns(None).unwrap().is_empty());
+}
+
+#[test]
 fn deleting_character_clears_its_transcript_summary_and_memory_cards() {
     use crate::dto::{ChatSessionSummary, MemoryCardInput};
     use crate::traits::StudyStore;

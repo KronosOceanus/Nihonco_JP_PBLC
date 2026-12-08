@@ -10,22 +10,13 @@ use crate::dto::{
     MemoryProfile, RecentChatTurn, RECENT_CHAT_CAPACITY,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::llm::{memory_extract, session_summary::ChatHistory};
+use crate::llm::memory_extract;
 use unicode_normalization::UnicodeNormalization;
 
 impl CoreService {
     /// Remove all persistent conversation and memory rows owned by a deleted character.
     pub fn delete_character_data(&self, character_id: &str) -> CoreResult<()> {
-        self.store.clear_character_chat(character_id)?;
-        let cards = self
-            .store
-            .list_character_memory_cards(character_id, u32::MAX, 0)?
-            .items;
-        for card in cards {
-            self.store
-                .delete_character_memory_card(character_id, &card.episode.id)?;
-        }
-        Ok(())
+        self.store.delete_character_data(character_id)
     }
 
     /// Select the conversation namespace. The user profile stays global.
@@ -38,26 +29,9 @@ impl CoreService {
         {
             return Err(CoreError::InvalidInput("无效的角色 ID".into()));
         }
-        let mut edits = self
-            .memory_write
-            .lock()
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-        let config = self
-            .config
-            .read()
-            .map_err(|err| CoreError::Config(err.to_string()))?;
-        let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
-        if history.character_id != character_id {
-            let next = ChatHistory::load(
-                self.store.as_ref(),
-                character_id,
-                config.auto_extract_memory,
-                config.llm.receiver_origin(),
-                now_ms(),
-            )?;
-            history.replace(next);
-            edits.clear_episode_edits();
-        }
+        let mut config = self.get_config()?;
+        config.active_character_id = character_id.to_owned();
+        self.update_config(config)?;
         Ok(())
     }
 

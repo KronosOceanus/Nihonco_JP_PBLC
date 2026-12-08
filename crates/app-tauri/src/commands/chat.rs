@@ -153,9 +153,9 @@ pub async fn list_provider_models(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
-    let generation = database_worker(app.clone(), |state| {
-        let generation = state.clear_chat_and_previews()?;
+pub async fn clear_chat_history(app: AppHandle, expected_character_id: String) -> Result<String, ApiError> {
+    let generation = database_worker(app.clone(), move |state| {
+        let generation = state.clear_chat_and_previews(&expected_character_id)?;
         state.memory_scheduler.notify();
         Ok(generation.to_string())
     })
@@ -168,11 +168,14 @@ pub async fn clear_chat_history(app: AppHandle) -> Result<String, ApiError> {
 #[tauri::command]
 #[specta::specta]
 pub async fn list_recent_chat_turns(
-    state: State<'_, AppState>,
+    app: AppHandle,
     limit: Option<u32>,
+    expected_character_id: String,
 ) -> Result<Vec<RecentChatTurn>, ApiError> {
-    let core = state.core.clone();
-    chat_worker(move || core.list_recent_chat_turns(limit)).await
+    chat_worker(move || {
+        let state = app.state::<AppState>();
+        state.with_active_character(&expected_character_id, || state.core.list_recent_chat_turns(limit))
+    }).await
 }
 
 #[tauri::command]
@@ -181,11 +184,12 @@ pub async fn update_recent_chat_turn_user_text(
     app: AppHandle,
     turn_id: String,
     new_user_text: String,
+    expected_character_id: String,
 ) -> Result<bool, ApiError> {
     database_worker(app, move |state| {
-        let changed = state
-            .core
-            .update_recent_chat_turn_user_text(&turn_id, &new_user_text)?;
+        let changed = state.with_active_character(&expected_character_id, || {
+            state.core.update_recent_chat_turn_user_text(&turn_id, &new_user_text)
+        })?;
         state.memory_scheduler.notify();
         Ok(changed)
     })
@@ -194,9 +198,9 @@ pub async fn update_recent_chat_turn_user_text(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_recent_chat_turn(app: AppHandle, turn_id: String) -> Result<bool, ApiError> {
+pub async fn delete_recent_chat_turn(app: AppHandle, turn_id: String, expected_character_id: String) -> Result<bool, ApiError> {
     database_worker(app, move |state| {
-        let changed = state.core.delete_recent_chat_turn(&turn_id)?;
+        let changed = state.with_active_character(&expected_character_id, || state.core.delete_recent_chat_turn(&turn_id))?;
         state.memory_scheduler.notify();
         Ok(changed)
     })
@@ -206,10 +210,13 @@ pub async fn delete_recent_chat_turn(app: AppHandle, turn_id: String) -> Result<
 #[tauri::command]
 #[specta::specta]
 pub async fn get_chat_session_summary(
-    state: State<'_, AppState>,
+    app: AppHandle,
+    expected_character_id: String,
 ) -> Result<Option<ChatSessionSummary>, ApiError> {
-    let core = state.core.clone();
-    chat_worker(move || core.get_chat_session_summary()).await
+    chat_worker(move || {
+        let state = app.state::<AppState>();
+        state.with_active_character(&expected_character_id, || state.core.get_chat_session_summary())
+    }).await
 }
 
 #[tauri::command]
@@ -217,8 +224,11 @@ pub async fn get_chat_session_summary(
 pub async fn upsert_memory_episode(
     app: AppHandle,
     episode: MemoryCardInput,
+    expected_character_id: String,
 ) -> Result<String, ApiError> {
-    database_worker(app, move |state| state.core.upsert_memory_episode(episode)).await
+    database_worker(app, move |state| {
+        state.with_active_character(&expected_character_id, || state.core.upsert_memory_episode(episode))
+    }).await
 }
 
 #[tauri::command]

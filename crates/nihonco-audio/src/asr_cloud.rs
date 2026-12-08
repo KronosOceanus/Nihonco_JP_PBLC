@@ -597,6 +597,10 @@ mod tests {
 
     #[test]
     fn cloud_ai_asr_sanitizes_401_and_hints_aliyun_404() {
+        let key = "q8Z";
+        let detail = extract_safe_error_detail_with_key(b"{\"error\":\"echo q8Z\"}", Some(key));
+        let bad_request = format_http_status_error(StatusCode::BAD_REQUEST, detail.as_deref(), false);
+        assert!(!bad_request.contains(key));
         let msg401 =
             format_http_status_error(StatusCode::UNAUTHORIZED, Some("sk-secret-leak"), false);
         assert!(msg401.contains("401"));

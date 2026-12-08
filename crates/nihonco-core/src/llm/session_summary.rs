@@ -115,6 +115,7 @@ impl ChatHistory {
         auto_extract: bool,
         origin: Option<String>,
         now: i64,
+        tolerate_summary_error: bool,
     ) -> CoreResult<Self> {
         let raw = store.list_recent_chat_turns(character_id, HISTORY_TURNS as u32)?;
         let next_seq = raw.first().map_or(1, |turn| turn.turn_seq + 1);
@@ -134,9 +135,14 @@ impl ChatHistory {
                 gap = Some((elapsed, turn.turn_seq));
             }
         }
-        let summary = store
-            .get_character_summary(character_id)
-            .unwrap_or_default()
+        let summary = store.get_character_summary(character_id);
+        // A cold start can still restore the transcript if only its summary is unreadable.
+        let summary = if tolerate_summary_error {
+            summary.unwrap_or_default()
+        } else {
+            summary?
+        };
+        let summary = summary
             .filter(|row| {
                 let within_gap = gap.is_none_or(|(_, start)| row.covered_turn_seq >= start);
                 turns

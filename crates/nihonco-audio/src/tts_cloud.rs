@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use nihonco_core::dto::{SpeakerInfo, SpeakerStyle, TtsRequest};
@@ -14,7 +15,7 @@ use nihonco_core::jp::reading_assist::ruby_for_excerpt;
 use nihonco_core::traits::{Tokenizer, TtsEngine};
 use nihonco_core::voice_director::STEADY_CHAT_INSTRUCTION;
 use reqwest::StatusCode;
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
 use url::Url;
 
@@ -122,6 +123,7 @@ pub struct CloudAiTtsEngine {
     max_speed_scale: Option<f32>,
     client: Client,
     audio_download: Client,
+    revoked: Mutex<bool>,
 }
 
 #[derive(Serialize)]
@@ -248,6 +250,7 @@ impl CloudAiTtsEngine {
             max_speed_scale: config.max_speed_scale.filter(|p| (0.5..=1.5).contains(p)),
             client,
             audio_download,
+            revoked: Mutex::new(false),
         })
     }
 
@@ -359,16 +362,26 @@ impl CloudAiTtsEngine {
             .map(|wav| (wav, None))
     }
 
+    fn send_authenticated(&self, request: RequestBuilder) -> CoreResult<Response> {
+        // Block replacement until any already admitted send has returned its headers.
+        // Reading the body and preparing retries do not hold this lock.
+        let revoked = self.revoked.lock().unwrap_or_else(|error| error.into_inner());
+        if *revoked {
+            return Err(CoreError::Tts("云端语音配置已更改，请重试".into()));
+        }
+        request.bearer_auth(&self.api_key).send()
+            .map_err(|error| CoreError::Tts(sanitize_network_error(&error)))
+    }
+
     fn send_dashscope(&self, url: &str, payload: &DashScopeSpeechRequest<'_>) -> CoreResult<Response> {
         let body = serde_json::to_vec(payload)
             .map_err(|e| CoreError::Tts(format!("序列化百炼语音请求失败：{e}")))?;
-        let mut request = self.client.post(url).bearer_auth(&self.api_key)
+        let mut request = self.client.post(url)
             .header("Content-Type", "application/json").body(body);
         if payload.input.word_timestamp_enabled == Some(true) {
             request = request.header("X-DashScope-SSE", "enable");
         }
-        let resp = request.send()
-            .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+        let resp = self.send_authenticated(request)?;
         let status = resp.status();
         if !status.is_success() {
             let detail = read_error_detail(resp, &self.api_key);
@@ -450,6 +463,10 @@ impl CloudAiTtsEngine {
 }
 
 impl TtsEngine for CloudAiTtsEngine {
+    fn revoke_requests(&self) {
+        *self.revoked.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    }
+
     fn engine_id(&self) -> &str {
         "cloud-ai-tts"
     }
@@ -526,14 +543,12 @@ impl TtsEngine for CloudAiTtsEngine {
             let body = serde_json::to_vec(&payload)
                 .map_err(|e| CoreError::Tts(format!("序列化云端语音请求失败：{e}")))?;
 
-            let resp = self
+            let request = self
                 .client
                 .post(self.speech_url())
-                .bearer_auth(&self.api_key)
                 .header("Content-Type", "application/json")
-                .body(body)
-                .send()
-                .map_err(|e| CoreError::Tts(sanitize_network_error(&e)))?;
+                .body(body);
+            let resp = self.send_authenticated(request)?;
 
             let status = resp.status();
             if !status.is_success() {
@@ -799,7 +814,7 @@ pub(crate) fn extract_safe_error_detail_with_key(
         || ["sk-", "bearer ", "gsk_", "aiza"]
             .iter()
             .any(|marker| lower.contains(marker))
-        || api_key.is_some_and(|key| key.len() >= 8 && collapsed.contains(key))
+        || api_key.is_some_and(|key| !key.is_empty() && (extracted.contains(key) || collapsed.contains(key)))
     {
         return None;
     }
@@ -1003,6 +1018,10 @@ mod tests {
 
     #[test]
     fn cloud_ai_tts_sanitizes_401_without_leaking_key_or_body() {
+        let key = "K89zz31";
+        let detail = extract_safe_error_detail_with_key(b"{\"error\":\"echo K89zz31\"}", Some(key));
+        let bad_request = format_http_status_error(StatusCode::BAD_REQUEST, detail.as_deref());
+        assert!(!bad_request.contains(key));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {

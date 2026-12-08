@@ -141,11 +141,12 @@ export function usePetTurns(state: PetState) {
 
   async function clearHistory() {
     const runtime = session.current;
-    if (!runtime || runtime.clearing) return;
+    const characterId = state.config?.activeCharacterId;
+    if (!runtime || runtime.clearing || !characterId) return;
     runtime.clearing = true;
     setClearing(true);
     try {
-      const next = await commands.clearChatHistory();
+      const next = await commands.clearChatHistory(characterId);
       if (runtime.alive) observeGeneration(runtime, next);
     } catch (failure) {
       if (runtime.alive) setError(errorMessage(failure));

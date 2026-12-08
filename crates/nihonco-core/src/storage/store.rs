@@ -92,6 +92,34 @@ pub struct SqliteStudyStore {
 }
 
 impl SqliteStudyStore {
+    fn clear_character_rows(&self, character_id: &str, include_cards: bool) -> CoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM recent_chat_turns WHERE character_id=?1",
+            [character_id],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM chat_session_summary WHERE character_id=?1",
+            [character_id],
+        )
+        .map_err(storage_err)?;
+        if include_cards {
+            tx.execute("DELETE FROM memory_episodes WHERE character_id=?1", [character_id])
+                .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        if let Some(marker) = self.summary_revocation_marker(character_id) {
+            // The SQL deletion is committed. A leftover marker still denies
+            // summary restoration and can be flushed by the next summary access.
+            let _ = fs::remove_file(marker);
+        }
+        Ok(())
+    }
+
     /// Opens (or creates) `nihonco.db` at `path`, enables WAL/FK pragmas, and migrates the schema.
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref();
@@ -956,22 +984,11 @@ impl StudyStore for SqliteStudyStore {
     }
 
     fn clear_character_chat(&self, character_id: &str) -> CoreResult<()> {
-        let mut conn = self.lock();
-        self.flush_summary_revocation(&conn, character_id)?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(storage_err)?;
-        tx.execute(
-            "DELETE FROM recent_chat_turns WHERE character_id=?1",
-            [character_id],
-        )
-        .map_err(storage_err)?;
-        tx.execute(
-            "DELETE FROM chat_session_summary WHERE character_id=?1",
-            [character_id],
-        )
-        .map_err(storage_err)?;
-        tx.commit().map_err(storage_err)
+        self.clear_character_rows(character_id, false)
+    }
+
+    fn delete_character_data(&self, character_id: &str) -> CoreResult<()> {
+        self.clear_character_rows(character_id, true)
     }
 
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>> {

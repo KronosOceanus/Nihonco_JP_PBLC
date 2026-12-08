@@ -191,6 +191,8 @@ pub struct CharacterTtsBinding {
     pub external_url: Option<String>,
     pub cloud_model: Option<String>,
     pub cloud_voice: Option<String>,
+    #[serde(default)]
+    pub cloud_voice_mode: Option<CloudVoiceMode>,
     pub speed_scale: f32,
     pub pitch_scale: f32,
     pub intonation_scale: f32,
@@ -210,6 +212,7 @@ impl Default for CharacterTtsBinding {
             external_url: None,
             cloud_model: tts.cloud_model,
             cloud_voice: tts.cloud_voice,
+            cloud_voice_mode: Some(CloudVoiceMode::Preset),
             speed_scale: tts.speed_scale,
             pitch_scale: tts.pitch_scale,
             intonation_scale: tts.intonation_scale,
@@ -290,6 +293,7 @@ impl CharacterProfile {
                     .flatten(),
                 cloud_model: cfg.tts.cloud_model.clone(),
                 cloud_voice: cfg.tts.cloud_voice.clone(),
+                cloud_voice_mode: Some(cfg.tts.effective_cloud_voice_mode()),
                 speed_scale: cfg.tts.speed_scale,
                 pitch_scale: cfg.tts.pitch_scale,
                 intonation_scale: cfg.tts.intonation_scale,
@@ -442,6 +446,45 @@ pub struct VoiceRouteRule {
 pub enum CloudVoiceMode {
     Preset,
     Clone,
+}
+
+impl CloudVoiceMode {
+    pub fn infer(model: Option<&str>, voice: Option<&str>) -> Self {
+        let model = model.unwrap_or_default().trim().to_ascii_lowercase();
+        let voice = voice.unwrap_or_default().trim().to_ascii_lowercase();
+        let model_prefixed_voice = !model.is_empty()
+            && voice.strip_prefix(&model)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .and_then(|suffix| suffix.split_once('-'))
+                .is_some_and(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty());
+        if model.starts_with("qwen3-tts-vc-") || voice.starts_with("qwen-tts-vc-")
+            || voice.starts_with("qwen3-tts-vc-") || model_prefixed_voice {
+            Self::Clone
+        } else {
+            Self::Preset
+        }
+    }
+}
+
+impl TtsConfig {
+    pub fn effective_cloud_voice_mode(&self) -> CloudVoiceMode {
+        self.cloud_voice_mode.unwrap_or_else(|| {
+            CloudVoiceMode::infer(self.cloud_model.as_deref(), self.cloud_voice.as_deref())
+        })
+    }
+
+    pub fn select_cloud_voice_mode(&mut self, mode: CloudVoiceMode) {
+        if self.effective_cloud_voice_mode() != mode {
+            let inactive = self.cloud_inactive_voice.take().unwrap_or_default();
+            self.cloud_inactive_voice = Some(CloudVoiceProfile {
+                cloud_base_url: std::mem::replace(&mut self.cloud_base_url, inactive.cloud_base_url),
+                cloud_api_key: std::mem::replace(&mut self.cloud_api_key, inactive.cloud_api_key),
+                cloud_model: std::mem::replace(&mut self.cloud_model, inactive.cloud_model),
+                cloud_voice: std::mem::replace(&mut self.cloud_voice, inactive.cloud_voice),
+            });
+        }
+        self.cloud_voice_mode = Some(mode);
+    }
 }
 
 /// Saved inputs for the inactive cloud voice mode. The active inputs live on TtsConfig.

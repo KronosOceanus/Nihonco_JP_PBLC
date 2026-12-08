@@ -91,25 +91,31 @@ pub async fn save_memory_profile(
 #[tauri::command]
 #[specta::specta]
 pub async fn list_memory_episodes_page(
-    state: State<'_, AppState>,
+    app: AppHandle,
     limit: u32,
     offset: u32,
+    expected_character_id: String,
 ) -> Result<nihonco_core::dto::MemoryEpisodePage, ApiError> {
-    let core = state.core.clone();
-    study_worker(move || core.list_memory_episodes_page(limit, offset)).await
+    study_worker(move || {
+        let state = app.state::<AppState>();
+        state.with_active_character(&expected_character_id, || state.core.list_memory_episodes_page(limit, offset))
+    }).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_memory_episode(app: AppHandle, id: String) -> Result<bool, ApiError> {
-    database_worker(app, move |state| state.core.delete_memory_episode(&id)).await
+pub async fn delete_memory_episode(app: AppHandle, id: String, expected_character_id: String) -> Result<bool, ApiError> {
+    database_worker(app, move |state| {
+        state.with_active_character(&expected_character_id, || state.core.delete_memory_episode(&id))
+    }).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn extract_memory_from_recent(app: AppHandle) -> Result<(), ApiError> {
-    let scheduler = app.state::<AppState>().memory_scheduler.clone();
-    scheduler.extract_manually(&app).await
+pub async fn extract_memory_from_recent(app: AppHandle, expected_character_id: String) -> Result<(), ApiError> {
+    let state = app.state::<AppState>();
+    let batch = state.with_active_character(&expected_character_id, || Ok(state.core.capture_manual_memory_batch()))?;
+    state.memory_scheduler.extract_manually(&app, batch).await
 }
 
 #[tauri::command]

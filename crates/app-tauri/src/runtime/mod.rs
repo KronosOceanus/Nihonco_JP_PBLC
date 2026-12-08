@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use nihonco_audio::mic::NativeMicRecorder;
 use nihonco_core::config;
 use nihonco_core::dto::{
-    AppConfig, AppHealth, CharacterProfile, MicKeepAliveMode, OnboardingProfile, TtsProviderMode,
+    AppConfig, AppHealth, CharacterProfile, CloudVoiceMode, MicKeepAliveMode, OnboardingProfile, TtsProviderMode,
     TtsSynthesisResponse,
 };
 use nihonco_core::service::{MockTokenizer, MockTtsEngine};
@@ -34,7 +34,7 @@ use assets::{open_selected_tokenizer, AssetOperations};
 use live2d::{load_avatar_frame_rates, DEFAULT_AVATAR_FRAME_RATES};
 use voice::{open_asr, open_tts, warn_mock, UnavailableAsr};
 pub use voice::{
-    open_cloud_asr, open_cloud_tts, open_external_tts, ASR_ENGINE_UPDATED, MIC_WARMUP_READY,
+    open_cloud_tts, open_external_tts, ASR_ENGINE_UPDATED, MIC_WARMUP_READY,
 };
 
 #[cfg(test)]
@@ -44,7 +44,7 @@ use assets::{install_ipadic_archive, managed_ipadic_dir, open_lindera};
 #[cfg(test)]
 use nihonco_core::dto::{TtsConfig, TtsRequest};
 #[cfg(test)]
-use voice::tts_cache_key;
+use voice::{open_cloud_asr, tts_cache_key};
 
 pub struct AppState {
     app: Option<tauri::AppHandle>,
@@ -64,6 +64,7 @@ pub struct AppState {
     database_writes: RwLock<()>,
     config_path: PathBuf,
     config_write: Mutex<()>,
+    character_switch: Mutex<()>,
     runtime_root: PathBuf,
     user_data: PathBuf,
     pub(crate) live2d: Live2dLibrary,
@@ -187,6 +188,7 @@ impl AppState {
             database_writes: RwLock::new(()),
             config_path,
             config_write: Mutex::new(()),
+            character_switch: Mutex::new(()),
             runtime_root: root,
             live2d: Live2dLibrary::new(user_data.join("live2d")),
             user_data,
@@ -200,6 +202,18 @@ impl AppState {
             voice_sample_cache: Mutex::new(()),
             tokenizer_ready: AtomicBool::new(tokenizer_ready),
         })
+    }
+
+    pub(crate) fn with_active_character<T>(
+        &self,
+        expected_character_id: &str,
+        work: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let _write = self.config_write.lock().map_err(config_lock_error)?;
+        if self.core.get_config()?.active_character_id != expected_character_id {
+            return Err(CoreError::InvalidInput("当前角色已切换，请重新操作。".into()));
+        }
+        work()
     }
 
     pub fn list_characters(&self) -> CoreResult<Vec<CharacterProfile>> {
@@ -256,7 +270,7 @@ impl AppState {
     }
 
     pub fn delete_character(&self, id: &str) -> CoreResult<()> {
-        let cfg = self.write_config(|cfg| {
+        self.with_database_write(|| self.write_config(|cfg| {
             if cfg.characters.len() <= 1 {
                 return Err(CoreError::InvalidInput("至少保留一个角色".into()));
             }
@@ -266,15 +280,15 @@ impl AppState {
             if !cfg.characters.iter().any(|item| item.id == id) {
                 return Err(CoreError::InvalidInput("角色不存在".into()));
             }
+            self.core.delete_character_data(id)?;
             cfg.characters.retain(|item| item.id != id);
             Ok(())
-        })?;
-        let _ = cfg;
-        self.core.delete_character_data(id)
+        }).map(drop))
     }
 
     pub fn switch_character(&self, id: &str) -> CoreResult<AppConfig> {
-        let config = self.write_config(|cfg| {
+        let _switch = self.character_switch.lock().map_err(config_lock_error)?;
+        self.write_config(|cfg| {
             if cfg.active_character_id == id {
                 return Ok(());
             }
@@ -297,9 +311,7 @@ impl AppState {
             apply_character_profile(cfg, &target);
             cfg.active_character_id = id.to_owned();
             Ok(())
-        })?;
-        self.core.set_character(id)?;
-        Ok(config)
+        })
     }
 
     pub fn health(&self) -> CoreResult<AppHealth> {
@@ -328,6 +340,11 @@ impl AppState {
                 Some("avatarOffset") => {
                     current.avatar.offset_y = next.avatar.offset_y;
                     Ok(())
+                }
+                Some("tts" | "voice" | "aivisVoice" | "onboardingVoice")
+                    if current.active_character_id != next.active_character_id =>
+                {
+                    Err(CoreError::InvalidInput("当前角色已切换，请重新保存语音设置。".into()))
                 }
                 Some("tts") => {
                     current.tts = next.tts;
@@ -506,7 +523,7 @@ impl AppState {
             // `/speakers` can block for the configured HTTP timeout; never hold the global write lock.
             drop(write_guard.take());
             let prepared =
-                self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?;
+                self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile, false)?;
             let guard = self.config_write.lock().map_err(config_lock_error)?;
             let latest = self.core.get_config()?;
             if serde_json::to_vec(&latest)? != serde_json::to_vec(&current)? {
@@ -517,23 +534,34 @@ impl AppState {
             write_guard = Some(guard);
             prepared
         } else {
-            self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile)?
+            let switching_character = current.active_character_id != next.active_character_id;
+            self.prepare_tts_update(&current, &mut next.tts, &next.llm, onboarding_profile, switching_character)?
         };
         let asr = self.prepare_asr_update(&current, &next.asr, &next.llm, onboarding_profile)?;
+        let tts_changed = serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
+        if tts_changed && current.active_character_id == next.active_character_id {
+            let voice = CharacterProfile::from_config(&next).tts;
+            if let Some(active) = next.characters.iter_mut().find(|item| item.id == next.active_character_id) {
+                let external_override = active.tts.external_url.is_some();
+                active.tts = voice;
+                if external_override {
+                    active.tts.external_url.clone_from(&next.tts.external_url);
+                }
+            }
+        }
         let _write = write_guard.take().expect("config write guard retained");
         let invalidate_tts = tts.is_some()
             || current.persona != next.persona
-            || serde_json::to_vec(&current.tts)? != serde_json::to_vec(&next.tts)?;
-        config::save(&self.config_path, &next)?;
+            || tts_changed;
         let asr_changed = asr.is_some();
-        let config = self.core.update_config_with_asr(next, asr)?;
-        if current.auto_extract_memory != config.auto_extract_memory
+        let config = self.core.commit_config(next, asr, tts, |cfg| {
+            config::save(&self.config_path, cfg)
+        })?;
+        if current.active_character_id != config.active_character_id
+            || current.auto_extract_memory != config.auto_extract_memory
             || current.llm.base_url != config.llm.base_url
         {
             self.memory_scheduler.notify();
-        }
-        if let Some(engine) = tts {
-            self.core.set_tts_engine(engine)?;
         }
         if invalidate_tts {
             self.invalidate_tts_cache();
@@ -629,8 +657,14 @@ fn apply_character_profile(cfg: &mut AppConfig, profile: &CharacterProfile) {
     {
         cfg.tts.external_url = Some(url.to_owned());
     }
-    cfg.tts.cloud_model.clone_from(&profile.tts.cloud_model);
-    cfg.tts.cloud_voice.clone_from(&profile.tts.cloud_voice);
+    if profile.tts.mode == TtsProviderMode::CloudAi {
+        let mode = profile.tts.cloud_voice_mode.unwrap_or_else(|| {
+            CloudVoiceMode::infer(profile.tts.cloud_model.as_deref(), profile.tts.cloud_voice.as_deref())
+        });
+        cfg.tts.select_cloud_voice_mode(mode);
+        cfg.tts.cloud_model.clone_from(&profile.tts.cloud_model);
+        cfg.tts.cloud_voice.clone_from(&profile.tts.cloud_voice);
+    }
     cfg.tts.speed_scale = profile.tts.speed_scale;
     cfg.tts.pitch_scale = profile.tts.pitch_scale;
     cfg.tts.intonation_scale = profile.tts.intonation_scale;
@@ -672,8 +706,11 @@ fn sync_character_from_config(profile: &mut CharacterProfile, cfg: &AppConfig) {
             .filter(|url| !url.is_empty())
             .map(str::to_owned);
     }
-    profile.tts.cloud_model.clone_from(&cfg.tts.cloud_model);
-    profile.tts.cloud_voice.clone_from(&cfg.tts.cloud_voice);
+    if cfg.tts.mode == TtsProviderMode::CloudAi {
+        profile.tts.cloud_voice_mode = Some(cfg.tts.effective_cloud_voice_mode());
+        profile.tts.cloud_model.clone_from(&cfg.tts.cloud_model);
+        profile.tts.cloud_voice.clone_from(&cfg.tts.cloud_voice);
+    }
     profile.tts.speed_scale = cfg.tts.speed_scale;
     profile.tts.pitch_scale = cfg.tts.pitch_scale;
     profile.tts.intonation_scale = cfg.tts.intonation_scale;

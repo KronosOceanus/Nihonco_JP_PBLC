@@ -39,6 +39,8 @@ export function usePetToolbar(compact: boolean, savedOffset: number, dragging: R
     let active = true;
     let frame = 0;
     let pending = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let retryDelay = 100;
     let lastHeight = -1;
     let lastBase = -1;
     if (!compact) setLayout({ base: 0, viewport: 0, limit: 0, confirmed: 0 });
@@ -51,7 +53,7 @@ export function usePetToolbar(compact: boolean, savedOffset: number, dragging: R
     void subscription?.catch(console.error);
 
     function queue() {
-      if (active && !frame && !pending) frame = requestAnimationFrame(() => void report());
+      if (active && !frame && !pending && retry === undefined) frame = requestAnimationFrame(() => void report());
     }
 
     async function report() {
@@ -67,15 +69,20 @@ export function usePetToolbar(compact: boolean, savedOffset: number, dragging: R
         ? previous
         : { ...previous, base, viewport });
       if (clearance === lastHeight && base === lastBase) return;
-      lastHeight = clearance;
-      lastBase = base;
       pending = true;
       try {
         const bubbleLimit = await commands.setPetToolbarHeight(clearance, compact ? base : null);
+        lastHeight = clearance;
+        lastBase = base;
+        retryDelay = 100;
         // Raise the bar only after the native bubble has moved out of its path.
         if (active && compact) setLayout({ base, viewport, limit: bubbleLimit ?? 0, confirmed: requestedOffset });
       } catch (failure) {
         console.error(failure);
+        if (active) {
+          retry = setTimeout(() => { retry = undefined; queue(); }, retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 1000);
+        }
       } finally {
         pending = false;
         queue();
@@ -90,6 +97,7 @@ export function usePetToolbar(compact: boolean, savedOffset: number, dragging: R
     return () => {
       active = false;
       cancelAnimationFrame(frame);
+      clearTimeout(retry);
       observer.disconnect();
       void subscription?.then((unlisten) => unlisten(), () => undefined);
       if (gesture.current) setDraftOffset(undefined);

@@ -139,7 +139,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     let current = true;
     setPageLoading(true);
     setPageError("");
-    void commands.listMemoryEpisodesPage(pageSize, offset).then((next) => {
+    void commands.listMemoryEpisodesPage(pageSize, offset, characterId).then((next) => {
       if (!current) return;
       // A deletion or import can leave the requested page past the end of the list.
       if (offset > 0 && next.total <= offset) {
@@ -163,14 +163,14 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setRecentLoading(true);
     setTurnError("");
     setSummaryError("");
-    void commands.listRecentChatTurns(null).then((next) => {
+    void commands.listRecentChatTurns(null, characterId).then((next) => {
       if (current) setTurns(next);
     }).catch((error) => {
       if (current) setTurnError(errorMessage(error));
     }).finally(() => {
       if (current) setRecentLoading(false);
     });
-    void commands.getChatSessionSummary().then((next) => {
+    void commands.getChatSessionSummary(characterId).then((next) => {
       if (current) setSummary(next);
     }).catch((error) => {
       if (current) setSummaryError(errorMessage(error));
@@ -256,7 +256,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setExtractionError("");
     setExtractionStatus("正在从最近对话提取记忆…");
     try {
-      await commands.extractMemoryFromRecent();
+      await commands.extractMemoryFromRecent(characterId);
       if (revision !== extractionRevision.current) return;
       setProfileRefresh((value) => value + 1);
       goToPage(0);
@@ -276,7 +276,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setEpisodeError("");
     setEpisodeStatus("");
     try {
-      const deleted = await commands.deleteMemoryEpisode(id);
+      const deleted = await commands.deleteMemoryEpisode(id, characterId);
       setCardDraft((draft) => draft?.id === id ? undefined : draft);
       setPage((current) => {
         if (!current || !current.items.some((item) => item.id === id)) return current;
@@ -303,8 +303,8 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setTurnError("");
     try {
       const changed = text === undefined
-        ? await commands.deleteRecentChatTurn(turnId)
-        : await commands.updateRecentChatTurnUserText(turnId, text);
+        ? await commands.deleteRecentChatTurn(turnId, characterId)
+        : await commands.updateRecentChatTurnUserText(turnId, text, characterId);
       setTurnDraft((current) => current?.id === turnId ? undefined : current);
       setTurnStatus(changed
         ? (text === undefined ? "已删除此条对话。" : "已保存修正。")
@@ -328,7 +328,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setEpisodeStatus("");
     setEpisodeError("");
     try {
-      await commands.upsertMemoryEpisode(input);
+      await commands.upsertMemoryEpisode(input, characterId);
       if (fromEditor) setCardDraft(undefined);
       setEpisodeStatus("已保存记忆卡片。");
       if (input.id === null) goToPage(0);
@@ -346,7 +346,7 @@ export function MemorySettings({ active, importRevision, autoExtractMemory, conf
     setClearStatus("");
     setClearError("");
     try {
-      await commands.clearChatHistory();
+      await commands.clearChatHistory(characterId);
       if (action === "extract") {
         extractionRevision.current++;
         setAction(undefined);

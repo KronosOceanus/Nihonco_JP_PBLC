@@ -72,6 +72,7 @@ pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppSt
         database_writes: RwLock::new(()),
         config_path: dir.join("config.json"),
         config_write: Mutex::new(()),
+        character_switch: Mutex::new(()),
         runtime_root,
         user_data: dir.join("data"),
         live2d: Live2dLibrary::new(dir.join("data/live2d")),
@@ -87,6 +88,167 @@ pub(crate) fn app_state_with_runtime(dir: &Path, runtime_root: PathBuf) -> AppSt
         aivis: Arc::default(),
         tokenizer_ready: AtomicBool::new(false),
     }
+}
+
+#[test]
+fn concurrent_switches_and_failed_preload_keep_character_data_consistent() {
+    use nihonco_core::dto::{MemoryCardInput, RecentChatTurn};
+
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let default_id = nihonco_core::dto::DEFAULT_CHARACTER_ID;
+    for id in ["b", "c", "broken"] {
+        state.upsert_character(CharacterProfile { id: id.into(), ..Default::default() }).unwrap();
+    }
+    for id in [default_id, "b", "c"] {
+        state.switch_character(id).unwrap();
+        let turn: RecentChatTurn = serde_json::from_value(serde_json::json!({
+            "id": format!("turn-{id}"), "characterId": id, "turnSeq": 1,
+            "source": "chat", "userText": id, "replyJa": "はい", "replyZh": "好", "createdAtMs": 0,
+        })).unwrap();
+        state.store.append_recent_chat_turn(&turn).unwrap();
+        state.core.upsert_memory_episode(MemoryCardInput {
+            id: None, summary: format!("记忆 {id}"), tags: vec![], pinned: false,
+        }).unwrap();
+    }
+    state.switch_character(default_id).unwrap();
+    let old_generation = state.core.chat_generation();
+    let start = std::sync::Barrier::new(3);
+    thread::scope(|scope| {
+        for id in ["b", "c"] {
+            let state = &state;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                state.switch_character(id).unwrap();
+            });
+        }
+        start.wait();
+        for _ in 0..32 {
+            let _guard = state.config_write.lock().unwrap();
+            let id = state.core.get_config().unwrap().active_character_id;
+            assert_eq!(state.core.list_recent_chat_turns(None).unwrap()[0].character_id, id);
+            assert_eq!(state.core.list_memory_episodes_page(10, 0).unwrap().items[0].character_id, id);
+        }
+    });
+    assert_eq!(state.core.chat_generation(), old_generation + 2);
+    let active = state.core.get_config().unwrap().active_character_id;
+    assert!(matches!(state.clear_chat_and_previews(default_id), Err(CoreError::InvalidInput(_))));
+    assert_eq!(state.store.list_recent_chat_turns(default_id, 10).unwrap().len(), 1);
+    assert_eq!(state.store.list_recent_chat_turns(&active, 10).unwrap().len(), 1);
+
+    // An unremovable summary marker makes the target's SQLite summary load fail.
+    let marker = dir.0.join("nihonco.db.summary-revoked.62726f6b656e");
+    fs::create_dir(&marker).unwrap();
+    let saved = fs::read(&state.config_path).unwrap();
+    let generation = state.core.chat_generation();
+    assert!(state.switch_character("broken").is_err());
+    assert_eq!(state.core.get_config().unwrap().active_character_id, active);
+    assert_eq!(state.core.chat_generation(), generation);
+    assert_eq!(state.core.list_recent_chat_turns(None).unwrap()[0].character_id, active);
+    assert_eq!(fs::read(&state.config_path).unwrap(), saved);
+}
+
+#[test]
+fn character_voice_tracks_settings_and_restores_both_connection_slots() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut supplied = state.core.get_config().unwrap();
+    supplied.tts.mode = TtsProviderMode::CloudAi;
+    supplied.tts.cloud_voice_mode = Some(CloudVoiceMode::Clone);
+    supplied.tts.cloud_base_url = Some("https://fixture.aliyuncs.com/compatible-mode/v1".into());
+    supplied.tts.cloud_api_key = Some("fake-clone".into());
+    supplied.tts.cloud_model = Some("qwen3-tts-vc-2026-01-22".into());
+    supplied.tts.cloud_voice = Some("qwen-tts-vc-test-123".into());
+    supplied.tts.cloud_inactive_voice = Some(nihonco_core::dto::CloudVoiceProfile {
+        cloud_base_url: Some("https://preset.example/v1".into()),
+        cloud_api_key: Some("fake-preset".into()),
+        cloud_model: Some("tts-1".into()),
+        cloud_voice: Some("nova".into()),
+    });
+    let saved = state.update_config(supplied, Some("voice")).unwrap();
+    let mut a = saved.characters.iter().find(|item| item.id == saved.active_character_id).unwrap().clone();
+    a.user_nickname_override = Some("先輩".into());
+    state.upsert_character(a.clone()).unwrap();
+    let mut b = a.clone();
+    b.id = "preset".into();
+    b.tts.cloud_voice_mode = Some(CloudVoiceMode::Preset);
+    b.tts.cloud_model = Some("tts-1".into());
+    b.tts.cloud_voice = Some("alloy".into());
+    state.upsert_character(b).unwrap();
+
+    for id in ["preset", a.id.as_str(), "preset", a.id.as_str()] {
+        let switched = state.switch_character(id).unwrap();
+        let disk = config::load(&state.config_path).unwrap();
+        let (mode, endpoint, key, model, voice) = if id == "preset" {
+            (CloudVoiceMode::Preset, "https://preset.example/v1", "fake-preset", "tts-1", "alloy")
+        } else {
+            (CloudVoiceMode::Clone, "https://fixture.aliyuncs.com/compatible-mode/v1", "fake-clone", "qwen3-tts-vc-2026-01-22", "qwen-tts-vc-test-123")
+        };
+        assert_eq!(switched.active_character_id, id);
+        for tts in [switched.tts, disk.tts] {
+            assert_eq!(tts.cloud_voice_mode, Some(mode));
+            assert_eq!(tts.cloud_base_url.as_deref(), Some(endpoint));
+            assert_eq!(tts.cloud_api_key.as_deref(), Some(key));
+            assert_eq!(tts.cloud_model.as_deref(), Some(model));
+            assert_eq!(tts.cloud_voice.as_deref(), Some(voice));
+        }
+    }
+}
+
+#[test]
+fn clearing_independent_voice_credentials_replaces_both_engines_and_survives_reload() {
+    let dir = TestDir::new();
+    let state = app_state(&dir.0);
+    let mut cfg = state.core.get_config().unwrap();
+    cfg.llm.base_url = "https://chat.example/v1".into();
+    cfg.llm.api_key = "fake-main".into();
+    cfg.asr.provider_mode = AsrProviderMode::CloudAi;
+    cfg.asr.cloud_reuse_llm = Some(false);
+    cfg.asr.cloud_base_url = Some("https://asr.example/v1".into());
+    cfg.asr.cloud_api_key = Some("fake-asr".into());
+    cfg.tts.mode = TtsProviderMode::CloudAi;
+    cfg.tts.cloud_base_url = Some("https://tts.example/v1".into());
+    cfg.tts.cloud_api_key = Some("fake-tts".into());
+    let mut cfg = state.update_config(cfg, None).unwrap();
+    assert_eq!(state.health().unwrap().asr.kind, AsrBackendKind::Cloud);
+    assert_ne!(state.health().unwrap().tts_engine_id, "cloud-tts-unavailable");
+    let old_tts = state.core.tts_engine().unwrap();
+    let asr_route = state.core.asr_route_version().unwrap();
+    cfg.asr.cloud_api_key = None;
+    cfg.tts.cloud_api_key = None;
+    state.update_config(cfg, Some("voice")).unwrap();
+    assert_ne!(state.core.asr_route_version().unwrap(), asr_route);
+    let health = state.health().unwrap();
+    assert_eq!(health.asr.kind, AsrBackendKind::Mock);
+    assert!(health.asr.fallback_reason.unwrap().contains("API Key"));
+    assert_eq!(health.tts_engine_id, "cloud-tts-unavailable");
+    let request = serde_json::from_value(serde_json::json!({
+        "text": "おかえり", "speakerId": 0,
+    })).unwrap();
+    assert!(old_tts.synthesize(&request).unwrap_err().to_string().contains("配置已更改"));
+
+    let mut next = state.core.get_config().unwrap();
+    next.asr.cloud_model = Some("second-asr-model".into());
+    let saved = state.update_config(next, Some("voice")).unwrap();
+    assert_eq!(saved.asr.cloud_model.as_deref(), Some("second-asr-model"));
+    let mut other = saved.characters.iter()
+        .find(|character| character.id == saved.active_character_id).unwrap().clone();
+    other.id = "other-cloud-character".into();
+    other.tts.cloud_voice = Some("nova".into());
+    state.upsert_character(other).unwrap();
+    assert_eq!(state.switch_character("other-cloud-character").unwrap().tts.cloud_voice.as_deref(), Some("nova"));
+    assert_eq!(state.health().unwrap().tts_engine_id, "cloud-tts-unavailable");
+
+    let mut persisted = config::load(&state.config_path).unwrap();
+    assert!(persisted.asr.cloud_api_key.is_none());
+    assert!(persisted.tts.cloud_api_key.is_none());
+    let asr = open_asr(None, &state.runtime_root, &state.user_data, &persisted.asr, &persisted.llm).unwrap();
+    assert!(asr.transcribe(&[], &Default::default()).unwrap_err().to_string().contains("API Key"));
+    let tts = open_tts(&state.runtime_root, &state.user_data, &mut persisted.tts, &persisted.llm,
+        state.tts_idle_secs.clone()).unwrap();
+    assert_eq!(tts.engine_id(), "cloud-tts-unavailable");
+    assert_eq!(state.health().unwrap().version, "2.1.0");
 }
 
 fn word(name: &str) -> WordProgress {
@@ -752,13 +914,13 @@ fn onboarding_saves_cloud_before_api_key_and_activates_on_llm_save() {
     assert_eq!(saved.onboarding.status, OnboardingStatus::Pending);
     assert_eq!(saved.onboarding.selected_profile, Some(OnboardingProfile::Cloud));
     let before = state.health().unwrap();
-    assert_eq!(before.tts_engine_id, "mock-tts");
+    assert_eq!(before.tts_engine_id, "cloud-tts-unavailable");
     assert_eq!(before.asr.kind, AsrBackendKind::Mock);
 
     saved.llm.api_key = "test-cloud-key".into();
     state.update_config(saved, Some("llm")).unwrap();
     let after = state.health().unwrap();
-    assert_ne!(after.tts_engine_id, "mock-tts");
+    assert_ne!(after.tts_engine_id, "cloud-tts-unavailable");
     assert_eq!(after.asr.kind, AsrBackendKind::Cloud);
 }
 

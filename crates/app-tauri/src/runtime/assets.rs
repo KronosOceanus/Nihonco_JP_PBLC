@@ -222,6 +222,10 @@ impl AppState {
         Ok(summary)
     }
 
+    pub(crate) fn user_data_dir(&self) -> &Path {
+        &self.user_data
+    }
+
     pub fn asset_destination(&self, kind: AssetKind) -> PathBuf {
         match kind {
             AssetKind::KwsModel
@@ -239,8 +243,10 @@ impl AppState {
     }
 
     pub fn scan_asset_manifest(&self) -> CoreResult<Vec<AssetManifestItem>> {
+        let models = self.user_data.join("models");
+        assets::checked_managed_path(&self.user_data, &models)?;
         let mut items = assets::scan_definitions(
-            self.user_data.join("models"),
+            models,
             &assets::asr_asset_definitions(),
         )?;
         for definition in assets::builtin_asset_definitions() {
@@ -449,6 +455,7 @@ impl AppState {
             speaker,
             assets::DownloadOptions {
                 destination_dir: self.user_data.join("tts-cache").join("samples"),
+                managed_root: None,
                 http_proxy: network.http_proxy,
                 github_proxy_prefix: network.github_proxy_prefix,
                 use_builtin_github_mirrors: network.use_builtin_github_mirrors,

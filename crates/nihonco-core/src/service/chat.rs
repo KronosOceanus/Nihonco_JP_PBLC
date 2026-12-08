@@ -157,7 +157,6 @@ impl CoreService {
         if user_text.is_empty() {
             return Err(CoreError::InvalidInput("请输入对话内容".into()));
         }
-        let cfg = self.get_config()?;
         let check = || {
             if self.chat_generation() == admission.generation {
                 Ok(())
@@ -166,6 +165,11 @@ impl CoreService {
                     "近期对话已清空，请重新发送。".into(),
                 ))
             }
+        };
+        let cfg = {
+            let cfg = self.config.read().map_err(|e| CoreError::Config(e.to_string()))?;
+            check()?;
+            cfg.clone()
         };
         let client = LlmClient::for_operation(&cfg.llm, &check)?;
         let suspect_chinese = looks_chinese_input(user_text);

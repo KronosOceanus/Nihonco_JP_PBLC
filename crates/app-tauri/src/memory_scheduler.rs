@@ -391,8 +391,8 @@ impl MemoryScheduler {
     pub(crate) async fn extract_manually(
         self: &Arc<Self>,
         app: &AppHandle,
+        batch: ManualMemoryBatch,
     ) -> Result<(), ApiError> {
-        let batch = app.state::<AppState>().core.capture_manual_memory_batch();
         match self.extract(app, ExtractionRequest::Manual(batch)).await? {
             Outcome::Invalidated => Err(CoreError::InvalidInput("近期对话已清空，请重新提取。".into()).into()),
             _ if *self.stopped.borrow() => Err(CoreError::InvalidInput("正在退出，记忆提取已停止。".into()).into()),

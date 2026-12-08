@@ -264,6 +264,12 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
             cfg.global_bubble_theme = Some(migrated);
         }
     }
+    let saved_voice = crate::dto::CharacterProfile::from_config(&cfg).tts;
+    if let Some(active) = cfg.characters.iter_mut().find(|item| item.id == cfg.active_character_id) {
+        if active.tts.cloud_voice_mode.is_none() {
+            active.tts = saved_voice;
+        }
+    }
     if !has_onboarding
         && (!cfg.llm.api_key.trim().is_empty()
             || cfg
@@ -339,6 +345,9 @@ pub fn normalize(cfg: &mut AppConfig) {
     }
 
     for character in &mut cfg.characters {
+        character.tts.cloud_voice_mode.get_or_insert_with(|| {
+            crate::dto::CloudVoiceMode::infer(character.tts.cloud_model.as_deref(), character.tts.cloud_voice.as_deref())
+        });
         let persona = &mut character.persona;
         trim_in_place(&mut persona.name);
         trim_in_place(&mut persona.reading_kana);
