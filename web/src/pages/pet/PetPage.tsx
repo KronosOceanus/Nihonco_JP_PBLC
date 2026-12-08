@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent,
-  type ReactNode,
+  type ReactNode, type WheelEvent as ReactWheelEvent,
 } from "react";
 import { AvatarAudioPlayer } from "../../avatar/audio_player";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
@@ -23,6 +23,8 @@ import { usePetTurns } from "./usePetTurns";
 import { usePetVoice } from "./usePetVoice";
 
 const MIDDLE_CLICK_COOLDOWN_MS = 350;
+const COMPACT_MIN_SCALE = 0.65;
+const COMPACT_MAX_MANUAL_SCALE = 1.6;
 const stageLabels: Record<Stage, string> = {
   idle: "语音输入",
   starting: "准备麦克风…",
@@ -82,6 +84,9 @@ export function PetPage() {
     sceneBusy, studyMode, study, modeLocked, canStartTurn,
   } = state;
   const compact = !!menu?.collapsed && !studyMode;
+  const [compactZoom, setCompactZoom] = useState(1);
+  const compactBaseScale = Math.min(menuMaxWidth / 280, clamp(menuMaxWidth / 360, 0.72, 1.25));
+  const compactScale = Math.max(COMPACT_MIN_SCALE, compactBaseScale * compactZoom);
   const { toolbar, offset: compactOffsetY, compactDrag } = usePetToolbar(compact, compact ? menu?.compactOffsetY ?? 0 : 0,
     compactDragActive, async (offset) => {
       const runtime = session.current;
@@ -93,6 +98,18 @@ export function PetPage() {
         throw failure;
       }
     });
+
+  function onCompactWheel(event: ReactWheelEvent<HTMLButtonElement>) {
+    if (!event.deltaY || event.ctrlKey || compactDragActive.current) return;
+    const sensitivity = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 0.03 :
+      event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 0.12 : 0.00085;
+    const factor = Math.exp(clamp(-event.deltaY * sensitivity, -0.25, 0.25));
+    setCompactZoom((zoom) => clamp(
+      Math.max(COMPACT_MIN_SCALE / compactBaseScale, zoom) * factor,
+      COMPACT_MIN_SCALE / compactBaseScale,
+      COMPACT_MAX_MANUAL_SCALE,
+    ));
+  }
 
   useEffect(() => {
     const stopPlayback = (event: KeyboardEvent) => {
@@ -686,8 +703,8 @@ export function PetPage() {
         </form>
       )}
       {compactDrag ? <div key="compact" ref={toolbar} className="pet-compact-bar" role="group" aria-label="桌宠简洁菜单" style={{
-        width: menuMaxWidth,
-        "--pet-compact-scale": Math.min(menuMaxWidth / 280, clamp(menuMaxWidth / 360, 0.72, 1.25)),
+        width: menuMaxWidth * compactScale / compactBaseScale,
+        "--pet-compact-scale": compactScale,
         transform: "translateY(" + -compactOffsetY + "px)",
       } as CSSProperties}>
         <CompactPetBar input={input} setInput={setInput} inputDisabled={continuous || !canStartTurn}
@@ -703,7 +720,7 @@ export function PetPage() {
           continuousDisabled={hardMuted || !ready || micWarmingUp || peeking || stage !== "idle" || clearing || sceneBusy}
           continuousLabel={continuous ? compactPhase + " · 点击结束连续对话" : "开启连续对话"}
           onToggleContinuous={() => void recording.toggleContinuous()}
-          onSettings={() => { if (!compactDragActive.current) openSettings(); }} drag={compactDrag} />
+          onSettings={() => { if (!compactDragActive.current) openSettings(); }} onSettingsWheel={onCompactWheel} drag={compactDrag} />
         </div> : <div
         key="full"
         ref={toolbar}

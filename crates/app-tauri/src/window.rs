@@ -775,6 +775,11 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         if !resize && !reposition {
             return Ok(clamped);
         }
+        // Toolbar measurements can request a new fit while the bubble is being
+        // dragged. Let the drag own the window until it commits its offset.
+        if state.dragging.load(Ordering::Acquire) {
+            return Ok(clamped);
+        }
         #[cfg(windows)]
         {
             if let Ok(hwnd) = bubble.hwnd() {
@@ -808,7 +813,7 @@ pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
     #[cfg(windows)]
     {
         let state = app.state::<BubbleAnchorState>();
-        let Some(_active) = drag::ActiveDrag::begin(&state.dragging) else {
+        let Some(active) = drag::ActiveDrag::begin(&state.dragging) else {
             return get_bubble_geometry(app);
         };
         let pet = get_window(app, "pet")?;
@@ -850,26 +855,24 @@ pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         let max_y = area_max_y.min(range_max_y).min(pet_menu_max_y).max(min_y);
 
         let bubble_outer = bubble.outer_position()?;
-        let final_y = drag::follow_bubble_vertical(
+        let drag_result = drag::follow_bubble_vertical(
             bubble.hwnd()?.0 as isize,
             bubble_outer.x,
             bubble_outer.y,
             min_y,
             max_y,
-        )?;
-        let next_offset_y = ((f64::from(final_y - base_y) / dpi).round() as f32)
-            .clamp(BUBBLE_OFFSET_Y_RANGE.0, BUBBLE_OFFSET_Y_RANGE.1);
-        if let Ok(mut geom) = state.geometry.lock() {
-            geom.offset_y = next_offset_y;
+        );
+        if let Ok(final_y) = drag_result.as_ref() {
+            let next_offset_y = ((f64::from(*final_y - base_y) / dpi).round() as f32)
+                .clamp(BUBBLE_OFFSET_Y_RANGE.0, BUBBLE_OFFSET_Y_RANGE.1);
+            if let Ok(mut geom) = state.geometry.lock() {
+                geom.offset_y = next_offset_y;
+            }
         }
-        Ok(compute_clamped_bubble(
-            clamped.width,
-            clamped.height,
-            next_offset_y,
-            clamped.scale,
-            wa_w,
-            wa_h,
-        ))
+        drop(active);
+        let synced = sync_bubble_to_pet(app);
+        drag_result?;
+        synced
     }
     #[cfg(not(windows))]
     {

@@ -276,6 +276,22 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const checkingBuiltinCatalog = loading || (!speakers.length && !speakerStatus);
   const paceTarget = tts.cloudSteadyPaceTargetMoraPerSec ?? 6.8;
 
+  const cloudAddressField = <label className="grid gap-1">
+    云端语音服务地址（Base URL）
+    <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空沿用主对话设置"
+      value={tts.cloudBaseUrl ?? ""} onChange={(event) => onChange({ cloudBaseUrl: event.target.value })} />
+  </label>;
+  const cloudKeyField = <div className="flex items-end gap-2 self-start">
+    <label className="grid min-w-0 flex-1 gap-1">
+      云端语音服务密钥（API Key）
+      <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="仅同站可沿用主密钥"
+        value={tts.cloudApiKey ?? ""} onChange={(event) => onChange({ cloudApiKey: event.target.value })} />
+    </label>
+    <button type="button" className={`${fieldStyle} w-fit justify-self-start`} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
+      {showKey ? "隐藏" : "显示"}密钥
+    </button>
+  </div>;
+
   return (
     <>
       <label className="grid gap-1">
@@ -477,24 +493,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               className={`${fieldStyle} w-fit justify-self-start ${voiceMode === id ? "border-teal-700 bg-teal-50 font-medium text-teal-900" : "bg-white"}`}
               disabled={previewing} onClick={() => changeCloudVoiceMode(id)}>{label}</button>)}
           </div>
-          <label className="grid gap-1">
-            云端语音服务地址（Base URL）
-            <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空沿用主对话设置"
-              value={tts.cloudBaseUrl ?? ""} onChange={(event) => onChange({ cloudBaseUrl: event.target.value })} />
-          </label>
-          <div className="flex items-end gap-2">
-            <label className="grid min-w-0 flex-1 gap-1">
-              云端语音服务密钥（API Key）
-              <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="仅同站可沿用主密钥"
-                value={tts.cloudApiKey ?? ""} onChange={(event) => onChange({ cloudApiKey: event.target.value })} />
-            </label>
-            <button type="button" className={`${fieldStyle} w-fit justify-self-start`} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
-              {showKey ? "隐藏" : "显示"}密钥
-            </button>
-          </div>
-          {cloning ? <VoiceClonePanel tts={tts} llm={llm} onChange={onChange}
+          {cloning ? <VoiceClonePanel addressField={cloudAddressField} apiKeyField={cloudKeyField} tts={tts} llm={llm} onChange={onChange}
             onReferenceLanguageChange={(cloudCloneReferenceJapanese) => onChange({ cloudCloneReferenceJapanese })} /> : (
             <>
+              {cloudAddressField}
+              {cloudKeyField}
               <DetectModels state={models} />
               <ProviderModelField label="云端语音模型" placeholder="点击上方「检测可用模型」或手动输入" value={tts.cloudModel ?? ""}
                 state={models} onChange={(cloudModel) => onChange({ cloudModel })} />

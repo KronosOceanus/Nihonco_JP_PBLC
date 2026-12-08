@@ -186,7 +186,9 @@ pub(super) fn follow_bubble_vertical(
     }
     let mut current_y = start_bubble_y.clamp(min_y, max_y);
     let mut last_cursor_y = start_cursor.y;
-    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    // Finish each move before sampling again so the UI thread cannot accumulate
+    // stale positions for the transparent bubble when it is busy compositing.
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
     while unsafe { IsWindowVisible(bubble_hwnd) } != 0 {
         let mut cursor = Point::default();
         if unsafe { GetCursorPos(&mut cursor) } == 0 {
@@ -212,6 +214,7 @@ pub(super) fn follow_bubble_vertical(
 
 /// Atomically updates both position and size of a window in a single Win32 `SetWindowPos` call
 /// so edge-resizing the bubble does not jitter across two separate DWM frames.
+/// Complete the move before acknowledging the toolbar layout that requested it.
 pub(super) fn set_window_bounds_atomic(
     hwnd: isize,
     x: i32,
@@ -219,6 +222,6 @@ pub(super) fn set_window_bounds_atomic(
     width: i32,
     height: i32,
 ) -> bool {
-    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     unsafe { SetWindowPos(hwnd, 0, x, y, width, height, flags) != 0 }
 }

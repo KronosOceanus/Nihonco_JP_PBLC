@@ -66,7 +66,7 @@ export function LlmSettingsPanel({ draft, saved, setDraft, disabled, models, api
             <li><strong>桌宠本体</strong>：左键拖动窗口位置，轻点身体或轻抚头部互动；按住右键上下微调立绘位置；滚轮缩放立绘；托盘菜单可快捷切换角色。</li>
             <li><strong>切换菜单</strong>：在桌宠上点击鼠标中键可切换完整模式和简洁模式。模式和简洁栏位置会自动保存，下次启动时恢复。</li>
             <li><strong>简洁模式对话</strong>：按住左边话筒说话，点击彩虹话筒开关连续对话，也可在左侧输入框打字后回车发送。</li>
-            <li><strong>移动简洁栏</strong>：按住鼠标右键上下拖动设置按钮（⚙），可把简洁栏移到桌宠身上。简洁栏会自动避让对话气泡。此操作仅在简洁模式下生效。</li>
+            <li><strong>移动简洁栏</strong>：按住鼠标右键上下拖动设置按钮（⚙），可把简洁栏移到桌宠身上。简洁栏会自动避让对话气泡。鼠标悬停在设置按钮上时，向上滚动放大简洁栏，向下滚动缩小。</li>
             <li><strong>录音取消</strong>：语音录音中按 <code>Esc</code> 可直接取消本次录音。</li>
             <li><strong>单词 / 句型卡</strong>：按住右键上下拖动位置，左键拖动边缘或 <code>Ctrl + 滚轮</code> 调整大小，所有位置与偏好均会自动保存。</li>
           </ul>

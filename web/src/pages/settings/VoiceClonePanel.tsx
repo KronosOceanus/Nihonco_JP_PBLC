@@ -1,9 +1,9 @@
 import { providerDraftKey } from "./providerDraftKey";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { commands, type ClonedVoiceDto, type LlmConfig_Serialize, type TtsConfig_Serialize, type VoiceCloneSampleDto } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle, primaryButton } from "./PathPicker";
-import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
+import { ProviderModelField, useProviderModels } from "./ProviderModels";
 
 const defaultTargetModel = "qwen-audio-3.1-tts-plus";
 const targetModels = [
@@ -37,6 +37,8 @@ export function cloneConnectionError(baseUrl: string, apiKey: string) {
 type Recording = { id?: number; startedAt?: number; finishing?: boolean };
 
 type VoiceClonePanelProps = {
+  addressField: ReactNode;
+  apiKeyField: ReactNode;
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
   onChange: (patch: Partial<Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice" | "cloudVoiceLabels" | "cloudBaseUrl" | "cloudCloneTargetModel">>) => void;
@@ -48,7 +50,7 @@ function formatPlaybackTime(seconds: number) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange }: VoiceClonePanelProps) {
+export function VoiceClonePanel({ addressField, apiKeyField, tts, llm, onChange, onReferenceLanguageChange }: VoiceClonePanelProps) {
   const idPrefix = useId();
   const [sample, setSample] = useState<VoiceCloneSampleDto>();
   const [displayNameInput, setDisplayNameInput] = useState("");
@@ -396,7 +398,13 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
   const isSelectedActive = !!selectedVoice && selectedVoice.voiceId === activeVoiceId &&
     (!selectedVoice.targetModel || selectedVoice.targetModel === tts.cloudModel);
 
-  return (
+  return <>
+    <div className="grid min-w-0 content-start gap-3">
+      {addressField}
+      <ProviderModelField label="目标合成模型" value={targetInput} state={models} builtInModels={targetModels}
+        detectBeside disabled={localDisabled} onChange={(cloudCloneTargetModel) => onChange({ cloudCloneTargetModel })} />
+    </div>
+    {apiKeyField}
     <section className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:col-span-2" aria-label="百炼声音复刻">
       {warning && <p role="status" className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">{warning}</p>}
       {connectionError && <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-2 font-medium text-red-900 break-words">{connectionError}</p>}
@@ -527,9 +535,6 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
             onChange={(event) => setDisplayNameInput(event.target.value)} />
           <span className="text-xs text-slate-600">支持中文、日文假名或英文，后台自动转为 10 位以内字母前缀。</span>
         </div>
-        <ProviderModelField label="目标合成模型" value={targetInput} state={models} builtInModels={targetModels}
-          disabled={localDisabled} onChange={(cloudCloneTargetModel) => onChange({ cloudCloneTargetModel })} />
-        <DetectModels state={models} disabled={localDisabled} />
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -608,5 +613,5 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
         </details>
       )}
     </section>
-  );
+  </>;
 }

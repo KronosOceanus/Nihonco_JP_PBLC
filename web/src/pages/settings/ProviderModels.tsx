@@ -43,15 +43,21 @@ export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiK
   return { busy, detect, canDetect: !!baseUrl.trim(), result: result?.identity === identity ? result : undefined };
 }
 
-export function DetectModels({ state, disabled }: { state: ReturnType<typeof useProviderModels>; disabled?: boolean }) {
+type DetectModelsProps = { state: ReturnType<typeof useProviderModels>; disabled?: boolean };
+
+function DetectModelsButton({ state, disabled }: DetectModelsProps) {
+  return <button type="button" className={`${fieldStyle} w-fit shrink-0 justify-self-start`} disabled={disabled || state.busy || !state.canDetect}
+    onClick={() => void state.detect()}>{state.busy ? "正在检测…" : "检测可用模型"}</button>;
+}
+
+export function DetectModels({ state, disabled }: DetectModelsProps) {
   return <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-    <button type="button" className={`${fieldStyle} w-fit justify-self-start`} disabled={disabled || state.busy || !state.canDetect}
-      onClick={() => void state.detect()}>{state.busy ? "正在检测…" : "检测可用模型"}</button>
+    <DetectModelsButton state={state} disabled={disabled} />
     <span role="status" className="break-all text-slate-600">{state.result?.status}</span>
   </div>;
 }
 
-export function ProviderModelField({ label, value, state, onChange, required, placeholder, builtInModels = [], disabled }: {
+export function ProviderModelField({ label, value, state, onChange, required, placeholder, builtInModels = [], disabled, detectBeside }: {
   label: string;
   value: string;
   state: ReturnType<typeof useProviderModels>;
@@ -60,6 +66,7 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
   placeholder?: string;
   builtInModels?: (ProviderModelItem_Serialize & { label: string })[];
   disabled?: boolean;
+  detectBeside?: boolean;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
@@ -105,11 +112,11 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
     }
   }
 
-  return <div className="grid min-w-0 gap-1" onBlur={(event) => {
-    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
-  }}>
-    <label htmlFor={id} className="w-fit justify-self-start">{label}</label>
-    <div className="relative flex items-stretch">
+  return <div className={detectBeside ? "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-1" : "grid min-w-0 gap-1"}>
+    <label htmlFor={id} className="col-span-full w-fit justify-self-start">{label}</label>
+    <div className="relative flex items-stretch" onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }}>
       <input ref={input} id={id} className={`${fieldStyle} w-full rounded-r-none`} role="combobox"
         aria-expanded={open} aria-controls={open ? `${id}-models` : undefined} aria-autocomplete="list"
         aria-activedescendant={open && models[highlight] ? optionId(highlight) : undefined}
@@ -144,6 +151,10 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
         </p>}
       </div>}
     </div>
+    {detectBeside && <>
+      <DetectModelsButton state={state} disabled={disabled} />
+      <span role="status" className="col-span-full break-all text-slate-600 empty:hidden">{state.result?.status}</span>
+    </>}
   </div>;
 }
 

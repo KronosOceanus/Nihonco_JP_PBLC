@@ -1,4 +1,4 @@
-import { useId, useRef, type FormEventHandler, type PointerEventHandler } from "react";
+import { useId, useRef, type FormEventHandler, type PointerEventHandler, type WheelEventHandler } from "react";
 
 function Microphone({ rainbow = false, muted = false }: { rainbow?: boolean; muted?: boolean }) {
   const gradient = useId();
@@ -41,6 +41,7 @@ type CompactPetBarProps = {
   continuousLabel: string;
   onToggleContinuous: () => void;
   onSettings: () => void;
+  onSettingsWheel: WheelEventHandler<HTMLButtonElement>;
   drag: {
     onPointerDown: PointerEventHandler<HTMLButtonElement>;
     onPointerMove: PointerEventHandler<HTMLButtonElement>;
@@ -53,7 +54,7 @@ type CompactPetBarProps = {
 export function CompactPetBar({
   input, setInput, inputDisabled, canSubmit, onSubmit, hardMuted, recording, recordDisabled, recordLabel,
   onRecordDown, onRecordEnd, onRecordKey, onUnmute, continuous, continuousDisabled, continuousLabel,
-  onToggleContinuous, onSettings, drag,
+  onToggleContinuous, onSettings, onSettingsWheel, drag,
 }: CompactPetBarProps) {
   const settingsPointerButton = useRef(0);
   return <>
@@ -61,7 +62,7 @@ export function CompactPetBar({
       event.preventDefault();
       if (canSubmit) onSubmit(event);
     }}>
-      <input type="text" aria-label="对话输入" placeholder="此处输入文字，回车发送" disabled={inputDisabled} value={input}
+      <input type="text" aria-label="对话输入" placeholder={"\u3000此处输入文字，回车发送"} disabled={inputDisabled} value={input}
         onChange={(event) => setInput(event.target.value)} />
     </form>
     <button type="button" className="pet-compact-button" data-pet-control
@@ -81,7 +82,8 @@ export function CompactPetBar({
       <Microphone rainbow />
     </button>
     <button type="button" className="pet-compact-button pet-compact-settings" data-pet-control aria-label="设置"
-      title="左键打开设置，按住右键上下拖动简洁栏" {...drag}
+      title="左键打开设置，右键拖动简洁栏，滚轮缩放简洁栏" {...drag}
+      onWheel={onSettingsWheel}
       onPointerDown={(event) => {
         settingsPointerButton.current = event.button;
         drag.onPointerDown(event);
