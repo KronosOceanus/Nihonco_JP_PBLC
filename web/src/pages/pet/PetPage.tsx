@@ -12,7 +12,7 @@ import { BUBBLE_PREVIEW_EVENT, type BubblePreviewPayload } from "../bubble/bubbl
 import { CHAT_CLEARED_EVENT, ChatGeneration } from "./chatGeneration";
 import { DailyStudyCard } from "./DailyStudy";
 import { clamp, computeBalancedMenuRows } from "./dialogLayout";
-import { cancelExpressionReset, micCommands, writePetUi, type Session, type Stage } from "./petSession";
+import { cancelExpressionReset, micCommands, writePetUi, type ContinuousPhase, type Session, type Stage } from "./petSession";
 import { useLive2dBridge } from "./useLive2dBridge";
 import { usePetChat } from "./usePetChat";
 import { usePetRecording } from "./usePetRecording";
@@ -28,6 +28,19 @@ const stageLabels: Record<Stage, string> = {
   processing: "思考中…",
   playing: "打断并输入",
 };
+// The playback announcement protects capture before Web Audio starts. Only the
+// player's actual audio callback can make the UI say that speech is playing.
+export function continuousPhaseLabel(phase: ContinuousPhase, stage: Stage, audioPlaying: boolean) {
+  if (audioPlaying) return "播报中";
+  if (phase === "cooldown") return "回声冷却中";
+  if (stage === "playing" || phase === "playing") return "准备播报";
+  if (stage === "processing" || phase === "thinking") return "思考中";
+  if (phase === "recognizing") return "识别中";
+  if (phase === "speaking") return "说话中";
+  if (phase === "listening") return "聆听中";
+  return "准备中";
+}
+
 export function petMicMenuVisibility(menu: PetMenuConfig_Serialize | undefined, continuous: boolean, hardMuted: boolean) {
   return {
     continuousButton: continuous || (menu?.showContinuousButton ?? true),
@@ -69,7 +82,11 @@ export function PetPage() {
 
   useEffect(() => {
     const stopPlayback = (event: KeyboardEvent) => {
-      if (event.key === "Escape") session.current?.player.stop();
+      if (event.key !== "Escape") return;
+      const runtime = session.current;
+      if (!runtime) return;
+      if (runtime.turn?.continuous) turns.cancelContinuousTurn(runtime);
+      else runtime.player.stop();
     };
     window.addEventListener("keydown", stopPlayback);
     return () => window.removeEventListener("keydown", stopPlayback);
@@ -205,6 +222,7 @@ export function PetPage() {
       window.removeEventListener("keydown", startup.onInteraction, true);
       avatar.dispose();
       const turn = runtime.turn;
+      turn?.continuousTurn?.release();
       if (turn?.micStart && (turn.stage === "starting" || turn.stage === "recording" || turn.requestedEnd === "cancel")) {
         void micCommands.run(() => commands.cancelMicRecording()).catch(report);
       }
@@ -377,11 +395,10 @@ export function PetPage() {
           : `${(asrElapsedMs / 1000).toFixed(2)}s · 思考中…`;
   const { continuous, hardMuted, phase } = state;
   const { continuousButton, hardMuteButton } = petMicMenuVisibility(menu, continuous, hardMuted);
-  const activePhase = stage === "playing" || audioPlaying || phase === "playing" ? "播报中" :
-    stage === "processing" || phase === "thinking" ? "思考中" : phase === "speaking" ? "说话中" : "聆听中";
+  const activePhase = continuousPhaseLabel(phase, stage, audioPlaying);
   const lockHint = continuous ? "连续对话中，请先结束对话" : undefined;
   const scene = scenes.find(({ id }) => id === activeScene);
-  const canSubmit = canStartTurn && !!input.trim();
+  const canSubmit = !continuous && canStartTurn && !!input.trim();
   const grammarActive = mode === "explain" || config?.companionMode === "studyOnly";
   const { assets: backgroundAssets } = useBubbleBackgroundLibrary();
   const [studyPreview, setStudyPreview] = useState<Extract<BubblePreviewPayload, { active: true }> | null>(null);
@@ -662,7 +679,7 @@ export function PetPage() {
           <button type="button" className="pet-chat-clear" disabled={!ready || clearing} onClick={() => void clearHistory()}>清空上下文</button>
           <input autoFocus aria-label="对话输入" placeholder="日语或中文"
             value={input} onChange={(event) => setInput(event.target.value)} />
-          <button type="submit" className="pet-chat-send" disabled={!canSubmit}>发送</button>
+          <button type="submit" className="pet-chat-send" disabled={!canSubmit} title={lockHint}>发送</button>
         </form>
       )}
       <div

@@ -220,7 +220,7 @@ export function useLive2dBridge(state: PetState) {
     runtime.avatar.react?.(kind);
 
     // Do not interrupt an active recording/chat turn or overwrite a study card.
-    if (runtime.turn || studyMode) return;
+    if (runtime.turn || studyMode || state.capture.current.continuous) return;
     // Cancel any silent background auto-peek in flight so it cannot overwrite touch interaction.
     autoPeekGenerationRef.current++;
 

@@ -212,7 +212,8 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     if (!runtime?.alive || generation !== runtime.generation.current) return;
     runtime.startupGreeting = undefined;
     touchVoiceRevision.current++;
-    runtime.player.stop();
+    if (runtime.turn?.continuous) turns.cancelContinuousTurn(runtime);
+    else runtime.player.stop();
     bubbleInteractingRef.current = false;
     setBubbleInteracting(false);
     setTouchReaction(undefined);
@@ -265,9 +266,10 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
       setActiveScene(nextId);
       const preset = scenes.find((item) => item.id === nextId);
       const runtime = session.current;
-      if (preset && preset.openingJa && runtime?.alive && startedIn === runtime.generation.current && !studyMode && !runtime.turn) {
+      if (preset && preset.openingJa && runtime?.alive && startedIn === runtime.generation.current &&
+          !state.capture.current.continuous && !studyMode && !runtime.turn) {
         const ruby = await commands.furiganaJp(preset.openingJa).catch(() => []);
-        if (!runtime.alive || runtime.turn || startedIn !== runtime.generation.current) return;
+        if (!runtime.alive || state.capture.current.continuous || runtime.turn || startedIn !== runtime.generation.current) return;
         const openingMode = effectiveChatMode(mode === "explain" ? "explain" : "chat", runtime.config?.companionMode);
         setScreenReply(undefined);
         setTouchReaction(undefined);
@@ -319,7 +321,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
 
   async function submitText(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (studyMode) return;
+    if (studyMode || state.capture.current.continuous) return;
     const runtime = session.current;
     const text = input.trim();
     if (!text || !runtime?.config || runtime.clearing || sceneBusy ||
@@ -327,7 +329,8 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
     runtime.startupGreeting = undefined;
     const revision = manualPeekRevision.current;
     const admitted = await admitOperation(runtime);
-    if (revision !== manualPeekRevision.current || admitted !== runtime.generation.current || !runtime.alive || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
+    if (state.capture.current.continuous || revision !== manualPeekRevision.current || admitted !== runtime.generation.current ||
+        !runtime.alive || runtime.clearing || (runtime.turn && runtime.turn.stage !== "playing")) return;
     const unlock = runtime.player.unlock();
     const turn: Turn = { stage: "processing", mode, requestedEnd: null };
     beginTurn(runtime, turn, text);
@@ -500,7 +503,7 @@ export function usePetChat(state: PetState, turns: PetTurns, voice: PetVoice) {
         runtime.pendingRecord = undefined;
       }
     }
-    if (runtime?.turn && (changingStudy || runtime.turn.stage === "playing")) {
+    if (runtime?.turn && (changingStudy || runtime.turn.stage === "playing" || (next !== mode && runtime.turn.continuous))) {
       const turn = runtime.turn;
       if (turn.micStart && (turn.stage === "starting" || turn.stage === "recording")) {
         turn.requestedEnd = "cancel";

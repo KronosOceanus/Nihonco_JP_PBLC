@@ -37,6 +37,7 @@
         "width": 960,
         "height": 680,
         "resizable": true,
+        "focus": false,
         "visible": false
       },
       {

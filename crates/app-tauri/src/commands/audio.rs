@@ -379,8 +379,61 @@ pub async fn start_continuous_conversation(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn stop_continuous_conversation(app: AppHandle) -> Result<MicStatusDto, ApiError> {
-    audio_worker(move || app.state::<AppState>().stop_conversation(&app, "stopped")).await
+pub async fn stop_continuous_conversation(
+    app: AppHandle,
+    session_gen: Option<u32>,
+) -> Result<MicStatusDto, ApiError> {
+    audio_worker(move || {
+        app.state::<AppState>().stop_conversation(&app, "stopped", session_gen.map(u64::from))
+    })
+    .await
+}
+
+fn check_continuous_caller(window: &tauri::WebviewWindow) -> CoreResult<()> {
+    if window.label() == "pet" {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidInput("连续对话只能由桌宠窗口应答".into()))
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn ack_continuous_utterance(
+    window: tauri::WebviewWindow,
+    session_gen: u32,
+    utterance_id: u32,
+    accepted: bool,
+) -> Result<bool, ApiError> {
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().ack_continuous_utterance(
+        session_gen.into(), utterance_id.into(), accepted,
+    )?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn release_continuous_turn(
+    window: tauri::WebviewWindow,
+    session_gen: u32,
+    utterance_id: u32,
+) -> Result<(), ApiError> {
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().release_continuous_turn(session_gen.into(), utterance_id.into())?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn accept_wake_reply(window: tauri::WebviewWindow, session_gen: u32) -> Result<bool, ApiError> {
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().accept_wake_reply(session_gen.into())?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn finish_wake_reply(window: tauri::WebviewWindow, session_gen: u32) -> Result<(), ApiError> {
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().finish_wake_reply(session_gen.into())?)
 }
 
 #[tauri::command]
@@ -397,13 +450,12 @@ pub struct PlaybackId(#[specta(type = u32)] u64);
 #[tauri::command]
 #[specta::specta]
 pub fn notify_tts_playback_state(
-    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
     playback_id: PlaybackId,
     playing: bool,
 ) -> Result<(), ApiError> {
-    state
-        .playback_state(playback_id.0, playing)
-        .map_err(Into::into)
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().playback_state(playback_id.0, playing)?)
 }
 
 #[tauri::command]
@@ -476,9 +528,10 @@ pub fn set_wake_exclusive_hold(
 #[tauri::command]
 #[specta::specta]
 pub fn push_tts_reference_envelope(
-    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
     playback_id: PlaybackId,
     frames_dbfs: Vec<f32>,
 ) -> Result<(), ApiError> {
-    Ok(state.push_reference(playback_id.0, &frames_dbfs)?)
+    check_continuous_caller(&window)?;
+    Ok(window.state::<AppState>().push_reference(playback_id.0, &frames_dbfs)?)
 }

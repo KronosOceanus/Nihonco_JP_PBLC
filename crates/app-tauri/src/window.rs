@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use nihonco_core::config::{BUBBLE_OFFSET_Y_RANGE, BUBBLE_SCALE_RANGE};
 use nihonco_core::dto::{BubbleConfig, BubbleGeometryDto};
 use tauri::{
-    App, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    window::Color, App, AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::AppState;
@@ -24,10 +24,19 @@ const MIN_WIDTH: u32 = 280;
 const MIN_HEIGHT: u32 = 350;
 const BUBBLE_MIN_WIDTH: u32 = 200;
 const BUBBLE_MIN_HEIGHT: u32 = 90;
+const SETTINGS_READY: &str = "settings-window-ready";
+const SETTINGS_LIGHT: Color = Color(0xf7, 0xf5, 0xf1, 0xff);
+const SETTINGS_DARK: Color = Color(0x0f, 0x14, 0x1c, 0xff);
 pub const PET_CONFIG_UPDATED: &str = "pet-config-updated";
 
 pub fn notify_pet_ui_config(app: &AppHandle) -> tauri::Result<()> {
     let _ = sync_bubble_from_config(app);
+    let app_for_theme = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(err) = sync_settings_theme(&app_for_theme, None) {
+            eprintln!("Could not update the settings window theme: {err}");
+        }
+    })?;
     app.emit_to("pet", PET_CONFIG_UPDATED, ())?;
     let _ = app.emit_to("bubble", PET_CONFIG_UPDATED, ());
     app.emit_to("settings", "pet-ui-config-updated", ())
@@ -109,11 +118,10 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
         .get_config()
         .map_err(io::Error::other)?;
     app.manage(BubbleAnchorState::new(&config.pet_ui.bubble));
-    // Build WebView windows only after `AppState` and `BubbleAnchorState` are managed so
-    // embedded frontend mount hooks (`get_config`, `set_pet_toolbar_height`) can never race IPC.
-    let pet = ensure_window(app, "pet")?;
-    let settings = ensure_window(app, "settings")?;
-    let bubble = ensure_window(app, "bubble")?;
+    // Build WebView windows only after their IPC state is managed.
+    let pet = ensure_window(app, "pet", None)?;
+    let settings = ensure_window(app, "settings", Some(config.pet_ui.dark_mode))?;
+    let bubble = ensure_window(app, "bubble", None)?;
     #[cfg(windows)]
     sync_bubble_acrylic(app.handle(), config.pet_ui.bubble.system_acrylic_enabled);
     let path = app.path().app_config_dir()?.join("pet-window.state");
@@ -127,10 +135,23 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
         path,
         app.state::<PetDragState>().0.clone(),
     )?);
+    let settings_for_events = settings.clone();
+    settings.listen(SETTINGS_READY, move |event| {
+        let Ok(revision) = serde_json::from_str::<u32>(event.payload()) else {
+            return;
+        };
+        let settings = settings_for_events.clone();
+        let _ = settings_for_events.run_on_main_thread(move || {
+            let app = settings.app_handle();
+            if let Err(err) = sync_settings_theme(app, Some(revision)) {
+                eprintln!("Could not show the ready settings window: {err}");
+            }
+        });
+    });
     let settings_for_close = settings.clone();
     settings.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
-            match settings_for_close.hide() {
+            match hide_settings(settings_for_close.app_handle()) {
                 Ok(()) => api.prevent_close(),
                 Err(err) => eprintln!("Could not hide the settings window: {err}"),
             }
@@ -149,12 +170,21 @@ pub fn init_windows(app: &App) -> tauri::Result<()> {
     pet.set_always_on_top(config.window.always_on_top)?;
     bubble.set_always_on_top(config.window.always_on_top)?;
     pet.set_ignore_cursor_events(true)?;
-    pet.show()?;
+    if !pet.is_visible()? {
+        pet.show()?;
+    }
     let _ = sync_bubble_to_pet(app.handle());
     Ok(())
 }
 
-fn ensure_window(app: &App, label: &str) -> tauri::Result<WebviewWindow> {
+fn ensure_window(
+    app: &App,
+    label: &str,
+    settings_dark: Option<bool>,
+) -> tauri::Result<WebviewWindow> {
+    if let Some(dark) = settings_dark {
+        app.manage(SettingsWindowState::new(dark));
+    }
     if let Some(existing) = app.get_webview_window(label) {
         return Ok(existing);
     }
@@ -170,7 +200,27 @@ fn ensure_window(app: &App, label: &str) -> tauri::Result<WebviewWindow> {
                 format!("Window config {label} not found"),
             )
         })?;
-    WebviewWindowBuilder::from_config(app.handle(), config)?.build()
+    let builder = WebviewWindowBuilder::from_config(app.handle(), config)?;
+    if let Some(dark) = settings_dark {
+        let builder =
+            builder
+                .background_color(settings_color(dark))
+                .on_page_load(|settings, event| {
+                    if event.event() == tauri::webview::PageLoadEvent::Started {
+                        settings
+                            .state::<SettingsWindowState>()
+                            .lock()
+                            .invalidate_document();
+                    } else if let Err(err) = sync_settings_theme(settings.app_handle(), None) {
+                        eprintln!("Could not initialize the settings document theme: {err}");
+                    }
+                });
+        // Choose the native caption theme before DWM ever shows the HWND.
+        #[cfg(windows)]
+        let builder = builder.theme(Some(settings_caption_theme(dark)));
+        return builder.build();
+    }
+    builder.build()
 }
 
 fn get_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
@@ -179,21 +229,170 @@ fn get_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
     })
 }
 
-pub fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+struct SettingsWindowState(Mutex<SettingsPresentation>);
+
+struct SettingsPresentation {
+    native_dark: bool,
+    revision: u32,
+    document_ready: bool,
+    pending: Option<SettingsOpenRequest>,
+}
+
+#[derive(Default)]
+struct SettingsOpenRequest {
+    section: Option<String>,
+}
+
+impl SettingsWindowState {
+    fn new(dark: bool) -> Self {
+        Self(Mutex::new(SettingsPresentation {
+            native_dark: dark,
+            revision: 0,
+            document_ready: false,
+            pending: None,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SettingsPresentation> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl SettingsPresentation {
+    fn invalidate_document(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.document_ready = false;
+    }
+
+    fn acknowledge_document(&mut self, revision: u32) {
+        if revision == self.revision {
+            self.document_ready = true;
+        }
+    }
+
+    fn request(&mut self, section: Option<String>) {
+        let pending = self
+            .pending
+            .get_or_insert_with(SettingsOpenRequest::default);
+        if section.is_some() {
+            pending.section = section;
+        }
+    }
+
+    fn take_ready_request(&mut self) -> Option<SettingsOpenRequest> {
+        if self.document_ready {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn settings_color(dark: bool) -> Color {
+    if dark {
+        SETTINGS_DARK
+    } else {
+        SETTINGS_LIGHT
+    }
+}
+
+#[cfg(windows)]
+fn settings_caption_theme(dark: bool) -> tauri::Theme {
+    if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }
+}
+
+// Presentation, theme updates, and hides are serialized on the event-loop thread.
+fn sync_settings_theme(app: &AppHandle, acknowledged: Option<u32>) -> tauri::Result<()> {
     let settings = get_window(app, "settings")?;
-    settings.unminimize()?;
-    settings.show()?;
-    settings.set_focus()
+    let dark = app
+        .state::<AppState>()
+        .core
+        .get_config()
+        .map_err(io::Error::other)?
+        .pet_ui
+        .dark_mode;
+    let state = app.state::<SettingsWindowState>();
+    let theme_changed = state.lock().native_dark != dark;
+    if theme_changed {
+        #[cfg(windows)]
+        settings.set_theme(Some(settings_caption_theme(dark)))?;
+        settings.set_background_color(Some(settings_color(dark)))?;
+        let mut state = state.lock();
+        state.native_dark = dark;
+        state.invalidate_document();
+    }
+    let (revision, request) = {
+        let mut state = state.lock();
+        if let Some(revision) = acknowledged {
+            state.acknowledge_document(revision);
+        }
+        let revision = (!state.document_ready && (theme_changed || acknowledged.is_none()))
+            .then_some(state.revision);
+        (revision, state.take_ready_request())
+    };
+    if let Some(revision) = revision {
+        settings.eval(format!(
+            "window.__nihoncoSettingsTheme = {{dark: {dark}, revision: {revision}}}; \
+             window.__nihoncoApplySettingsTheme?.();"
+        ))?;
+    }
+    if let Some(request) = request {
+        show_if_hidden(&settings)?;
+        settings.set_focus()?;
+        if let Some(section) = request.section {
+            app.emit_to("settings", "settings-section-requested", section)?;
+        }
+    }
+    Ok(())
+}
+
+fn on_settings_main_thread(
+    app: &AppHandle,
+    action: impl FnOnce(&AppHandle) -> tauri::Result<()> + Send + 'static,
+) -> tauri::Result<()> {
+    let handle = app.clone();
+    let (send, receive) = mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = send.send(action(&handle));
+    })?;
+    receive.recv().map_err(io::Error::other)?
+}
+
+pub fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    show_settings_section(app, None)
+}
+
+pub fn show_settings_section(app: &AppHandle, section: Option<String>) -> tauri::Result<()> {
+    on_settings_main_thread(app, move |app| {
+        app.state::<SettingsWindowState>().lock().request(section);
+        sync_settings_theme(app, None)
+    })
 }
 
 pub fn hide_settings(app: &AppHandle) -> tauri::Result<()> {
-    get_window(app, "settings")?.hide()
+    on_settings_main_thread(app, |app| {
+        app.state::<SettingsWindowState>().lock().pending = None;
+        get_window(app, "settings")?.hide()
+    })
+}
+
+fn show_if_hidden(window: &WebviewWindow) -> tauri::Result<()> {
+    if window.is_minimized()? {
+        window.unminimize()?;
+    }
+    if !window.is_visible()? {
+        window.show()?;
+    }
+    Ok(())
 }
 
 pub fn show_pet(app: &AppHandle) -> tauri::Result<()> {
     let pet = get_window(app, "pet")?;
-    pet.unminimize()?;
-    pet.show()?;
+    show_if_hidden(&pet)?;
     pet.set_focus()?;
     app.state::<AppState>()
         .set_pet_visible(true)
@@ -376,7 +575,11 @@ fn sync_bubble_acrylic(app: &AppHandle, enabled: bool) {
         });
         let _ = window.set_effects(effects);
         if let Ok(hwnd) = window.hwnd() {
-            let preference = if enabled { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+            let preference = if enabled {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DEFAULT
+            };
             // The window owns the HWND. Older Windows versions can reject this attribute.
             unsafe {
                 DwmSetWindowAttribute(
@@ -443,6 +646,11 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
             area_size,
             app.state::<BubbleAnchorState>().toolbar_clearance_phys(dpi),
         );
+        let resize = bubble.inner_size().ok() != Some(bubble_phys_size);
+        let reposition = bubble.outer_position().ok() != Some(pos);
+        if !resize && !reposition {
+            return Ok(clamped);
+        }
         #[cfg(windows)]
         {
             if let Ok(hwnd) = bubble.hwnd() {
@@ -457,10 +665,10 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
                 }
             }
         }
-        if bubble.inner_size().ok() != Some(bubble_phys_size) {
+        if resize {
             let _ = bubble.set_size(bubble_phys_size);
         }
-        if bubble.outer_position().ok() != Some(pos) {
+        if reposition {
             let _ = bubble.set_position(pos);
         }
     } else if bubble.inner_size().ok() != Some(bubble_phys_size) {
@@ -861,8 +1069,12 @@ pub fn reset_pet_zoom(app: &AppHandle) -> tauri::Result<()> {
             area.size.height,
         ),
     );
-    pet.set_size(size)?;
-    pet.set_position(position)?;
+    if size != old.size {
+        pet.set_size(size)?;
+    }
+    if position != old.position {
+        pet.set_position(position)?;
+    }
     sync_bubble_to_pet(app).map(drop)
 }
 
@@ -1081,6 +1293,51 @@ fn remember_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_cold_open_waits_and_delivers_latest_explicit_section_once() {
+        let state = SettingsWindowState::new(true);
+        let mut state = state.lock();
+        state.request(Some("llm".into()));
+        state.request(Some("resources".into()));
+        state.request(None);
+        assert!(state.take_ready_request().is_none());
+
+        let revision = state.revision;
+        state.acknowledge_document(revision);
+        assert_eq!(
+            state.take_ready_request().unwrap().section.as_deref(),
+            Some("resources")
+        );
+        state.acknowledge_document(revision);
+        assert!(state.take_ready_request().is_none());
+    }
+
+    #[test]
+    fn settings_warm_open_reuses_ready_document_but_rejects_old_theme_ack() {
+        let state = SettingsWindowState::new(false);
+        let mut state = state.lock();
+        let old_revision = state.revision;
+        state.acknowledge_document(old_revision);
+        state.request(None);
+        assert!(state.take_ready_request().unwrap().section.is_none());
+
+        state.invalidate_document();
+        state.request(Some("llm".into()));
+        state.acknowledge_document(old_revision);
+        assert!(state.take_ready_request().is_none());
+
+        // Hide/X cancels a queued show, even if the replacement theme finishes later.
+        state.pending = None;
+        let revision = state.revision;
+        state.acknowledge_document(revision);
+        assert!(state.take_ready_request().is_none());
+        state.request(Some("resources".into()));
+        assert_eq!(
+            state.take_ready_request().unwrap().section.as_deref(),
+            Some("resources")
+        );
+    }
 
     #[test]
     fn corrupt_geometry_uses_window_defaults() -> io::Result<()> {

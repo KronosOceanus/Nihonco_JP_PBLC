@@ -9,14 +9,8 @@ export type Binding = AppConfig_Serialize["voiceCommands"]["bindings"][number];
 export type CommandControls = Pick<ReturnType<typeof useLive2dBridge>, "zoomBy" | "resetZoom">
   & Pick<ReturnType<typeof usePetChat>, "chooseMode" | "peekScreen">;
 
-export function usePetCommands(state: PetState, controls: CommandControls, endContinuous: () => void,
-  applyMute: (muted: boolean, seq?: number | null) => void) {
-  async function stopContinuous() {
-    if (!state.capture.current.continuous) return;
-    await commands.stopContinuousConversation();
-    endContinuous();
-  }
-
+export function usePetCommands(state: PetState, controls: CommandControls, stopContinuous: () => Promise<void>,
+  requestMute: (muted: boolean) => Promise<void>) {
   return async function executeVoiceCommand(binding: Binding, spokenText: string) {
     const runtime = state.session.current;
     if (!runtime?.alive || state.capture.current.muted || state.studyMode) return;
@@ -62,16 +56,7 @@ export function usePetCommands(state: PetState, controls: CommandControls, endCo
           return;
         }
         case "stopContinuous": await stopContinuous(); return;
-        case "hardMute":
-          applyMute(true);
-          try {
-            const status = await commands.setHardMute(true);
-            applyMute(status.hardMuted, status.muteSeq);
-          } catch (failure) {
-            await commands.getMicStatus().then(s => applyMute(s.hardMuted, s.muteSeq)).catch(console.error);
-            throw failure;
-          }
-          return;
+        case "hardMute": await requestMute(true); return;
       }
     } catch (failure) {
       if (runtime.alive) state.setError(errorMessage(failure));

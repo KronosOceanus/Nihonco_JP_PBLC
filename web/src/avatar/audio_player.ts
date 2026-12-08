@@ -174,7 +174,7 @@ export class AvatarAudioPlayer {
   async playSequence(
     sentences: readonly string[],
     synthesize: (sentence: string, index: number) => Promise<string | AudioBuffer>,
-    { requireAudible = false } = {},
+    { requireAudible = false, skipSilent = false } = {},
   ): Promise<boolean> {
     if (!sentences.length) return false;
     this.stop();
@@ -183,7 +183,7 @@ export class AvatarAudioPlayer {
     const playback: Playback = { stopped, cancel, nextStart: 0, sources: new Set() };
     this.playback = playback;
     try {
-      return await Promise.race([this.schedule(playback, sentences, synthesize, requireAudible), stopped.then(() => false)]);
+      return await Promise.race([this.schedule(playback, sentences, synthesize, requireAudible ? "reject" : skipSilent ? "skip" : "play"), stopped.then(() => false)]);
     } finally {
       if (this.playback === playback) this.stop();
       if (playback.id !== undefined) {
@@ -196,9 +196,10 @@ export class AvatarAudioPlayer {
     playback: Playback,
     sentences: readonly string[],
     synthesize: (sentence: string, index: number) => Promise<string | AudioBuffer>,
-    requireAudible: boolean,
+    silentClip: "play" | "reject" | "skip",
   ): Promise<boolean> {
     await this.unlock();
+    let playedClip = false;
     const finished: Promise<void>[] = [];
     for (const [index, sentence] of sentences.entries()) {
       // Keep two clips ahead of the current clip without filling the native worker queue.
@@ -211,13 +212,15 @@ export class AvatarAudioPlayer {
       const buffer = typeof wav === "string"
         ? await context.decodeAudioData(Uint8Array.from(atob(wav), (character) => character.charCodeAt(0)).buffer)
         : wav;
-      if (requireAudible && !Array.from({ length: buffer.numberOfChannels }, (_, channel) => channel)
-        .some((channel) => buffer.getChannelData(channel).some((sample) => Math.abs(sample) > 0.001))) {
-        throw new Error("唤醒短回应没有声音");
-      }
       if (this.playback !== playback) return false;
+      if (silentClip !== "play" && !Array.from({ length: buffer.numberOfChannels }, (_, channel) => channel)
+        .some((channel) => buffer.getChannelData(channel).some((sample) => Math.abs(sample) > (silentClip === "reject" ? 0.001 : 0)))) {
+        if (silentClip === "reject") throw new Error("唤醒短回应没有声音");
+        // No audio to protect; in particular, don't start an echo cooldown for an all-zero WAV.
+        continue;
+      }
 
-      if (index === 0 && (this.notifyPlayback || this.onReferenceEnvelope)) {
+      if (!playedClip && (this.notifyPlayback || this.onReferenceEnvelope)) {
         playback.id = ++nextPlaybackId;
         playback.announced = this.notifyPlayback?.(playback.id, true);
         await playback.announced;
@@ -227,7 +230,7 @@ export class AvatarAudioPlayer {
       source.buffer = buffer;
       source.connect(analyser);
       const start = Math.max(playback.nextStart, context.currentTime);
-      const offset = index === 0 ? startOffset(buffer) : 0;
+      const offset = playedClip ? 0 : startOffset(buffer);
       // Leave a natural breath pause between sentences so cloud/neural TTS clips never rush together.
       const hasMore = index + 1 < sentences.length;
       const pauseSec = !hasMore ? 0 : /[。！？!?…]+["」』）)]*$/u.test(sentence.trim()) ? 0.26 : 0.15;
@@ -237,6 +240,7 @@ export class AvatarAudioPlayer {
       }
       const actualStart = Math.max(context.currentTime, start);
       source.start(actualStart, offset);
+      playedClip = true;
       playback.nextStart = actualStart + buffer.duration - offset + pauseSec;
       const wasPlaying = this.playing;
       playback.sources.add(source);
@@ -254,7 +258,7 @@ export class AvatarAudioPlayer {
       }
     }
     await Promise.race([Promise.all(finished), playback.stopped]);
-    return this.playback === playback;
+    return playedClip && this.playback === playback;
   }
 
   private measureMouth(analyser: AnalyserNode): void {

@@ -57,6 +57,10 @@ function fixture(t, options = {}) {
   mock('resolveTtsRequest', async request => request);
   mock('synthesizeTts', async request => ({ wavBase64: request.text }));
   mock('synthesizeWakeReply', async text => ({ wavBase64: text, engineId: 'fixture-tts' }));
+  mock('ackContinuousUtterance', async (_gen, _id, accept) => accept);
+  mock('releaseContinuousTurn', async () => {});
+  mock('acceptWakeReply', async () => true);
+  mock('finishWakeReply', async () => {});
   t.after(() => clearTimeout(runtime.expressionResetTimer));
   return { ...hooks, mock, config, runtime, writes, audio, expressions };
 }
@@ -376,7 +380,7 @@ test('learning mode blocks continuous entry and hard mute discards pending turns
   assert.equal(runtime.turn, null);
   assert.equal(state.capture.current.continuous, false);
   await recording.startRecording();
-  recording.acceptUtterance({ sessionGen: 0, text: 'late', durationMs: 200, asrElapsedMs: 30 });
+  recording.acceptUtterance(utterance(0, 1, { text: 'late' }));
   assert.equal(runtime.turn, null);
 });
 
@@ -438,25 +442,35 @@ test('only the active continuous generation starts one reply while listening', a
   const { recording, state, mock, runtime } = fixture(t);
   state.capture.current.continuous = true;
   state.capture.current.generation = 7;
-  const calls = [];
+  const calls = [], acks = [], released = [];
   const reply = Promise.withResolvers();
+  mock('ackContinuousUtterance', async (...args) => { acks.push(args); return args[2]; });
+  mock('releaseContinuousTurn', async (...args) => released.push(args));
   mock('runChatTurn', async request => { calls.push(request); return reply.promise; });
-  const event = {sessionGen:7,text:'こんにちは',durationMs:830,asrElapsedMs:12};
-  recording.acceptUtterance({...event,sessionGen:6});
-  recording.acceptUtterance({...event,text:' '});
+  const event = utterance(7, 2);
+  recording.acceptUtterance(utterance(6));
+  recording.acceptUtterance(utterance(7, 1, { text: ' ' }));
   assert.equal(calls.length,0);
   recording.acceptUtterance(event);
   recording.acceptUtterance(event);
+  await flush();
+  assert.deepEqual(acks, [[6, 1, false], [7, 1, false], [7, 2, true]]);
   assert.equal(calls.length,1);
   assert.equal(calls[0].audioDurationMs,830);
   recording.applyMute(true);
   reply.resolve({ speechText:'stale' });
   await flush();
+  assert.deepEqual(released, [[7, 2]]);
   assert.equal(runtime.turn,null);
 });
 
+function utterance(sessionGen, utteranceId = 1, overrides = {}) {
+  return { sessionGen, utteranceId, seq: utteranceId * 2, text: 'こんにちは', durationMs: 830, asrElapsedMs: 12, ...overrides };
+}
+
+let commandSeq = 0;
 function matched(action, fastPath = false) {
-  return { text: '测试口令', durationMs: 700, asrElapsedMs: 15, sessionGen: 3, fastPath,
+  return { text: '测试口令', durationMs: 700, asrElapsedMs: 15, sessionGen: 3, seq: ++commandSeq, fastPath,
     binding: { id: 'fixture', label: '测试动作', aliases: ['测试口令'], enabled: true, fastPath, action } };
 }
 
@@ -584,16 +598,16 @@ test('pure wakes pick and play only the three short replies without calling chat
   let stops = 0;
   runtime.player.stop = () => ++stops;
   runtime.player.playbackId = 55;
-  const hit = { sessionGen: 8, label: 'にほんこちゃん', chimeEnabled: true, hasContinuation: false };
+  const hit = { sessionGen: 8, seq: 2, label: 'にほんこちゃん', chimeEnabled: true, hasContinuation: false };
   recording.acceptWake(hit);
   recording.acceptWake(hit);
   await flush();
   assert.deepEqual(audio, ['どうしたの？']);
   assert.equal(state.capture.current.continuous, true);
-  recording.acceptBarge({ sessionGen: 7, playbackId: 55 });
-  recording.acceptBarge({ sessionGen: 8, playbackId: 54 });
+  recording.acceptBarge({ sessionGen: 7, seq: 3, playbackId: 55 });
+  recording.acceptBarge({ sessionGen: 8, seq: 3, playbackId: 54 });
   assert.equal(stops, 0);
-  recording.acceptBarge({ sessionGen: 8, playbackId: 55 });
+  recording.acceptBarge({ sessionGen: 8, seq: 3, playbackId: 55 });
   assert.equal(stops, 1);
   recording.acceptWake({ ...hit, sessionGen: 9, hasContinuation: true });
   random.mock.mockImplementation(() => 0.5);
@@ -751,7 +765,8 @@ test('stopping continuous mode preserves an in-flight cloud reply while hard mut
   mock('stopContinuousConversation', async () => ({ continuousActive: false, muteSeq: 0 }));
   mock('runChatTurn', async () => delayed.promise);
 
-  recording.acceptUtterance({ sessionGen: 5, text: 'だってさ金いないし', durationMs: 6216, asrElapsedMs: 120 });
+  recording.acceptUtterance(utterance(5, 1, { text: 'だってさ金いないし', durationMs: 6216, asrElapsedMs: 120 }));
+  await flush();
   assert.equal(runtime.turn?.chatPending, true);
   assert.equal(transcripts.at(-1), 'だってさ金いないし');
 
@@ -771,13 +786,193 @@ test('stopping continuous mode preserves an in-flight cloud reply while hard mut
   Object.assign(state.capture.current, { continuous: true, generation: 6 });
   const mutedDelayed = Promise.withResolvers();
   mock('runChatTurn', async () => mutedDelayed.promise);
-  recording.acceptUtterance({ sessionGen: 6, text: '聞こえる？', durationMs: 1000, asrElapsedMs: 40 });
+  recording.acceptUtterance(utterance(6, 1, { text: '聞こえる？', durationMs: 1000, asrElapsedMs: 40 }));
+  await flush();
   recording.applyMute(true);
   assert.equal(runtime.turn, null);
   assert.equal(transcripts.at(-1), '');
   mutedDelayed.resolve({ replyJp: '遅れた返事', speechText: '遅れた返事', ruby: [] });
   await flush();
   assert.deepEqual(writes.filter(Boolean).map(item => item.response.replyJp), ['そっか、大変だね。']);
+});
+
+test('continuous phases follow native sample boundaries and actual player output', async t => {
+  const { continuousPhaseLabel: label } = await vite.ssrLoadModule('/src/pages/pet/PetPage.tsx');
+  const phases = [];
+  const { mock, recording } = fixture(t, { setPhase: phase => phases.push(phase) });
+  mock('startContinuousConversation', async () => {});
+  await recording.toggleContinuous();
+  assert.deepEqual(phases, ['preparing']);
+  const status = (seq, phase, sessionGen = 4) => recording.acceptState({ sessionGen, seq, phase, active: true, reason: '' });
+  status(1, 'preparing');
+  status(3, 'listening');
+  status(2, 'preparing'); // delayed state must not undo current sample readiness
+  status(9, 'speaking', 3);
+  status(4, 'recognizing');
+  status(5, 'thinking');
+  status(6, 'playing');
+  status(7, 'cooldown');
+  status(8, 'listening');
+  assert.deepEqual(phases, ['preparing', 'preparing', 'listening', 'recognizing', 'thinking', 'playing', 'cooldown', 'listening']);
+  assert.equal(label('preparing', 'idle', false), '准备中');
+  assert.equal(label('recognizing', 'idle', false), '识别中');
+  assert.equal(label('thinking', 'processing', false), '思考中');
+  assert.equal(label('thinking', 'playing', false), '准备播报');
+  assert.equal(label('playing', 'playing', false), '准备播报');
+  assert.equal(label('playing', 'playing', true), '播报中');
+  assert.equal(label('cooldown', 'playing', false), '回声冷却中');
+  assert.equal(label('listening', 'idle', false), '聆听中');
+});
+
+test('voice stop cancels before a racing native stopped event can detach the reply', async t => {
+  const transcripts = [];
+  const { mock, recording, state, runtime, writes } = fixture(t, { setTranscript: text => transcripts.push(text) });
+  Object.assign(state.capture.current, { continuous: true, generation: 3 });
+  const llm = Promise.withResolvers(), native = Promise.withResolvers(), released = [];
+  mock('runChatTurn', () => llm.promise);
+  mock('releaseContinuousTurn', async (...args) => released.push(args));
+  mock('stopContinuousConversation', async gen => {
+    assert.equal(gen, 3);
+    assert.equal(runtime.turn, null);
+    recording.acceptState({ sessionGen: 3, seq: 8, phase: 'idle', active: false, reason: 'stopped' });
+    await native.promise;
+  });
+  recording.acceptUtterance(utterance(3));
+  await flush();
+  assert.equal(runtime.turn?.chatPending, true);
+  const stopped = recording.acceptCommand(matched({ kind: 'stopContinuous' }));
+  assert.equal(state.capture.current.continuous, false);
+  assert.equal(transcripts.at(-1), '');
+  assert.deepEqual(released, []);
+  native.resolve();
+  await stopped;
+  llm.resolve({ speechText: '遅れた返事', ruby: [] });
+  await flush();
+  assert.deepEqual(released, [[3, 1]]);
+  assert.deepEqual(writes.filter(Boolean), []);
+});
+
+for (const refusal of ['no LLM', 'clearing', 'touch', 'already turning', 'study']) {
+  test(`continuous dispatch explicitly rejects ${refusal}`, async t => {
+    const { mock, recording, state, runtime } = fixture(t, refusal === 'study' ? { studyMode: 'vocab' } : {});
+    Object.assign(state.capture.current, { continuous: true, generation: 7 });
+    if (refusal === 'no LLM') runtime.config.llm.apiKey = '';
+    if (refusal === 'clearing') runtime.clearing = true;
+    if (refusal === 'touch') state.touchBusyRef.current = true;
+    if (refusal === 'already turning') runtime.turn = { stage: 'processing' };
+    const acks = [];
+    mock('ackContinuousUtterance', async (...args) => acks.push(args));
+    mock('runChatTurn', assert.fail);
+    mock('releaseContinuousTurn', assert.fail);
+    recording.acceptUtterance(utterance(7));
+    await flush();
+    assert.deepEqual(acks, [[7, 1, false]]);
+  });
+}
+
+for (const terminal of ['empty', 'LLM failure', 'TTS failure', 'cancel', 'chat generation', 'new session']) {
+  test(`accepted continuous turn releases exactly once: ${terminal}`, async t => {
+    const { mock, recording, state, turns, runtime } = fixture(t);
+    const reply = Promise.withResolvers(), calls = [];
+    Object.assign(state.capture.current, { continuous: true, generation: 7 });
+    mock('ackContinuousUtterance', async (...args) => { calls.push(['ack', ...args]); return true; });
+    mock('releaseContinuousTurn', async (...args) => calls.push(['release', ...args]));
+    mock('runChatTurn', () => reply.promise);
+    mock('synthesizeTts', async () => { throw new Error('TTS offline'); });
+    // Status arrived first with a higher sequence. It cannot swallow the dispatch.
+    recording.acceptState({ sessionGen: 7, seq: 3, phase: 'thinking', active: true, reason: '' });
+    recording.acceptUtterance(utterance(7));
+    await flush();
+    assert.deepEqual(calls, [['ack', 7, 1, true]]);
+    if (terminal === 'cancel') turns.cancelContinuousTurn(runtime);
+    if (terminal === 'chat generation') turns.observeGeneration(runtime, '1');
+    if (terminal === 'new session') {
+      recording.acceptState({ sessionGen: 8, seq: 1, phase: 'preparing', active: true, reason: '' });
+      recording.acceptState({ sessionGen: 7, seq: 99, phase: 'idle', active: false, reason: 'stopped' });
+      assert.equal(state.capture.current.continuous, true);
+    }
+    if (terminal === 'LLM failure') reply.reject(new Error('LLM offline'));
+    else reply.resolve({ speechText: terminal === 'empty' ? '' : 'はい。', ruby: [] });
+    await flush();
+    assert.deepEqual(calls, [['ack', 7, 1, true], ['release', 7, 1]]);
+    assert.equal(runtime.turn, null);
+  });
+}
+
+test('native refusal after a delayed ACK never starts an LLM turn', async t => {
+  const { mock, recording, state, runtime } = fixture(t);
+  Object.assign(state.capture.current, { continuous: true, generation: 7 });
+  const ack = Promise.withResolvers(), released = [];
+  mock('ackContinuousUtterance', () => ack.promise);
+  mock('releaseContinuousTurn', async (...args) => released.push(args));
+  mock('runChatTurn', assert.fail);
+  recording.acceptUtterance(utterance(7));
+  assert.ok(runtime.turn);
+  ack.resolve(false);
+  await flush();
+  assert.equal(runtime.turn, null);
+  assert.deepEqual(released, [[7, 1]]);
+});
+
+test('continuous turn stays owned through slow LLM, synthesis and playback completion', async t => {
+  const stages = [], native = [];
+  const { mock, recording, runtime, state } = fixture(t, { setStage: stage => stages.push(stage) });
+  Object.assign(state.capture.current, { continuous: true, generation: 2 });
+  const llm = Promise.withResolvers(), synth = Promise.withResolvers(), playback = Promise.withResolvers();
+  mock('ackContinuousUtterance', async (gen, id, accept) => { native.push(['ack', gen, id]); return accept; });
+  mock('releaseContinuousTurn', async (...args) => native.push(['release', ...args]));
+  mock('runChatTurn', () => llm.promise);
+  mock('synthesizeTts', () => synth.promise);
+  runtime.player.playSequence = async ([part], synthesize) => {
+    assert.equal(await synthesize(part, 0), 'wav');
+    await playback.promise; // includes settlement of native playback-ended notification
+    return true;
+  };
+  recording.acceptUtterance(utterance(2));
+  await flush();
+  assert.deepEqual(stages, ['processing']);
+  assert.deepEqual(native, [['ack', 2, 1]]);
+  llm.resolve({ speechText: 'はい。', ruby: [] });
+  await flush();
+  assert.deepEqual(stages, ['processing', 'playing']);
+  assert.deepEqual(native, [['ack', 2, 1]]);
+  synth.resolve({ wavBase64: 'wav' });
+  await flush();
+  assert.deepEqual(native, [['ack', 2, 1]]);
+  playback.resolve();
+  await flush();
+  assert.deepEqual(native, [['ack', 2, 1], ['release', 2, 1]]);
+  assert.deepEqual(stages, ['processing', 'playing', 'idle']);
+});
+
+test('cancel before native ACK releases pending ownership without starting chat', async t => {
+  const { mock, recording, state, runtime, turns } = fixture(t);
+  Object.assign(state.capture.current, { continuous: true, generation: 7 });
+  const ack = Promise.withResolvers(), released = [];
+  mock('ackContinuousUtterance', () => ack.promise);
+  mock('releaseContinuousTurn', async (...args) => released.push(args));
+  mock('runChatTurn', assert.fail);
+  recording.acceptUtterance(utterance(7));
+  turns.cancelContinuousTurn(runtime);
+  assert.deepEqual(released, [[7, 1]]);
+  ack.resolve(true);
+  await flush();
+  assert.deepEqual(released, [[7, 1]]);
+});
+
+test('all-zero continuous TTS is not announced as playback', async t => {
+  const { AvatarAudioPlayer } = await vite.ssrLoadModule('/src/avatar/audio_player.ts');
+  const previous = globalThis.AudioContext;
+  globalThis.AudioContext = class {
+    state = 'running';
+    createAnalyser() { return { connect() {} }; }
+    async decodeAudioData() { return { numberOfChannels: 1, getChannelData: () => new Float32Array(160) }; }
+    createBufferSource() { assert.fail('silent clip started'); }
+  };
+  t.after(() => { if (previous) globalThis.AudioContext = previous; else delete globalThis.AudioContext; });
+  const player = new AvatarAudioPlayer(assert.fail);
+  assert.equal(await player.playSequence(['はい'], async () => 'AA==', { skipSilent: true }), false);
+  assert.equal(player.playing, false);
 });
 
 test('thinking bubble only renders during processing and transient voice notices auto-hide', async () => {

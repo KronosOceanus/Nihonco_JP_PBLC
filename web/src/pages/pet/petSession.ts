@@ -7,6 +7,7 @@ import { ChatGeneration, MicCommandQueue } from "./chatGeneration";
 import type { StudyVoiceMode } from "./DailyStudy";
 
 export type Stage = "idle" | "starting" | "recording" | "processing" | "playing";
+export type ContinuousPhase = "preparing" | "listening" | "speaking" | "recognizing" | "thinking" | "playing" | "cooldown" | "idle";
 export type ChatMode = Extract<AppMode, "chat" | "explain">;
 export type SpeechMode = AppMode | "screenPeek";
 
@@ -22,6 +23,7 @@ export interface Turn {
   touchReplay?: boolean;
   chatPending?: boolean;
   continuous?: boolean;
+  continuousTurn?: { sessionGen: number; utteranceId: number; release: () => void };
   expressionRevision?: number;
 }
 

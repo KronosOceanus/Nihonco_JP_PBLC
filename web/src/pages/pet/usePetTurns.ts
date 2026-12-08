@@ -25,6 +25,7 @@ export function usePetTurns(state: PetState) {
     runtime.startupGreeting = undefined;
     turn.generation = runtime.generation.current;
     autoPeekGenerationRef.current++;
+    runtime.turn?.continuousTurn?.release();
     runtime.turn = turn;
     setAsrElapsedMs(undefined);
     setResourceHint(undefined);
@@ -56,11 +57,20 @@ export function usePetTurns(state: PetState) {
     }
   }
 
-  function endTurn(runtime: Session) {
-    holdPetExpression(runtime, runtime.turn?.expressionRevision);
+  function endTurn(runtime: Session, onRelease = (release: () => void) => release()) {
+    const turn = runtime.turn;
+    holdPetExpression(runtime, turn?.expressionRevision);
     runtime.turn = null;
+    if (turn?.continuousTurn) onRelease(turn.continuousTurn.release);
     lastInteractionEndedAt.current = performance.now();
     setStage("idle");
+  }
+
+  function cancelContinuousTurn(runtime: Session) {
+    if (!runtime.turn?.continuous) return;
+    runtime.player.stop();
+    if (runtime.turn.stage === "processing") setTranscript("");
+    endTurn(runtime);
   }
 
   async function completeTurn(runtime: Session, turn: Turn, work: () => Promise<void>) {
@@ -87,6 +97,7 @@ export function usePetTurns(state: PetState) {
       runtime.turn = null;
       runtime.startupGreeting = undefined;
       runtime.player.stop();
+      old?.continuousTurn?.release();
       if (old?.micStart && (old.stage === "starting" || old.stage === "recording" || old.requestedEnd === "cancel")) {
         old.requestedEnd = "cancel";
         void micCommands.run(() => commands.cancelMicRecording()).catch(console.error);
@@ -143,7 +154,7 @@ export function usePetTurns(state: PetState) {
       if (runtime.alive) setClearing(false);
     }
   }
-  return { setTurnStage, beginTurn, prepareTurnBubble, reportVoiceFailure, endTurn, completeTurn, observeGeneration, admitOperation, clearHistory };
+  return { setTurnStage, beginTurn, prepareTurnBubble, reportVoiceFailure, endTurn, cancelContinuousTurn, completeTurn, observeGeneration, admitOperation, clearHistory };
 }
 
 export type PetTurns = ReturnType<typeof usePetTurns>;
