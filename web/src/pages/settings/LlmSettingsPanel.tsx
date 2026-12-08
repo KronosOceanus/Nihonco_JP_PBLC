@@ -45,6 +45,35 @@ export function LlmSettingsPanel({ draft, saved, setDraft, disabled, models, api
   }
 
   return <div className="space-y-4">
+    <details className="group rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-sm">
+      <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 font-semibold text-slate-800 [&::-webkit-details-marker]:hidden">
+        <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
+        <span>操作说明</span>
+      </summary>
+      <div className="mt-3 grid gap-3 border-t border-slate-100 pt-3 text-slate-600 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <p className="font-medium text-slate-800">独立对话气泡</p>
+          <ul className="space-y-1 text-xs leading-relaxed">
+            <li><strong>移动位置</strong>：避开按钮和链接，按住鼠标右键拖动。</li>
+            <li><strong>调整大小</strong>：左键拖动气泡边缘，或按住 <code>Ctrl + 滚轮</code> 缩放（普通滚轮用于滚动长内容）。</li>
+            <li><strong>清爽模式</strong>：在气泡内点击<strong>鼠标中键</strong>，一键隐藏或恢复左上角的三档语言切换（中日 / 日 / 中）与振假名开关。</li>
+            <li><strong>查词与复制</strong>：点击日语单词查看释义、朗读与 AI 例句；开启「允许左键选中文字」后可拖选按 <code>Ctrl+C</code> 复制。</li>
+          </ul>
+        </div>
+        <div className="space-y-1.5">
+          <p className="font-medium text-slate-800">桌宠本体与学习卡</p>
+          <ul className="space-y-1 text-xs leading-relaxed">
+            <li><strong>桌宠本体</strong>：左键拖动窗口位置，轻点身体或轻抚头部互动；按住右键上下微调立绘位置；滚轮缩放立绘；托盘菜单可快捷切换角色。</li>
+            <li><strong>切换菜单</strong>：在桌宠上点击鼠标中键可切换完整模式和简洁模式。模式和简洁栏位置会自动保存，下次启动时恢复。</li>
+            <li><strong>简洁模式对话</strong>：按住左边话筒说话，点击彩虹话筒开关连续对话，也可在左侧输入框打字后回车发送。</li>
+            <li><strong>移动简洁栏</strong>：按住鼠标右键上下拖动设置按钮（⚙），可把简洁栏移到桌宠身上。简洁栏会自动避让对话气泡。此操作仅在简洁模式下生效。</li>
+            <li><strong>录音取消</strong>：语音录音中按 <code>Esc</code> 可直接取消本次录音。</li>
+            <li><strong>单词 / 句型卡</strong>：按住右键上下拖动位置，左键拖动边缘或 <code>Ctrl + 滚轮</code> 调整大小，所有位置与偏好均会自动保存。</li>
+          </ul>
+        </div>
+      </div>
+    </details>
+
     <section id="llm" aria-labelledby="llm-heading" tabIndex={-1}
       className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-5 outline-none">
       <h3 id="llm-heading" className="mb-1 font-semibold">连接与模型</h3>
@@ -110,31 +139,5 @@ export function LlmSettingsPanel({ draft, saved, setDraft, disabled, models, api
         />
       </form>
     </section>
-
-    <details className="group rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-sm">
-      <summary className="inline-flex w-fit justify-self-start cursor-pointer list-none items-center gap-1.5 font-semibold text-slate-800 [&::-webkit-details-marker]:hidden">
-        <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true">▸</span>
-        <span>桌宠、对话气泡与学习卡操作说明</span>
-      </summary>
-      <div className="mt-3 grid gap-3 border-t border-slate-100 pt-3 text-slate-600 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <p className="font-medium text-slate-800">独立对话气泡</p>
-          <ul className="space-y-1 text-xs leading-relaxed">
-            <li><strong>移动位置</strong>：避开按钮和链接，按住鼠标右键拖动。</li>
-            <li><strong>调整大小</strong>：左键拖动气泡边缘，或按住 <code>Ctrl + 滚轮</code> 缩放（普通滚轮用于滚动长内容）。</li>
-            <li><strong>清爽模式</strong>：在气泡内点击<strong>鼠标中键</strong>，一键隐藏或恢复左上角的三档语言切换（中日 / 日 / 中）与振假名开关。</li>
-            <li><strong>查词与复制</strong>：点击日语单词查看释义、朗读与 AI 例句；开启「允许左键选中文字」后可拖选按 <code>Ctrl+C</code> 复制。</li>
-          </ul>
-        </div>
-        <div className="space-y-1.5">
-          <p className="font-medium text-slate-800">桌宠本体与学习卡</p>
-          <ul className="space-y-1 text-xs leading-relaxed">
-            <li><strong>桌宠本体</strong>：左键拖动窗口位置，轻点身体或轻抚头部互动；按住右键上下微调立绘位置；滚轮缩放立绘；鼠标中键收起/展开底部菜单；托盘菜单可快捷切换角色。</li>
-            <li><strong>录音取消</strong>：语音录音中按 <code>Esc</code> 可直接取消本次录音。</li>
-            <li><strong>单词 / 句型卡</strong>：按住右键上下拖动位置，左键拖动边缘或 <code>Ctrl + 滚轮</code> 调整大小，所有位置与偏好均会自动保存。</li>
-          </ul>
-        </div>
-      </div>
-    </details>
   </div>;
 }

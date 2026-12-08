@@ -28,6 +28,8 @@ const SETTINGS_READY: &str = "settings-window-ready";
 const SETTINGS_LIGHT: Color = Color(0xf7, 0xf5, 0xf1, 0xff);
 const SETTINGS_DARK: Color = Color(0x0f, 0x14, 0x1c, 0xff);
 pub const PET_CONFIG_UPDATED: &str = "pet-config-updated";
+const PET_TOOLBAR_LIMIT_UPDATED: &str = "pet-toolbar-limit-updated";
+const PET_TOOLBAR_GAP: f64 = 4.0;
 
 pub fn notify_pet_ui_config(app: &AppHandle) -> tauri::Result<()> {
     let _ = sync_bubble_from_config(app);
@@ -78,17 +80,65 @@ struct BubbleAnchorState {
     #[cfg(windows)]
     acrylic_requested: Arc<AtomicBool>,
     geometry: Mutex<BubbleAnchorGeometry>,
-    toolbar_height_logical: Mutex<f64>,
+    toolbar: Mutex<PetToolbarGeometry>,
+    toolbar_limit: Mutex<f64>,
     work_area_cache: Mutex<Option<CachedMonitorWorkArea>>,
 }
 
+#[derive(Clone, Copy)]
+struct PetToolbarGeometry {
+    height: f64,
+    compact_base_height: Option<f64>,
+}
+
+impl PetToolbarGeometry {
+    fn clearance_phys(self, dpi: f64) -> i32 {
+        (self.height * dpi).round() as i32 + toolbar_gap_phys(dpi)
+    }
+
+    fn fit_bubble(
+        self,
+        pet: Geometry,
+        work_top: i32,
+        bubble_height: u32,
+        dpi: f64,
+    ) -> (u32, f64, i32) {
+        let Some(base) = self.compact_base_height else {
+            return (bubble_height, 0.0, self.clearance_phys(dpi));
+        };
+        // Leave room for the bar at rest. A tall bubble can temporarily shrink at
+        // the work-area ceiling while retaining its configured dimensions.
+        let available = pet.position.y + pet.size.height as i32 - work_top - toolbar_gap_phys(dpi);
+        let base_phys = (base * dpi).ceil() as i32;
+        let height = bubble_height.min((available - base_phys).max(1) as u32);
+        let limit = f64::from((available - height as i32).max(0)) / dpi;
+        let clearance = Self {
+            height: self.height.min(limit),
+            ..self
+        }
+        .clearance_phys(dpi);
+        (height, limit, clearance)
+    }
+}
+
+fn toolbar_gap_phys(dpi: f64) -> i32 {
+    (PET_TOOLBAR_GAP * dpi).round() as i32
+}
+
 impl BubbleAnchorState {
-    fn toolbar_clearance_phys(&self, dpi: f64) -> i32 {
-        let height = self
-            .toolbar_height_logical
+    fn toolbar(&self) -> PetToolbarGeometry {
+        *self.toolbar.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn update_toolbar_limit(&self, app: &AppHandle, limit: f64) {
+        let mut previous = self
+            .toolbar_limit
             .lock()
-            .map_or(96.0, |height| *height);
-        (height * dpi).round() as i32 + (4.0 * dpi).round() as i32
+            .unwrap_or_else(|err| err.into_inner());
+        if *previous != limit {
+            *previous = limit;
+            let _ = app.emit_to("pet", PET_TOOLBAR_LIMIT_UPDATED, limit);
+        }
     }
 
     fn new(cfg: &BubbleConfig) -> Self {
@@ -98,7 +148,11 @@ impl BubbleAnchorState {
             #[cfg(windows)]
             acrylic_requested: Arc::new(AtomicBool::new(false)),
             geometry: Mutex::new(BubbleAnchorGeometry::from(cfg)),
-            toolbar_height_logical: Mutex::new(96.0),
+            toolbar: Mutex::new(PetToolbarGeometry {
+                height: 96.0,
+                compact_base_height: None,
+            }),
+            toolbar_limit: Mutex::new(0.0),
             work_area_cache: Mutex::new(None),
         }
     }
@@ -443,17 +497,31 @@ pub fn toggle_pet_on_top(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn set_pet_toolbar_height(app: &AppHandle, height: f64) -> tauri::Result<()> {
+pub fn set_pet_toolbar_height(
+    app: &AppHandle,
+    height: f64,
+    compact_base_height: Option<f64>,
+) -> tauri::Result<f64> {
+    let state = app.state::<BubbleAnchorState>();
     if height.is_finite() && height >= 0.0 {
-        let Some(state) = app.try_state::<BubbleAnchorState>() else {
-            return Ok(());
-        };
-        if let Ok(mut stored) = state.toolbar_height_logical.lock() {
-            *stored = height.min(1000.0);
+        if let Ok(mut stored) = state.toolbar.lock() {
+            *stored = PetToolbarGeometry {
+                height: height.min(if compact_base_height.is_some() {
+                    3000.0
+                } else {
+                    1000.0
+                }),
+                compact_base_height: compact_base_height
+                    .filter(|base| base.is_finite() && *base >= 0.0),
+            };
         }
-        let _ = sync_bubble_to_pet(app);
+        sync_bubble_to_pet(app)?;
     }
-    Ok(())
+    let limit = *state
+        .toolbar_limit
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    Ok(limit)
 }
 
 pub fn set_bubble_visible(app: &AppHandle, visible: bool) -> tauri::Result<BubbleGeometryDto> {
@@ -630,12 +698,18 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
     let clamped =
         compute_clamped_bubble(raw.width, raw.height, raw.offset_y, raw.scale, wa_w, wa_h);
 
-    let bubble_phys_size = PhysicalSize::new(
+    let mut bubble_phys_size = PhysicalSize::new(
         (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
         (f64::from(clamped.height) * dpi).round().max(1.0) as u32,
     );
 
+    let state = app.state::<BubbleAnchorState>();
+    let toolbar = state.toolbar();
     if let Some(pet_geom) = Geometry::capture(&pet)? {
+        let (height, limit, clearance) =
+            toolbar.fit_bubble(pet_geom, area_pos.y, bubble_phys_size.height, dpi);
+        bubble_phys_size.height = height;
+        state.update_toolbar_limit(app, limit);
         let offset_y_phys = (f64::from(clamped.offset_y) * dpi).round() as i32;
         let pos = compute_bubble_physical_position(
             pet_geom.position,
@@ -644,7 +718,7 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
             offset_y_phys,
             area_pos,
             area_size,
-            app.state::<BubbleAnchorState>().toolbar_clearance_phys(dpi),
+            clearance,
         );
         let resize = bubble.inner_size().ok() != Some(bubble_phys_size);
         let reposition = bubble.outer_position().ok() != Some(pos);
@@ -671,8 +745,11 @@ pub fn sync_bubble_to_pet(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         if reposition {
             let _ = bubble.set_position(pos);
         }
-    } else if bubble.inner_size().ok() != Some(bubble_phys_size) {
-        let _ = bubble.set_size(bubble_phys_size);
+    } else {
+        state.update_toolbar_limit(app, 0.0);
+        if bubble.inner_size().ok() != Some(bubble_phys_size) {
+            let _ = bubble.set_size(bubble_phys_size);
+        }
     }
     Ok(clamped)
 }
@@ -699,10 +776,15 @@ pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         let Some(pet_geom) = Geometry::capture(&pet)? else {
             return Ok(clamped);
         };
-        let bubble_phys_size = PhysicalSize::new(
+        let mut bubble_phys_size = PhysicalSize::new(
             (f64::from(clamped.width) * dpi).round().max(1.0) as u32,
             (f64::from(clamped.height) * dpi).round().max(1.0) as u32,
         );
+        let (height, _, clearance) =
+            state
+                .toolbar()
+                .fit_bubble(pet_geom, area_pos.y, bubble_phys_size.height, dpi);
+        bubble_phys_size.height = height;
         let head_overlap = (f64::from(pet_geom.size.height) * 0.05).round() as i32;
         let base_y = pet_geom.position.y + head_overlap - (bubble_phys_size.height as i32);
         let area_min_y = area_pos.y;
@@ -713,7 +795,7 @@ pub fn begin_bubble_drag(app: &AppHandle) -> tauri::Result<BubbleGeometryDto> {
         let range_max_y = base_y + (f64::from(BUBBLE_OFFSET_Y_RANGE.1) * dpi).round() as i32;
         let min_y = area_min_y.max(range_min_y);
         let pet_menu_max_y = pet_geom.position.y + pet_geom.size.height as i32
-            - state.toolbar_clearance_phys(dpi)
+            - clearance
             - bubble_phys_size.height as i32;
         let max_y = area_max_y.min(range_max_y).min(pet_menu_max_y).max(min_y);
 
@@ -1293,6 +1375,61 @@ fn remember_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_toolbar_raises_bubble_until_work_area_top() {
+        let area = PhysicalPosition::new(-1280, -100);
+        let pet = Geometry {
+            position: PhysicalPosition::new(-800, -60),
+            size: PhysicalSize::new(420, 540),
+        };
+        let dpi = 1.25;
+        let position_at_height = |height| {
+            let toolbar = PetToolbarGeometry {
+                height,
+                compact_base_height: Some(48.0),
+            };
+            let (height, limit, clearance) = toolbar.fit_bubble(pet, area.y, 300, dpi);
+            let position = compute_bubble_physical_position(
+                pet.position,
+                pet.size,
+                PhysicalSize::new(360, height),
+                450,
+                area,
+                PhysicalSize::new(1280, 1040),
+                clearance,
+            );
+            (position.y, height, limit)
+        };
+        let (rest_y, _, _) = position_at_height(48.0);
+        let (raised_y, _, _) = position_at_height(148.0);
+        let (top_y, bubble_height, limit) = position_at_height(600.0);
+        assert_eq!(rest_y - raised_y, 125);
+        assert_eq!(top_y, area.y);
+        assert_eq!(position_at_height(limit).0, top_y);
+        assert_eq!(
+            f64::from(pet.position.y + pet.size.height as i32 - top_y - bubble_height as i32),
+            limit * dpi + f64::from(toolbar_gap_phys(dpi))
+        );
+    }
+
+    #[test]
+    fn only_compact_toolbar_reserves_room_at_rest_for_a_tall_bubble() {
+        let pet = Geometry {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(420, 350),
+        };
+        let toolbar = PetToolbarGeometry {
+            height: 150.0,
+            compact_base_height: Some(48.0),
+        };
+        assert_eq!(toolbar.fit_bubble(pet, 0, 400, 1.0), (298, 48.0, 52));
+        let full = PetToolbarGeometry {
+            height: 150.0,
+            compact_base_height: None,
+        };
+        assert_eq!(full.fit_bubble(pet, 0, 400, 1.0), (400, 0.0, 154));
+    }
 
     #[test]
     fn settings_cold_open_waits_and_delivers_latest_explicit_section_once() {

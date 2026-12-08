@@ -296,6 +296,12 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
 /// This is intentionally forgiving (whitespace/dedup), while range violations stay fatal in
 /// [`validate`] so users get an actionable error instead of silent clamping.
 pub fn normalize(cfg: &mut AppConfig) {
+    let offset = &mut cfg.pet_ui.menu.compact_offset_y;
+    *offset = if offset.is_finite() {
+        offset.clamp(0.0, 2000.0)
+    } else {
+        0.0
+    };
     normalize_optional_string(&mut cfg.voice_commands.smtc_target_aumid);
     for binding in &mut cfg.voice_commands.bindings {
         trim_in_place(&mut binding.id);
@@ -1144,6 +1150,30 @@ mod tests {
             serde_json::to_value(actual).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn compact_toolbar_offset_defaults_round_trips_and_is_normalized() -> CoreResult<()> {
+        let mut cfg = from_json_str(r#"{"petUi":{"menu":{"collapsed":true}}}"#)?;
+        assert!(cfg.pet_ui.menu.collapsed);
+        assert_eq!(cfg.pet_ui.menu.compact_offset_y, 0.0);
+        cfg.pet_ui.menu.compact_offset_y = 126.5;
+        let restored = from_json_str(&serde_json::to_string(&cfg)?)?;
+        assert!(restored.pet_ui.menu.collapsed);
+        assert_eq!(restored.pet_ui.menu.compact_offset_y, 126.5);
+        assert_eq!(
+            from_json_str(r#"{"petUi":{"menu":{"compactOffsetY":-5}}}"#)?
+                .pet_ui
+                .menu
+                .compact_offset_y,
+            0.0
+        );
+        for (input, expected) in [(f32::NAN, 0.0), (f32::INFINITY, 0.0), (2500.0, 2000.0)] {
+            cfg.pet_ui.menu.compact_offset_y = input;
+            normalize(&mut cfg);
+            assert_eq!(cfg.pet_ui.menu.compact_offset_y, expected);
+        }
+        Ok(())
     }
 
     #[test]

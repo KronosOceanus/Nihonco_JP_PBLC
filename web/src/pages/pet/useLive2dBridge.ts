@@ -1,4 +1,4 @@
-import { useCallback, useRef, type PointerEvent } from "react";
+import { useCallback, useRef, type PointerEvent, type RefObject } from "react";
 import type { AvatarFrameRates, AvatarReactionKind } from "../../avatar/controller";
 import { Live2dAvatar } from "../../avatar/live2d";
 import { FallbackSpriteAvatar } from "../../avatar/sprite";
@@ -62,7 +62,7 @@ function hitAvatar(runtime: Session, viewport: HTMLElement, x: number, y: number
   return hit;
 }
 
-export function useLive2dBridge(state: PetState) {
+export function useLive2dBridge(state: PetState, compactDragActive?: RefObject<boolean>) {
   const hoverWrites = useRef(Promise.resolve());
   const dialogFrame = useRef(0);
   const pokeTimestamps = useRef<number[]>([]);
@@ -516,7 +516,7 @@ export function useLive2dBridge(state: PetState) {
             patTracker.current = null;
           }
 
-          const locked = avatarGesture.current || recordGesture.current || menuOpen.current;
+          const locked = avatarGesture.current || recordGesture.current || menuOpen.current || compactDragActive?.current;
           const interactive = locked || control || onAvatar;
           const ignore = (runtime.config?.window.clickThrough ?? true) && !interactive;
           if (!nativeDrag.current && ignore !== ignoring) {
