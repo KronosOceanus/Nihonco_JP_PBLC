@@ -196,6 +196,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
     const runtime = session.current;
     if (
       !runtime?.config ||
+      state.capture.current.continuous ||
       !canStartTurn ||
       speakLockRef.current ||
       touchBusyRef.current ||
@@ -312,7 +313,7 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
       }
       if (options?.bubbleKey) wavs.push(wav);
       return wav;
-    });
+    }, { skipSilent: !!turn.continuousTurn });
     if (completed && isCurrent(runtime, turn) && options?.bubbleKey && voiceRevision === touchVoiceRevision.current) {
       lastBubbleAudioRef.current = { key: options.bubbleKey, wavs };
     }

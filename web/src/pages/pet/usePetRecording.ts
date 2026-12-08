@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { commands, type AsrStudyMode } from "../../bindings";
 import { errorMessage } from "../../errors";
 import type { StudyVoiceMode } from "./DailyStudy";
-import { isCurrent, micCommands, setPetExpression, type Session, type Turn } from "./petSession";
+import { isCurrent, micCommands, setPetExpression, type ContinuousPhase, type Session, type Turn } from "./petSession";
 import { usePetCommands, type Binding, type CommandControls } from "./usePetCommands";
 import type { PetState } from "./usePetState";
 import type { PetTurns } from "./usePetTurns";
@@ -19,6 +19,18 @@ export function wakeHold(holder: string, active: boolean) {
 const wakeReplies = ["どうしたの？", "いるよ", "なになに"] as const;
 const HOLD_MS = 240;
 const MIC_START_TIMEOUT_MS = 12_000;
+type ContinuousEvent = { sessionGen: number; seq: number };
+type ContinuousState = ContinuousEvent & { active: boolean; phase: ContinuousPhase; reason: string };
+type Recognized = ContinuousEvent & { text: string; durationMs: number; asrElapsedMs: number };
+type Utterance = Recognized & { utteranceId: number };
+type CommandMatch = Recognized & { binding: Binding; fastPath: boolean };
+type Barge = ContinuousEvent & { playbackId: number };
+
+function newerEvent(event: ContinuousEvent, previous?: ContinuousEvent) {
+  return !previous || event.sessionGen > previous.sessionGen ||
+    (event.sessionGen === previous.sessionGen && event.seq > previous.seq);
+}
+
 export const transcribeTimeout = (provider: string, warmed: boolean) =>
   provider === "localWhisper" && !warmed ? 90_000 : 45_000;
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -47,39 +59,88 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
   useEffect(() => wakeHold("screenPeek", state.peeking), [state.peeking]);
   const transitions = useRef(false);
   const minimumGeneration = useRef(0);
-  const executeVoiceCommand = usePetCommands(state, controls, () => endContinuous(true), applyMute);
-  const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous });
-  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, applyMute, endContinuous }; });
-  type Utterance = { sessionGen: number; text: string; durationMs: number; asrElapsedMs: number };
+  // State and dispatch can arrive out of order relative to each other. A newer
+  // status must not silently swallow an utterance that still needs its ACK.
+  const lastState = useRef<ContinuousState | undefined>(undefined);
+  const lastUtterance = useRef<ContinuousEvent | undefined>(undefined);
+  const lastCommand = useRef<ContinuousEvent | undefined>(undefined);
+  const lastBarge = useRef<ContinuousEvent | undefined>(undefined);
+  const executeVoiceCommand = usePetCommands(state, controls, () => stopContinuous(true), requestMute);
+  const handlers = useRef({ toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, acceptState, applyMute, stopContinuous });
+  useLayoutEffect(() => { handlers.current = { toggleContinuous, acceptUtterance, acceptCommand, acceptWake, acceptBarge, acceptState, applyMute, stopContinuous }; });
+  useEffect(() => {
+    if (studyMode) void handlers.current.stopContinuous(true).catch(console.error);
+  }, [studyMode]);
+
+  function advanceGeneration(generation: number) {
+    if (generation <= capture.current.generation) return;
+    const runtime = session.current;
+    if (runtime?.turn?.continuous) {
+      runtime.player.stop();
+      setTranscript("");
+      turns.endTurn(runtime);
+    }
+    capture.current.generation = generation;
+  }
+
+  function acceptState(event: ContinuousState) {
+    if (event.sessionGen < minimumGeneration.current || event.sessionGen < capture.current.generation ||
+        !newerEvent(event, lastState.current)) return;
+    lastState.current = event;
+    advanceGeneration(event.sessionGen);
+    if (!event.active) {
+      endContinuous(event.reason === "hardMute");
+      if (event.reason === "idleTimeout") state.setVoiceNotice("已因闲置结束连续对话");
+      else if (event.reason && !["hardMute", "stopped"].includes(event.reason)) setError(event.reason);
+    } else if (capture.current.continuous) {
+      setPhase(event.phase);
+    }
+  }
 
   function acceptWake(hit: WakeHit) {
     const runtime = session.current;
     if (!runtime?.alive || capture.current.muted || hit.sessionGen <= lastWake.current ||
         hit.sessionGen < minimumGeneration.current || hit.sessionGen < capture.current.generation) return;
     lastWake.current = hit.sessionGen;
-    if ((runtime.turn && !runtime.turn.continuous) || runtime.pendingRecord || studyMode) {
-      void commands.stopContinuousConversation().catch(console.error);
+    if ((runtime.turn && !runtime.turn.continuous) || runtime.pendingRecord || runtime.clearing ||
+        studyMode || state.touchBusyRef.current || sceneBusy) {
+      void commands.stopContinuousConversation(hit.sessionGen).catch(console.error);
       return;
     }
-    capture.current.generation = hit.sessionGen;
+    advanceGeneration(hit.sessionGen);
+    runtime.startupGreeting = undefined;
     capture.current.continuous = true;
-    setContinuous(true); setPhase("listening");
+    setContinuous(true);
+    const shown = lastState.current;
+    setPhase(shown?.sessionGen === hit.sessionGen ? shown.phase : "preparing");
     if (!hit.hasContinuation) {
       const reply = wakeReplies[Math.floor(Math.random() * wakeReplies.length)];
       state.setVoiceNotice(reply);
-      void playWakeReply(runtime, reply, hit.sessionGen, hit.chimeEnabled);
+      void (async () => {
+        try {
+          if (await commands.acceptWakeReply(hit.sessionGen)) {
+            try { await playWakeReply(runtime, reply, hit.sessionGen, hit.chimeEnabled); }
+            finally { await commands.finishWakeReply(hit.sessionGen); }
+          }
+        } catch (failure) { failContinuousSync(hit.sessionGen, failure); }
+      })();
     }
   }
-  function acceptBarge(event: { sessionGen: number; playbackId: number }) {
+  function acceptBarge(event: Barge) {
     const player = session.current?.player;
     if (capture.current.continuous && !capture.current.muted && event.sessionGen === capture.current.generation &&
-        player?.playbackId === event.playbackId) player.stop();
+        player?.playbackId === event.playbackId && newerEvent(event, lastBarge.current)) {
+      lastBarge.current = event;
+      player.stop();
+    }
   }
 
-  function endContinuous(abortPending = false) {
+  function endContinuous(abortPending = false, onRelease?: (release: () => void) => void) {
     const wasContinuous = capture.current.continuous;
+    minimumGeneration.current = Math.max(minimumGeneration.current, capture.current.generation + 1);
     capture.current.continuous = false;
     setContinuous(false);
+    setPhase("idle");
     const runtime = session.current;
     if (!runtime) return;
     const turn = runtime.turn;
@@ -87,21 +148,40 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       turn.continuous = false;
       return;
     }
-    if (wasContinuous && (!turn || turn.continuous)) runtime.player.stop();
-    if (turn?.continuous) {
-      if (turn.stage === "processing") setTranscript("");
-      turns.endTurn(runtime);
+    const cancel = turn?.continuous || (abortPending && turn?.continuousTurn);
+    if (cancel || (wasContinuous && !turn)) runtime.player.stop();
+    if (cancel) {
+      if (abortPending || turn?.stage === "processing") setTranscript("");
+      turns.endTurn(runtime, onRelease);
     }
   }
 
-  function applyMute(muted: boolean, seq: number | null = lastMuteSeq.current) {
+  async function stopContinuous(abortPending = false) {
+    if (!capture.current.continuous) return;
+    const generation = capture.current.generation;
+    const knownGeneration = generation >= minimumGeneration.current ? generation : null;
+    let release: (() => void) | undefined;
+    // Voice commands must lock cancellation semantics before native `stopped`
+    // can detach a pending reply. Retire the generation before yielding to IPC.
+    endContinuous(abortPending, (owned) => { release = owned; });
+    try { await commands.stopContinuousConversation(knownGeneration); }
+    finally { release?.(); }
+  }
+
+  function failContinuousSync(generation: number, failure: unknown) {
+    if (!capture.current.continuous || generation !== capture.current.generation) return;
+    setError(errorMessage(failure));
+    void stopContinuous(true).catch(console.error);
+  }
+
+  function applyMute(muted: boolean, seq: number | null = lastMuteSeq.current, onRelease?: (release: () => void) => void) {
     const nextSeq = seq ?? lastMuteSeq.current;
     if (nextSeq < lastMuteSeq.current) return;
     lastMuteSeq.current = nextSeq;
     capture.current.muted = muted;
     setHardMuted(muted);
     if (!muted) return;
-    endContinuous(true);
+    endContinuous(true, onRelease);
     const runtime = session.current;
     if (runtime?.pendingRecord) runtime.pendingRecord.end = "cancel";
     if (runtime?.turn?.micStart) {
@@ -114,17 +194,23 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     recordGesture.current = null;
   }
 
-  async function toggleMute() {
-    const next = !capture.current.muted;
-    if (next) applyMute(true);
+  async function requestMute(next: boolean) {
+    const generation = capture.current.continuous ? capture.current.generation : null;
+    let release: (() => void) | undefined;
+    if (next) applyMute(true, null, (owned) => { release = owned; });
     try {
       const status = await commands.setHardMute(next);
       applyMute(status.hardMuted, status.muteSeq);
-    }
-    catch (e) {
-      setError(errorMessage(e));
+    } catch (failure) {
+      if (next && generation !== null) await commands.stopContinuousConversation(generation).catch(console.error);
       await commands.getMicStatus().then(status => applyMute(status.hardMuted, status.muteSeq)).catch(console.error);
-    }
+      throw failure;
+    } finally { release?.(); }
+  }
+
+  async function toggleMute() {
+    try { await requestMute(!capture.current.muted); }
+    catch (failure) { setError(errorMessage(failure)); }
   }
 
   async function toggleContinuous() {
@@ -133,41 +219,67 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     transitions.current = true;
     try {
       if (capture.current.continuous) {
-        endContinuous();
-        await commands.stopContinuousConversation();
+        await stopContinuous();
         return;
       }
       if (!ready || micWarmingUp || capture.current.muted || studyMode || sceneBusy || state.peeking ||
-        state.autoPeekInFlightRef.current || !runtime?.config || runtime.turn || runtime.pendingRecord || runtime.clearing) return;
+        state.autoPeekInFlightRef.current || state.touchBusyRef.current || !runtime?.config || runtime.turn ||
+        runtime.pendingRecord || runtime.clearing || runtime.player.playing) return;
       if (!runtime.config.voiceCommands?.enabled && !runtime.config.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
+      runtime.startupGreeting = undefined;
       minimumGeneration.current = capture.current.generation + 1;
       capture.current.continuous = true;
       setContinuous(true);
-      setPhase("listening");
+      setPhase("preparing");
       await commands.startContinuousConversation({ language: runtime.config.asr.language, translate: false, studyMode: "none" });
+      if (!runtime.alive) await commands.stopContinuousConversation(null);
     } catch (e) { endContinuous(); setError(errorMessage(e)); }
     finally { transitions.current = false; }
   }
 
-  async function acceptCommand(event: Utterance & { binding: Binding; fastPath: boolean }) {
+  async function acceptCommand(event: CommandMatch) {
     const runtime = session.current;
     if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current ||
-        event.sessionGen !== capture.current.generation || !runtime?.alive || runtime.clearing || studyMode) return;
+        event.sessionGen !== capture.current.generation || !runtime?.alive || runtime.clearing || studyMode ||
+        !newerEvent(event, lastCommand.current)) return;
+    lastCommand.current = event;
     whisperWarmed.current = true;
     setAsrElapsedMs(event.asrElapsedMs);
     await executeVoiceCommand(event.binding, event.text);
   }
 
   function acceptUtterance(event: Utterance) {
+    const { sessionGen, utteranceId } = event;
+    // A duplicate must not reject an already-held ID; stale IPC is harmless at native too.
+    if (!newerEvent(event, lastUtterance.current)) return;
+    lastUtterance.current = event;
+    const acknowledge = (accepted: boolean) => commands.ackContinuousUtterance(sessionGen, utteranceId, accepted);
+    const reject = () => { void acknowledge(false).catch((failure) => failContinuousSync(sessionGen, failure)); };
     const runtime = session.current;
-    if (!capture.current.continuous || capture.current.muted || event.sessionGen < minimumGeneration.current || event.sessionGen !== capture.current.generation ||
-      !runtime?.alive || runtime.clearing || runtime.turn || runtime.player.playing || state.touchBusyRef.current || studyMode || !event.text.trim()) return;
-    if (!runtime.config?.llm.apiKey.trim()) { setShowLlmSetup(true); return; }
-    const turn: Turn = { stage: "processing", mode, requestedEnd: null, continuous: true };
-    whisperWarmed.current = true;
+    if (!capture.current.continuous || capture.current.muted || sessionGen < minimumGeneration.current || sessionGen !== capture.current.generation ||
+        !runtime?.alive || runtime.clearing || runtime.turn || runtime.player.playing || state.touchBusyRef.current || studyMode || !event.text.trim()) {
+      reject();
+      return;
+    }
+    if (!runtime.config?.llm.apiKey.trim()) { reject(); setShowLlmSetup(true); return; }
+    let released = false;
+    const turn: Turn = { stage: "processing", mode, requestedEnd: null, continuous: true, continuousTurn: {
+      sessionGen, utteranceId,
+      release: () => {
+        if (released) return;
+        released = true;
+        void commands.releaseContinuousTurn(sessionGen, utteranceId).catch((failure) => failContinuousSync(sessionGen, failure));
+      },
+    } };
     turns.beginTurn(runtime, turn, event.text);
+    whisperWarmed.current = true;
     setAsrElapsedMs(event.asrElapsedMs);
-    void turns.completeTurn(runtime, turn, () => respond(runtime, turn, event.text, event.durationMs));
+    void turns.completeTurn(runtime, turn, async () => {
+      let accepted;
+      try { accepted = await acknowledge(true); }
+      catch (failure) { failContinuousSync(sessionGen, failure); return; }
+      if (accepted && isCurrent(runtime, turn)) await respond(runtime, turn, event.text, event.durationMs);
+    });
   }
 
   const { setTurnStage, beginTurn, prepareTurnBubble, reportVoiceFailure, endTurn, completeTurn, admitOperation } = turns;
@@ -176,23 +288,15 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     const unlisteners = [
       listen<WakeStatus>("wake-status-changed", ({ payload }) => { if (active) setWakeStatus(payload); }),
       listen<WakeHit>("wake-word-triggered", ({ payload }) => { if (active) handlers.current.acceptWake(payload); }),
-      listen<{ sessionGen: number; playbackId: number }>("tts-barge-in-requested", ({ payload }) => { if (active) handlers.current.acceptBarge(payload); }),
+      listen<Barge>("tts-barge-in-requested", ({ payload }) => { if (active) handlers.current.acceptBarge(payload); }),
       listen("whisper-warmup-ready", () => { if (active) whisperWarmed.current = true; }),
       listen<{ muted: boolean; seq: number }>("mic-hard-mute-changed", ({ payload }) => {
         if (active) handlers.current.applyMute(payload.muted, payload.seq);
       }),
       listen("pet-toggle-continuous", () => { if (active) void handlers.current.toggleContinuous(); }),
-      listen<Utterance & { binding: Binding; fastPath: boolean }>("continuous-command-matched", ({ payload }) => { if (active) void handlers.current.acceptCommand(payload); }),
+      listen<CommandMatch>("continuous-command-matched", ({ payload }) => { if (active) void handlers.current.acceptCommand(payload); }),
       listen<Utterance>("continuous-utterance-ready", ({ payload }) => { if (active) handlers.current.acceptUtterance(payload); }),
-      listen<{ active: boolean; phase: string; sessionGen: number; reason: string }>("continuous-conversation-state", ({ payload }) => {
-        if (!active || payload.sessionGen < minimumGeneration.current || payload.sessionGen < capture.current.generation) return;
-        capture.current.generation = payload.sessionGen;
-        if (!payload.active) {
-          handlers.current.endContinuous(payload.reason === "hardMute");
-          if (payload.reason === "idleTimeout") state.setVoiceNotice("已因闲置结束连续对话");
-          else if (payload.reason && !["hardMute", "stopped"].includes(payload.reason)) setError(payload.reason);
-        } else if (capture.current.continuous) setPhase(payload.phase);
-      }),
+      listen<ContinuousState>("continuous-conversation-state", ({ payload }) => { if (active) handlers.current.acceptState(payload); }),
       listen("mic-warmup-ready", () => {
         if (active) setMicWarmingUp(false);
       }),
@@ -210,7 +314,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     // Query current warmup status so mounting after startup never misses mic-warmup-ready.
     void Promise.all(unlisteners).then(() => commands.getMicStatus()).then((status) => {
       if (active) handlers.current.applyMute(status.hardMuted, status.muteSeq);
-      if (active && status.continuousActive && !capture.current.continuous) void commands.stopContinuousConversation().catch(console.error);
+      if (active && status.continuousActive && !capture.current.continuous) void commands.stopContinuousConversation(null).catch(console.error);
       if (active) setMicWarmingUp(!!status.warmingUp);
     }).catch(() => {
       if (active) setMicWarmingUp(false);
@@ -220,10 +324,7 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
     }, 8000);
     return () => {
       active = false;
-      if (capture.current.continuous) {
-        capture.current.continuous = false;
-        void commands.stopContinuousConversation().catch(console.error);
-      }
+      void handlers.current.stopContinuous(true).catch(console.error);
       window.clearTimeout(fallbackTimer);
       for (const listener of unlisteners) void listener.then((stop) => stop(), () => undefined);
     };
@@ -449,5 +550,5 @@ export function usePetRecording(state: PetState, turns: PetTurns, respond: (runt
       void listener.then((unlisten) => unlisten(), () => undefined);
     };
   }, []);
-  return { acceptWake, acceptBarge, wakeIndicator: wakeStatus?.enabled ? wakeStatusText(wakeStatus) : undefined, toggleMute, toggleContinuous, applyMute, acceptCommand, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
+  return { acceptWake, acceptBarge, acceptState, wakeIndicator: wakeStatus?.enabled ? wakeStatusText(wakeStatus) : undefined, toggleMute, toggleContinuous, applyMute, acceptCommand, acceptUtterance, startRecording, finishRecording, captureStudyVoice, onRecordDown, onRecordEnd };
 }

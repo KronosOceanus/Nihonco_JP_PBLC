@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { BubblePage } from "./pages/bubble/BubblePage";
 import { PetPage } from "./pages/pet/PetPage";
+import { SettingsWindowReady } from "./settingsWindowBootstrap";
 
 const SettingsPage = lazy(() => import("./pages/settings/SettingsPage")
   .then(({ SettingsPage }) => ({ default: SettingsPage })));
@@ -35,7 +36,7 @@ export function App() {
 
   if (route === "bubble") return <BubblePage />;
   if (route === "settings") {
-    return <Suspense fallback={null}><SettingsPage /></Suspense>;
+    return <Suspense fallback={null}><SettingsPage /><SettingsWindowReady /></Suspense>;
   }
   return <PetPage />;
 }

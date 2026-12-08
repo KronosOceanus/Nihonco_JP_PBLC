@@ -85,6 +85,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::audio::synthesize_tts,
             commands::audio::start_continuous_conversation,
             commands::audio::stop_continuous_conversation,
+            commands::audio::ack_continuous_utterance,
+            commands::audio::release_continuous_turn,
+            commands::audio::accept_wake_reply,
+            commands::audio::finish_wake_reply,
             commands::audio::set_hard_mute,
             commands::audio::notify_tts_playback_state,
             commands::audio::get_wake_status,
@@ -226,7 +230,9 @@ pub fn run() {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } if label == "pet" => {
-                app.state::<AppState>().memory_scheduler.shutdown();
+                let state = app.state::<AppState>();
+                state.memory_scheduler.shutdown();
+                state.stop_conversation_for_destroyed_pet(app);
             }
             tauri::RunEvent::Exit => {
                 #[cfg(windows)]

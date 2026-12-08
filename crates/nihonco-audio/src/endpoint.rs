@@ -52,6 +52,13 @@ impl Endpoint {
         self.speech_samples = 0;
     }
 
+    /// Begin a fresh listening interval at the first eligible sample after admission.
+    pub fn resume_listening(&mut self, start: u64) {
+        self.reset_audio();
+        self.speech_end = start;
+        self.activity = start;
+    }
+
     pub fn fast_probe_due(&self, processed: u64, latest_captured: u64) -> bool {
         (180 * 16..=1200 * 16).contains(&self.speech_samples)
             && self.probed_end.get() != Some(self.speech_end)
@@ -286,6 +293,29 @@ mod tests {
             matches!(events.as_slice(),[EndpointEvent::Utterance{pcm_16k,..}] if pcm_16k.len()==MAX_SAMPLES)
         );
     }
+    #[test]
+    fn resuming_clears_old_audio_and_probe_and_preserves_echo_boundary() {
+        let mut ep = Endpoint::new(Default::default(), 0);
+        let mut c = Clock::default();
+        c.feed(&mut ep, 8, true, 0);
+        c.feed(&mut ep, 15, false, 0);
+        assert!(ep.fast_probe_candidate(c.0, c.0).is_some());
+        ep.on_tts_playback_started(1);
+        ep.on_tts_playback_ended(1, c.0);
+        let start = c.0 + 450 * 16;
+        ep.resume_listening(start);
+        assert!(ep.suppressed(start - 1));
+        assert!(!ep.suppressed(start));
+        assert!(!ep.speaking());
+        assert!(ep.fast_probe_candidate(start, start).is_none());
+        c.0 = start;
+        c.feed(&mut ep, 6, true, 0);
+        assert!(matches!(
+            c.feed(&mut ep, 43, false, 0).as_slice(),
+            [EndpointEvent::Utterance { pcm_16k, speech_ms: 192 }] if pcm_16k.len() == 49 * FRAME
+        ));
+    }
+
     #[test]
     fn idle_timeout_fires_on_sample_boundary() {
         let mut ep = Endpoint::new(

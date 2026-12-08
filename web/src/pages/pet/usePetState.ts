@@ -10,7 +10,7 @@ import type {
 import type { BubbleContentPayload } from "../bubble/bubbleProtocol";
 import { useDailyStudy } from "./DailyStudy";
 import {
-  MissingVoiceModel, type AvatarGesture, type ChatMode, type RecordGesture, type Session, type
+  MissingVoiceModel, type AvatarGesture, type ChatMode, type ContinuousPhase, type RecordGesture, type Session, type
   Stage, type TouchReaction, type Turn,
 } from "./petSession";
 
@@ -29,7 +29,7 @@ export function usePetState() {
   const modeSelected = useRef(false);
   const [hardMuted, setHardMuted] = useState(false);
   const [continuous, setContinuous] = useState(false);
-  const [phase, setPhase] = useState("listening");
+  const [phase, setPhase] = useState<ContinuousPhase>("idle");
   const capture = useRef({ muted: false, continuous: false, generation: 0 });
   const whisperWarmed = useRef(false);
   const touchBusyRef = useRef(false);

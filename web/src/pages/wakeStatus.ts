@@ -1,7 +1,7 @@
 import { commands } from "../bindings";
 
 export type WakeStatus = Awaited<ReturnType<typeof commands.getWakeStatus>>;
-export type WakeHit = { sessionGen: number; language: string; label: string; hasContinuation: boolean; chimeEnabled: boolean };
+export type WakeHit = { sessionGen: number; seq: number; language: string; label: string; hasContinuation: boolean; chimeEnabled: boolean };
 const reasons: Record<string, string> = {
   micModeNotAlwaysOn: "已暂停，请在语音输入中将麦克风设为常开",
   bluetoothDowngraded: "已暂停，蓝牙麦克风已自动降级为按需开启",
