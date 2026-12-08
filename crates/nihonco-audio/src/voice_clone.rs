@@ -16,10 +16,10 @@ use url::Url;
 use crate::tts_cloud::extract_safe_error_detail;
 
 const CUSTOMIZATION_PATH: &str = "/api/v1/services/audio/tts/customization";
-const DEFAULT_TARGET_MODEL: &str = "qwen-audio-3.1-tts-flash";
+const DEFAULT_TARGET_MODEL: &str = "qwen-audio-3.1-tts-plus";
 const MAX_AUDIO_BYTES: u32 = 7 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
-const TOKEN_PLAN_ERROR: &str = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（如业务空间通用地址 https://llm-xxx.<地域>.maas.aliyuncs.com/... 或标准通用地址 https://dashscope.aliyuncs.com）和百炼通用 API Key。";
+pub(crate) const TOKEN_PLAN_HINT: &str = "Token Plan 官方仅明示支持 qwen-audio-3.0-tts-plus 合成，未承诺支持自定义应用或 voice-enrollment。请试用同一业务空间的百炼通用地址和通用 API Key。";
 
 pub struct VoiceCloneClient {
     client: Client,
@@ -202,11 +202,12 @@ impl VoiceCloneClient {
             return Ok(Value::Null);
         }
 
+        let token_plan = is_token_plan(&self.endpoint, &self.api_key);
         let mut body = Vec::new();
         let read = response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut body);
         if !status.is_success() {
             let detail = extract_safe_error_detail(&body);
-            return Err(service_error(status, detail.as_deref()));
+            return Err(service_error(status, detail.as_deref(), token_plan));
         }
         read.map_err(|_| CoreError::Tts("无法读取百炼声音复刻响应".into()))?;
         if body.len() as u64 > MAX_RESPONSE_BYTES {
@@ -217,7 +218,7 @@ impl VoiceCloneClient {
         if string_field(&response, "code").is_some_and(|code| !code.eq_ignore_ascii_case("success"))
         {
             let detail = extract_safe_error_detail(&body);
-            return Err(service_error(status, detail.as_deref()));
+            return Err(service_error(status, detail.as_deref(), token_plan));
         }
         Ok(response)
     }
@@ -391,30 +392,22 @@ pub fn inspect_sample(path: &Path) -> CoreResult<VoiceCloneSampleDto> {
     })
 }
 
+pub(crate) fn is_token_plan(url: &Url, api_key: &str) -> bool {
+    api_key.trim().starts_with("sk-sp-")
+        || url.host_str().is_some_and(|host| host.starts_with("token-plan."))
+}
+
 pub(crate) fn clone_origin(base_url: &str, api_key: &str) -> CoreResult<Url> {
-    let parsed = Url::parse(base_url.trim());
-    if api_key.trim().starts_with("sk-sp-")
-        || parsed.as_ref().is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url
-                    .host_str()
-                    .is_some_and(|host| host.starts_with("token-plan."))
-        })
-    {
-        return Err(CoreError::Config(TOKEN_PLAN_ERROR.into()));
-    }
-    let url = parsed
+    let url = Url::parse(base_url.trim())
         .ok()
         .filter(|url| {
             matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some_and(|host| {
-                    matches!(
-                        host,
-                        "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
-                    ) || host.ends_with(".maas.aliyuncs.com")
-                })
+                && url.host_str().is_some_and(|host| host.ends_with(".aliyuncs.com"))
         })
-        .ok_or_else(|| CoreError::Config("请填写有效的百炼通用地址或业务空间通用地址。".into()))?;
+        .ok_or_else(|| CoreError::Config("请填写有效的百炼地址。".into()))?;
+    if api_key.trim().is_empty() {
+        return Err(CoreError::Config("请先填写百炼 API Key".into()));
+    }
     Ok(Url::parse(&url.origin().ascii_serialization()).expect("HTTP origin is a URL"))
 }
 
@@ -518,7 +511,7 @@ fn parse_voice(value: &Value) -> Option<ClonedVoiceDto> {
     })
 }
 
-fn service_error(status: StatusCode, detail: Option<&str>) -> CoreError {
+fn service_error(status: StatusCode, detail: Option<&str>, token_plan: bool) -> CoreError {
     // Use provider details only for classification. Error bodies can echo credentials or audio.
     let detail = detail.unwrap_or_default().to_ascii_lowercase();
     let hint = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -549,10 +542,12 @@ fn service_error(status: StatusCode, detail: Option<&str>) -> CoreError {
             _ => "请检查百炼业务空间、目标模型和音色状态",
         }
     };
-    CoreError::Tts(format!(
-        "百炼声音复刻失败（HTTP {}），{hint}",
-        status.as_u16()
-    ))
+    let mut message = format!("百炼声音复刻失败（HTTP {}），{hint}", status.as_u16());
+    if token_plan {
+        message.push_str("。 ");
+        message.push_str(TOKEN_PLAN_HINT);
+    }
+    CoreError::Tts(message)
 }
 
 #[cfg(test)]
@@ -979,22 +974,19 @@ mod tests {
     }
 
     #[test]
-    fn token_plan_host_or_key_rejects_client_before_network_use() {
+    fn token_plan_host_and_key_reach_provider_validation() {
         for (url, key) in [
-            (
-                " HTTPS://TOKEN-PLAN.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 ",
-                API_KEY,
-            ),
-            (
-                "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
-                " sk-sp-test ",
-            ),
-            ("https://token-plan.example.com", ""),
+            ("https://token-plan.cn-beijing.aliyuncs.com", API_KEY),
+            ("https://dashscope.aliyuncs.com", " sk-sp-test "),
         ] {
-            let error = VoiceCloneClient::new(url, key)
-                .err()
-                .expect("must reject Token Plan");
-            assert!(matches!(error, CoreError::Config(ref message) if message == TOKEN_PLAN_ERROR));
+            assert!(clone_origin(url, key).is_ok());
+            assert!(VoiceCloneClient::new(url, key).is_ok());
+        }
+        assert!(clone_origin("https://dashscope.aliyuncs.com", " ").is_err());
+        assert!(clone_origin("https://token-plan.example.com", API_KEY).is_err());
+        assert_eq!(Enrollment::resolve_target(None), "qwen-audio-3.1-tts-plus");
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST] {
+            assert!(service_error(status, None, true).to_string().contains(TOKEN_PLAN_HINT));
         }
     }
 

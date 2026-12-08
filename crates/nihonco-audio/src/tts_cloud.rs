@@ -21,7 +21,7 @@ use url::Url;
 use crate::dashscope_sse::{self, Timestamps};
 use crate::pace_text::Phrases;
 use crate::steady_pace;
-use crate::voice_clone::{clone_origin, is_cloned_voice};
+use crate::voice_clone::{TOKEN_PLAN_HINT, clone_origin, is_cloned_voice, is_token_plan};
 use crate::wav::{decode_wav, encode_wav_pcm16, finalize_tts_pcm, postprocess_tts_wav, sample_peak};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -116,6 +116,7 @@ pub struct CloudAiTtsEngine {
     default_voice: String,
     dashscope_mode: bool,
     cloned_voice: bool,
+    token_plan: bool,
     postprocess_wav: bool,
     steady_pace_target: Option<f32>,
     max_speed_scale: Option<f32>,
@@ -233,6 +234,7 @@ impl CloudAiTtsEngine {
             client.clone()
         };
 
+        let token_plan = cloned_voice && is_token_plan(&parsed, &api_key);
         Ok(Self {
             base_url,
             api_key,
@@ -240,6 +242,7 @@ impl CloudAiTtsEngine {
             default_voice,
             dashscope_mode,
             cloned_voice,
+            token_plan,
             postprocess_wav: config.postprocess_wav,
             steady_pace_target: config.steady_pace_target.filter(|p| (5.0..=8.5).contains(p)),
             max_speed_scale: config.max_speed_scale.filter(|p| (0.5..=1.5).contains(p)),
@@ -490,7 +493,15 @@ impl TtsEngine for CloudAiTtsEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (wav, timestamps) = if self.dashscope_mode {
-            self.synthesize_dashscope(dashscope_speech_request(&self.model, &text, voice, emotion_hint, speed, pitch))?
+            self.synthesize_dashscope(dashscope_speech_request(
+                &self.model, &text, voice, emotion_hint, speed, pitch,
+            ))
+            .map_err(|error| match error {
+                CoreError::Tts(message) if self.token_plan => {
+                    CoreError::Tts(format!("{message}。 {TOKEN_PLAN_HINT}"))
+                }
+                error => error,
+            })?
         } else {
             let mut instructions = JAPANESE_INSTRUCTION.to_owned();
             if let Some(hint) = emotion_hint.filter(|hint| *hint != STEADY_CHAT_INSTRUCTION
@@ -604,7 +615,7 @@ fn complete_stream_wav(wav: &[u8]) -> bool {
 
 fn supports_word_timestamps(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    model == "qwen-audio-3.1-tts-flash" || model == "qwen-audio-3.0"
+    matches!(model.as_str(), "qwen-audio-3.1-tts-flash" | "qwen-audio-3.1-tts-plus" | "qwen-audio-3.0")
         || model.starts_with("qwen-audio-3.0-") || is_cosyvoice(&model)
 }
 
@@ -1341,35 +1352,27 @@ mod tests {
     }
 
     #[test]
-    fn cloned_synthesis_rejects_token_plan_host_or_key() {
+    fn timestamp_whitelist_matches_only_known_31_models() {
+        assert!(supports_word_timestamps("qwen-audio-3.1-tts-plus"));
+        assert!(supports_word_timestamps("qwen-audio-3.1-tts-flash"));
+        assert!(!supports_word_timestamps("qwen-audio-3.1-unknown"));
+    }
+
+    #[test]
+    fn cloned_synthesis_allows_token_plan_host_or_key() {
         for (model, voice) in [
-            (
-                "qwen-audio-3.1-tts-plus",
-                "qwen-audio-3.1-tts-plus-test-123",
-            ),
+            ("qwen-audio-3.1-tts-plus", "qwen-audio-3.1-tts-plus-test-123"),
             ("qwen3-tts-vc-2026-01-22", "qwen-tts-vc-test-123"),
         ] {
             for (url, key) in [
-                (
-                    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-                    "ordinary-key",
-                ),
-                (
-                    "https://llm-demo123.cn-beijing.maas.aliyuncs.com",
-                    " sk-sp-test ",
-                ),
+                ("https://token-plan.cn-beijing.aliyuncs.com", "ordinary-key"),
+                ("https://dashscope.aliyuncs.com", "sk-sp-test"),
             ] {
-                let error = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
-                    url,
-                    key,
-                    Some(model.into()),
-                    Some(voice.into()),
-                ))
-                .err()
-                .expect("cloned synthesis must reject Token Plan");
-                assert!(
-                    matches!(error, CoreError::Config(ref message) if message.contains("声音复刻不适用 Token Plan"))
-                );
+                let engine = CloudAiTtsEngine::new(CloudAiTtsConfig::new(
+                    url, key, Some(model.into()), Some(voice.into()),
+                )).unwrap();
+                assert!(engine.token_plan);
+                assert!(engine.speech_url().ends_with(dashscope_speech_path(model)));
             }
         }
     }

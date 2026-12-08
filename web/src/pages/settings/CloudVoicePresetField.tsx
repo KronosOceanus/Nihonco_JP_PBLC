@@ -34,7 +34,7 @@ export function CloudVoicePresetField({ tts, onChange, fieldStyle }: {
       </datalist>
       <div className="flex flex-wrap gap-2">
         {preset.voices.map(([id, label]) => <button key={id} type="button" title={id} aria-pressed={tts.cloudVoice === id}
-          className={fieldStyle + (tts.cloudVoice === id ? " border-teal-700 bg-teal-50 font-medium text-teal-900" : " bg-white")}
+          className={fieldStyle + " w-fit justify-self-start" + (tts.cloudVoice === id ? " border-teal-700 bg-teal-50 font-medium text-teal-900" : " bg-white")}
           onClick={() => onChange({ cloudVoice: id })}>{label}</button>)}
       </div>
       {preset.note && <p className="text-xs text-slate-600">{preset.note}</p>}

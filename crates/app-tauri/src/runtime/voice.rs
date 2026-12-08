@@ -312,24 +312,14 @@ impl AppState {
         let engine: Arc<dyn AsrEngine> = match next.provider_mode {
             AsrProviderMode::CloudAi
                 if switching_mode
-                    || current.cloud_base_url != next.cloud_base_url
-                    || current.cloud_api_key != next.cloud_api_key
                     || current.cloud_model != next.cloud_model
-                    || previous.llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref())
-                        != llm.provider_connection(next.cloud_base_url.as_deref(), next.cloud_api_key.as_deref()) =>
+                    || current.cloud_connection(&previous.llm) != next.cloud_connection(llm) =>
             {
                 match super::open_cloud_asr(next, llm) {
                     Ok(engine) => Arc::new(engine),
                     Err(error @ CoreError::Config(_))
                         if onboarding_profile == Some(OnboardingProfile::Cloud)
-                            && llm
-                                .provider_connection(
-                                    next.cloud_base_url.as_deref(),
-                                    next.cloud_api_key.as_deref(),
-                                )
-                                .1
-                                .trim()
-                                .is_empty() =>
+                            && next.cloud_connection(llm).1.is_empty() =>
                     {
                         Arc::new(UnavailableAsr::new(next.provider_mode, error))
                     }
@@ -497,9 +487,7 @@ impl AsrEngine for UnavailableAsr {
 }
 
 pub fn open_cloud_asr(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<CloudAiAsrEngine> {
-    let (base_url, api_key) = llm.provider_connection(
-        asr.cloud_base_url.as_deref(), asr.cloud_api_key.as_deref(),
-    );
+    let (base_url, api_key) = asr.cloud_connection(llm);
     CloudAiAsrEngine::new(CloudAiAsrConfig::new(
         base_url,
         api_key,

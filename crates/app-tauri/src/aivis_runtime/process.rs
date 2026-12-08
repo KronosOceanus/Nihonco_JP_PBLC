@@ -782,8 +782,10 @@ mod tests {
         loop {
             let logs = logs.lock().unwrap();
             let lines = &logs.recent;
-            if lines.iter().any(|line| line == "stderr: 启动中") {
-                assert!(lines.iter().any(|line| line == "stdout: 代理已设置"));
+            // stdout and stderr are read independently, so either line may arrive first.
+            if lines.iter().any(|line| line == "stderr: 启动中")
+                && lines.iter().any(|line| line == "stdout: 代理已设置")
+            {
                 break;
             }
             assert!(
@@ -896,7 +898,8 @@ mod tests {
         for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
             assert_eq!(std::env::var(key).unwrap(), "http://127.0.0.1:3128");
         }
-        println!("stdout: 代理已设置");
+        // The test harness may leave its progress prefix on the current stdout line.
+        println!("\nstdout: 代理已设置");
         eprintln!("stderr: 启动中");
         std::thread::sleep(std::time::Duration::from_secs(30));
     }

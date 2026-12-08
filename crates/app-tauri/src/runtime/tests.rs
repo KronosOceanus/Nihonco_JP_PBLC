@@ -943,6 +943,7 @@ fn cloud_tts_hot_switch_uses_inherited_settings_and_rolls_back() {
     next.screen_peek.capture_scope = ScreenCaptureScope::PrimaryScreen;
     next.screen_peek.style = ScreenPeekStyle::StudyTutor;
     next.screen_peek.send_window_title = false;
+    next.screen_peek.vision_reuse_llm = Some(false);
     next.screen_peek.vision_api_key = Some("vision-local-test".into());
     next.screen_peek.vision_base_url = Some(format!("{address}/v1"));
     next.screen_peek.vision_model = Some("vision-model".into());

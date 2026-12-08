@@ -6,8 +6,8 @@ import { useSettingsNav } from "./settingsNav";
 import type { VoiceAssets } from "./VoiceAssets";
 
 export const reazonVariants = [
-  { variant: "int8", id: "reazonspeech-ja-int8", label: "轻量版（int8 · 约 160 MB）" },
-  { variant: "fp32", id: "reazonspeech-ja-fp32", label: "全量版（fp32 · 约 600 MB）" },
+  { variant: "int8", id: "reazonspeech-ja-int8", label: "轻量版（int8 · 默认推荐 · 响应快 · 约 190 MB）" },
+  { variant: "fp32", id: "reazonspeech-ja-fp32", label: "全量版（fp32 · 进阶可选 · 识别更稳 · 约 650 MB）" },
 ] as const;
 export type ReazonVariant = typeof reazonVariants[number];
 
@@ -25,7 +25,7 @@ function AsrModelCard({ label, active, installed, disabled, onChoose }: {
   onChoose: () => void;
 }) {
   return <button type="button" aria-pressed={active} disabled={disabled}
-    className={`rounded-lg border px-3 py-2 text-left ${active
+    className={`w-fit justify-self-start rounded-lg border px-3 py-2 text-left ${active
       ? "border-teal-600 bg-teal-50 text-teal-950"
       : "border-slate-300 bg-white text-slate-900 hover:border-teal-500"}`}
     onClick={onChoose}>
@@ -60,7 +60,7 @@ const asrEngines = {
   cloud: "云端 AI", mock: "未就绪",
 } satisfies Record<AppHealth_Serialize["asr"]["kind"], string>;
 
-export function AsrSettingsFields({ asr, patch, config, health, healthError, resources, saving, reuseLlm, setReuseLlm, models, onChooseReazon, onChooseWhisper }: {
+export function AsrSettingsFields({ asr, patch, config, health, healthError, resources, saving, reuseLlm, models, onChooseReazon, onChooseWhisper }: {
   asr: AsrConfig_Serialize;
   patch: (patch: Partial<AsrConfig_Serialize>) => void;
   config: AppConfig_Serialize | null;
@@ -69,7 +69,6 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
   resources: VoiceAssets;
   saving: boolean;
   reuseLlm: boolean;
-  setReuseLlm: (reuse: boolean) => void;
   models: ReturnType<typeof useProviderModels>;
   onChooseReazon: (variant: ReazonVariant) => void;
   onChooseWhisper: (variant: WhisperVariant) => void;
@@ -130,12 +129,12 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
             onChange={(event) => patch({ reazonVadEnabled: event.target.checked })} />
           抗噪人声分段（Silero VAD）
         </label>
-        <p className="text-slate-600">过滤键盘和风扇底噪，在停顿处精准切段，防止吞掉前半句。</p>
+        <p className="text-slate-600">用于 Reazon 按键语音输入（PTT）的离线人声分段，保留原始人声音频，不做降噪。连续对话使用独立的实时流式判声。</p>
         {resources.assets.some((item) => item.id === "silero-vad" && item.status === "installed")
           ? <p className="text-slate-600">已就绪（约 1.8 MB）</p>
           : <div className="flex flex-wrap items-center gap-2 text-slate-600">
             <span>未下载（当前自动回退为基础音量分段）</span>
-            <button type="button" className="font-medium text-teal-800 underline"
+            <button type="button" className="w-fit justify-self-start font-medium text-teal-800 underline"
               onClick={() => navigate("silero-vad")}>前往资源中心下载</button>
           </div>}
       </div>
@@ -150,7 +149,7 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
           ? <p className="text-slate-600">标点增强模型已就绪（约 44 MB）</p>
           : <div className="flex flex-wrap items-center gap-2 text-slate-600">
             <span>未下载标点增强模型（当前仅使用高置信词法规则）</span>
-            <button type="button" className="font-medium text-teal-800 underline"
+            <button type="button" className="w-fit justify-self-start font-medium text-teal-800 underline"
               onClick={() => navigate("reazon-punct-ja")}>前往资源中心下载</button>
           </div>}
       </div>
@@ -173,19 +172,19 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
     {asr.providerMode === "cloudAi" && <>
       <div className="sm:col-span-2">
         <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={reuseLlm} onChange={(event) => setReuseLlm(event.target.checked)} />
+          <input type="checkbox" checked={reuseLlm} onChange={(event) => patch({ cloudReuseLlm: event.target.checked })} />
           复用主对话接口与密钥
         </label>
       </div>
       {!reuseLlm && <>
         <label className="grid gap-1">
           云端识别服务地址（Base URL）
-          <input className={fieldStyle} type="url" pattern="https?://.+" required spellCheck={false}
+          <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空沿用主对话地址" spellCheck={false}
             value={asr.cloudBaseUrl ?? ""} onChange={(event) => patch({ cloudBaseUrl: event.target.value })} />
         </label>
         <label className="grid gap-1">
           云端识别服务密钥（API Key）
-          <input className={fieldStyle} type="password" autoComplete="off" required
+          <input className={fieldStyle} type="password" autoComplete="off" placeholder="仅同站可沿用主密钥"
             value={asr.cloudApiKey ?? ""} onChange={(event) => patch({ cloudApiKey: event.target.value })} />
         </label>
       </>}
@@ -193,7 +192,7 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
       <div className="space-y-2 sm:col-span-2">
         <ProviderModelField label="云端识别模型" placeholder="gpt-4o-mini-transcribe / whisper-large-v3-turbo / FunAudioLLM/SenseVoiceSmall"
           value={asr.cloudModel ?? ""} state={models} onChange={(cloudModel) => patch({ cloudModel })} />
-        <button type="button" className={`${fieldStyle} bg-white text-teal-800 disabled:opacity-40`}
+        <button type="button" className={`${fieldStyle} w-fit justify-self-start bg-white text-teal-800 disabled:opacity-40`}
           disabled={asr.cloudModel === bailianAsrModel} onClick={() => patch({ cloudModel: bailianAsrModel })}>
           快捷填入百炼 {bailianAsrModel}
         </button>

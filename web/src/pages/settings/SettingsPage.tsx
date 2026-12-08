@@ -33,6 +33,7 @@ import { SettingsSidebar } from "./SettingsSidebar";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { StickySaveBar } from "./StickySaveBar";
 import { StudyProgress } from "./StudyProgress";
+import { normalizedCloudVoice } from "./cloudVoiceSettings";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { useVoiceAssets } from "./VoiceAssets";
 import {
@@ -56,7 +57,7 @@ type Subtabs = { [Group in SubtabGroup]: typeof subtabOptions[Group][number]["id
 const subtabKey = <Group extends SubtabGroup>(group: Group, tab: Subtabs[Group]) => `${group}:${tab}`;
 
 function usesLlmForAsr(asr: AsrConfig_Serialize) {
-  return !(asr.cloudBaseUrl?.trim() || asr.cloudApiKey?.trim());
+  return asr.cloudReuseLlm ?? !(asr.cloudBaseUrl?.trim() || asr.cloudApiKey?.trim());
 }
 
 function redactLlmDetails(message: string, config: LlmConfig): string {
@@ -98,7 +99,7 @@ export function SettingsPage() {
   const [releaseSeconds, setReleaseSeconds] = useState("");
   const [autoDowngrade, setAutoDowngrade] = useState(true);
   const [asrDraft, setAsrDraft] = useState<AsrConfig_Serialize>();
-  const [reuseAsrLlm, setReuseAsrLlm] = useState(true);
+  const reuseAsrLlm = asrDraft ? usesLlmForAsr(asrDraft) : true;
   const [ttsDraft, setTtsDraft] = useState<TtsConfig_Serialize>();
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
@@ -121,9 +122,9 @@ export function SettingsPage() {
   const chatModels = useProviderModels("chat", llmDraft.baseUrl, llmDraft.apiKey, Number(llmDraft.timeoutSecs),
     (baseUrl) => setLlmDraft((draft) => ({ ...draft, baseUrl })));
   const patchAsr = (patch: Partial<AsrConfig_Serialize>) => setAsrDraft((previous) => previous && { ...previous, ...patch });
-  const asrModels = useProviderModels("asr", reuseAsrLlm ? config?.llm.baseUrl ?? "" : asrDraft?.cloudBaseUrl ?? "",
+  const asrModels = useProviderModels("asr", (reuseAsrLlm ? undefined : asrDraft?.cloudBaseUrl?.trim()) || config?.llm.baseUrl || "",
     reuseAsrLlm ? "" : asrDraft?.cloudApiKey ?? "", config?.llm.timeoutSecs ?? 30,
-    reuseAsrLlm ? undefined : (cloudBaseUrl) => patchAsr({ cloudBaseUrl }), config?.llm);
+    !reuseAsrLlm && asrDraft?.cloudBaseUrl?.trim() ? (cloudBaseUrl) => patchAsr({ cloudBaseUrl }) : undefined, config?.llm);
 
   const refreshHealth = useCallback(async () => {
     const revision = ++healthRevision.current;
@@ -225,7 +226,6 @@ export function SettingsPage() {
       setReleaseSeconds(String(result.mic.releaseAfterSecs));
       setAutoDowngrade(result.mic.autoDowngradeBluetooth);
       setAsrDraft(result.asr);
-      setReuseAsrLlm(usesLlmForAsr(result.asr));
       setTtsDraft(result.tts);
       setHttpProxy(result.network.httpProxy ?? "");
       setGithubProxyPrefix(result.network.githubProxyPrefix ?? "");
@@ -389,7 +389,6 @@ export function SettingsPage() {
   function syncVoiceDrafts(saved: AppConfig_Serialize) {
     setTtsDraft(saved.tts);
     setAsrDraft(saved.asr);
-    setReuseAsrLlm(usesLlmForAsr(saved.asr));
   }
 
   async function applyOnboarding(profile: OnboardingProfile, asrChoice?: OnboardingAsrChoice): Promise<boolean> {
@@ -464,22 +463,14 @@ export function SettingsPage() {
       setVoiceStatus("请输入 5–3600 之间的整数秒数");
       return;
     }
-    const cloudBaseUrl = reuseAsrLlm ? null : asrDraft.cloudBaseUrl?.trim() || null;
-    const cloudApiKey = reuseAsrLlm ? null : asrDraft.cloudApiKey?.trim() || null;
-    if (asrDraft.providerMode === "cloudAi" && !reuseAsrLlm && (!cloudBaseUrl || !cloudApiKey)) {
-      setVoiceStatus("请填写独立的云端语音识别服务地址和密钥");
-      return;
-    }
     const saved = await saveConfig({
       ...config,
-      asr: { ...asrDraft, cloudBaseUrl, cloudApiKey, cloudModel: asrDraft.cloudModel?.trim() || null },
+      asr: asrDraft,
       tts: {
         ...ttsDraft,
         externalUrl: ttsDraft.mode === "externalHttp" ? ttsDraft.externalUrl?.trim() || null : config.tts.externalUrl,
-        cloudBaseUrl: ttsDraft.cloudBaseUrl?.trim() || null,
-        cloudApiKey: ttsDraft.cloudApiKey?.trim() || null,
-        cloudModel: ttsDraft.cloudModel?.trim() || null,
-        cloudVoice: ttsDraft.cloudVoice?.trim() || null,
+        ...normalizedCloudVoice(ttsDraft),
+        cloudInactiveVoice: ttsDraft.cloudInactiveVoice && normalizedCloudVoice(ttsDraft.cloudInactiveVoice),
       },
       mic: { mode: micMode, releaseAfterSecs: seconds, autoDowngradeBluetooth: autoDowngrade },
     }, "voice", setVoiceStatus);
@@ -608,8 +599,7 @@ export function SettingsPage() {
     JSON.stringify(asrDraft) !== JSON.stringify(config.asr) ||
     micMode !== config.mic.mode ||
     Number(releaseSeconds) !== config.mic.releaseAfterSecs ||
-    autoDowngrade !== config.mic.autoDowngradeBluetooth ||
-    reuseAsrLlm !== usesLlmForAsr(config.asr)
+    autoDowngrade !== config.mic.autoDowngradeBluetooth
   );
   const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts";
   const llmReady = !!health?.llmConfigured && llmVerified;
@@ -771,7 +761,7 @@ export function SettingsPage() {
                   <div className="space-y-4">
                     {asrDraft && <AsrSettingsFields asr={asrDraft} patch={patchAsr} config={config} health={health}
                       healthError={healthError} resources={resources} saving={saving} reuseLlm={reuseAsrLlm}
-                      setReuseLlm={setReuseAsrLlm} models={asrModels} onChooseReazon={(item) => void chooseReazon(item)}
+                      models={asrModels} onChooseReazon={(item) => void chooseReazon(item)}
                       onChooseWhisper={(item) => void chooseWhisper(item)} />}
                     <MicKeepAliveFields mode={micMode} setMode={setMicMode} releaseSeconds={releaseSeconds}
                       setReleaseSeconds={setReleaseSeconds} autoDowngrade={autoDowngrade} setAutoDowngrade={setAutoDowngrade}

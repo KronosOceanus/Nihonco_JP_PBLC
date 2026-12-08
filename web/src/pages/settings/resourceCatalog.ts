@@ -45,14 +45,14 @@ export const ASSET_META: Record<string, AssetUiMeta> = {
   "reazonspeech-ja-int8": {
     shortName: "ReazonSpeech 轻量 INT8",
     badge: { label: "推荐", tone: "primary" },
-    summary: "日语离线识别首选，占内存少",
+    summary: "默认推荐，体积小、响应快（约 190 MB）",
     supportsLocalImport: false,
     openDirSubdir: null,
   },
   "silero-vad": {
     shortName: "Silero VAD 人声分段",
     badge: { label: "推荐", tone: "primary" },
-    summary: "减少停顿吞字，过滤键盘和风扇声",
+    summary: "用于 Reazon 按键语音输入的离线人声分段",
     supportsLocalImport: true,
     openDirSubdir: null,
   },
@@ -66,7 +66,7 @@ export const ASSET_META: Record<string, AssetUiMeta> = {
   "reazonspeech-ja-fp32": {
     shortName: "ReazonSpeech 全量 FP32",
     badge: { label: "进阶", tone: "neutral" },
-    summary: "精度更高，体积约 4 倍，与轻量版二选一",
+    summary: "进阶可选，识别更稳，体积较大（约 650 MB）",
     supportsLocalImport: false,
     openDirSubdir: null,
   },

@@ -990,6 +990,7 @@ fn screen_peek_posts_multimodal_payload_and_adds_only_text_to_history() {
         ..Default::default()
     };
     cfg.screen_peek.style = ScreenPeekStyle::StudyTutor;
+    cfg.screen_peek.vision_reuse_llm = Some(false);
     cfg.screen_peek.vision_base_url = Some(base.replace("/gateway/", "/vision/"));
     cfg.screen_peek.vision_model = Some("vision-override".into());
     cfg.screen_peek.vision_api_key = Some("  ".into());
@@ -1103,6 +1104,7 @@ fn screen_peek_respects_hidden_titles_and_falls_back_to_chat_endpoint() {
         ..Default::default()
     };
     cfg.screen_peek.send_window_title = false;
+    cfg.screen_peek.vision_reuse_llm = Some(false);
     cfg.screen_peek.vision_api_key = Some("vision-key".into());
     cfg.screen_peek.vision_model = Some(" ".into());
     let service = CoreService::with_mocks();
