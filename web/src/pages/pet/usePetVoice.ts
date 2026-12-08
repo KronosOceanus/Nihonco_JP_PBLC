@@ -244,16 +244,13 @@ export function usePetVoice(state: PetState, turns: PetTurns) {
 
   async function playWakeReply(runtime: Session, text: string, generation: number, chimeEnabled: boolean) {
     const { player } = runtime;
-    const replies = runtime.config?.characters?.find((character) => character.id === runtime.config?.activeCharacterId)?.wake.wakeReplies
-      .map((reply) => reply.trim()).filter(Boolean) ?? [];
-    const reply = replies.length ? replies[Math.floor(Math.random() * replies.length)] : text;
     const revision = touchVoiceRevision.current;
     const stillListening = () => runtime.alive && !runtime.turn && !runtime.clearing &&
       touchVoiceRevision.current === revision && state.capture.current.continuous &&
       !state.capture.current.muted && state.capture.current.generation === generation;
     try {
       if ((!player.unlocked && !await player.tryStartupUnlock()) || !stillListening() || player.playing) return;
-      await player.playSequence([reply], async (phrase) => {
+      await player.playSequence([text], async (phrase) => {
         const speech = await commands.synthesizeWakeReply(phrase);
         if (!stillListening() || speech.engineId === "mock-tts" || !speech.wavBase64) {
           throw new Error("唤醒短回应不可用");

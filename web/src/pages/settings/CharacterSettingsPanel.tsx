@@ -65,7 +65,7 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
   async function switchCharacter(id: string) {
     if (saving || id === config.activeCharacterId) return;
     setSaving(true); setStatus("");
-    try { setConfig(await commands.switchCharacter(id)); setSelectedId(id); setStatus("角色已切换；对话与记忆已独立加载"); }
+    try { await commands.switchCharacter(id); await reload(); setStatus("角色已切换，对话与记忆已独立加载"); }
     catch (failure) { setStatus(errorMessage(failure)); }
     finally { setSaving(false); }
   }
@@ -84,7 +84,7 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
     finally { setSaving(false); }
   }
   async function remove() {
-    if (!selected || saving || config.characters.length <= 1) return;
+    if (!selected || saving || config.characters.length <= 1 || selected.id === config.activeCharacterId) return;
     setSaving(true);
     try {
       await commands.deleteCharacter(selected.id);
@@ -133,13 +133,13 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
         <div className="mt-3 space-y-2 rounded-lg border border-red-300 bg-red-50 p-3 text-red-950">
           <p role="alert">
             确定要删除角色「<strong>{selected.persona.name}</strong>」及其全部专属对话与记忆卡片吗？
-            {selected.id === config.activeCharacterId ? "该角色当前正在使用，删除后将自动切回其他角色。" : ""}
+            {selected.id === config.activeCharacterId ? "请先切换到其他角色，再删除此角色。" : ""}
             <strong>此操作不可撤销。</strong>
           </p>
           <div className="flex flex-wrap gap-2">
             <button type="button" className={fieldStyle} disabled={saving} onClick={() => setConfirmDeleteId(null)}>取消</button>
             <button type="button" className={`${fieldStyle} border-red-400 bg-red-700 font-medium text-white hover:bg-red-800 disabled:opacity-40`}
-              disabled={saving} onClick={() => void remove()}>确认删除</button>
+              disabled={saving || selected.id === config.activeCharacterId} onClick={() => void remove()}>确认删除</button>
           </div>
         </div>
       )}
@@ -148,51 +148,58 @@ export function CharacterSettingsPanel({ config, saving, setConfig, setSaving, d
     {draft && <>
       <SubTabs label="角色设置分类" tabs={tabs} value={tab} onChange={setTab} />
       <section hidden={tab !== "persona"} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-        <label className="grid gap-1">角色名字<input className={fieldStyle} value={draft.persona.name} onChange={(event) => patch({ persona: { ...draft.persona, name: event.target.value } })} /></label>
-        <label className="grid gap-1">日语假名读音<input className={fieldStyle} value={draft.persona.readingKana} onChange={(event) => patch({ persona: { ...draft.persona, readingKana: event.target.value } })} /></label>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-name">角色名字</label><input id="character-name" className={fieldStyle} value={draft.persona.name} onChange={(event) => patch({ persona: { ...draft.persona, name: event.target.value } })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-reading">日语假名读音</label><input id="character-reading" className={fieldStyle} value={draft.persona.readingKana} onChange={(event) => patch({ persona: { ...draft.persona, readingKana: event.target.value } })} /></div>
         <button type="button" className={fieldStyle} disabled={saving} onClick={async () => {
           try { const readingKana = await commands.generatePersonaReading(draft.persona.name); patch({ persona: { ...draft.persona, readingKana } }); setStatus("已生成日语读音"); }
           catch (failure) { setStatus(errorMessage(failure)); }
         }}>AI 生成日语读音</button>
-        <label className="grid gap-1">日语自称<input className={fieldStyle} value={draft.persona.firstPersonJa} onChange={(event) => patch({ persona: { ...draft.persona, firstPersonJa: event.target.value } })} /></label>
-        <label className="grid gap-1">性格与背景<textarea className={fieldStyle} rows={4} value={draft.persona.stylePrompt} onChange={(event) => patch({ persona: { ...draft.persona, stylePrompt: event.target.value } })} /></label>
-        <label className="grid gap-1">专属开场白（日语）<input className={fieldStyle} value={draft.greetingJa ?? ""} onChange={(event) => patch({ greetingJa: event.target.value || null })} /></label>
-        <label className="grid gap-1">专属开场白（中文）<input className={fieldStyle} value={draft.greetingZh ?? ""} onChange={(event) => patch({ greetingZh: event.target.value || null })} /></label>
-        <label className="grid gap-1">对你的专属称呼<input className={fieldStyle} value={draft.userNicknameOverride ?? ""} onChange={(event) => patch({ userNicknameOverride: event.target.value || null })} /></label>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-first-person">日语自称</label><input id="character-first-person" className={fieldStyle} value={draft.persona.firstPersonJa} onChange={(event) => patch({ persona: { ...draft.persona, firstPersonJa: event.target.value } })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-style">性格与背景</label><textarea id="character-style" className={fieldStyle} rows={4} value={draft.persona.stylePrompt} onChange={(event) => patch({ persona: { ...draft.persona, stylePrompt: event.target.value } })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-greeting-ja">专属开场白（日语）</label><input id="character-greeting-ja" className={fieldStyle} value={draft.greetingJa ?? ""} onChange={(event) => patch({ greetingJa: event.target.value || null })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-greeting-zh">专属开场白（中文）</label><input id="character-greeting-zh" className={fieldStyle} value={draft.greetingZh ?? ""} onChange={(event) => patch({ greetingZh: event.target.value || null })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-nickname">对你的专属称呼</label><input id="character-nickname" className={fieldStyle} value={draft.userNicknameOverride ?? ""} onChange={(event) => patch({ userNicknameOverride: event.target.value || null })} /></div>
         <label className="inline-flex w-fit justify-self-start items-center gap-2"><input type="checkbox" checked={draft.useGlobalUserProfile} onChange={(event) => patch({ useGlobalUserProfile: event.target.checked })} />允许该角色读取我的全局用户档案</label>
-        <button type="button" className={fieldStyle} onClick={() => navigate("recent-chat-heading")}>查看该角色的对话与记忆卡片</button>
+        <button type="button" className={fieldStyle} onClick={() => navigate("recent-chat-heading")}>查看当前角色「{active?.persona.name}」的对话与记忆卡片</button>
       </section>
       <section hidden={tab !== "avatar"} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
         {selected?.id === config.activeCharacterId ? <AvatarLibrary config={config} busy={saving} onBusy={setSaving} onConfig={setConfig} dragging={dropDragging} dropReport={dropReport} refreshToken={avatarRefreshToken} /> : <p>切换到该角色后可编辑其模型资源；缩放与偏移保存在角色卡中。</p>}
-        <label className="grid gap-1">模型缩放<input className={fieldStyle} type="number" min="0.25" max="4" step="0.05" value={draft.avatar.scale ?? 1} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ avatar: { ...draft.avatar, scale: v } }); }} /></label>
-        <label className="grid gap-1">上下偏移<input className={fieldStyle} type="number" min="-0.5" max="0.9" step="0.01" value={draft.avatar.offsetY ?? 0} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ avatar: { ...draft.avatar, offsetY: v } }); }} /></label>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-scale">模型缩放</label><input id="character-scale" className={fieldStyle} type="number" min="0.25" max="4" step="0.05" value={draft.avatar.scale ?? 1} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ avatar: { ...draft.avatar, scale: v } }); }} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-offset">上下偏移</label><input id="character-offset" className={fieldStyle} type="number" min="-0.5" max="0.9" step="0.01" value={draft.avatar.offsetY ?? 0} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ avatar: { ...draft.avatar, offsetY: v } }); }} /></div>
         <label className="inline-flex w-fit justify-self-start items-center gap-2"><input type="checkbox" checked={Boolean(draft.bubbleTheme)} onChange={(event) => patch({ bubbleTheme: event.target.checked ? (draft.bubbleTheme ?? { themePreset: "warmPaper", textContrast: "standard", customBgColor: null, customJpColor: null, customExampleColor: null, customZhColor: null }) : null })} />使用专属气泡配色主题</label>
         {draft.bubbleTheme && <>
-          <label className="grid gap-1">主题预设<select className={fieldStyle} value={draft.bubbleTheme.themePreset} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, themePreset: event.target.value as NonNullable<Character["bubbleTheme"]>["themePreset"] } })}>
+          <div className="grid gap-1"><label className="w-fit" htmlFor="character-theme">主题预设</label><select id="character-theme" className={fieldStyle} value={draft.bubbleTheme.themePreset} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, themePreset: event.target.value as NonNullable<Character["bubbleTheme"]>["themePreset"] } })}>
             {(Object.entries(bubblePresetLabels) as [NonNullable<Character["bubbleTheme"]>["themePreset"], string][]).map(([preset, label]) => <option key={preset} value={preset}>{label}</option>)}
-          </select></label>
-          <label className="grid gap-1">文字对比度<select className={fieldStyle} value={draft.bubbleTheme.textContrast} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, textContrast: event.target.value as NonNullable<Character["bubbleTheme"]>["textContrast"] } })}>
+          </select></div>
+          <div className="grid gap-1"><label className="w-fit" htmlFor="character-contrast">文字对比度</label><select id="character-contrast" className={fieldStyle} value={draft.bubbleTheme.textContrast} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, textContrast: event.target.value as NonNullable<Character["bubbleTheme"]>["textContrast"] } })}>
             {(Object.entries(bubbleContrastLabels) as [NonNullable<Character["bubbleTheme"]>["textContrast"], string][]).map(([contrast, label]) => <option key={contrast} value={contrast}>{label}</option>)}
-          </select></label>
+          </select></div>
           {draft.bubbleTheme.themePreset === "custom" && <div className="grid gap-3 sm:grid-cols-2">
-            {bubbleColorFields.map(([key, label, fallback]) => <label key={key} className="grid gap-1">{label}<input className={fieldStyle} type="color" value={draft.bubbleTheme?.[key] ?? fallback} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, [key]: event.target.value } })} /></label>)}
+            {bubbleColorFields.map(([key, label, fallback]) => <div key={key} className="grid gap-1"><label className="w-fit" htmlFor={"character-color-" + key}>{label}</label><input id={"character-color-" + key} className={fieldStyle} type="color" value={draft.bubbleTheme?.[key] ?? fallback} onChange={(event) => patch({ bubbleTheme: { ...draft.bubbleTheme!, [key]: event.target.value } })} /></div>)}
           </div>}
         </>}
       </section>
       <section hidden={tab !== "voice"} className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
         <p>切换角色后立即应用声线；API Key、Base URL 与 Aivis 引擎路径请在全局语音设置中维护。</p>
-        <label className="grid gap-1">TTS 引擎<select className={fieldStyle} value={draft.tts.mode} onChange={(event) => patch({ tts: { ...draft.tts, mode: event.target.value as Character["tts"]["mode"] } })}>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-tts-mode">TTS 引擎</label><select id="character-tts-mode" className={fieldStyle} value={draft.tts.mode} onChange={(event) => patch({ tts: { ...draft.tts, mode: event.target.value as Character["tts"]["mode"] } })}>
           <option value="voicevoxBuiltin">VOICEVOX 内置</option><option value="externalHttp">外部 HTTP（AivisSpeech 等）</option><option value="cloudAi">云端 TTS</option>
-        </select></label>
-        <label className="grid gap-1">声线 / Speaker ID<input className={fieldStyle} type="number" value={draft.tts.speakerId} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ tts: { ...draft.tts, speakerId: v } }); }} /></label>
-        <label className="grid gap-1">VOICEVOX VVM 文件<input className={fieldStyle} value={draft.tts.vvmFile} onChange={(event) => patch({ tts: { ...draft.tts, vvmFile: event.target.value } })} /></label>
-        {draft.tts.mode === "externalHttp" && <label className="grid gap-1">外部 TTS 地址（可选覆盖，留空则跟随全局）<input className={fieldStyle} type="url" value={draft.tts.externalUrl ?? ""} placeholder="http://127.0.0.1:10101" onChange={(event) => patch({ tts: { ...draft.tts, externalUrl: event.target.value.trim() || null } })} /></label>}
-        <label className="grid gap-1">云端模型<input className={fieldStyle} value={draft.tts.cloudModel ?? ""} onChange={(event) => patch({ tts: { ...draft.tts, cloudModel: event.target.value || null } })} /></label>
-        <label className="grid gap-1">云端声线<input className={fieldStyle} value={draft.tts.cloudVoice ?? ""} onChange={(event) => patch({ tts: { ...draft.tts, cloudVoice: event.target.value || null } })} /></label>
-        {(["speedScale", "pitchScale", "intonationScale", "volumeScale"] as const).map((key) => <label key={key} className="grid gap-1">{({ speedScale: "语速", pitchScale: "音高", intonationScale: "抑扬", volumeScale: "音量" })[key]}<input className={fieldStyle} type="number" step="0.05" value={draft.tts[key] ?? 1} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ tts: { ...draft.tts, [key]: v } }); }} /></label>)}
+        </select></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-speaker">声线 / Speaker ID</label><input id="character-speaker" className={fieldStyle} type="number" value={draft.tts.speakerId} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ tts: { ...draft.tts, speakerId: v } }); }} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-vvm">VOICEVOX VVM 文件</label><input id="character-vvm" className={fieldStyle} value={draft.tts.vvmFile} onChange={(event) => patch({ tts: { ...draft.tts, vvmFile: event.target.value } })} /></div>
+        {draft.tts.mode === "externalHttp" && <div className="grid gap-1"><label className="w-fit" htmlFor="character-url">外部 TTS 地址（可选覆盖，留空则跟随全局）</label><input id="character-url" className={fieldStyle} type="url" value={draft.tts.externalUrl ?? ""} placeholder="http://127.0.0.1:10101" onChange={(event) => patch({ tts: { ...draft.tts, externalUrl: event.target.value.trim() || null } })} /></div>}
+        {draft.tts.mode === "cloudAi" && <div className="grid gap-1">
+          <label htmlFor="character-cloud-mode" className="w-fit">云端声线模式</label>
+          <select id="character-cloud-mode" className={fieldStyle} value={draft.tts.cloudVoiceMode ?? "preset"}
+            onChange={(event) => patch({ tts: { ...draft.tts, cloudVoiceMode: event.target.value === "clone" ? "clone" : "preset" } })}>
+            <option value="preset">预设</option><option value="clone">复刻</option>
+          </select>
+        </div>}
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-cloud-model">云端模型</label><input id="character-cloud-model" className={fieldStyle} value={draft.tts.cloudModel ?? ""} onChange={(event) => patch({ tts: { ...draft.tts, cloudModel: event.target.value || null } })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-cloud-voice">云端声线</label><input id="character-cloud-voice" className={fieldStyle} value={draft.tts.cloudVoice ?? ""} onChange={(event) => patch({ tts: { ...draft.tts, cloudVoice: event.target.value || null } })} /></div>
+        {(["speedScale", "pitchScale", "intonationScale", "volumeScale"] as const).map((key) => <div key={key} className="grid gap-1"><label className="w-fit" htmlFor={"character-voice-scale-" + key}>{({ speedScale: "语速", pitchScale: "音高", intonationScale: "抑扬", volumeScale: "音量" })[key]}</label><input id={"character-voice-scale-" + key} className={fieldStyle} type="number" step="0.05" value={draft.tts[key] ?? 1} onChange={(event) => { const v = Number(event.target.value); if (Number.isFinite(v)) patch({ tts: { ...draft.tts, [key]: v } }); }} /></div>)}
         <label className="inline-flex w-fit justify-self-start items-center gap-2"><input type="checkbox" checked={draft.tts.autoEmotionStyle} onChange={(event) => patch({ tts: { ...draft.tts, autoEmotionStyle: event.target.checked } })} />启用自动情绪声线</label>
-        <label className="grid gap-1">专属唤醒词（每行一个）<textarea className={fieldStyle} rows={3} value={draft.wake.wakeWords.join("\n")} onChange={(event) => patch({ wake: { ...draft.wake, wakeWords: event.target.value.split("\n").map((word) => word.trim()).filter(Boolean) } })} /></label>
-        <label className="grid gap-1">专属唤醒应答（每行一句）<textarea className={fieldStyle} rows={3} value={draft.wake.wakeReplies.join("\n")} onChange={(event) => patch({ wake: { ...draft.wake, wakeReplies: event.target.value.split("\n").map((line) => line.trim()).filter(Boolean) } })} /></label>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-wake-words">专属唤醒词（每行一个）</label><textarea id="character-wake-words" className={fieldStyle} rows={3} value={draft.wake.wakeWords.join("\n")} onChange={(event) => patch({ wake: { ...draft.wake, wakeWords: event.target.value.split("\n").map((word) => word.trim()).filter(Boolean) } })} /></div>
+        <div className="grid gap-1"><label className="w-fit" htmlFor="character-wake-replies">专属唤醒应答（每行一句）</label><textarea id="character-wake-replies" className={fieldStyle} rows={3} value={draft.wake.wakeReplies.join("\n")} onChange={(event) => patch({ wake: { ...draft.wake, wakeReplies: event.target.value.split("\n").map((line) => line.trim()).filter(Boolean) } })} /></div>
         <button type="button" className={fieldStyle} disabled={saving} onClick={async () => {
           setSaving(true);
           try { const wakeReplies = await commands.generateCharacterWakeReplies(draft.persona); patch({ wake: { ...draft.wake, wakeReplies } }); setStatus("已按角色性格生成唤醒应答"); }

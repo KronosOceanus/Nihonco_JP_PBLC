@@ -30,6 +30,8 @@ pub trait TtsEngine: Send + Sync {
     }
     /// Unload idle voice models (e.g. `.vvm` files) to reclaim RAM.
     fn unload_idle(&self) -> CoreResult<()>;
+    /// Block any further authenticated requests when the engine is replaced.
+    fn revoke_requests(&self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -230,6 +232,8 @@ pub trait StudyStore: Send + Sync {
     ) -> CoreResult<bool>;
     fn delete_recent_chat_turn(&self, character_id: &str, turn_id: &str) -> CoreResult<bool>;
     fn clear_character_chat(&self, character_id: &str) -> CoreResult<()>;
+
+    fn delete_character_data(&self, character_id: &str) -> CoreResult<()>;
     fn list_recent_logs(&self, limit: u32) -> CoreResult<Vec<LogEntry>>;
     fn append_log(&self, entry: &LogEntry) -> CoreResult<()>;
 }

@@ -220,6 +220,7 @@ impl AppState {
         next: &mut TtsConfig,
         llm: &LlmConfig,
         onboarding_profile: Option<OnboardingProfile>,
+        switching_character: bool,
     ) -> CoreResult<Option<Arc<dyn TtsEngine>>> {
         let current = &previous.tts;
         let switching_mode = current.mode != next.mode;
@@ -243,23 +244,17 @@ impl AppState {
                 )?)
             }
             TtsProviderMode::CloudAi if cloud_connection_changed || cloud_pace_changed => {
-                match open_cloud_tts(next, llm) {
-                    Ok(engine) => Arc::new(engine),
-                    Err(error @ CoreError::Config(_))
-                        if onboarding_profile == Some(OnboardingProfile::Cloud)
-                            && llm
-                                .provider_connection(
-                                    next.cloud_base_url.as_deref(),
-                                    next.cloud_api_key.as_deref(),
-                                )
-                                .1
-                                .trim()
-                                .is_empty() =>
-                    {
-                        warn_mock("TTS", &error);
-                        Arc::new(MockTtsEngine)
-                    }
-                    Err(error) => return Err(error),
+                let previous_key = previous.llm.provider_connection(
+                    current.cloud_base_url.as_deref(), current.cloud_api_key.as_deref(),
+                ).1;
+                let independent_key_cleared = current.cloud_api_key.is_some() && next.cloud_api_key.is_none();
+                let previously_unavailable = !switching_mode && previous_key.is_empty();
+                if switching_character || previously_unavailable || (!switching_mode && independent_key_cleared)
+                    || onboarding_profile == Some(OnboardingProfile::Cloud)
+                {
+                    open_cloud_tts_route(next, llm)?
+                } else {
+                    Arc::new(open_cloud_tts(next, llm)?)
                 }
             }
             TtsProviderMode::VoicevoxBuiltin if switching_mode => {
@@ -315,15 +310,15 @@ impl AppState {
                     || current.cloud_model != next.cloud_model
                     || current.cloud_connection(&previous.llm) != next.cloud_connection(llm) =>
             {
-                match super::open_cloud_asr(next, llm) {
-                    Ok(engine) => Arc::new(engine),
-                    Err(error @ CoreError::Config(_))
-                        if onboarding_profile == Some(OnboardingProfile::Cloud)
-                            && next.cloud_connection(llm).1.is_empty() =>
-                    {
-                        Arc::new(UnavailableAsr::new(next.provider_mode, error))
-                    }
-                    Err(error) => return Err(error),
+                let independent_key_cleared = !next.reuses_llm()
+                    && current.cloud_api_key.is_some() && next.cloud_api_key.is_none();
+                let previously_unavailable = current.cloud_connection(&previous.llm).1.is_empty();
+                if (!switching_mode && (independent_key_cleared || previously_unavailable))
+                    || onboarding_profile == Some(OnboardingProfile::Cloud)
+                {
+                    open_cloud_asr_route(next, llm)?
+                } else {
+                    Arc::new(open_cloud_asr(next, llm)?)
                 }
             }
             AsrProviderMode::LocalWhisper
@@ -477,7 +472,7 @@ impl AsrEngine for UnavailableAsr {
     }
 
     fn transcribe(&self, pcm_16k: &[f32], options: &AsrOptions) -> CoreResult<AsrResult> {
-        if self.mode == AsrProviderMode::ReazonSpeechLocal {
+        if self.mode != AsrProviderMode::LocalWhisper {
             return Err(CoreError::Asr(self.reason.clone()));
         }
         let mut result = MockAsrEngine.transcribe(pcm_16k, options)?;
@@ -493,6 +488,14 @@ pub fn open_cloud_asr(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<CloudAiAsr
         api_key,
         asr.cloud_model.clone(),
     ))
+}
+
+fn open_cloud_asr_route(asr: &AsrConfig, llm: &LlmConfig) -> CoreResult<Arc<dyn AsrEngine>> {
+    if asr.cloud_connection(llm).1.is_empty() {
+        return Ok(Arc::new(UnavailableAsr::new(asr.provider_mode,
+            CoreError::Asr("云端 AI 语音识别 API Key 未配置".into()))));
+    }
+    Ok(Arc::new(open_cloud_asr(asr, llm)?))
 }
 
 pub(super) fn open_asr(
@@ -527,7 +530,7 @@ pub(super) fn open_asr(
             )?.with_punctuation(&data_dir.join("models").join(assets::REAZON_PUNCT_ID), &runtime);
             Ok(Arc::new(engine))
         }
-        AsrProviderMode::CloudAi => Ok(Arc::new(super::open_cloud_asr(asr, llm)?)),
+        AsrProviderMode::CloudAi => open_cloud_asr_route(asr, llm),
         AsrProviderMode::LocalWhisper => Ok(open_whisper(
             app,
             root,
@@ -568,6 +571,34 @@ pub fn open_cloud_tts(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<CloudAiTts
     CloudAiTtsEngine::new(cloud)
 }
 
+struct UnavailableCloudTts;
+
+impl TtsEngine for UnavailableCloudTts {
+    fn engine_id(&self) -> &str {
+        "cloud-tts-unavailable"
+    }
+
+    fn list_speakers(&self) -> CoreResult<Vec<SpeakerInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn synthesize(&self, _req: &TtsRequest) -> CoreResult<Vec<u8>> {
+        Err(CoreError::Tts("云端 AI 语音 API Key 未配置".into()))
+    }
+
+    fn unload_idle(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+fn open_cloud_tts_route(tts: &TtsConfig, llm: &LlmConfig) -> CoreResult<Arc<dyn TtsEngine>> {
+    let (_, key) = llm.provider_connection(tts.cloud_base_url.as_deref(), tts.cloud_api_key.as_deref());
+    if key.is_empty() {
+        return Ok(Arc::new(UnavailableCloudTts));
+    }
+    Ok(Arc::new(open_cloud_tts(tts, llm)?))
+}
+
 fn quantized_pace_target(tts: &TtsConfig) -> f32 {
     (tts.cloud_steady_pace_target_mora_per_sec * 10.0).round()
 }
@@ -583,7 +614,7 @@ pub(super) fn open_tts(
         TtsProviderMode::ExternalHttp => Arc::new(open_external_tts(
             tts.external_url.as_deref().unwrap_or_default(),
         )?),
-        TtsProviderMode::CloudAi => Arc::new(open_cloud_tts(tts, llm)?),
+        TtsProviderMode::CloudAi => open_cloud_tts_route(tts, llm)?,
         TtsProviderMode::VoicevoxBuiltin => open_voicevox(root, user_data, idle_secs)?,
     };
     if tts.mode == TtsProviderMode::VoicevoxBuiltin {

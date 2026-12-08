@@ -289,11 +289,14 @@ struct SettingsPresentation {
     native_dark: bool,
     revision: u32,
     document_ready: bool,
+    next_request: u64,
+    scheduled_fallback: Option<(u32, u64)>,
     pending: Option<SettingsOpenRequest>,
 }
 
 #[derive(Default)]
 struct SettingsOpenRequest {
+    id: u64,
     section: Option<String>,
 }
 
@@ -303,6 +306,8 @@ impl SettingsWindowState {
             native_dark: dark,
             revision: 0,
             document_ready: false,
+            next_request: 0,
+            scheduled_fallback: None,
             pending: None,
         }))
     }
@@ -325,12 +330,28 @@ impl SettingsPresentation {
     }
 
     fn request(&mut self, section: Option<String>) {
-        let pending = self
-            .pending
-            .get_or_insert_with(SettingsOpenRequest::default);
+        let pending = self.pending.get_or_insert_with(|| {
+            self.next_request = self.next_request.wrapping_add(1);
+            SettingsOpenRequest { id: self.next_request, section: None }
+        });
         if section.is_some() {
             pending.section = section;
         }
+    }
+
+    fn schedule_fallback(&mut self) -> Option<(u32, u64)> {
+        let pending = self.pending.as_ref()?;
+        let ticket = (self.revision, pending.id);
+        if self.document_ready || self.scheduled_fallback == Some(ticket) {
+            return None;
+        }
+        self.scheduled_fallback = Some(ticket);
+        Some(ticket)
+    }
+
+    fn should_show_after_timeout(&self, ticket: (u32, u64)) -> bool {
+        !self.document_ready && self.pending.as_ref()
+            .is_some_and(|pending| (self.revision, pending.id) == ticket)
     }
 
     fn take_ready_request(&mut self) -> Option<SettingsOpenRequest> {
@@ -379,15 +400,34 @@ fn sync_settings_theme(app: &AppHandle, acknowledged: Option<u32>) -> tauri::Res
         state.native_dark = dark;
         state.invalidate_document();
     }
-    let (revision, request) = {
+    let (revision, request, fallback) = {
         let mut state = state.lock();
         if let Some(revision) = acknowledged {
             state.acknowledge_document(revision);
         }
         let revision = (!state.document_ready && (theme_changed || acknowledged.is_none()))
             .then_some(state.revision);
-        (revision, state.take_ready_request())
+        (revision, state.take_ready_request(), state.schedule_fallback())
     };
+    if let Some(ticket) = fallback {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(850)).await;
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let show = handle.state::<SettingsWindowState>().lock().should_show_after_timeout(ticket);
+                if !show {
+                    return;
+                }
+                if let Err(error) = show_settings_window(&handle) {
+                    eprintln!("Could not show settings after ready timeout: {error}");
+                }
+                if let Err(error) = sync_settings_theme(&handle, None) {
+                    eprintln!("Could not retry the settings theme handshake: {error}");
+                }
+            });
+        });
+    }
     if let Some(revision) = revision {
         settings.eval(format!(
             "window.__nihoncoSettingsTheme = {{dark: {dark}, revision: {revision}}}; \
@@ -395,11 +435,21 @@ fn sync_settings_theme(app: &AppHandle, acknowledged: Option<u32>) -> tauri::Res
         ))?;
     }
     if let Some(request) = request {
-        show_if_hidden(&settings)?;
-        settings.set_focus()?;
-        if let Some(section) = request.section {
-            app.emit_to("settings", "settings-section-requested", section)?;
-        }
+        present_settings(app, request)?;
+    }
+    Ok(())
+}
+
+fn show_settings_window(app: &AppHandle) -> tauri::Result<()> {
+    let settings = get_window(app, "settings")?;
+    show_if_hidden(&settings)?;
+    settings.set_focus()
+}
+
+fn present_settings(app: &AppHandle, request: SettingsOpenRequest) -> tauri::Result<()> {
+    show_settings_window(app)?;
+    if let Some(section) = request.section {
+        app.emit_to("settings", "settings-section-requested", section)?;
     }
     Ok(())
 }
@@ -1448,6 +1498,24 @@ mod tests {
         );
         state.acknowledge_document(revision);
         assert!(state.take_ready_request().is_none());
+    }
+
+    #[test]
+    fn settings_timeout_only_presents_the_pending_request_for_its_revision() {
+        let state = SettingsWindowState::new(false);
+        let mut state = state.lock();
+        state.request(Some("llm".into()));
+        let previous = state.schedule_fallback().unwrap();
+        assert!(state.schedule_fallback().is_none());
+        state.invalidate_document();
+        assert!(!state.should_show_after_timeout(previous));
+        let ticket = state.schedule_fallback().unwrap();
+        assert!(state.should_show_after_timeout(ticket));
+        assert!(state.take_ready_request().is_none());
+        let revision = state.revision;
+        state.acknowledge_document(revision);
+        assert!(!state.should_show_after_timeout(ticket));
+        assert_eq!(state.take_ready_request().unwrap().section.as_deref(), Some("llm"));
     }
 
     #[test]

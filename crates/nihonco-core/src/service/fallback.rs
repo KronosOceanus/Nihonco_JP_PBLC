@@ -581,6 +581,13 @@ impl StudyStore for InMemoryStudyStore {
         })
     }
 
+    fn delete_character_data(&self, character_id: &str) -> CoreResult<()> {
+        self.clear_character_chat(character_id)?;
+        self.episodes.write().map_err(|err| CoreError::Storage(err.to_string()))?
+            .retain(|row| row.character_id != character_id);
+        Ok(())
+    }
+
     fn clear_character_chat(&self, character_id: &str) -> CoreResult<()> {
         self.with_conversation(character_id, |chat| *chat = Conversation::default())
     }

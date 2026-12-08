@@ -70,6 +70,9 @@ impl CoreService {
             .tts
             .write()
             .map_err(|e| CoreError::Audio(e.to_string()))?;
+        if !Arc::ptr_eq(&guard, &engine) {
+            guard.revoke_requests();
+        }
         *guard = engine;
         Ok(())
     }

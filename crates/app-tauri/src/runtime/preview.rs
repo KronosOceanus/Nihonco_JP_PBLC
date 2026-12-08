@@ -160,11 +160,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn clear_chat_and_previews(&self) -> CoreResult<u64> {
-        let _guard = self.config_write.lock().map_err(config_lock_error)?;
-        let generation = self.core.clear_chat_history()?;
-        self.previews.clear();
-        Ok(generation)
+    pub(crate) fn clear_chat_and_previews(&self, expected_character_id: &str) -> CoreResult<u64> {
+        self.with_active_character(expected_character_id, || {
+            let generation = self.core.clear_chat_history()?;
+            self.previews.clear();
+            Ok(generation)
+        })
     }
 
     pub(crate) fn synthesize_tts_cached(
@@ -430,7 +431,7 @@ mod tests {
                 .unwrap();
             flight.finish(state.render_preview(&flight, &input));
             if clear_history {
-                state.clear_chat_and_previews().unwrap();
+                state.clear_chat_and_previews(nihonco_core::dto::DEFAULT_CHARACTER_ID).unwrap();
             } else {
                 state.invalidate_tts_cache();
             }

@@ -50,6 +50,23 @@ impl BargeInDetector {
             *self = Self::new(self.delta as u8);
         }
     }
+    pub fn on_capture_gap(&mut self, id: u64, skipped_frames: Option<usize>) {
+        if self.playback == Some(id) {
+            if let Some(skipped) = skipped_frames {
+                self.tick = self.tick.saturating_add(skipped);
+            } else {
+                // A backwards discontinuity has no position in the old reference timeline.
+                self.reference.clear();
+                self.reference_start = self.tick;
+            }
+            self.mic.clear();
+            self.gains.clear();
+            self.delay = None;
+            self.unlocked = 0;
+            self.votes = 0;
+        }
+    }
+
     pub fn push_reference_frames(&mut self, id: u64, frames: &[f32]) {
         if self.playback == Some(id) && frames.iter().all(|x| x.is_finite()) {
             if self.reference.is_empty() && self.reference_start < self.tick {
@@ -181,6 +198,24 @@ mod tests {
         }
         assert_eq!(solo, 0);
     }
+    #[test]
+    fn capture_gap_recalibrates_during_the_same_playback() {
+        let mut d = BargeInDetector::new(9);
+        d.on_playback_started(42);
+        let reference: Vec<_> = (0..130).map(signal).collect();
+        d.push_reference_frames(42, &reference);
+        for &db in &reference[..40] {
+            assert!(!d.process_mic_frame(db - 8., true));
+        }
+        assert!(d.delay.is_some());
+        d.on_capture_gap(42, Some(7));
+        assert!(d.delay.is_none());
+        for &db in &reference[47..107] {
+            assert!(!d.process_mic_frame(db - 8., true));
+        }
+        assert_eq!((0..12).filter(|_| d.process_mic_frame(-1., true)).count(), 1);
+    }
+
     #[test]
     fn missing_stale_short_or_lost_reference_stays_half_duplex() {
         let mut d = BargeInDetector::new(6);

@@ -674,6 +674,59 @@ fn scan_reports_installed_error_and_missing() {
 }
 
 #[test]
+#[cfg(any(windows, unix))]
+fn managed_model_downloads_reject_linked_directories_before_access() {
+    use super::{download_multifile_model, manifest, REAZON_MODEL_DIR, REAZON_PUNCT_ID};
+    use crate::dto::ReazonModelVariant;
+
+    let user_data = TempDir::new("model-boundary");
+    let outside = TempDir::new("model-outside");
+    fs::write(outside.join("keep.txt"), b"untouched").unwrap();
+    let models = user_data.join("models");
+    let mut options = DownloadOptions::new(&models);
+    options.managed_root = Some(user_data.path().to_owned());
+    let punct = manifest::reazon_punct_definition();
+    let reazon = manifest::reazon_definition(ReazonModelVariant::Int8);
+    let mut single = builtin_asset_definitions().into_iter()
+        .find(|asset| asset.manifest.kind == AssetKind::WhisperModel).unwrap();
+    single.sources.clear();
+    let cancelled = AtomicBool::new(false);
+    let linked_staging = models.join(format!("{REAZON_PUNCT_ID}.download"));
+    let legacy = models.join(REAZON_MODEL_DIR);
+    for (link, definition) in [
+        (&models, &reazon),
+        (&linked_staging, &punct),
+        (&models.join(REAZON_PUNCT_ID), &punct),
+        (&legacy, &reazon),
+    ] {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link).arg(outside.path()).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), link).unwrap();
+        let error = download_multifile_model(definition, &options, &cancelled, true, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("经过链接"));
+        if link == &models {
+            let error = download_asset(&single, &options, &cancelled, |_| {}).unwrap_err();
+            assert!(error.to_string().contains("经过链接"));
+        }
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        if link == &models {
+            fs::create_dir(&models).unwrap();
+        }
+    }
+}
+
+#[test]
 fn punctuation_members_use_pinned_mirrors_and_strict_hashes() {
     use super::{bundle_member, manifest, validate_file, validate_reazon_punct};
     let definition = manifest::reazon_punct_definition();

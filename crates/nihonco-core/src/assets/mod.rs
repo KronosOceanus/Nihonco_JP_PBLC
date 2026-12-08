@@ -37,6 +37,7 @@ pub struct AssetDefinition {
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     pub destination_dir: PathBuf,
+    pub managed_root: Option<PathBuf>,
     pub http_proxy: Option<String>,
     /// For example `https://proxy.example/`, followed by the full GitHub URL.
     pub github_proxy_prefix: Option<String>,
@@ -45,9 +46,15 @@ pub struct DownloadOptions {
 }
 
 impl DownloadOptions {
+    fn check_path(&self, path: &Path) -> CoreResult<()> {
+        let root = self.managed_root.as_deref().unwrap_or(&self.destination_dir);
+        checked_managed_path(root, path).map(drop)
+    }
+
     pub fn new(destination_dir: impl Into<PathBuf>) -> Self {
         Self {
             destination_dir: destination_dir.into(),
+            managed_root: None,
             http_proxy: None,
             github_proxy_prefix: None,
             use_builtin_github_mirrors: true,
@@ -58,6 +65,40 @@ impl DownloadOptions {
 
 fn asset_error(message: impl Into<String>) -> CoreError {
     CoreError::Asset(message.into())
+}
+
+/// Check the managed root and each existing path component without following links.
+pub fn checked_managed_path(base: &Path, path: &Path) -> CoreResult<bool> {
+    let invalid = || asset_error("拒绝访问托管目录之外或经过链接的资源");
+    let relative = path.strip_prefix(base).map_err(|_| invalid())?;
+    if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+        return Err(invalid());
+    }
+    let mut current = base.to_path_buf();
+    let mut components = relative.components().peekable();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link(&metadata) || (components.peek().is_some() && !metadata.is_dir()) => return Err(invalid()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        match components.next() {
+            Some(component) => current.push(component.as_os_str()),
+            None => return Ok(true),
+        }
+    }
+}
+
+pub fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
 }
 
 fn target_path(root: &Path, definition: &AssetDefinition) -> CoreResult<PathBuf> {
@@ -324,9 +365,9 @@ where
             "error"
         };
         let target = target_path(&options.destination_dir, definition)?;
-        let downloaded = fs::metadata(suffixed(&target, ".part"))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let part = suffixed(&target, ".part");
+        let downloaded = options.check_path(&part).ok()
+            .and_then(|_| fs::symlink_metadata(part).ok()).map_or(0, |m| m.len());
         emit(
             &mut progress,
             &definition.manifest.id,
@@ -382,7 +423,7 @@ fn bundle_member(
 }
 
 pub fn validate_reazon_punct(dir: &Path, cancelled: &AtomicBool) -> CoreResult<()> {
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
         return Err(asset_error("标点增强模型未安装"));
     }
     let definition = manifest::reazon_punct_definition();
@@ -415,22 +456,38 @@ pub fn download_multifile_model(
     let mut downloaded = vec![0; members.len()];
     let result: CoreResult<PathBuf> = (|| {
         check_cancelled(cancelled)?;
-        let installed = variant.map_or_else(|| root.join(id), |v| reazon_model_dir(root, v));
+        let target = root.join(id);
+        let check_members = |dir: &Path| -> CoreResult<()> {
+            options.check_path(dir)?;
+            for (name, _, _) in &members {
+                options.check_path(&dir.join(name))?;
+            }
+            Ok(())
+        };
+        check_members(&target)?;
         if variant.map_or_else(
             || if id == REAZON_PUNCT_ID {
-                validate_reazon_punct(&installed, cancelled).is_ok()
+                validate_reazon_punct(&target, cancelled).is_ok()
             } else {
-                kws_ja_installed(&installed)
+                kws_ja_installed(&target)
             },
-            |v| reazon_model_files(&installed, v).is_ok(),
+            |v| reazon_model_files(&target, v).is_ok(),
         ) {
-            return Ok(installed);
+            return Ok(target);
+        }
+        if let Some(variant) = variant {
+            let legacy = root.join(REAZON_MODEL_DIR);
+            check_members(&legacy)?;
+            if reazon_model_files(&legacy, variant).is_ok() {
+                return Ok(legacy);
+            }
         }
         fs::create_dir_all(root)?;
-        let target = root.join(id);
+        options.check_path(&suffixed(&target, ".lock"))?;
         let _lock = AssetLock::acquire(&target)?;
         let staging = root.join(format!("{id}.download"));
         let files = staging.join("files");
+        options.check_path(&files)?;
         for dir in [&staging, &files] {
             match fs::create_dir(dir) {
                 Ok(()) => {}
@@ -442,6 +499,7 @@ pub fn download_multifile_model(
         }
         let options = DownloadOptions {
             destination_dir: files.clone(),
+            managed_root: Some(options.managed_root.clone().unwrap_or_else(|| root.clone())),
             ..options.clone()
         };
         let definitions: Vec<_> = members
@@ -450,6 +508,8 @@ pub fn download_multifile_model(
             .collect();
         for (index, member) in definitions.iter().enumerate() {
             let path = target_path(&files, member)?;
+            options.check_path(&path)?;
+            options.check_path(&suffixed(&path, ".part"))?;
             downloaded[index] = [&path, &suffixed(&path, ".part")]
                 .into_iter()
                 .find_map(|path| fs::symlink_metadata(path).ok().filter(|m| m.is_file()))
@@ -499,13 +559,18 @@ pub fn download_multifile_model(
         check_cancelled(cancelled)?;
         for member in &definitions {
             let lock = suffixed(&target_path(&files, member)?, ".lock");
+            options.check_path(&lock)?;
             match fs::remove_file(lock) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        publish_reazon_model(&files, &target, &staging.join("previous"))?;
+        let previous = staging.join("previous");
+        for path in [&files, &target, &previous] {
+            options.check_path(path)?;
+        }
+        publish_reazon_model(&files, &target, &previous)?;
         let _ = fs::remove_dir(&staging);
         Ok(target)
     })();
@@ -580,8 +645,11 @@ where
         ));
     }
     validate_hash(&definition.manifest.sha256, true)?;
-    fs::create_dir_all(&options.destination_dir)?;
     let target = target_path(&options.destination_dir, definition)?;
+    for path in [&target, &suffixed(&target, ".lock"), &suffixed(&target, ".part")] {
+        options.check_path(path)?;
+    }
+    fs::create_dir_all(&options.destination_dir)?;
     let _lock = AssetLock::acquire(&target)?;
     if asr_archive_dir(definition.manifest.kind).is_some()
         || matches!(
@@ -615,7 +683,7 @@ where
             options.use_builtin_github_mirrors,
         )? {
             let attempt = download_from_source(
-                &client, &candidate, definition, &target, &part, cancelled, progress,
+                &client, &candidate, definition, &target, options, cancelled, progress,
             );
             match attempt {
                 Ok(()) => return Ok(target),
@@ -631,7 +699,7 @@ where
 
 fn reject_symlink(path: &Path) -> CoreResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
+        Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
             Err(asset_error("asset temporary path is not a regular file"))
         }
         Ok(_) => Ok(()),
@@ -832,13 +900,15 @@ fn download_from_source<F>(
     source: &str,
     definition: &AssetDefinition,
     target: &Path,
-    part: &Path,
+    options: &DownloadOptions,
     cancelled: &AtomicBool,
     progress: &mut F,
 ) -> CoreResult<()>
 where
     F: FnMut(&DownloadProgressEvent),
 {
+    let part = &suffixed(target, ".part");
+    options.check_path(part)?;
     let mut offset = match fs::metadata(part) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -848,9 +918,10 @@ where
     let mut response = request(client, source, offset)?;
     if response.status().as_u16() == 416 {
         if offset > 0 && validate_file(part, definition, true, cancelled).is_ok() {
-            return commit(definition, target, part, cancelled, progress);
+            return commit(definition, target, options, cancelled, progress);
         }
         check_cancelled(cancelled)?;
+        options.check_path(part)?;
         fs::remove_file(part).or_else(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Ok(())
@@ -870,6 +941,7 @@ where
         offset = 0;
     }
     let total = response_total(&response, status, offset, expected_size(definition))?;
+    options.check_path(part)?;
     let mut file = if offset > 0 {
         OpenOptions::new().append(true).open(part)?
     } else {
@@ -889,6 +961,7 @@ where
         check_cancelled(cancelled)?;
         if total.is_some_and(|total| downloaded + count as u64 > total) {
             drop(file);
+            options.check_path(part)?;
             fs::remove_file(part)?;
             return Err(asset_error("asset response exceeds expected size"));
         }
@@ -919,13 +992,14 @@ where
         "verifying",
         None,
     );
+    options.check_path(part)?;
     if let Err(error) = validate_file(part, definition, true, cancelled) {
         if !cancelled.load(Ordering::Relaxed) {
             fs::remove_file(part)?;
         }
         return Err(error);
     }
-    commit(definition, target, part, cancelled, progress)
+    commit(definition, target, options, cancelled, progress)
 }
 
 fn response_total(
@@ -979,7 +1053,7 @@ fn response_total(
 fn commit<F>(
     definition: &AssetDefinition,
     target: &Path,
-    part: &Path,
+    options: &DownloadOptions,
     cancelled: &AtomicBool,
     progress: &mut F,
 ) -> CoreResult<()>
@@ -987,6 +1061,9 @@ where
     F: FnMut(&DownloadProgressEvent),
 {
     check_cancelled(cancelled)?;
+    let part = &suffixed(target, ".part");
+    options.check_path(part)?;
+    options.check_path(target)?;
     let size = fs::metadata(part)?.len();
     fs::rename(part, target)?;
     emit(

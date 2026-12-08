@@ -589,6 +589,21 @@ test('a natural reply uses an available motion group matching its hint', async t
   assert.deepEqual(groups, ['WaveHand']);
 });
 
+test('a custom wake reply uses one draw for both the bubble and spoken text', async t => {
+  const notices = [];
+  const { recording, runtime, audio } = fixture(t, { setVoiceNotice: text => notices.push(text) });
+  runtime.config = { ...runtime.config, activeCharacterId: 'b', characters: [
+    { id: 'a', wake: { wakeReplies: ['別の役'] } },
+    { id: 'b', wake: { wakeReplies: ['   ', ' おかえり ', 'どうぞ'] } },
+  ] };
+  const random = t.mock.method(Math, 'random', () => 0.1);
+  recording.acceptWake({ sessionGen: 8, seq: 2, label: 'テスト', chimeEnabled: false, hasContinuation: false });
+  await flush();
+  assert.deepEqual(notices, ['おかえり']);
+  assert.deepEqual(audio, notices);
+  assert.equal(random.mock.callCount(), 1);
+});
+
 test('pure wakes pick and play only the three short replies without calling chat', async t => {
   const notices = [], fallback = [];
   const { recording, state, runtime, mock, audio } = fixture(t, { setVoiceNotice: text => notices.push(text) });

@@ -33,7 +33,7 @@ import { SettingsSidebar } from "./SettingsSidebar";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { StickySaveBar } from "./StickySaveBar";
 import { StudyProgress } from "./StudyProgress";
-import { normalizedCloudVoice } from "./cloudVoiceSettings";
+import { normalizedCloudVoice, refreshVoiceDraft } from "./cloudVoiceSettings";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { useVoiceAssets } from "./VoiceAssets";
 import {
@@ -101,6 +101,17 @@ export function SettingsPage() {
   const [asrDraft, setAsrDraft] = useState<AsrConfig_Serialize>();
   const reuseAsrLlm = asrDraft ? usesLlmForAsr(asrDraft) : true;
   const [ttsDraft, setTtsDraft] = useState<TtsConfig_Serialize>();
+  const voiceBaseline = useRef<AppConfig_Serialize | null>(null);
+  useEffect(() => {
+    if (!config) return;
+    const previous = voiceBaseline.current;
+    voiceBaseline.current = config;
+    if (previous?.activeCharacterId !== config.activeCharacterId) {
+      setTtsDraft(config.tts);
+    } else if (previous.tts !== config.tts) {
+      setTtsDraft((draft) => draft ? refreshVoiceDraft(previous.tts, config.tts, draft) : config.tts);
+    }
+  }, [config]);
   const [httpProxy, setHttpProxy] = useState("");
   const [githubProxyPrefix, setGithubProxyPrefix] = useState("");
   const [llmDraft, setLlmDraft] = useState<LlmDraft>({ baseUrl: "", apiKey: "", model: "", temperature: "", timeoutSecs: "", reasoningEffort: "auto" });
@@ -133,7 +144,7 @@ export function SettingsPage() {
       if (healthRevision.current !== revision) return;
       setHealth(result);
       setHealthError("");
-      if (!result.llmConfigured || result.asr.kind === "mock" || result.ttsEngineId === "mock-tts") {
+      if (!result.llmConfigured || result.asr.kind === "mock" || result.ttsEngineId === "mock-tts" || result.ttsEngineId === "cloud-tts-unavailable") {
         setPreparationNeeded(true);
       }
     } catch (failure) {
@@ -601,7 +612,8 @@ export function SettingsPage() {
     Number(releaseSeconds) !== config.mic.releaseAfterSecs ||
     autoDowngrade !== config.mic.autoDowngradeBluetooth
   );
-  const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts";
+  const voiceReady = !!health && health.asr.kind !== "mock" && health.ttsEngineId !== "mock-tts"
+    && health.ttsEngineId !== "cloud-tts-unavailable";
   const llmReady = !!health?.llmConfigured && llmVerified;
   const avatarReady = !!config && (config.avatar.mode === "sprite" ||
     (!!config.avatar.cubismCorePath && !!config.avatar.live2dModelPath));
@@ -893,7 +905,7 @@ export function SettingsPage() {
                 <StudyProgress active={page === "learning" && subtabs.learning === "progress"} importRevision={importRevision} />
               </div>
               <div data-subtab={subtabKey("learning", "memory")} hidden={subtabs.learning !== "memory"}>
-                <MemorySettings active={page === "learning" && subtabs.learning === "memory"} importRevision={importRevision}
+                <MemorySettings key={config?.activeCharacterId} active={page === "learning" && subtabs.learning === "memory"} importRevision={importRevision}
                   autoExtractMemory={config?.autoExtractMemory} configSaving={saving}
                   characterName={config?.characters.find((character) => character.id === config.activeCharacterId)?.persona.name ?? "默认角色"}
                   characterId={config?.activeCharacterId ?? "default"}

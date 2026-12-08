@@ -1,5 +1,24 @@
 import type { CloudVoiceMode, CloudVoiceProfile_Serialize, TtsConfig_Serialize } from "../../bindings";
 
+const cloudVoiceSlotKeys: readonly (keyof TtsConfig_Serialize)[] = [
+  "cloudVoiceMode", "cloudBaseUrl", "cloudApiKey", "cloudModel", "cloudVoice", "cloudInactiveVoice",
+];
+
+export function refreshVoiceDraft(
+  previous: TtsConfig_Serialize,
+  saved: TtsConfig_Serialize,
+  draft: TtsConfig_Serialize,
+): TtsConfig_Serialize {
+  const merged = { ...saved };
+  const edited = (key: keyof TtsConfig_Serialize) => JSON.stringify(draft[key]) !== JSON.stringify(previous[key]);
+  const editedCloudSlot = cloudVoiceSlotKeys.some(edited);
+  function preserveEdit<K extends keyof TtsConfig_Serialize>(key: K) {
+    if (cloudVoiceSlotKeys.includes(key) ? editedCloudSlot : edited(key)) merged[key] = draft[key];
+  }
+  for (const key of Object.keys(saved) as (keyof TtsConfig_Serialize)[]) preserveEdit(key);
+  return merged;
+}
+
 export function cloudVoiceMode(tts: TtsConfig_Serialize): CloudVoiceMode {
   if (tts.cloudVoiceMode) return tts.cloudVoiceMode;
   const model = tts.cloudModel?.trim().toLowerCase() ?? "";

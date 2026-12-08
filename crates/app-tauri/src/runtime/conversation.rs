@@ -791,6 +791,7 @@ impl AppState {
                 return Ok("桌宠未确认连续对话事件".into());
             }
             let Some(chunk) = chunk else { continue };
+            let previous_capture_end = frames.next;
             let gap = frames.advance(&chunk);
             let playback_changed = state.playback_revision != revision;
             revision = state.playback_revision;
@@ -799,13 +800,17 @@ impl AppState {
             let route = self.core.asr_route_version()?;
             let switched = active.change_route(route);
             if gap || switched || playback_changed {
-                frames.pending.clear();
-                active.barge_pcm.clear();
                 if gap {
+                    let buffered = frames.pending.len() + active.barge_pcm.len();
+                    let skipped = previous_capture_end
+                        .and_then(|end| chunk.frame_start_sample.checked_sub(end))
+                        .map(|missing| (missing.saturating_add(buffered as u64)).div_ceil(320) as usize);
                     if let (Some(id), Some(d)) = (playback, &mut active.barge) {
-                        d.on_playback_ended(id);
+                        d.on_capture_gap(id, skipped);
                     }
                 }
+                frames.pending.clear();
+                active.barge_pcm.clear();
                 active.endpoint.reset_audio();
                 vad.reset();
             }

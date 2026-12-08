@@ -78,6 +78,7 @@ pub async fn download_asset(
         let network = state.core.get_config()?.network;
         let options = DownloadOptions {
             destination_dir: state.asset_destination(kind),
+            managed_root: Some(state.user_data_dir().to_owned()),
             http_proxy: network.http_proxy,
             github_proxy_prefix: network.github_proxy_prefix,
             use_builtin_github_mirrors: network.use_builtin_github_mirrors,

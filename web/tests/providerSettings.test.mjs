@@ -3,7 +3,17 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as jsxRuntime from "react/jsx-runtime";
 import ts from "typescript";
-import { cloudVoiceMode, normalizedCloudVoice, switchCloudVoiceMode } from "../src/pages/settings/cloudVoiceSettings.ts";
+import { cloudVoiceMode, normalizedCloudVoice, refreshVoiceDraft, switchCloudVoiceMode } from "../src/pages/settings/cloudVoiceSettings.ts";
+
+test("a character voice update refreshes untouched draft fields and keeps an edited cloud slot together", () => {
+  const previous = { cloudVoiceMode: "preset", cloudBaseUrl: "https://preset.example", cloudModel: "tts-1",
+    cloudApiKey: "fixture-preset", cloudVoice: "alloy", cloudInactiveVoice: null, volumeScale: 1 };
+  const saved = { ...previous, cloudModel: "tts-1-hd", cloudVoice: "nova" };
+  assert.deepEqual(refreshVoiceDraft(previous, saved, { ...previous, volumeScale: 0.8 }),
+    { ...saved, volumeScale: 0.8 });
+  const cloneDraft = { ...previous, ...switchCloudVoiceMode(previous, "clone"), cloudVoice: "custom" };
+  assert.deepEqual(refreshVoiceDraft(previous, saved, cloneDraft), cloneDraft);
+});
 import { providerDraftKey } from "../src/pages/settings/providerDraftKey.ts";
 
 function loadComponent(file, modules) {

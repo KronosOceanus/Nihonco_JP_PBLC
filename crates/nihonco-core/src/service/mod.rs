@@ -83,6 +83,7 @@ impl CoreService {
             config.auto_extract_memory,
             origin.clone(),
             now_ms(),
+            true,
         )
         .unwrap_or_else(|_| {
             ChatHistory::empty(
@@ -167,15 +168,60 @@ impl CoreService {
         next: AppConfig,
         asr: Option<Arc<dyn AsrEngine>>,
     ) -> CoreResult<AppConfig> {
+        self.commit_config(next, asr, None, |_| Ok(()))
+    }
+
+    /// Prepare a new conversation namespace before persisting a character switch.
+    pub fn commit_config(
+        &self,
+        next: AppConfig,
+        asr: Option<Arc<dyn AsrEngine>>,
+        tts: Option<Arc<dyn TtsEngine>>,
+        persist: impl FnOnce(&AppConfig) -> CoreResult<()>,
+    ) -> CoreResult<AppConfig> {
+        let mut edits = self
+            .memory_write
+            .lock()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut guard = self
             .config
             .write()
             .map_err(|e| CoreError::Config(e.to_string()))?;
-        if let Some(engine) = asr {
-            self.set_asr_engine(engine)?;
-        }
         let mut history = self.history.write().unwrap_or_else(|err| err.into_inner());
-        if guard.llm.receiver_origin() != next.llm.receiver_origin() {
+        let prepared = if history.character_id != next.active_character_id {
+            Some(ChatHistory::load(
+                self.store.as_ref(),
+                &next.active_character_id,
+                next.auto_extract_memory,
+                next.llm.receiver_origin(),
+                now_ms(),
+                false,
+            )?)
+        } else {
+            None
+        };
+        if prepared.is_some() {
+            self.store.list_character_memory_cards(&next.active_character_id, u32::MAX, 0)?;
+        }
+        let mut asr_guard = asr.as_ref().map(|_| self.asr.write()).transpose()
+            .map_err(|e| CoreError::Audio(e.to_string()))?;
+        let mut tts_guard = tts.as_ref().map(|_| self.tts.write()).transpose()
+            .map_err(|e| CoreError::Audio(e.to_string()))?;
+        persist(&next)?;
+        if let (Some(route), Some(engine)) = (asr_guard.as_mut(), asr) {
+            route.version = route.version.wrapping_add(1);
+            route.engine = engine;
+        }
+        if let (Some(voice), Some(engine)) = (tts_guard.as_mut(), tts) {
+            if !Arc::ptr_eq(voice, &engine) {
+                voice.revoke_requests();
+            }
+            **voice = engine;
+        }
+        if let Some(prepared) = prepared {
+            history.replace(prepared);
+            edits.clear_episode_edits();
+        } else if guard.llm.receiver_origin() != next.llm.receiver_origin() {
             history.switch_origin(next.llm.receiver_origin(), next.auto_extract_memory);
         }
         if guard.auto_extract_memory != next.auto_extract_memory {
