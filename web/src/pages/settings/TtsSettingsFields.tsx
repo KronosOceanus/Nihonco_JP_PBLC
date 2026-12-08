@@ -1,3 +1,4 @@
+import { CloudVoicePresetField } from "./CloudVoicePresetField";
 import { providerDraftKey } from "./providerDraftKey";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -528,11 +529,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               <DetectModels state={models} />
               <ProviderModelField label="云端语音模型" placeholder="点击上方「检测可用模型」或手动输入" value={tts.cloudModel ?? ""}
                 state={models} onChange={(cloudModel) => onChange({ cloudModel })} />
-              <div className="grid gap-1">
-                <label htmlFor="cloud-tts-voice-input" className="w-fit justify-self-start">音色（可自定义）</label>
-                <input id="cloud-tts-voice-input" className={fieldStyle} placeholder="输入该模型支持的音色名" spellCheck={false}
-                  value={tts.cloudVoice ?? ""} onChange={(event) => onChange({ cloudVoice: event.target.value })} />
-              </div>
+              <CloudVoicePresetField tts={tts} onChange={onChange} fieldStyle={fieldStyle} />
             </>
           )}
         </div>

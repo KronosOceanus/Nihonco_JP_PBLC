@@ -165,6 +165,70 @@ pub(crate) fn boundaries(text: &str, tokens: &[Morpheme]) -> Vec<SyntaxBoundary>
     candidates
 }
 
+pub(crate) fn model_boundaries(
+    text: &str,
+    tokens: &[Morpheme],
+    proposals: &[usize],
+) -> Vec<SyntaxBoundary> {
+    let graphemes: Vec<_> = text.grapheme_indices(true).map(|(byte, _)| byte).collect();
+    tokens
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            let left = &pair[0];
+            let right = &pair[1];
+            let cut = left.span.end;
+            if !proposals.contains(&cut)
+                || cut != right.span.start
+                || graphemes.binary_search(&cut).is_err()
+            {
+                return None;
+            }
+            let before = text.get(left.span.clone())?;
+            let after = text.get(right.span.clone())?;
+            if !word_edge(before.chars().next_back()?)
+                || !word_edge(after.chars().next()?)
+                || matches!(after, "えっと" | "ええと" | "あの" | "あのう" | "まあ")
+                || matches!(
+                    right.role,
+                    Role::Unknown
+                        | Role::Particle
+                        | Role::ConnectiveParticle
+                        | Role::Nominalizer
+                        | Role::CopulaContinuative
+                        | Role::Dependent
+                        | Role::DependentPredicate
+                        | Role::Symbol
+                        | Role::Filler
+                )
+            {
+                return None;
+            }
+            // Require a complete clause or a complete standalone apology. This also guards
+            // compounds that dictionaries split, continuatives, and standalone fillers.
+            let complete_apology = text[..cut].ends_with("ごめんなさい");
+            let complete_predicate =
+                matches!(left.role, Role::Predicate | Role::DependentPredicate)
+                    || left.role == Role::AttributivePredicate
+                        && matches!(
+                            right.role,
+                            Role::Adverb | Role::Conjunction | Role::AdverbialAdjective
+                        );
+            if !complete_apology && !complete_predicate
+                || matches!(right.role, Role::Noun)
+                    && matches!(left.role, Role::AttributivePredicate)
+            {
+                return None;
+            }
+            Some(SyntaxBoundary {
+                byte: cut,
+                morpheme: index + 1,
+                strength: SyntaxStrength::Predicate,
+            })
+        })
+        .collect()
+}
+
 fn word_edge(ch: char) -> bool {
     ch.is_alphanumeric() && !"ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿーｰｧｨｩｪｫｯｬｭｮﾞﾟ".contains(ch)
 }
@@ -173,10 +237,32 @@ fn word_edge(ch: char) -> bool {
 mod tests {
     use std::path::Path;
 
+    use nihonco_core::jp::reading_assist::{
+        build_assisted_speech_text, build_cloud_speech_text_for_persona, build_full_speech_text,
+    };
     use nihonco_core::traits::Tokenizer;
 
     use crate::sudachi_tokenizer::{SudachiSplitMode, SudachiTokenizer};
     use crate::tokenizer::LinderaTokenizer;
+
+    fn check_cloud_particle_ha(dictionary: &dyn Tokenizer) {
+        let cloud = |reply: &str| {
+            let ruby = dictionary.furigana(reply).unwrap();
+            build_cloud_speech_text_for_persona(reply, &ruby, dictionary, &Default::default())
+        };
+        let reply = "「すばらしい」、いい言葉だね！ じゃあ私は「いもうと」。 次は「と」からだよ。何かある？";
+        assert_eq!(cloud(reply), reply.replace("は「", "わ「"));
+        assert_eq!(build_assisted_speech_text(reply, &[], None), reply);
+        assert_eq!(build_full_speech_text(reply, &[], None), reply);
+        for text in ["私は元気だよ", "今日は晴れ", "ははと笑う", "母ははと笑う"]
+        {
+            assert_eq!(cloud(text), text);
+        }
+        for mark in ['「', '『', '（', '(', '"', '\'', '【', '《'] {
+            let text = format!("私は {mark}いもうと");
+            assert_eq!(cloud(&text), format!("私わ {mark}いもうと"));
+        }
+    }
 
     fn check_dictionary(dictionary: &dyn Tokenizer) {
         for text in [
@@ -223,7 +309,9 @@ mod tests {
     fn ipadic_pause_comma_syntax() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/lindera-ipadic");
         if path.join("metadata.json").is_file() {
-            check_dictionary(&LinderaTokenizer::from_dir(path).unwrap());
+            let dictionary = LinderaTokenizer::from_dir(path).unwrap();
+            check_dictionary(&dictionary);
+            check_cloud_particle_ha(&dictionary);
         }
     }
 
@@ -233,7 +321,9 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev-runtime/sudachi/20261015");
         if path.join("system_core.dic").is_file() {
             for mode in [SudachiSplitMode::A, SudachiSplitMode::B] {
-                check_dictionary(&SudachiTokenizer::from_dir(&path, mode).unwrap());
+                let dictionary = SudachiTokenizer::from_dir(&path, mode).unwrap();
+                check_dictionary(&dictionary);
+                check_cloud_particle_ha(&dictionary);
             }
         }
     }

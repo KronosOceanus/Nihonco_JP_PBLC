@@ -16,12 +16,25 @@ pub fn normalize_speech_text(text: &str) -> String {
 
 /// Apply the configured name reading before the built-in speech rules.
 pub fn normalize_speech_text_for_persona(text: &str, persona: &PersonaConfig) -> String {
-    if persona_name_pattern(persona).is_none() {
-        return normalize_speech_text(text);
-    }
+    normalize_persona_speech(text, persona, false)
+}
+
+pub(super) fn normalize_cloud_speech_for_persona(text: &str, persona: &PersonaConfig) -> String {
+    normalize_persona_speech(text, persona, true)
+}
+
+fn normalize_persona_speech(
+    text: &str,
+    persona: &PersonaConfig,
+    preserve_quotative: bool,
+) -> String {
     let cleaned = strip_markdown(text);
-    let replaced = replace_persona_name(&cleaned, persona);
-    finish_speech_text(&replaced, "voicevox", "", "")
+    let replaced = if persona_name_pattern(persona).is_some() {
+        Cow::Owned(replace_persona_name(&cleaned, persona))
+    } else {
+        cleaned
+    };
+    finish_speech_text(&replaced, "voicevox", "", "", preserve_quotative)
 }
 
 fn replace_persona_name(text: &str, persona: &PersonaConfig) -> String {
@@ -186,11 +199,17 @@ pub fn normalize_speech_text_with_options(
     user_reading: &str,
 ) -> String {
     let cleaned = strip_markdown(text);
-    finish_speech_text(&cleaned, engine, user_name, user_reading)
+    finish_speech_text(&cleaned, engine, user_name, user_reading, false)
 }
 
-fn finish_speech_text(text: &str, engine: &str, user_name: &str, user_reading: &str) -> String {
-    let prepared = prepare_v1(text, engine, user_name, user_reading);
+fn finish_speech_text(
+    text: &str,
+    engine: &str,
+    user_name: &str,
+    user_reading: &str,
+    preserve_quotative: bool,
+) -> String {
+    let prepared = prepare_v1(text, engine, user_name, user_reading, preserve_quotative);
     let prepared = strip_parentheticals(&prepared);
     SPACES
         .replace_all(&prepared, " ")
@@ -198,11 +217,17 @@ fn finish_speech_text(text: &str, engine: &str, user_name: &str, user_reading: &
         .to_owned()
 }
 
-fn prepare_v1(text: &str, engine: &str, user_name: &str, user_reading: &str) -> String {
+fn prepare_v1(
+    text: &str,
+    engine: &str,
+    user_name: &str,
+    user_reading: &str,
+    preserve_quotative: bool,
+) -> String {
     let voicevox = engine.is_empty() || engine.eq_ignore_ascii_case("voicevox");
     let mut out = Cow::Borrowed(text);
     for rule in RULES.iter().filter(|rule| voicevox || !rule.voicevox_only) {
-        if let Cow::Owned(replaced) = rule.apply(&out) {
+        if let Cow::Owned(replaced) = rule.apply(&out, preserve_quotative) {
             out = Cow::Owned(replaced);
         }
     }
@@ -240,12 +265,14 @@ struct Rule {
 }
 
 impl Rule {
-    fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    fn apply<'a>(&self, text: &'a str, preserve_quotative: bool) -> Cow<'a, str> {
         use Replacement::*;
         match self.replacement {
             Literal(replacement) => self.pattern.replace_all(text, replacement),
             Haha => self.replace_where(text, "あはは", |before, after| {
-                before.is_none_or(is_haha_prefix) && after != Some('っ')
+                before.is_none_or(is_haha_prefix)
+                    && after != Some('っ')
+                    && (!preserve_quotative || after != Some('と'))
             }),
             WStart => self.replace_where(text, "あはは", |before, after| {
                 before.is_none() && after.is_none_or(is_w_suffix)

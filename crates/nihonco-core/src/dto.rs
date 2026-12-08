@@ -2066,6 +2066,7 @@ pub enum AssetKind {
     KwsModel,
     WhisperModel,
     ReazonSpeechModel,
+    ReazonPunctModel,
     SherpaOnnxRuntime,
     SileroVadModel,
     VoicevoxVvm,

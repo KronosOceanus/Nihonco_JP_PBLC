@@ -86,7 +86,7 @@ fn latin_abbreviations_use_ascii_word_boundaries() {
     );
     assert_eq!(normalize_speech_text("PC を開く"), "ピーシー を開く");
     assert_eq!(
-        prepare_v1("aiとoK。NPC AI2 _AI AI_", "voicevox", "", ""),
+        prepare_v1("aiとoK。NPC AI2 _AI AI_", "voicevox", "", "", false),
         "エーアイとオーケー。NPC AI2 _AI AI_"
     );
     assert_eq!(normalize_speech_text("hello"), "hello");
@@ -191,7 +191,7 @@ fn v1_reading_fixture_normalizes_offline() {
     assert_eq!(fixture.cases.len(), 9);
     for case in fixture.cases {
         assert_eq!(
-            prepare_v1(&case.src, "voicevox", "", ""),
+            prepare_v1(&case.src, "voicevox", "", "", false),
             case.prepared,
             "V1 parity: {}",
             case.src

@@ -70,6 +70,11 @@ pub trait AsrEngine: Send + Sync {
             .map(|result| (result, Vec::new()))
     }
 
+    /// Optional local model proposals, in UTF-8 bytes into the original ASR segment.
+    fn pause_comma_proposals(&self, _text: &str) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// Transcribe 16kHz mono float32 PCM samples in `[-1.0, 1.0]`.
     fn transcribe(&self, pcm_16k: &[f32], opts: &AsrOptions) -> CoreResult<AsrResult>;
 }
@@ -114,6 +119,11 @@ pub trait Tokenizer: Send + Sync {
     fn pause_comma_boundaries(&self, _text: &str) -> Vec<SyntaxBoundary> {
         Vec::new()
     }
+    /// Apply dictionary-backed word and dependency guards to model proposals.
+    fn pause_comma_model_boundaries(&self, _text: &str, _proposals: &[usize]) -> Vec<SyntaxBoundary> {
+        Vec::new()
+    }
+
     /// Inspect dictionary reading ambiguity for an exact morphological token surface.
     /// Defaults to `dictionary_available: false` so mock/fallback tokenizers never trigger mass rewriting.
     fn reading_risk(&self, _surface: &str) -> SurfaceReadingRisk {

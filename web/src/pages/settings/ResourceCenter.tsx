@@ -639,7 +639,7 @@ export function ResourceCenter({
 
   // Sequential download helper: if a sherpa-dependent asset is started while sherpa is missing, pull sherpa first.
   const downloadWithSherpaCheck = useCallback(async (item: AssetManifestItem, termsAccepted: boolean) => {
-    const needsSherpa = item.kind === "reazonSpeechModel" || item.kind === "kwsModel";
+    const needsSherpa = item.kind === "reazonSpeechModel" || item.kind === "reazonPunctModel" || item.kind === "kwsModel";
     const sherpa = byId.get("sherpa-onnx-win-x64");
     if (needsSherpa && sherpa && sherpa.status !== "installed" && !resources.downloads[sherpa.id]?.running) {
       await resources.download(sherpa, false);
@@ -687,7 +687,7 @@ export function ResourceCenter({
   );
 
   const sherpaItem = byId.get("sherpa-onnx-win-x64");
-  const reazonPrimary = ["sherpa-onnx-win-x64", "reazonspeech-ja-int8", "silero-vad"]
+  const reazonPrimary = ["sherpa-onnx-win-x64", "reazonspeech-ja-int8", "silero-vad", "reazon-punct-ja"]
     .map((id) => byId.get(id)).filter((x): x is AssetManifestItem => Boolean(x));
   const reazonFp32 = byId.get("reazonspeech-ja-fp32");
   const reazonAll = reazonFp32 ? [...reazonPrimary, reazonFp32] : reazonPrimary;
@@ -710,6 +710,7 @@ export function ResourceCenter({
     if (id === "sherpa-onnx-win-x64") return config.asr.providerMode === "reazonSpeechLocal" || config.wakeWord.enabled;
     if (id === "reazonspeech-ja-int8") return config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonVariant === "int8";
     if (id === "reazonspeech-ja-fp32") return config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonVariant === "fp32";
+    if (id === "reazon-punct-ja") return config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonPauseComma;
     if (id === "silero-vad") return config.asr.providerMode === "reazonSpeechLocal" && config.asr.reazonVadEnabled;
     if (id === "kws-ja-phoneme") return config.wakeWord.enabled && config.wakeWord.jaEnabled;
     if (id === "kws-zh-pinyin") return config.wakeWord.enabled && config.wakeWord.zhEnabled;

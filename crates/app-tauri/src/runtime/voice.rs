@@ -534,12 +534,10 @@ pub(super) fn open_asr(
             } else {
                 None
             };
-            Ok(Arc::new(ReazonSpeechEngine::new(
-                &model,
-                &runtime,
-                asr.reazon_variant,
-                vad.as_deref(),
-            )?))
+            let engine = ReazonSpeechEngine::new(
+                &model, &runtime, asr.reazon_variant, vad.as_deref(),
+            )?.with_punctuation(&data_dir.join("models").join(assets::REAZON_PUNCT_ID), &runtime);
+            Ok(Arc::new(engine))
         }
         AsrProviderMode::CloudAi => Ok(Arc::new(super::open_cloud_asr(asr, llm)?)),
         AsrProviderMode::LocalWhisper => Ok(open_whisper(

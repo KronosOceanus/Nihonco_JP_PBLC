@@ -300,7 +300,7 @@ pub(crate) unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Cor
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn load_dll(path: &Path) -> CoreResult<Library> {
+pub(crate) fn load_dll(path: &Path) -> CoreResult<Library> {
     use libloading::os::windows::{
         Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
@@ -324,7 +324,7 @@ fn load_dll(path: &Path) -> CoreResult<Library> {
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-fn load_dll(_path: &Path) -> CoreResult<Library> {
+pub(crate) fn load_dll(_path: &Path) -> CoreResult<Library> {
     Err(CoreError::Asr(
         "ReazonSpeech 本地运行库适用于 Windows x64。".into(),
     ))
@@ -579,6 +579,7 @@ pub struct ReazonSpeechEngine {
     session: Mutex<ReazonSession>,
     api: SherpaApi,
     variant: ReazonModelVariant,
+    punctuation: Option<crate::reazon_punct::PunctuationModel>,
 }
 
 impl ReazonSpeechEngine {
@@ -636,7 +637,13 @@ impl ReazonSpeechEngine {
             session: Mutex::new(ReazonSession { recognizer, vad }),
             api,
             variant,
+            punctuation: None,
         })
+    }
+
+    pub fn with_punctuation(mut self, model_dir: &Path, runtime_dir: &Path) -> Self {
+        self.punctuation = Some(crate::reazon_punct::PunctuationModel::new(model_dir, runtime_dir));
+        self
     }
 }
 
@@ -670,6 +677,10 @@ impl AsrEngine for ReazonSpeechEngine {
             AsrInputEvidence::RawPtt => self.transcribe(pcm_16k, opts),
             AsrInputEvidence::Endpointed { .. } => self.recognize(pcm_16k, opts, true, false).map(|(result, _)| result),
         }
+    }
+
+    fn pause_comma_proposals(&self, text: &str) -> Vec<usize> {
+        self.punctuation.as_ref().map_or_else(Vec::new, |model| model.proposals(text))
     }
 
     fn transcribe_with_pauses(
@@ -767,7 +778,7 @@ impl ReazonSpeechEngine {
                 } else {
                     None
                 };
-            if !anchors.is_empty() {
+            if collect_pauses {
                 evidence.push((result.segments.len(), range.clone(), anchors));
             }
             result.text.push_str(&text);
@@ -780,13 +791,22 @@ impl ReazonSpeechEngine {
             });
         }
         drop(session);
+        let mut qualified_valleys = 0;
+        let anchored_segments = evidence.iter().filter(|(_, _, anchors)| !anchors.is_empty()).count();
         let pauses = evidence
             .into_iter()
             .filter_map(|(segment, range, anchors)| {
                 let valleys = pause::valleys(pcm_16k, range);
-                (!valleys.is_empty()).then_some(SegmentPauses { segment, anchors, valleys })
+                qualified_valleys += valleys.len();
+                (!valleys.is_empty() && !anchors.is_empty()).then_some(SegmentPauses { segment, anchors, valleys })
             })
             .collect();
+        if collect_pauses {
+            tracing::debug!(
+                physical_segments = result.segments.len(), anchored_segments, qualified_valleys,
+                "ReazonSpeech acoustic pause evidence"
+            );
+        }
         result.elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         Ok((result, pauses))
     }

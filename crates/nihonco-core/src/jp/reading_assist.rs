@@ -3,7 +3,8 @@
 use crate::dto::{PersonaConfig, RubySpan, Token};
 use crate::jp::lang_guard::allows_japanese_for_persona;
 use crate::jp::speech_text::{
-    normalize_speech_text_for_persona, persona_name_match_has_boundary, persona_name_pattern,
+    normalize_cloud_speech_for_persona, normalize_speech_text_for_persona,
+    persona_name_match_has_boundary, persona_name_pattern,
 };
 use crate::traits::Tokenizer;
 
@@ -239,7 +240,8 @@ fn is_high_risk_cloud_surface(surface: &str) -> bool {
 /// 1. Configured persona names (`normalize_speech_text_for_persona`), OR
 /// 2. Verified per-position reading overrides (`ruby` differs from tokenizer baseline and is not
 ///    an ambiguous multi-occurrence Light hint), OR
-/// 3. Explicitly annotated high-risk polyphonic/name surfaces from the same LLM turn.
+/// 3. Explicitly annotated high-risk polyphonic/name surfaces from the same LLM turn, OR
+/// 4. A standalone particle は immediately before an opening quote or bracket.
 ///
 /// Whenever a kanji token is rewritten and its reading begins with `は`/`へ`, its kanji span is
 /// rendered in katakana (`ハナシ`) to avoid particle misparsing while preserving okurigana.
@@ -266,7 +268,7 @@ pub fn build_cloud_speech_text_with_evidence(
     evidence: CloudReadingEvidence<'_>,
 ) -> String {
     let rewritten = plan_cloud_speech_text(reply_jp, ruby, tokenizer, persona, evidence);
-    normalize_speech_text_for_persona(rewritten.as_deref().unwrap_or(reply_jp), persona)
+    normalize_cloud_speech_for_persona(rewritten.as_deref().unwrap_or(reply_jp), persona)
 }
 
 fn align_ruby_bounds<'a>(
@@ -305,10 +307,12 @@ fn plan_cloud_speech_text(
     persona: &PersonaConfig,
     evidence: CloudReadingEvidence<'_>,
 ) -> Option<String> {
-    if reply_jp.is_empty() || ruby.is_empty() {
+    if reply_jp.is_empty() {
         return None;
     }
-    let span_bounds = align_ruby_bounds(reply_jp, ruby)?;
+    // The particle rule uses exact token offsets. Ruby that omitted intervening
+    // whitespace cannot authorize any of the separate kanji reading overrides.
+    let span_bounds = align_ruby_bounds(reply_jp, ruby).unwrap_or_default();
     let raw_full_bounds = evidence
         .explicit_full_ruby
         .and_then(|spans| align_ruby_bounds(reply_jp, spans));
@@ -370,6 +374,17 @@ fn plan_cloud_speech_text(
         let overlaps_persona = persona_ranges
             .iter()
             .any(|&(ps, pe)| tok_start < pe && tok_end > ps);
+        if !overlaps_persona
+            && tok.surface == "は"
+            && tok.pos.starts_with("助詞")
+            && reply_jp[tok_end..]
+                .trim_start()
+                .starts_with(['「', '『', '（', '(', '"', '\'', '【', '《'])
+        {
+            out.push('わ');
+            changed = true;
+            continue;
+        }
         if overlaps_persona || !tok.surface.chars().any(is_kanji) {
             out.push_str(&tok.surface);
             continue;
@@ -1553,6 +1568,37 @@ mod cloud_speech_tests {
             reading_kana: reading_kana.into(),
             pos: "名詞".into(),
         }
+    }
+
+    #[test]
+    fn quoted_particle_requires_pos_and_respects_persona_name() {
+        let reply = "私は「いもうと」";
+        let mut tokenizer = ScriptedTokenizer {
+            tokens: vec![
+                tok("私", "わたし"),
+                tok("は", "は"),
+                tok("「いもうと」", "いもうと"),
+            ],
+            risks: Vec::new(),
+        };
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &[], &tokenizer, &PersonaConfig::default()),
+            reply
+        );
+        tokenizer.tokens[1].pos = "助詞,係助詞".into();
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &[], &tokenizer, &PersonaConfig::default()),
+            "私わ「いもうと」"
+        );
+        let persona = PersonaConfig {
+            name: "私は".into(),
+            reading_kana: "わたしは".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cloud_speech_text_for_persona(reply, &[], &tokenizer, &persona),
+            "わたしは「いもうと」"
+        );
     }
 
     #[test]

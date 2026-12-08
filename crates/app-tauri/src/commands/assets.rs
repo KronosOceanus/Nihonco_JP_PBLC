@@ -107,7 +107,9 @@ pub async fn download_asset(
             )?;
             return Ok(None);
         }
-        if kind == AssetKind::ReazonSpeechModel || asset_id == assets::KWS_JA {
+        if matches!(kind, AssetKind::ReazonSpeechModel | AssetKind::ReazonPunctModel)
+            || asset_id == assets::KWS_JA
+        {
             assets::download_multifile_model(
                 &definition,
                 &options,
@@ -115,6 +117,9 @@ pub async fn download_asset(
                 network.prefer_hf_mirror,
                 progress,
             )?;
+            if kind == AssetKind::ReazonPunctModel {
+                return Ok(None);
+            }
             if asset_id == assets::KWS_JA {
                 return Ok(reload_engine(&app, kind).err().map(|e| e.to_string()));
             }
@@ -239,7 +244,7 @@ fn import_selected_asset(
         let _ = fs::remove_file(archive);
         return Ok(finish());
     }
-    if matches!(kind, AssetKind::ReazonSpeechModel | AssetKind::CudaPack)
+    if matches!(kind, AssetKind::ReazonSpeechModel | AssetKind::ReazonPunctModel | AssetKind::CudaPack)
         || definition.manifest.id == assets::KWS_JA
     {
         return Err(CoreError::Asset(format!(

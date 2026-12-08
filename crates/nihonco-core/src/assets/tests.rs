@@ -672,3 +672,88 @@ fn scan_reports_installed_error_and_missing() {
         assert_eq!(item.local_path.as_deref(), dir.join(filename).to_str());
     }
 }
+
+#[test]
+fn punctuation_members_use_pinned_mirrors_and_strict_hashes() {
+    use super::{bundle_member, manifest, validate_file, validate_reazon_punct};
+    let definition = manifest::reazon_punct_definition();
+    let dir = TempDir::new("punct-members");
+    let cancelled = AtomicBool::new(false);
+    assert_eq!(definition.manifest.size_bytes, 43_900_016);
+    let mut fingerprint = Sha256::new();
+    for file in manifest::PUNCT_FILES {
+        fingerprint.update(hex::decode(file.2).unwrap());
+        let member = bundle_member(&definition, file, true);
+        let urls = &member.sources;
+        let path = urls[0].strip_prefix("https://hf-mirror.com/").unwrap();
+        assert_eq!(urls[1], format!("https://huggingface.co/{path}"));
+        assert!(path.contains(if file.0 == "LICENSE" {
+            "8cb03f54cb9e30e72459e5f1cedc6d89c7d8dcb5"
+        } else {
+            manifest::PUNCT_REV
+        }));
+        assert_eq!(
+            bundle_member(&definition, file, false).sources,
+            [urls[1].clone(), urls[0].clone()]
+        );
+        let path = dir.join(file.0);
+        fs::File::create(&path).unwrap().set_len(file.1).unwrap();
+        assert!(validate_file(&path, &member, true, &cancelled)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256"));
+    }
+    assert_eq!(definition.manifest.sha256, hex::encode(fingerprint.finalize()));
+    assert!(validate_reazon_punct(dir.path(), &cancelled).is_err());
+}
+
+#[test]
+#[ignore = "requires the verified bundle and network access to resume tokenizer_config.json"]
+fn punctuation_bundle_resumes_and_publishes_atomically() {
+    use super::{download_multifile_model, manifest, validate_reazon_punct, REAZON_PUNCT_ID};
+    let source = std::path::PathBuf::from(std::env::var_os("NIHONCO_PUNCT_TEST_BUNDLE").unwrap());
+    let root = TempDir::new("punct-resume");
+    let target = root.join(REAZON_PUNCT_ID);
+    let staging = root
+        .join(&format!("{REAZON_PUNCT_ID}.download"))
+        .join("files");
+    fs::create_dir_all(&staging).unwrap();
+    for (name, _, _) in manifest::PUNCT_FILES {
+        if name != "tokenizer_config.json" {
+            fs::copy(source.join(name), staging.join(name)).unwrap();
+        }
+    }
+    let part = staging.join("tokenizer_config.json.part");
+    let config = fs::read(source.join("tokenizer_config.json")).unwrap();
+    fs::write(&part, &config[..64]).unwrap();
+    let definition = manifest::reazon_punct_definition();
+    let options = DownloadOptions::new(root.path());
+    let cancelled = AtomicBool::new(false);
+    assert!(
+        download_multifile_model(&definition, &options, &cancelled, true, |event| {
+            if event.stage == "downloading" {
+                assert_eq!(
+                    event.downloaded_bytes,
+                    definition.manifest.size_bytes - config.len() as u64 + 64
+                );
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&part).unwrap(), config[..64]);
+    assert!(!target.exists());
+
+    cancelled.store(false, Ordering::Relaxed);
+    let published = download_multifile_model(&definition, &options, &cancelled, true, |event| {
+        assert_eq!(target.exists(), event.stage == "complete");
+    })
+    .unwrap();
+    assert_eq!(published, target);
+    assert!(!staging.exists());
+    validate_reazon_punct(&published, &cancelled).unwrap();
+    assert_eq!(
+        scan_definitions(root.path(), &[definition]).unwrap()[0].status,
+        AssetStatus::Installed
+    );
+}

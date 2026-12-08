@@ -410,7 +410,7 @@ export type AsrStudyMode =
 /**  Vocab Listen (JP -> ZH) voice answer: force Chinese (`zh`). */
 "zhMeaning";
 
-export type AssetKind = "kwsModel" | "whisperModel" | "reazonSpeechModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "sudachiDict" | "openJtalkDict";
+export type AssetKind = "kwsModel" | "whisperModel" | "reazonSpeechModel" | "reazonPunctModel" | "sherpaOnnxRuntime" | "sileroVadModel" | "voicevoxVvm" | "cudaPack" | "linderaDict" | "sudachiDict" | "openJtalkDict";
 
 export type AssetManifestItem = AssetManifestItem_Serialize | AssetManifestItem_Deserialize;
 

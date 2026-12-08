@@ -256,8 +256,11 @@ impl CoreService {
         let collect_pauses = ordinary_chat
             && ja_chat_text
             && !effective_opts.translate
-            && self.config.read().is_ok_and(|cfg| cfg.asr.reazon_pause_comma);
-        let (mut result, pauses) = {
+            && self.config.read().is_ok_and(|cfg| {
+                cfg.asr.provider_mode == crate::dto::AsrProviderMode::ReazonSpeechLocal
+                    && cfg.asr.reazon_pause_comma
+            });
+        let (mut result, pauses, pause_engine) = {
             let route = self.asr.read().map_err(|e| CoreError::Asr(e.to_string()))?;
             if recorded_version.is_some_and(|version| version != route.version) {
                 return Err(CoreError::InvalidInput(
@@ -265,9 +268,10 @@ impl CoreService {
                 ));
             }
             if collect_pauses {
-                route.engine.transcribe_with_pauses(pcm_16k, &effective_opts, evidence)?
+                let (result, pauses) = route.engine.transcribe_with_pauses(pcm_16k, &effective_opts, evidence)?;
+                (result, pauses, Some(route.engine.clone()))
             } else {
-                (route.engine.transcribe_segment(pcm_16k, &effective_opts, evidence)?, Vec::new())
+                (route.engine.transcribe_segment(pcm_16k, &effective_opts, evidence)?, Vec::new(), None)
             }
         };
 
@@ -310,7 +314,14 @@ impl CoreService {
             } else {
                 self.tokenizer.read().ok().map(|guard| guard.clone())
             };
-            let commas = punctuate_ja_asr_result(&mut result, &pauses, tokenizer.as_deref());
+            let commas = punctuate_ja_asr_result(&mut result, &pauses, tokenizer.as_deref(), pause_engine.as_deref());
+            if collect_pauses {
+                tracing::debug!(
+                    physical_segments = result.segments.len(),
+                    final_pause_commas = commas.0.len(),
+                    "Japanese chat pause punctuation"
+                );
+            }
             return Ok((result, commas));
         }
         Ok((result, ChatPauseCommas::default()))
@@ -351,6 +362,7 @@ fn punctuate_ja_asr_result(
     result: &mut AsrResult,
     pauses: &[SegmentPauses],
     tokenizer: Option<&dyn Tokenizer>,
+    engine: Option<&dyn AsrEngine>,
 ) -> ChatPauseCommas {
     let mut joined = String::with_capacity(result.text.len() + result.segments.len() * 3);
     let mut remaining = result.text.as_str();
@@ -381,7 +393,20 @@ fn punctuate_ja_asr_result(
             if let Some(tokenizer) = tokenizer {
                 let start = joined.len() + consumed - piece.len();
                 let syntax = tokenizer.pause_comma_boundaries(piece);
-                commas.extend(pause_comma::select(evidence, &syntax).into_iter().map(|byte| start + byte));
+                let (cuts, lexical_hits, model_hits) = pause_comma::select(evidence, &syntax, || {
+                    let proposals = engine.map_or_else(Vec::new, |engine| engine.pause_comma_proposals(piece));
+                    if proposals.is_empty() {
+                        Vec::new()
+                    } else {
+                        tokenizer.pause_comma_model_boundaries(piece, &proposals)
+                    }
+                });
+                tracing::debug!(
+                    qualified_valleys = evidence.valleys.len(),
+                    lexical_hits, model_hits,
+                    "Japanese pause comma alignment"
+                );
+                commas.extend(cuts.into_iter().map(|byte| start + byte));
             }
         }
         joined.push_str(&remaining[..consumed]);
@@ -557,6 +582,7 @@ mod tests {
         assert!(commas.render(&off.text, &off.text).is_none());
         assert_eq!(engine.0.load(Ordering::Relaxed), 0);
         config.asr.reazon_pause_comma = true;
+        config.asr.provider_mode = crate::dto::AsrProviderMode::ReazonSpeechLocal;
         core.update_config(config).unwrap();
         let (with_mock, commas) = core.transcribe_chat_pcm_on_route(&[], &opts, endpointed, route).unwrap();
         assert!(commas.render(&with_mock.text, &with_mock.text).is_none());
@@ -619,13 +645,13 @@ mod tests {
             elapsed_ms: 0,
         };
         let mut baseline = result.clone();
-        punctuate_ja_asr_result(&mut baseline, &[], None);
+        punctuate_ja_asr_result(&mut baseline, &[], None, None);
         let pauses = [SegmentPauses {
             segment: 1,
             anchors: vec![TimedBoundary { byte: WAKE.len() + CLAUSE.len(), sample: 17_000 }],
             valleys: std::iter::once(14_000..20_000).collect(),
         }];
-        let edits = punctuate_ja_asr_result(&mut result, &pauses, Some(&PauseDictionary));
+        let edits = punctuate_ja_asr_result(&mut result, &pauses, Some(&PauseDictionary), None);
         let mut rendered = edits.render(&result.text, &result.text).unwrap();
         assert_eq!(rendered, "  「そうですか」と聞いた。 ひより、雨だから、音楽を止める。  最後ですか？ ");
         for (i, &byte) in edits.0.iter().enumerate().rev() {
@@ -662,7 +688,7 @@ mod tests {
                 },
             ],
         };
-        punctuate_ja_asr_result(&mut res, &[], None);
+        punctuate_ja_asr_result(&mut res, &[], None, None);
         assert_eq!(res.text, "おはよう、今日は暑いね。また明日");
     }
 
@@ -692,7 +718,7 @@ mod tests {
                     intonation,
                 }],
             };
-            punctuate_ja_asr_result(&mut result, &[], None);
+            punctuate_ja_asr_result(&mut result, &[], None, None);
             assert_eq!(result.text, expected);
         }
     }
@@ -725,7 +751,7 @@ mod tests {
                 },
             ],
         };
-        punctuate_ja_asr_result(&mut result, &[], None);
+        punctuate_ja_asr_result(&mut result, &[], None, None);
         assert_eq!(
             result.text,
             "昨日、 学校に行きます。それから、図書館に寄りました。"
@@ -735,7 +761,7 @@ mod tests {
         assert_eq!(result.text, original);
 
         result.segments[1].text = "学校に行きました".into();
-        punctuate_ja_asr_result(&mut result, &[], None);
+        punctuate_ja_asr_result(&mut result, &[], None, None);
         assert_eq!(result.text, original);
     }
 }

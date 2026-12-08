@@ -145,7 +145,14 @@ export function AsrSettingsFields({ asr, patch, config, health, healthError, res
             onChange={(event) => patch({ reazonPauseComma: event.target.checked })} />
           句中停顿自动补读点（、，实验）
         </label>
-        <p className="text-slate-600">普通日语对话中，停顿和词法边界都明确时补上读点。</p>
+        <p className="text-slate-600">普通日语对话中，停顿和句中边界都明确时补上读点。</p>
+        {resources.assets.some((item) => item.id === "reazon-punct-ja" && item.status === "installed")
+          ? <p className="text-slate-600">标点增强模型已就绪（约 44 MB）</p>
+          : <div className="flex flex-wrap items-center gap-2 text-slate-600">
+            <span>未下载标点增强模型（当前仅使用高置信词法规则）</span>
+            <button type="button" className="font-medium text-teal-800 underline"
+              onClick={() => navigate("reazon-punct-ja")}>前往资源中心下载</button>
+          </div>}
       </div>
       {!resources.assets.some((item) => item.kind === "sherpaOnnxRuntime" && item.status === "installed") &&
         <p className="text-slate-600 sm:col-span-2">

@@ -79,6 +79,17 @@ test('completed and skipped setups do not reopen even with a saved selection', (
   }
 });
 
+test('the optional punctuation model is outside every onboarding profile', () => {
+  const asset = { id: 'reazon-punct-ja', kind: 'reazonPunctModel', status: 'installed' };
+  for (const profile of ['cloud', 'lightweight', 'heavy']) {
+    for (const asr of ['reazonInt8', 'reazonFp32', 'whisperSmall', 'whisperLargeTurbo']) {
+      assert.ok(!getOnboardingAssetIds(profile, asr).includes(asset.id));
+      assert.deepEqual(getOnboardingAssets(profile, asr, [asset]), { installed: [], missing: [] });
+    }
+  }
+  assert.equal(autoOpen(freshConfig(), [asset]), true);
+});
+
 const choices = [
   ['cloud', undefined, [], { mode: 'cloudAi' }, { providerMode: 'cloudAi', language: 'auto' }],
   ['lightweight', 'reazonInt8',

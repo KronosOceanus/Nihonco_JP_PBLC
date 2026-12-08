@@ -10,6 +10,9 @@ base64.workspace = true
 bzip2 = "0.6"
 cpal = "0.15"
 libloading = "0.9"
+# Header bindings only. Resolve the C API from sherpa-onnx's installed DLL.
+ort-sys = { version = "=2.0.0-rc.12", default-features = false, features = ["api-23", "disable-linking"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 # RED LINE: NEVER enable `embed-ipadic` or any `embed-*` feature!
 # External IPADIC dictionary is loaded via mmap at runtime.
 lindera = { version = "7.2", default-features = false, features = ["mmap"] }

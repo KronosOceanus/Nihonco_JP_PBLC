@@ -55,6 +55,28 @@ impl LinderaTokenizer {
         let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
         Ok(Self { segmenter })
     }
+
+    fn pause_morphemes(&self, text: &str) -> Vec<Morpheme> {
+        let Ok(mut tokens) = self.segmenter.segment(Cow::Borrowed(text)) else {
+            return Vec::new();
+        };
+        let mut end = 0;
+        let mut syntax = Vec::with_capacity(tokens.len());
+        for token in &mut tokens {
+            let span = token.byte_start..token.byte_end;
+            if span.is_empty() || span.start != end || text.get(span.clone()) != Some(token.surface.as_ref()) {
+                return Vec::new();
+            }
+            end = span.end;
+            let oov = token.word_id.is_unknown();
+            let role = pause_syntax::role(&token.details(), oov);
+            syntax.push(Morpheme { span, role });
+        }
+        if end != text.len() {
+            return Vec::new();
+        }
+        syntax
+    }
 }
 
 impl Tokenizer for LinderaTokenizer {
@@ -110,25 +132,11 @@ impl Tokenizer for LinderaTokenizer {
     }
 
     fn pause_comma_boundaries(&self, text: &str) -> Vec<SyntaxBoundary> {
-        let Ok(mut tokens) = self.segmenter.segment(Cow::Borrowed(text)) else {
-            return Vec::new();
-        };
-        let mut end = 0;
-        let mut syntax = Vec::with_capacity(tokens.len());
-        for token in &mut tokens {
-            let span = token.byte_start..token.byte_end;
-            if span.is_empty() || span.start != end || text.get(span.clone()) != Some(token.surface.as_ref()) {
-                return Vec::new();
-            }
-            end = span.end;
-            let oov = token.word_id.is_unknown();
-            let role = pause_syntax::role(&token.details(), oov);
-            syntax.push(Morpheme { span, role });
-        }
-        if end != text.len() {
-            return Vec::new();
-        }
-        pause_syntax::boundaries(text, &syntax)
+        pause_syntax::boundaries(text, &self.pause_morphemes(text))
+    }
+
+    fn pause_comma_model_boundaries(&self, text: &str, proposals: &[usize]) -> Vec<SyntaxBoundary> {
+        pause_syntax::model_boundaries(text, &self.pause_morphemes(text), proposals)
     }
 
     fn reading_risk(&self, surface: &str) -> SurfaceReadingRisk {
