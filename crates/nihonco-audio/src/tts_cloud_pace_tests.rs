@@ -237,6 +237,21 @@ fn json_fallback_reuses_a_success_and_retries_a_rejected_or_incomplete_stream() 
 }
 
 #[test]
+fn plus_uses_word_timestamps_only_when_steady_pace_is_enabled() {
+    let (text, wav, words, _) = waves();
+    let model = "qwen-audio-3.1-tts-plus";
+    let (enabled, server) = mock_cloud(vec![sse(&text, &wav, &words)], model, true);
+    enabled.synthesize(&request(&text, 1.0)).unwrap();
+    assert_sse_request(&server.join().unwrap()[0]);
+
+    let (disabled, server) = mock_cloud(vec![ordinary(&wav)], model, false);
+    disabled.synthesize(&request(&text, 1.0)).unwrap();
+    let requests = server.join().unwrap();
+    assert!(!requests[0].0.contains("x-dashscope-sse:"));
+    assert!(requests[0].1["input"].get("word_timestamp_enabled").is_none());
+}
+
+#[test]
 fn disabled_cloud_wav_is_byte_identical_to_legacy_postprocess() {
     let (text, wav, _, _) = waves();
     let expected = postprocess_tts_wav(&wav).unwrap();

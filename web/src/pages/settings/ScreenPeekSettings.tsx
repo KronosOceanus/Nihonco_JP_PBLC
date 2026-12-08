@@ -11,9 +11,9 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
   save: (draft: ScreenPeekConfig_Serialize, report: (status: string) => void) => Promise<AppConfig_Serialize | undefined>;
 }) {
   const [draft, setDraft] = useState(initial);
-  const [reuseLlm, setReuseLlm] = useState(() => !(
-    initial.visionBaseUrl?.trim() || initial.visionApiKey?.trim() || initial.visionModel?.trim() || initial.visionReasoningEffort !== "auto"
-  ));
+  const reuseLlm = draft.visionReuseLlm ?? !(
+    draft.visionBaseUrl?.trim() || draft.visionApiKey?.trim() || draft.visionModel?.trim() || draft.visionReasoningEffort !== "auto"
+  );
   const [interval, setIntervalValue] = useState(String(initial.autoIntervalMins));
   const [keyword, setKeyword] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -22,7 +22,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
 
   const models = useProviderModels("vision", reuseLlm ? "" : draft.visionBaseUrl?.trim() || llm.baseUrl,
     reuseLlm ? "" : draft.visionApiKey?.trim() || "", llm.timeoutSecs,
-    (visionBaseUrl) => patch({ visionBaseUrl }), llm);
+    !reuseLlm && draft.visionBaseUrl?.trim() ? (visionBaseUrl) => patch({ visionBaseUrl }) : undefined, llm);
 
   function addKeyword() {
     const value = keyword.trim();
@@ -36,10 +36,6 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
     const saved = await save({
       ...draft,
       autoIntervalMins: Number(interval),
-      visionBaseUrl: reuseLlm ? null : draft.visionBaseUrl?.trim() || null,
-      visionApiKey: reuseLlm ? null : draft.visionApiKey?.trim() || null,
-      visionModel: reuseLlm ? null : draft.visionModel?.trim() || null,
-      visionReasoningEffort: reuseLlm ? "auto" : draft.visionReasoningEffort,
     }, setStatus);
     if (saved) {
       setDraft(saved.screenPeek);
@@ -47,12 +43,8 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
     }
   }
 
-  const initialReuse = !(
-    initial.visionBaseUrl?.trim() || initial.visionApiKey?.trim() || initial.visionModel?.trim() || initial.visionReasoningEffort !== "auto"
-  );
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
-    || interval !== String(initial.autoIntervalMins)
-    || reuseLlm !== initialReuse;
+    || interval !== String(initial.autoIntervalMins);
 
   return (
     <section id="screen-peek" className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-4">
@@ -106,7 +98,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
             <div className="space-y-1 rounded-lg border border-teal-200 bg-teal-50 p-3 text-teal-950 sm:col-span-2">
               <label className="inline-flex w-fit justify-self-start items-center gap-2 cursor-pointer font-semibold">
                 <input type="checkbox" className="accent-teal-800" checked={reuseLlm}
-                  onChange={(event) => setReuseLlm(event.target.checked)} />
+                  onChange={(event) => patch({ visionReuseLlm: event.target.checked })} />
                 复用主对话模型与密钥（推荐）
               </label>
               <p className="pl-5">如果主对话模型支持看图，此处完全无需填写。</p>
@@ -124,7 +116,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
                   <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off"
                     value={draft.visionApiKey ?? ""} onChange={(event) => patch({ visionApiKey: event.target.value })} />
                 </label>
-                <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
+                <button type="button" className={`${fieldStyle} w-fit justify-self-start`} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
                   {showKey ? "隐藏" : "显示"}密钥
                 </button>
               </div>
@@ -142,7 +134,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
               {draft.blockedWindowKeywords.map((value, index) => (
                 <li key={`${value}-${index}`} className="flex items-center gap-1 rounded-full bg-slate-100 px-2">
                   <span>{value}</span>
-                  <button type="button" className="px-1 text-slate-700" aria-label={`删除关键词 ${value}`}
+                  <button type="button" className="w-fit justify-self-start px-1 text-slate-700" aria-label={`删除关键词 ${value}`}
                     onClick={() => patch({ blockedWindowKeywords: draft.blockedWindowKeywords.filter((_, i) => i !== index) })}>×</button>
                 </li>
               ))}
@@ -157,7 +149,7 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
                     addKeyword();
                   }} />
               </label>
-              <button type="button" className={fieldStyle} disabled={!keyword.trim()} onClick={addKeyword}>添加关键词</button>
+              <button type="button" className={`${fieldStyle} w-fit justify-self-start`} disabled={!keyword.trim()} onClick={addKeyword}>添加关键词</button>
             </div>
           </fieldset>
         </fieldset>
@@ -169,7 +161,6 @@ export function ScreenPeekSettings({ initial, llm, saving, save }: {
           onDiscard={() => {
             setDraft(initial);
             setIntervalValue(String(initial.autoIntervalMins));
-            setReuseLlm(initialReuse);
             setStatus("");
           }}
           status={status}

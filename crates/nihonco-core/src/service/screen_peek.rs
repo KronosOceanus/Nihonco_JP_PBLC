@@ -24,10 +24,10 @@ pub struct ScreenPeekAdmission {
 
 fn vision_config(cfg: &AppConfig) -> LlmConfig {
     let mut vision = cfg.llm.clone();
-    let (address, key) = cfg.llm.provider_connection(
-        cfg.screen_peek.vision_base_url.as_deref(),
-        cfg.screen_peek.vision_api_key.as_deref(),
-    );
+    if cfg.screen_peek.reuses_llm() {
+        return vision;
+    }
+    let (address, key) = cfg.screen_peek.vision_connection(&cfg.llm);
     vision.base_url = address.to_owned();
     vision.api_key = key.to_owned();
     vision.model = cfg
@@ -47,13 +47,7 @@ pub(super) fn privacy_changed(old: &AppConfig, new: &AppConfig) -> bool {
         || before.blocked_window_keywords != after.blocked_window_keywords
         || before.send_window_title != after.send_window_title
         || before.max_image_width != after.max_image_width
-        || old.llm.provider_connection(
-            before.vision_base_url.as_deref(),
-            before.vision_api_key.as_deref(),
-        ) != new.llm.provider_connection(
-            after.vision_base_url.as_deref(),
-            after.vision_api_key.as_deref(),
-        )
+        || before.vision_connection(&old.llm) != after.vision_connection(&new.llm)
 }
 
 impl ScreenPeekAdmission {

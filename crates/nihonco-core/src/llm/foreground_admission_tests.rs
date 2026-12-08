@@ -79,6 +79,7 @@ fn foreground_retries_and_results_follow_capture_admission() {
                     .push("fixture".into()),
                 "width" => cfg.screen_peek.max_image_width = 768,
                 "station" => {
+                    cfg.screen_peek.vision_reuse_llm = Some(false);
                     cfg.screen_peek.vision_base_url =
                         Some(format!("http://{}", other.local_addr().unwrap()))
                 }

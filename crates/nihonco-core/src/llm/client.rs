@@ -738,7 +738,12 @@ fn candidate_base_urls(base: &Url) -> Vec<Url> {
     if path.is_empty() {
         // Bare domain (e.g. https://api.deepseek.com or http://127.0.0.1:11434):
         // try `/v1` first, then fall back to root if the gateway serves without `/v1`.
-        let mut candidates = Vec::with_capacity(2);
+        let mut candidates = Vec::with_capacity(3);
+        if base.host_str().is_some_and(|host| host.ends_with(".aliyuncs.com")) {
+            let mut compatible = base.clone();
+            compatible.set_path("/compatible-mode/v1");
+            candidates.push(compatible);
+        }
         if let Some(with_v1) = with_v1_suffix(base) {
             candidates.push(with_v1);
         }
@@ -751,6 +756,22 @@ fn candidate_base_urls(base: &Url) -> Vec<Url> {
     } else {
         // Already versioned (e.g. `/v1`, `/v3`, `/v4`, `/v1beta/openai`).
         vec![base.clone()]
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_urls_complete_bailian_bare_hosts_and_keep_explicit_versions() {
+    for (address, path) in [
+        ("https://dashscope.aliyuncs.com", "/compatible-mode/v1"),
+        ("https://token-plan.cn-beijing.aliyuncs.com", "/compatible-mode/v1"),
+        ("https://example.com", "/v1"),
+        ("https://dashscope.aliyuncs.com/api/v1", "/api/v1"),
+    ] {
+        let base = canonical_base_url(address).unwrap();
+        let candidate = &candidate_base_urls(&base)[0];
+        assert_eq!(candidate.origin(), base.origin());
+        assert_eq!(candidate.path(), path);
     }
 }
 

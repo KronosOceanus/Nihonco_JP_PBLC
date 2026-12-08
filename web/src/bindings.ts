@@ -331,6 +331,8 @@ export type AsrConfig_Deserialize = {
 	cloudBaseUrl?: string | null,
 	cloudApiKey?: string | null,
 	cloudModel?: string | null,
+	/**  Missing on legacy configs, where credentials determine whether to reuse the main connection. */
+	cloudReuseLlm?: boolean | null,
 };
 
 export type AsrConfig_Serialize = {
@@ -344,6 +346,8 @@ export type AsrConfig_Serialize = {
 	cloudBaseUrl: string | null,
 	cloudApiKey: string | null,
 	cloudModel: string | null,
+	/**  Missing on legacy configs, where credentials determine whether to reuse the main connection. */
+	cloudReuseLlm: boolean | null,
 };
 
 export type AsrIntonationHint = "rising" | "emphatic" | "veryEmphatic";
@@ -845,6 +849,27 @@ export type ClonedVoiceDto_Serialize = {
 	createdAt: string | null,
 	preferredName: string | null,
 	status: string | null,
+};
+
+export type CloudVoiceMode = "preset" | "clone";
+
+/**  Saved inputs for the inactive cloud voice mode. The active inputs live on TtsConfig. */
+export type CloudVoiceProfile = CloudVoiceProfile_Serialize | CloudVoiceProfile_Deserialize;
+
+/**  Saved inputs for the inactive cloud voice mode. The active inputs live on TtsConfig. */
+export type CloudVoiceProfile_Deserialize = {
+	cloudBaseUrl?: string | null,
+	cloudApiKey?: string | null,
+	cloudModel?: string | null,
+	cloudVoice?: string | null,
+};
+
+/**  Saved inputs for the inactive cloud voice mode. The active inputs live on TtsConfig. */
+export type CloudVoiceProfile_Serialize = {
+	cloudBaseUrl: string | null,
+	cloudApiKey: string | null,
+	cloudModel: string | null,
+	cloudVoice: string | null,
 };
 
 /**  High-level companion interaction stance that couples pet menu emphasis and LLM prompt rules. */
@@ -1527,6 +1552,8 @@ export type ScreenPeekConfig_Deserialize = {
 	captureScope?: ScreenCaptureScope,
 	style?: ScreenPeekStyle,
 	sendWindowTitle?: boolean,
+	/**  Missing on legacy configs, where the independent vision fields determine reuse. */
+	visionReuseLlm?: boolean | null,
 	visionBaseUrl?: string | null,
 	visionApiKey?: string | null,
 	visionModel?: string | null,
@@ -1542,6 +1569,8 @@ export type ScreenPeekConfig_Serialize = {
 	captureScope: ScreenCaptureScope,
 	style: ScreenPeekStyle,
 	sendWindowTitle: boolean,
+	/**  Missing on legacy configs, where the independent vision fields determine reuse. */
+	visionReuseLlm: boolean | null,
 	visionBaseUrl: string | null,
 	visionApiKey: string | null,
 	visionModel: string | null,
@@ -1681,6 +1710,9 @@ export type TtsConfig_Deserialize = {
 	cloudApiKey?: string | null,
 	cloudModel?: string | null,
 	cloudVoice?: string | null,
+	cloudVoiceMode?: CloudVoiceMode | null,
+	cloudInactiveVoice?: CloudVoiceProfile_Deserialize | null,
+	cloudCloneTargetModel?: string | null,
 	cloudVoiceLabels?: { [key in string]: string },
 	cloudSplitSentences?: boolean,
 	cloudSteadyPaceEnabled?: boolean,
@@ -1709,6 +1741,9 @@ export type TtsConfig_Serialize = {
 	cloudApiKey: string | null,
 	cloudModel: string | null,
 	cloudVoice: string | null,
+	cloudVoiceMode: CloudVoiceMode | null,
+	cloudInactiveVoice: CloudVoiceProfile_Serialize | null,
+	cloudCloneTargetModel: string | null,
 	cloudVoiceLabels: { [key in string]: string },
 	cloudSplitSentences: boolean,
 	cloudSteadyPaceEnabled: boolean,

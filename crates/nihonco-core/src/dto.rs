@@ -436,6 +436,25 @@ pub struct VoiceRouteRule {
     pub intonation_scale: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub enum CloudVoiceMode {
+    Preset,
+    Clone,
+}
+
+/// Saved inputs for the inactive cloud voice mode. The active inputs live on TtsConfig.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(default, rename_all = "camelCase")]
+pub struct CloudVoiceProfile {
+    pub cloud_base_url: Option<String>,
+    pub cloud_api_key: Option<String>,
+    pub cloud_model: Option<String>,
+    pub cloud_voice: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -469,6 +488,12 @@ pub struct TtsConfig {
     pub cloud_model: Option<String>,
     #[serde(default)]
     pub cloud_voice: Option<String>,
+    #[serde(default)]
+    pub cloud_voice_mode: Option<CloudVoiceMode>,
+    #[serde(default)]
+    pub cloud_inactive_voice: Option<CloudVoiceProfile>,
+    #[serde(default)]
+    pub cloud_clone_target_model: Option<String>,
     #[serde(default)]
     pub cloud_voice_labels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -510,6 +535,9 @@ impl Default for TtsConfig {
             cloud_api_key: None,
             cloud_model: None,
             cloud_voice: None,
+            cloud_voice_mode: None,
+            cloud_inactive_voice: None,
+            cloud_clone_target_model: None,
             cloud_voice_labels: std::collections::BTreeMap::new(),
             cloud_split_sentences: false,
             cloud_steady_pace_enabled: false,
@@ -607,6 +635,29 @@ pub struct AsrConfig {
     pub cloud_api_key: Option<String>,
     #[serde(default)]
     pub cloud_model: Option<String>,
+    /// Missing on legacy configs, where credentials determine whether to reuse the main connection.
+    #[serde(default)]
+    pub cloud_reuse_llm: Option<bool>,
+}
+
+impl AsrConfig {
+    pub fn reuses_llm(&self) -> bool {
+        self.cloud_reuse_llm.unwrap_or_else(|| {
+            !has_provider_value(&self.cloud_base_url) && !has_provider_value(&self.cloud_api_key)
+        })
+    }
+
+    pub fn cloud_connection<'a>(&'a self, llm: &'a LlmConfig) -> (&'a str, &'a str) {
+        if self.reuses_llm() {
+            llm.provider_connection(None, None)
+        } else {
+            llm.provider_connection(self.cloud_base_url.as_deref(), self.cloud_api_key.as_deref())
+        }
+    }
+}
+
+fn has_provider_value(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|value| !value.trim().is_empty())
 }
 
 impl Default for AsrConfig {
@@ -622,6 +673,7 @@ impl Default for AsrConfig {
             cloud_base_url: None,
             cloud_api_key: None,
             cloud_model: None,
+            cloud_reuse_llm: Some(true),
         }
     }
 }
@@ -1288,6 +1340,9 @@ pub struct ScreenPeekConfig {
     pub style: ScreenPeekStyle,
     #[serde(default = "default_true")]
     pub send_window_title: bool,
+    /// Missing on legacy configs, where the independent vision fields determine reuse.
+    #[serde(default)]
+    pub vision_reuse_llm: Option<bool>,
     #[serde(default)]
     pub vision_base_url: Option<String>,
     #[serde(default)]
@@ -1303,6 +1358,25 @@ pub struct ScreenPeekConfig {
     pub max_image_width: u32,
 }
 
+impl ScreenPeekConfig {
+    pub fn reuses_llm(&self) -> bool {
+        self.vision_reuse_llm.unwrap_or_else(|| {
+            !has_provider_value(&self.vision_base_url)
+                && !has_provider_value(&self.vision_api_key)
+                && !has_provider_value(&self.vision_model)
+                && self.vision_reasoning_effort == ReasoningEffort::Auto
+        })
+    }
+
+    pub fn vision_connection<'a>(&'a self, llm: &'a LlmConfig) -> (&'a str, &'a str) {
+        if self.reuses_llm() {
+            llm.provider_connection(None, None)
+        } else {
+            llm.provider_connection(self.vision_base_url.as_deref(), self.vision_api_key.as_deref())
+        }
+    }
+}
+
 impl Default for ScreenPeekConfig {
     fn default() -> Self {
         Self {
@@ -1311,6 +1385,7 @@ impl Default for ScreenPeekConfig {
             capture_scope: ScreenCaptureScope::ActiveWindow,
             style: ScreenPeekStyle::PlayfulFriend,
             send_window_title: true,
+            vision_reuse_llm: Some(true),
             vision_base_url: None,
             vision_api_key: None,
             vision_model: None,

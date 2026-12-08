@@ -333,6 +333,10 @@ impl AppState {
                     current.tts = next.tts;
                     Ok(())
                 }
+                Some("ttsVoiceLabels") => {
+                    current.tts.cloud_voice_labels = next.tts.cloud_voice_labels;
+                    Ok(())
+                }
                 Some("aivisVoice") => {
                     current.tts.mode = next.tts.mode;
                     current.tts.external_url = next.tts.external_url;
@@ -362,6 +366,9 @@ impl AppState {
                     current.tts.cloud_api_key = next.tts.cloud_api_key;
                     current.tts.cloud_model = next.tts.cloud_model;
                     current.tts.cloud_voice = next.tts.cloud_voice;
+                    current.tts.cloud_voice_mode = next.tts.cloud_voice_mode;
+                    current.tts.cloud_inactive_voice = next.tts.cloud_inactive_voice;
+                    current.tts.cloud_clone_target_model = next.tts.cloud_clone_target_model;
                     current.tts.cloud_split_sentences = next.tts.cloud_split_sentences;
                     current.tts.cloud_steady_pace_enabled = next.tts.cloud_steady_pace_enabled;
                     current.tts.cloud_steady_pace_target_mora_per_sec =
@@ -378,6 +385,7 @@ impl AppState {
                     current.asr.cloud_base_url = next.asr.cloud_base_url;
                     current.asr.cloud_api_key = next.asr.cloud_api_key;
                     current.asr.cloud_model = next.asr.cloud_model;
+                    current.asr.cloud_reuse_llm = next.asr.cloud_reuse_llm;
                     current.mic = next.mic;
                     if applying_onboarding {
                         // Persist the selection together with its voice settings for interrupted setup.

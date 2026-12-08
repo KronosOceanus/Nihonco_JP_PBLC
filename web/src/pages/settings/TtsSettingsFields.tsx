@@ -10,7 +10,8 @@ import { fieldStyle } from "./PathPicker";
 import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
 import { resourceTargetForMessage, useSettingsNav } from "./settingsNav";
 import { AssetDownloadControls, type useVoiceAssets } from "./VoiceAssets";
-import { cloneConnectionError, hasClonedVoice, VoiceClonePanel } from "./VoiceClonePanel";
+import { cloneConnectionError, VoiceClonePanel } from "./VoiceClonePanel";
+import { cloudVoiceMode, switchCloudVoiceMode } from "./cloudVoiceSettings";
 
 const routingProsody = [
   { key: "speedScale", label: "语速", min: 0.5, max: 2, defaultValue: 1 },
@@ -19,8 +20,6 @@ const routingProsody = [
 ] as const;
 const prosody = [...routingProsody, { key: "volumeScale", label: "音量", min: 0, max: 2 }] as const;
 
-type CloudVoiceMode = "preset" | "clone";
-type CloudVoiceDraft = Pick<TtsConfig_Serialize, "cloudBaseUrl" | "cloudApiKey" | "cloudModel" | "cloudVoice" | "cloudVoiceLabels">;
 const cloudVoiceModes = [
   { id: "preset", label: "预设音色（自定义模型 / OpenAI 兼容）" },
   { id: "clone", label: "百炼声音复刻（克隆专属声线）" },
@@ -83,52 +82,22 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
   const builtin = tts.mode === "voicevoxBuiltin";
   const external = tts.mode === "externalHttp";
   const cloud = tts.mode === "cloudAi";
-  const [cloudVoiceMode, setCloudVoiceMode] = useState<CloudVoiceMode>(() => hasClonedVoice(tts) ? "clone" : "preset");
-  const cloudVoiceDrafts = useRef<Partial<Record<CloudVoiceMode, CloudVoiceDraft>>>({});
-  const [unselectedClone, setUnselectedClone] = useState<CloudVoiceDraft>();
-  const cloning = cloud && cloudVoiceMode === "clone";
-  const cloudTts = cloning && unselectedClone ? { ...tts, ...unselectedClone } : tts;
+  const voiceMode = cloudVoiceMode(tts);
+  const cloning = cloud && voiceMode === "clone";
   const externalUrl = tts.externalUrl?.trim() ?? "";
-  const cloudBaseUrl = cloudTts.cloudBaseUrl?.trim() || llm.baseUrl;
-  const cloudApiKey = providerDraftKey(llm, cloudTts.cloudBaseUrl, cloudTts.cloudApiKey);
-  const clonePreviewBlocked = cloning && (!cloudTts.cloudVoice || !!cloneConnectionError(cloudBaseUrl, cloudApiKey));
+  const cloudBaseUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl;
+  const cloudApiKey = providerDraftKey(llm, tts.cloudBaseUrl, tts.cloudApiKey);
+  const clonePreviewBlocked = cloning && (!tts.cloudVoice || !!cloneConnectionError(cloudBaseUrl, cloudApiKey));
   const currentProsody = cloud ? cloudProsody : prosody;
   const models = useProviderModels("tts", cloning ? "" : cloudBaseUrl,
-    cloning ? "" : cloudTts.cloudApiKey ?? "", llm.timeoutSecs, (cloudBaseUrl) => onChange({ cloudBaseUrl }), llm);
+    cloning ? "" : tts.cloudApiKey ?? "", llm.timeoutSecs,
+    tts.cloudBaseUrl?.trim() ? (cloudBaseUrl) => onChange({ cloudBaseUrl }) : undefined, llm);
 
-  function changeCloudVoiceMode(mode: CloudVoiceMode) {
-    if (mode === cloudVoiceMode) return;
-    const { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice, cloudVoiceLabels } = cloudTts;
-    cloudVoiceDrafts.current[cloudVoiceMode] = { cloudBaseUrl, cloudApiKey, cloudModel, cloudVoice, cloudVoiceLabels };
-    const next = cloudVoiceDrafts.current[mode] ?? {
-      cloudBaseUrl: mode === "clone" ? cloudBaseUrl : null,
-      cloudApiKey: mode === "clone" ? cloudApiKey : null,
-      cloudModel: null, cloudVoice: null, cloudVoiceLabels,
-    };
-    if (mode === "clone" && !next.cloudVoice) {
-      setUnselectedClone(next);
-    } else {
-      setUnselectedClone(undefined);
-      onChange(next);
-    }
-    setCloudVoiceMode(mode);
+  function changeCloudVoiceMode(mode: typeof voiceMode) {
+    if (mode === voiceMode) return;
+    onChange(switchCloudVoiceMode(tts, mode));
     player.current?.pause();
     setPreviewStatus("");
-  }
-
-  function changeCloudVoice(patch: Partial<CloudVoiceDraft>) {
-    if (cloning && unselectedClone) {
-      const next = { ...unselectedClone, ...patch };
-      if (!next.cloudVoice) {
-        setUnselectedClone(next);
-        if (patch.cloudVoiceLabels) onChange({ cloudVoiceLabels: patch.cloudVoiceLabels });
-        return;
-      }
-      setUnselectedClone(undefined);
-      onChange(next);
-      return;
-    }
-    onChange(patch);
   }
 
   const refreshSpeakers = useCallback(async (url: string | null, builtin: boolean) => {
@@ -357,11 +326,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               }} />
           </label>
           <div className="flex flex-wrap gap-2">
-            <button type="button" className={fieldStyle} onClick={() => {
+            <button type="button" className={`${fieldStyle} w-fit justify-self-start`} onClick={() => {
               clearSpeakers();
               onChange({ externalUrl: aivisDefaultUrl });
             }}>填入 AivisSpeech (127.0.0.1:10101)</button>
-            <button type="button" className={fieldStyle} onClick={() => {
+            <button type="button" className={`${fieldStyle} w-fit justify-self-start`} onClick={() => {
               clearSpeakers();
               onChange({ externalUrl: "http://127.0.0.1:50021" });
             }}>填入 VOICEVOX (127.0.0.1:50021)</button>
@@ -415,20 +384,20 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
           {speakerStatus && <div role="status" className="flex flex-wrap items-center gap-2 text-red-800 sm:col-span-2">
             <span>{speakerStatus}</span>
             {(speakerStatus.includes("资源中心") || /open\s*jtalk|语音包/i.test(speakerStatus)) && (
-              <button type="button" className="w-fit font-medium text-teal-800 underline"
+              <button type="button" className="w-fit justify-self-start font-medium text-teal-800 underline"
                 onClick={() => navigate(resourceTargetForMessage(speakerStatus, "resources-tts"))}>前往资源中心</button>
             )}
           </div>}
           {!checkingBuiltinCatalog && !character && (
             <div role="status" className="flex flex-wrap items-center gap-2 text-amber-900 sm:col-span-2">
               <span>当前设置的风格（ID {tts.speakerId}）暂不可用。请选择可用角色，或下载对应语音包后重试。</span>
-              <button type="button" className="w-fit font-medium text-teal-800 underline"
+              <button type="button" className="w-fit justify-self-start font-medium text-teal-800 underline"
                 onClick={() => navigate("resources-tts")}>前往资源中心</button>
             </div>
           )}
           <div className="grid gap-2 sm:col-span-2">
             <div className="flex flex-wrap gap-2">
-              <button type="button" className={`${fieldStyle} text-teal-800 disabled:opacity-40`}
+              <button type="button" className={`${fieldStyle} w-fit justify-self-start text-teal-800 disabled:opacity-40`}
                 disabled={!character || loading} onClick={() => void onApplyVoice()}>应用当前声线</button>
             </div>
             {packStatus && <p role="status" className="text-slate-700">{packStatus}</p>}
@@ -453,7 +422,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
                             className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{styleZh}</li>)}
                         </ul>
                         <div className="flex flex-wrap items-center gap-2">
-                          <button type="button" className={`${fieldStyle} disabled:opacity-40`}
+                          <button type="button" className={`${fieldStyle} w-fit justify-self-start disabled:opacity-40`}
                             disabled={previewing || sample?.phase === "loading" || (sample?.phase === "playing" && !status)}
                             onClick={() => status?.phase === "playing"
                               ? endSample(speakerName, "试听已停止")
@@ -469,7 +438,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
                           {status?.message && <span role="status" className={status.phase === "error" ? "text-red-800" : "text-slate-700"}>
                             {status.message}
                           </span>}
-                          {status?.phase === "error" && <button type="button" className={`${fieldStyle} text-teal-800`}
+                          {status?.phase === "error" && <button type="button" className={`${fieldStyle} w-fit justify-self-start text-teal-800`}
                             onClick={() => void openUrl(officialSamplesPage).catch((failure) =>
                               endSample(speakerName, errorMessage(failure), "error"))}>在浏览器打开官网试听</button>}
                         </div>
@@ -494,7 +463,7 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
               <VoiceOptions speakers={speakers} />
             </select>
           </label>
-          <button type="button" className={fieldStyle} disabled={loading || !externalUrl}
+          <button type="button" className={`${fieldStyle} w-fit justify-self-start`} disabled={loading || !externalUrl}
             onClick={() => void refreshSpeakers(externalUrl, false)}>
             {loading ? "正在读取…" : "刷新声线"}
           </button>
@@ -504,26 +473,26 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
       {cloud && (
         <div className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
           <div role="group" aria-label="云端语音子模式" className="flex flex-wrap gap-2 sm:col-span-2">
-            {cloudVoiceModes.map(({ id, label }) => <button key={id} type="button" aria-pressed={cloudVoiceMode === id}
-              className={`${fieldStyle} ${cloudVoiceMode === id ? "border-teal-700 bg-teal-50 font-medium text-teal-900" : "bg-white"}`}
+            {cloudVoiceModes.map(({ id, label }) => <button key={id} type="button" aria-pressed={voiceMode === id}
+              className={`${fieldStyle} w-fit justify-self-start ${voiceMode === id ? "border-teal-700 bg-teal-50 font-medium text-teal-900" : "bg-white"}`}
               disabled={previewing} onClick={() => changeCloudVoiceMode(id)}>{label}</button>)}
           </div>
           <label className="grid gap-1">
             云端语音服务地址（Base URL）
             <input className={fieldStyle} type="url" pattern="https?://.+" placeholder="留空沿用主对话设置"
-              value={cloudTts.cloudBaseUrl ?? ""} onChange={(event) => changeCloudVoice({ cloudBaseUrl: event.target.value })} />
+              value={tts.cloudBaseUrl ?? ""} onChange={(event) => onChange({ cloudBaseUrl: event.target.value })} />
           </label>
           <div className="flex items-end gap-2">
             <label className="grid min-w-0 flex-1 gap-1">
               云端语音服务密钥（API Key）
               <input className={fieldStyle} type={showKey ? "text" : "password"} autoComplete="off" placeholder="仅同站可沿用主密钥"
-                value={cloudTts.cloudApiKey ?? ""} onChange={(event) => changeCloudVoice({ cloudApiKey: event.target.value })} />
+                value={tts.cloudApiKey ?? ""} onChange={(event) => onChange({ cloudApiKey: event.target.value })} />
             </label>
-            <button type="button" className={fieldStyle} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
+            <button type="button" className={`${fieldStyle} w-fit justify-self-start`} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>
               {showKey ? "隐藏" : "显示"}密钥
             </button>
           </div>
-          {cloning ? <VoiceClonePanel tts={cloudTts} llm={llm} onChange={changeCloudVoice}
+          {cloning ? <VoiceClonePanel tts={tts} llm={llm} onChange={onChange}
             onReferenceLanguageChange={(cloudCloneReferenceJapanese) => onChange({ cloudCloneReferenceJapanese })} /> : (
             <>
               <DetectModels state={models} />
@@ -544,11 +513,11 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={`${fieldStyle} disabled:opacity-40`}
+        <button type="button" className={`${fieldStyle} w-fit justify-self-start disabled:opacity-40`}
           disabled={previewing || clonePreviewBlocked || sample?.phase === "loading" || sample?.phase === "playing" || (builtin && !character)} onClick={() => void preview()}>试听当前声线</button>
         <span role="status">{previewStatus}</span>
         {previewStatus.includes("资源中心") && (
-          <button type="button" className="w-fit font-medium text-teal-800 underline"
+          <button type="button" className="w-fit justify-self-start font-medium text-teal-800 underline"
             onClick={() => navigate(resourceTargetForMessage(previewStatus, "resources-tts"))}>前往资源中心</button>
         )}
       </div>
@@ -600,12 +569,12 @@ export function TtsSettingsFields({ tts, llm, resources, onChange, onApplyVoice,
                         onChange={(event) => changeRule(index, { [key]: event.target.value === "" ? null : event.target.valueAsNumber })} />
                     </label>
                 ))}
-                <button type="button" className={`${fieldStyle} justify-self-start text-red-800`} onClick={() => onChange({ voiceRules: tts.voiceRules.filter((_, i) => i !== index) })}>
+                <button type="button" className={`${fieldStyle} w-fit justify-self-start text-red-800`} onClick={() => onChange({ voiceRules: tts.voiceRules.filter((_, i) => i !== index) })}>
                   删除规则
                 </button>
               </div>
             ))}
-            <button type="button" className={`${fieldStyle} justify-self-start`} onClick={() => onChange({ voiceRules: [...tts.voiceRules, emptyRule] })}>新增规则</button>
+            <button type="button" className={`${fieldStyle} w-fit justify-self-start`} onClick={() => onChange({ voiceRules: [...tts.voiceRules, emptyRule] })}>新增规则</button>
           </fieldset>
         </>
       )}

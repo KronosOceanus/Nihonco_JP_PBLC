@@ -4,7 +4,7 @@ import { errorMessage } from "../../errors";
 
 export const fieldStyle = "min-w-0 rounded border border-slate-300 px-2 py-1";
 export const primaryButton = "rounded-lg bg-teal-800 px-3 py-1.5 text-white disabled:opacity-40 cursor-pointer";
-const browseStyle = fieldStyle + " bg-white cursor-pointer disabled:opacity-40";
+const browseStyle = fieldStyle + " w-fit justify-self-start bg-white cursor-pointer disabled:opacity-40";
 
 export function BrowseButton({ options, disabled, children = "浏览…", onSelect, onError }: {
   options: OpenDialogOptions;

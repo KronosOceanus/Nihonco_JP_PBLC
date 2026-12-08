@@ -3,36 +3,35 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { commands, type ClonedVoiceDto, type LlmConfig_Serialize, type TtsConfig_Serialize, type VoiceCloneSampleDto } from "../../bindings";
 import { errorMessage } from "../../errors";
 import { BrowseButton, fieldStyle, primaryButton } from "./PathPicker";
+import { DetectModels, ProviderModelField, useProviderModels } from "./ProviderModels";
 
-const defaultTargetModel = "qwen-audio-3.1-tts-flash";
+const defaultTargetModel = "qwen-audio-3.1-tts-plus";
 const targetModels = [
-  [defaultTargetModel, "推荐 · 快速多语种"],
-  ["qwen-audio-3.1-tts-plus", "高质量"],
+  [defaultTargetModel, "推荐 · 高质量"],
+  ["qwen-audio-3.1-tts-flash", "快速多语种"],
   ["qwen-audio-3.0-tts-plus", "3.0 稳定版"],
-] as const;
+].map(([id, label]) => ({ id, label, ownedBy: null, recommended: id === defaultTargetModel }));
 const maxRecordingSecs = 25;
-const buttonStyle = `${fieldStyle} bg-white disabled:opacity-40`;
-const tokenPlanError = "检测到 Token Plan 套餐地址或密钥，声音复刻不适用 Token Plan，请在上方云端语音地址与密钥中切换到百炼通用地址（如业务空间通用地址 https://llm-xxx.<地域>.maas.aliyuncs.com/... 或标准通用地址 https://dashscope.aliyuncs.com）和百炼通用 API Key。";
+const buttonStyle = `${fieldStyle} w-fit justify-self-start bg-white disabled:opacity-40`;
+const tokenPlanNotice = "检测到 Token Plan 套餐地址或密钥。官方仅明示支持 qwen-audio-3.0-tts-plus 合成，未承诺支持自定义应用或 voice-enrollment。可以继续自测，建议优先使用同一业务空间的百炼通用地址与通用 API Key。";
 
-export function cloneConnectionError(baseUrl: string, apiKey: string) {
+function httpHost(baseUrl: string) {
   let host = "";
   try {
     const url = new URL(baseUrl.trim());
     if (url.protocol === "http:" || url.protocol === "https:") host = url.hostname;
   } catch { /* Missing or malformed URL. */ }
-  if (host.startsWith("token-plan.") || apiKey.trim().startsWith("sk-sp-")) return tokenPlanError;
-  if (!host.endsWith(".maas.aliyuncs.com") && host !== "dashscope.aliyuncs.com" && host !== "dashscope-intl.aliyuncs.com") {
-    return "请填写有效的百炼通用地址或业务空间通用地址。";
-  }
-  if (!apiKey.trim()) return "请先填写百炼 API Key。仅同站可沿用主对话密钥。";
-  return "";
+  return host;
 }
 
-export function hasClonedVoice(tts: Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice">) {
-  const model = tts.cloudModel?.trim().toLowerCase() ?? "";
-  const voice = tts.cloudVoice?.trim().toLowerCase() ?? "";
-  return model.startsWith("qwen3-tts-vc-") || voice.startsWith("qwen-tts-vc-") || voice.startsWith("qwen3-tts-vc-") ||
-    (!!model && voice.startsWith(`${model}-`) && /^[^-]+-.+/.test(voice.slice(model.length + 1)));
+export function tokenPlanWarning(baseUrl: string, apiKey: string) {
+  return httpHost(baseUrl).startsWith("token-plan.") || apiKey.trim().startsWith("sk-sp-") ? tokenPlanNotice : "";
+}
+
+export function cloneConnectionError(baseUrl: string, apiKey: string) {
+  if (!httpHost(baseUrl).endsWith(".aliyuncs.com")) return "请填写有效的百炼地址。";
+  if (!apiKey.trim()) return "请先填写百炼 API Key。仅同站可沿用主对话密钥。";
+  return "";
 }
 
 type Recording = { id?: number; startedAt?: number; finishing?: boolean };
@@ -40,7 +39,7 @@ type Recording = { id?: number; startedAt?: number; finishing?: boolean };
 type VoiceClonePanelProps = {
   tts: TtsConfig_Serialize;
   llm: LlmConfig_Serialize;
-  onChange: (patch: Partial<Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice" | "cloudVoiceLabels">>) => void;
+  onChange: (patch: Partial<Pick<TtsConfig_Serialize, "cloudModel" | "cloudVoice" | "cloudVoiceLabels" | "cloudBaseUrl" | "cloudCloneTargetModel">>) => void;
   onReferenceLanguageChange: (japanese: boolean) => void;
 };
 
@@ -53,10 +52,8 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
   const idPrefix = useId();
   const [sample, setSample] = useState<VoiceCloneSampleDto>();
   const [displayNameInput, setDisplayNameInput] = useState("");
-  const initialTarget = tts.cloudModel?.trim() || defaultTargetModel;
-  const [modelOption, setModelOption] = useState(() => targetModels.some(([id]) => id === initialTarget) ? initialTarget : "custom");
-  const [customModel, setCustomModel] = useState(() => modelOption === "custom" ? initialTarget : "");
-  const targetModel = modelOption === "custom" ? customModel.trim() : modelOption;
+  const targetInput = tts.cloudCloneTargetModel ?? (tts.cloudModel?.trim() || defaultTargetModel);
+  const targetModel = targetInput.trim();
   const qwenAudioEnrollment = /^(qwen-audio-|cosyvoice)/i.test(targetModel);
   const validDisplayName = displayNameInput.trim().length > 0 && displayNameInput.trim().length <= 40;
   const [voices, setVoices] = useState<ClonedVoiceDto[]>();
@@ -82,6 +79,9 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
   const effectiveUrl = tts.cloudBaseUrl?.trim() || llm.baseUrl.trim();
   const effectiveKey = providerDraftKey(llm, tts.cloudBaseUrl, tts.cloudApiKey);
   const connectionError = cloneConnectionError(effectiveUrl, effectiveKey);
+  const warning = tokenPlanWarning(effectiveUrl, effectiveKey);
+  const models = useProviderModels("tts", connectionError ? "" : effectiveUrl, tts.cloudApiKey ?? "", llm.timeoutSecs,
+    tts.cloudBaseUrl?.trim() ? (cloudBaseUrl) => onChange({ cloudBaseUrl }) : undefined, llm);
   const localDisabled = busy || !!capturePhase;
   const disabled = localDisabled || !!connectionError;
   const labels = tts.cloudVoiceLabels ?? {};
@@ -153,7 +153,7 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
       await commands.updateConfig({
         ...config,
         tts: { ...config.tts, cloudVoiceLabels: nextLabels },
-      }, "tts");
+      }, "ttsVoiceLabels");
     } catch {
       // Draft already holds the updated label; user can still apply via voice settings.
     }
@@ -398,12 +398,13 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
 
   return (
     <section className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:col-span-2" aria-label="百炼声音复刻">
+      {warning && <p role="status" className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">{warning}</p>}
       {connectionError && <p role="alert" className="rounded border border-orange-300 bg-orange-50 p-2 font-medium text-red-900 break-words">{connectionError}</p>}
 
       {!connectionError && (
         <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
           <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor={`${idPrefix}-active-voice`} className="w-fit font-medium text-slate-800">
+            <label htmlFor={`${idPrefix}-active-voice`} className="w-fit justify-self-start font-medium text-slate-800">
               当前复刻声线
             </label>
             {allVoices.length > 0 ? (
@@ -433,7 +434,7 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className={buttonStyle} disabled={disabled || !selectedVoice.targetModel}
                 onClick={() => void preview(selectedVoice)}>日语试听</button>
-              <button type="button" className={isSelectedActive ? buttonStyle : primaryButton}
+              <button type="button" className={isSelectedActive ? buttonStyle : `${primaryButton} w-fit justify-self-start`}
                 disabled={disabled || !selectedVoice.targetModel || isSelectedActive}
                 onClick={() => void apply(selectedVoice)}>
                 {isSelectedActive ? "已设为当前声线" : "设为当前声线"}
@@ -526,23 +527,18 @@ export function VoiceClonePanel({ tts, llm, onChange, onReferenceLanguageChange 
             onChange={(event) => setDisplayNameInput(event.target.value)} />
           <span className="text-xs text-slate-600">支持中文、日文假名或英文，后台自动转为 10 位以内字母前缀。</span>
         </div>
-        <div className="grid content-start gap-1">
-          <label htmlFor={`${idPrefix}-target-model`} className="w-fit justify-self-start">目标模型</label>
-          <select id={`${idPrefix}-target-model`} className={fieldStyle} value={modelOption} disabled={localDisabled}
-            onChange={(event) => setModelOption(event.target.value)}>
-            {targetModels.map(([id, label]) => <option key={id} value={id}>{id}（{label}）</option>)}
-            <option value="custom">自定义模型…</option>
-          </select>
-          {modelOption === "custom" && <input className={fieldStyle} value={customModel} spellCheck={false} disabled={localDisabled}
-            aria-label="自定义目标模型 ID" placeholder="输入目标模型 ID" onChange={(event) => setCustomModel(event.target.value)} />}
-        </div>
+        <ProviderModelField label="目标合成模型" value={targetInput} state={models} builtInModels={targetModels}
+          disabled={localDisabled} onChange={(cloudCloneTargetModel) => onChange({ cloudCloneTargetModel })} />
+        <DetectModels state={models} disabled={localDisabled} />
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={primaryButton} onClick={() => void create()}
+        <button type="button" className={`${primaryButton} w-fit justify-self-start`} onClick={() => void create()}
           disabled={disabled || !sample || !validDisplayName || !targetModel}>开始复刻</button>
         {status && <span role="status" className="break-all text-slate-700">{status}</span>}
       </div>
+
+      <p className="text-xs text-slate-600">复刻音色与目标模型绑定。要使用 3.1-plus，请新建或选择以该模型复刻的音色。</p>
 
       {!connectionError && !!voices?.length && (
         <details className="group rounded-lg border border-slate-200 p-2.5">

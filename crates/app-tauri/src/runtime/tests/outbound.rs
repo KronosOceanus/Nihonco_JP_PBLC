@@ -21,8 +21,10 @@ fn provider_origin_requests() {
     ] {
         let base = Some(format!("{address}/v1"));
         let key = key.map(str::to_owned);
+        cfg.screen_peek.vision_reuse_llm = Some(false);
         cfg.screen_peek.vision_base_url = base.clone();
         cfg.screen_peek.vision_api_key = key.clone();
+        cfg.asr.cloud_reuse_llm = Some(false);
         cfg.asr.cloud_base_url = base.clone();
         cfg.asr.cloud_api_key = key.clone();
         cfg.tts.cloud_base_url = base.clone();
@@ -160,6 +162,7 @@ fn recording_route_requests() {
             state
                 .write_config(|cfg| {
                     cfg.asr.provider_mode = AsrProviderMode::CloudAi;
+                    cfg.asr.cloud_reuse_llm = Some(false);
                     cfg.asr.cloud_base_url = Some(receiver.address.clone());
                     cfg.asr.cloud_api_key = Some("synthetic-dedicated".into());
                     Ok(())

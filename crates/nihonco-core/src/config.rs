@@ -245,7 +245,10 @@ pub fn from_json_value(value: Value) -> CoreResult<AppConfig> {
     let has_onboarding = value.get("onboarding").is_some();
     let has_characters = value.get("characters").is_some();
     let mut completed = value;
-    let defaults = serde_json::to_value(AppConfig::default())?;
+    let mut defaults = serde_json::to_value(AppConfig::default())?;
+    // Preserve the distinction between legacy configs and an explicit reuse choice.
+    defaults["asr"]["cloudReuseLlm"] = Value::Null;
+    defaults["screenPeek"]["visionReuseLlm"] = Value::Null;
     fill_missing(&mut completed, &defaults);
     sanitize_legacy_fields(&mut completed, &defaults);
 
@@ -379,6 +382,13 @@ pub fn normalize(cfg: &mut AppConfig) {
     normalize_optional_string(&mut cfg.tts.cloud_api_key);
     normalize_optional_string(&mut cfg.tts.cloud_model);
     normalize_optional_string(&mut cfg.tts.cloud_voice);
+    normalize_optional_string(&mut cfg.tts.cloud_clone_target_model);
+    if let Some(profile) = &mut cfg.tts.cloud_inactive_voice {
+        normalize_optional_string(&mut profile.cloud_base_url);
+        normalize_optional_string(&mut profile.cloud_api_key);
+        normalize_optional_string(&mut profile.cloud_model);
+        normalize_optional_string(&mut profile.cloud_voice);
+    }
     for rule in &mut cfg.tts.voice_rules {
         normalize_optional_string(&mut rule.mode);
         normalize_optional_string(&mut rule.scene_id);
@@ -393,6 +403,7 @@ pub fn normalize(cfg: &mut AppConfig) {
     normalize_optional_string(&mut cfg.asr.cloud_base_url);
     normalize_optional_string(&mut cfg.asr.cloud_api_key);
     normalize_optional_string(&mut cfg.asr.cloud_model);
+    cfg.asr.cloud_reuse_llm = Some(cfg.asr.reuses_llm());
 
     normalize_optional_string(&mut cfg.avatar.live2d_model_path);
     normalize_optional_string(&mut cfg.avatar.cubism_core_path);
@@ -423,6 +434,7 @@ pub fn normalize(cfg: &mut AppConfig) {
     normalize_optional_string(&mut cfg.screen_peek.vision_base_url);
     normalize_optional_string(&mut cfg.screen_peek.vision_api_key);
     normalize_optional_string(&mut cfg.screen_peek.vision_model);
+    cfg.screen_peek.vision_reuse_llm = Some(cfg.screen_peek.reuses_llm());
     cfg.screen_peek.blocked_window_keywords = normalize_list(
         cfg.screen_peek
             .blocked_window_keywords
@@ -600,6 +612,9 @@ pub fn validate(cfg: &AppConfig) -> CoreResult<()> {
     }
     if let Some(url) = cfg.tts.cloud_base_url.as_deref() {
         validate_http_url("tts.cloudBaseUrl", url)?;
+    }
+    if let Some(url) = cfg.tts.cloud_inactive_voice.as_ref().and_then(|profile| profile.cloud_base_url.as_deref()) {
+        validate_http_url("tts.cloudInactiveVoice.cloudBaseUrl", url)?;
     }
     if cfg.tts.voice_rules.len() > MAX_VOICE_RULES {
         return Err(CoreError::Config(format!(
@@ -1129,6 +1144,83 @@ mod tests {
             serde_json::to_value(actual).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_provider_settings_infer_reuse_and_preserve_explicit_choices() {
+        let mut cfg = from_json_str(r#"{
+            "llm":{"baseUrl":"https://main.example/v1","apiKey":"fixture-main"},
+            "asr":{"cloudBaseUrl":"https://asr.example","cloudApiKey":"fixture-asr","cloudModel":"asr-test"},
+            "screenPeek":{"visionBaseUrl":"https://vision.example","visionApiKey":"fixture-vision","visionModel":"vision-test","visionReasoningEffort":"low"}
+        }"#).unwrap();
+        assert_eq!(cfg.asr.cloud_reuse_llm, Some(false));
+        assert_eq!(cfg.screen_peek.vision_reuse_llm, Some(false));
+        let blank = from_json_str(r#"{"asr":{"cloudBaseUrl":" "},"screenPeek":{"visionApiKey":" "}}"#).unwrap();
+        assert_eq!(blank.asr.cloud_reuse_llm, Some(true));
+        assert_eq!(blank.screen_peek.vision_reuse_llm, Some(true));
+        for vision in [
+            serde_json::json!({"visionModel": "vision-test"}),
+            serde_json::json!({"visionReasoningEffort": "low"}),
+            serde_json::json!({"visionApiKey": "fixture-vision"}),
+        ] {
+            let migrated = from_json_value(serde_json::json!({"screenPeek": vision})).unwrap();
+            assert_eq!(migrated.screen_peek.vision_reuse_llm, Some(false));
+        }
+
+        cfg.asr.cloud_reuse_llm = Some(true);
+        cfg.screen_peek.vision_reuse_llm = Some(true);
+        let dir = TempDir::new("provider-reuse-roundtrip");
+        let path = config_path(dir.path());
+        save(&path, &cfg).unwrap();
+        let mut restored = load(&path).unwrap();
+        let main = ("https://main.example/v1", "fixture-main");
+        assert_eq!(restored.asr.cloud_connection(&restored.llm), main);
+        assert_eq!(restored.screen_peek.vision_connection(&restored.llm), main);
+        assert_eq!(restored.asr.cloud_model.as_deref(), Some("asr-test"));
+        assert_eq!(restored.screen_peek.vision_model.as_deref(), Some("vision-test"));
+        assert_eq!(restored.screen_peek.vision_reasoning_effort, crate::dto::ReasoningEffort::Low);
+
+        restored.asr.cloud_reuse_llm = Some(false);
+        restored.screen_peek.vision_reuse_llm = Some(false);
+        assert_eq!(restored.asr.cloud_connection(&restored.llm), ("https://asr.example", "fixture-asr"));
+        assert_eq!(restored.screen_peek.vision_connection(&restored.llm), ("https://vision.example", "fixture-vision"));
+        restored.asr.cloud_api_key = Some(" ".into());
+        restored.screen_peek.vision_api_key = Some(" ".into());
+        normalize(&mut restored);
+        assert!(restored.asr.cloud_api_key.is_none() && restored.screen_peek.vision_api_key.is_none());
+        assert_eq!(restored.asr.cloud_connection(&restored.llm).1, "");
+        assert_eq!(restored.screen_peek.vision_connection(&restored.llm).1, "");
+        restored.asr.cloud_base_url = None;
+        restored.screen_peek.vision_base_url = None;
+        assert_eq!(restored.asr.cloud_connection(&restored.llm), main);
+        assert_eq!(restored.screen_peek.vision_connection(&restored.llm), main);
+    }
+
+    #[test]
+    fn cloud_voice_profiles_round_trip_and_clear_independently() {
+        let raw = r#"{
+            "llm":{"baseUrl":"https://dashscope.aliyuncs.com","apiKey":"fixture-main"},
+            "tts":{"cloudVoiceMode":"clone","cloudBaseUrl":"  ","cloudApiKey":"fixture-clone",
+                "cloudModel":"qwen-audio-3.1-tts-flash","cloudVoice":"qwen-audio-3.1-tts-flash-name-1",
+                "cloudCloneTargetModel":"qwen-audio-3.1-tts-plus",
+                "cloudInactiveVoice":{"cloudBaseUrl":"https://preset.example","cloudApiKey":"fixture-preset",
+                    "cloudModel":"tts-1","cloudVoice":"nova"}}
+        }"#;
+        let cfg = from_json_str(raw).unwrap();
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["tts"]["cloudBaseUrl"], Value::Null);
+        let dir = TempDir::new("cloud-voice-roundtrip");
+        let path = config_path(dir.path());
+        save(&path, &cfg).unwrap();
+        let mut restored = load(&path).unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap()["tts"], value["tts"]);
+        assert!(!restored.tts.cloud_split_sentences && !restored.tts.cloud_steady_pace_enabled);
+        restored.tts.cloud_api_key = Some(" ".into());
+        normalize(&mut restored);
+        let cleared = serde_json::to_value(&restored).unwrap();
+        assert_eq!(cleared["tts"]["cloudApiKey"], Value::Null);
+        assert_eq!(cleared["tts"]["cloudInactiveVoice"], value["tts"]["cloudInactiveVoice"]);
+        assert_eq!(restored.llm.provider_connection(restored.tts.cloud_base_url.as_deref(), restored.tts.cloud_api_key.as_deref()).1, "fixture-main");
     }
 
     #[test]

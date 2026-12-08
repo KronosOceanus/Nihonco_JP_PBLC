@@ -43,21 +43,23 @@ export function useProviderModels(kind: ProviderModelKind, baseUrl: string, apiK
   return { busy, detect, canDetect: !!baseUrl.trim(), result: result?.identity === identity ? result : undefined };
 }
 
-export function DetectModels({ state }: { state: ReturnType<typeof useProviderModels> }) {
+export function DetectModels({ state, disabled }: { state: ReturnType<typeof useProviderModels>; disabled?: boolean }) {
   return <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-    <button type="button" className={fieldStyle} disabled={state.busy || !state.canDetect}
+    <button type="button" className={`${fieldStyle} w-fit justify-self-start`} disabled={disabled || state.busy || !state.canDetect}
       onClick={() => void state.detect()}>{state.busy ? "正在检测…" : "检测可用模型"}</button>
     <span role="status" className="break-all text-slate-600">{state.result?.status}</span>
   </div>;
 }
 
-export function ProviderModelField({ label, value, state, onChange, required, placeholder }: {
+export function ProviderModelField({ label, value, state, onChange, required, placeholder, builtInModels = [], disabled }: {
   label: string;
   value: string;
   state: ReturnType<typeof useProviderModels>;
   onChange: (value: string) => void;
   required?: boolean;
   placeholder?: string;
+  builtInModels?: (ProviderModelItem_Serialize & { label: string })[];
+  disabled?: boolean;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
@@ -65,7 +67,8 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(-1);
-  const models = state.result?.models.filter(({ id }) => id.toLowerCase().includes(query)) ?? [];
+  const detected = (state.result?.models ?? []).filter(({ id }) => !builtInModels.some((model) => model.id === id));
+  const models = [...builtInModels, ...detected].filter(({ id }) => id.toLowerCase().includes(query));
   const optionId = (index: number) => `${id}-model-${index}`;
 
   function openList() {
@@ -105,19 +108,19 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
   return <div className="grid min-w-0 gap-1" onBlur={(event) => {
     if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
   }}>
-    <label htmlFor={id}>{label}</label>
+    <label htmlFor={id} className="w-fit justify-self-start">{label}</label>
     <div className="relative flex items-stretch">
       <input ref={input} id={id} className={`${fieldStyle} w-full rounded-r-none`} role="combobox"
         aria-expanded={open} aria-controls={open ? `${id}-models` : undefined} aria-autocomplete="list"
         aria-activedescendant={open && models[highlight] ? optionId(highlight) : undefined}
-        autoComplete="off" spellCheck={false} required={required} placeholder={placeholder} value={value}
+        autoComplete="off" spellCheck={false} required={required} disabled={disabled} placeholder={placeholder} value={value}
         onClick={openList} onKeyDown={onKeyDown} onChange={(event) => {
           onChange(event.target.value);
           setQuery(event.target.value.trim().toLowerCase());
           setHighlight(-1);
           setOpen(true);
         }} />
-      <button type="button" tabIndex={-1} className={`${fieldStyle} rounded-l-none border-l-0 bg-white`}
+      <button type="button" disabled={disabled} tabIndex={-1} className={`${fieldStyle} w-fit justify-self-start rounded-l-none border-l-0 bg-white`}
         aria-label={`展开${label}列表`} aria-expanded={open} aria-controls={open ? `${id}-models` : undefined}
         onClick={() => { input.current?.focus(); openList(); }}>▾</button>
       {open && <div className="absolute inset-x-0 top-full z-20 mt-1 max-h-56 overflow-auto rounded-md border border-slate-300 bg-white shadow-lg">
@@ -130,7 +133,8 @@ export function ProviderModelField({ label, value, state, onChange, required, pl
               }`}
               onMouseDown={(event) => event.preventDefault()} onClick={() => choose(model)}>
               <span className="min-w-0 flex-1 break-all">{model.id}</span>
-              {model.recommended && <span className="shrink-0 rounded bg-teal-100 px-1 text-xs text-teal-900">推荐</span>}
+              {"label" in model && typeof model.label === "string" ? <span className="text-xs text-slate-600">{model.label}</span>
+                : model.recommended && <span className="shrink-0 rounded bg-teal-100 px-1 text-xs text-teal-900">推荐</span>}
               {selected && <span aria-hidden="true">✓</span>}
             </li>;
           })}
